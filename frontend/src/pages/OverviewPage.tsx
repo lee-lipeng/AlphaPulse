@@ -1,0 +1,1248 @@
+/**
+ * 市场全景、全市场 5300+ 涨跌分布、隔夜外盘映射与本地模拟持仓风控页（OverviewPage · v2.0）：
+ * - 拆分独立 TanStack Query 缓存（指数 / 自选 / 分布 / 外盘 / 持仓），增删自选局部秒更不再整页重拉；
+ * - 接入共享单连接 WebSocket 与 TickCell 报价跳动闪烁，关键点位升格为 text-lg；
+ * - 移出自选与删除模拟持仓支持乐观更新 + 5 秒 Toast 一键撤销（关闭页面自动 keepalive 落盘）；
+ * - 模拟持仓录入内置 A 股手数与科创板规则校验，专业指标挂载 Tooltip 释义。
+ */
+
+import { useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Bell, Database, Plus, ShieldAlert, Trash2 } from "lucide-react";
+import { IndexOverviewChart } from "../components/charts/IndexOverviewChart";
+import {
+  AutoRefreshControl,
+  Button,
+  DataState,
+  Input,
+  Kbd,
+  MicroBar,
+  NumberInput,
+  PageHeader,
+  QuickSymActions,
+  Segmented,
+  SkeletonMetrics,
+  SkeletonTable,
+  SortableTh,
+  TickCell,
+  Tooltip,
+  interactiveRowProps,
+  useTableSort,
+} from "../components/ui/primitives";
+import { useMarketSocket } from "../hooks/useMarketSocket";
+import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
+import { api } from "../lib/api";
+import {
+  formatAmount,
+  formatPct,
+  formatPrice,
+  formatSigned,
+  priceDigitsOf,
+  trendClass,
+} from "../lib/format";
+import { validatePositionInput, validateSymbolCode } from "../lib/validation";
+import { scheduleUndoable, toast } from "../stores/toast";
+import type { WatchlistEntry } from "../types/market";
+
+type WatchSortField = "price" | "pct_chg" | "amount" | "turnover" | "total_mv";
+
+/** 指数卡片内嵌日内分时微缩曲线（SVG Sparkline · DATA-COMP-04，零外部依赖且自动跟随主题涨跌色） */
+function IndexSparkline({
+  points,
+  prevClose,
+  isUp,
+}: {
+  points?: number[];
+  prevClose: number;
+  isUp: boolean;
+}) {
+  if (!points || points.length < 3) return null;
+  const w = 120;
+  const h = 24;
+  const allVals = prevClose > 0 ? [...points, prevClose] : points;
+  const minV = Math.min(...allVals);
+  const maxV = Math.max(...allVals);
+  const span = maxV - minV || 1;
+  const toY = (v: number) => h - 2 - ((v - minV) / span) * (h - 4);
+  const coords = points.map((v, i) => {
+    const x = (i / Math.max(1, points.length - 1)) * w;
+    return `${x.toFixed(1)},${toY(v).toFixed(1)}`;
+  });
+  const linePath = `M ${coords.join(" L ")}`;
+  const areaPath = `${linePath} L ${w},${h} L 0,${h} Z`;
+  const strokeColor = isUp ? "var(--color-up)" : "var(--color-down)";
+  const fillColor = isUp ? "var(--color-up-soft)" : "var(--color-down-soft)";
+  const refY = prevClose > 0 ? toY(prevClose) : null;
+
+  return (
+    <svg
+      viewBox={`0 0 ${w} ${h}`}
+      className="mt-1.5 h-6 w-full overflow-visible"
+      preserveAspectRatio="none"
+      aria-hidden="true"
+    >
+      {refY !== null && (
+        <line
+          x1="0"
+          y1={refY}
+          x2={w}
+          y2={refY}
+          stroke="var(--color-line-strong)"
+          strokeWidth="0.8"
+          strokeDasharray="2 2"
+        />
+      )}
+      <path d={areaPath} fill={fillColor} />
+      <path d={linePath} fill="none" stroke={strokeColor} strokeWidth="1.35" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export function OverviewPage() {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { intervalMs } = useRefreshPolicy("overview");
+
+  const [distTab, setDistTab] = useState<"full" | "indices">("full");
+  const [groupFilter, setGroupFilter] = useState<string>("ALL");
+  const [syncingEod, setSyncingEod] = useState(false);
+
+  const [newSymbol, setNewSymbol] = useState("");
+  const [addingWatch, setAddingWatch] = useState(false);
+
+  // 模拟持仓录入表单与校验态
+  const [posSymbol, setPosSymbol] = useState("");
+  const [posShares, setPosShares] = useState("");
+  const [posCost, setPosCost] = useState("");
+  const [posStop, setPosStop] = useState("");
+  const [posTouched, setPosTouched] = useState(false);
+  const [savingPos, setSavingPos] = useState(false);
+
+  const [capitalInput, setCapitalInput] = useState("");
+  const [editingCapital, setEditingCapital] = useState(false);
+  const [excludeStBreadth, setExcludeStBreadth] = useState(true);
+
+  const indicesQuery = useQuery({
+    queryKey: ["core-indices"],
+    queryFn: ({ signal }) => api.getCoreIndices({ signal }),
+    refetchInterval: intervalMs,
+  });
+
+  const watchlistQuery = useQuery({
+    queryKey: ["watchlist"],
+    queryFn: ({ signal }) => api.getWatchlist({ signal }),
+    refetchInterval: intervalMs,
+  });
+
+  const breadthQuery = useQuery({
+    queryKey: ["breadth-distribution", excludeStBreadth],
+    queryFn: ({ signal }) => api.getBreadthDistribution(false, { signal }, excludeStBreadth),
+    refetchInterval: intervalMs,
+  });
+
+  const macroQuery = useQuery({
+    queryKey: ["macro-overview"],
+    queryFn: ({ signal }) => api.getMacroOverview({ signal }),
+    refetchInterval: intervalMs ? Math.max(60_000, intervalMs) : false,
+  });
+
+  const portfolioQuery = useQuery({
+    queryKey: ["portfolio"],
+    queryFn: ({ signal }) => api.getPortfolio({ signal }),
+    refetchInterval: intervalMs,
+  });
+
+  const indices = indicesQuery.data?.items || [];
+  const watchlist = watchlistQuery.data?.items || [];
+  const breadthDist = breadthQuery.data ?? null;
+  const macro = macroQuery.data ?? null;
+  const portfolio = portfolioQuery.data ?? null;
+
+  useEffect(() => {
+    if (portfolio && !editingCapital) {
+      setCapitalInput(String(portfolio.total_capital));
+    }
+  }, [portfolio, editingCapital]);
+
+  const subscribeSymbols = useMemo(() => {
+    const set = new Set<string>();
+    indices.forEach((i) => set.add(i.symbol));
+    watchlist.forEach((w) => set.add(w.symbol));
+    portfolio?.positions.forEach((p) => set.add(p.symbol));
+    return Array.from(set);
+  }, [indices, watchlist, portfolio]);
+
+  const ws = useMarketSocket(subscribeSymbols);
+
+  const liveIndices = useMemo(
+    () =>
+      indices.map((item) => {
+        const live = ws.quotes[item.symbol];
+        return live ? { ...item, ...live, sparkline: item.sparkline } : item;
+      }),
+    [indices, ws.quotes]
+  );
+
+  const liveWatchlist = useMemo(
+    () =>
+      watchlist.map((item) => ({
+        ...item,
+        quote: ws.quotes[item.symbol] || item.quote,
+      })),
+    [watchlist, ws.quotes]
+  );
+
+  const groupOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const w of liveWatchlist) {
+      const g = w.group_name || "默认分组";
+      counts.set(g, (counts.get(g) || 0) + 1);
+    }
+    return [
+      { value: "ALL", label: `全部 (${liveWatchlist.length})` },
+      ...Array.from(counts.entries()).map(([g, cnt]) => ({
+        value: g,
+        label: `${g} (${cnt})`,
+      })),
+    ];
+  }, [liveWatchlist]);
+
+  const groupFilteredWatchlist = useMemo(() => {
+    if (groupFilter === "ALL") return liveWatchlist;
+    return liveWatchlist.filter((w) => (w.group_name || "默认分组") === groupFilter);
+  }, [liveWatchlist, groupFilter]);
+
+  const sortExtractors = useMemo<
+    Record<WatchSortField, (row: WatchlistEntry) => number | null | undefined>
+  >(
+    () => ({
+      price: (r) => r.quote?.price,
+      pct_chg: (r) => r.quote?.pct_chg,
+      amount: (r) => r.quote?.amount,
+      turnover: (r) => r.quote?.turnover_rate,
+      total_mv: (r) => r.quote?.total_mv,
+    }),
+    []
+  );
+
+  const { sortedRows, sortKey, sortDir, toggleSort } = useTableSort(
+    groupFilteredWatchlist,
+    sortExtractors,
+    null,
+    "desc",
+    "overview-watchlist"
+  );
+
+  const maxAmount = useMemo(
+    () => Math.max(1, ...groupFilteredWatchlist.map((r) => r.quote?.amount || 0)),
+    [groupFilteredWatchlist]
+  );
+
+  const maxBucketCount = useMemo(
+    () => Math.max(1, ...(breadthDist?.buckets.map((b) => b.count) || [1])),
+    [breadthDist]
+  );
+
+  const posValidation = useMemo(
+    () =>
+      validatePositionInput({
+        symbol: posSymbol,
+        shares: posShares,
+        cost: posCost,
+        stop: posStop,
+      }),
+    [posSymbol, posShares, posCost, posStop]
+  );
+
+  const refreshAll = () => {
+    void Promise.all([
+      indicesQuery.refetch(),
+      watchlistQuery.refetch(),
+      breadthQuery.refetch(),
+      macroQuery.refetch(),
+      portfolioQuery.refetch(),
+    ]);
+  };
+
+  const handleAddWatchlist = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const symErr = validateSymbolCode(newSymbol);
+    if (symErr) {
+      toast.error(symErr);
+      return;
+    }
+    setAddingWatch(true);
+    try {
+      const targetGroup = groupFilter !== "ALL" ? groupFilter : "核心观察";
+      const res = await api.addWatchlist({ symbol: newSymbol.trim(), group_name: targetGroup });
+      setNewSymbol("");
+      await watchlistQuery.refetch();
+      toast.ok(`已将 ${res.name} (${res.symbol}) 加入「${targetGroup}」`);
+    } catch (err) {
+      toast.error((err as Error).message || "添加自选失败");
+    } finally {
+      setAddingWatch(false);
+    }
+  };
+
+  const handleDeleteWatchlist = (row: WatchlistEntry) => {
+    const prevSnapshot = watchlistQuery.data;
+    scheduleUndoable({
+      key: `wl-del-${row.id}`,
+      message: `已移出 ${row.name} (${row.symbol})`,
+      applyOptimistic: () => {
+        queryClient.setQueryData(["watchlist"], (old: typeof prevSnapshot) =>
+          old ? { ...old, items: old.items.filter((item) => item.id !== row.id) } : old
+        );
+      },
+      rollback: () => {
+        if (prevSnapshot) queryClient.setQueryData(["watchlist"], prevSnapshot);
+      },
+      commit: () => api.deleteWatchlist(row.id),
+      keepaliveFlush: () => {
+        void api.deleteWatchlist(row.id, { keepalive: true });
+      },
+    });
+  };
+
+  const handleTriggerEodSync = async () => {
+    setSyncingEod(true);
+    try {
+      const res = await api.triggerEodSync();
+      const freshDist = await api.getBreadthDistribution(true);
+      queryClient.setQueryData(["breadth-distribution"], freshDist);
+      toast.ok(
+        `全市场落湖完成：${res.trade_date} 写入日线 ${res.synced_bars} 只、估值 ${res.synced_valuations} 只`
+      );
+    } catch (err) {
+      toast.error((err as Error).message || "全市场快照同步失败", {
+        action: { label: "重试", onClick: () => void handleTriggerEodSync() },
+      });
+    } finally {
+      setSyncingEod(false);
+    }
+  };
+
+  const handleSavePosition = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPosTouched(true);
+    if (posValidation.hasError) return;
+
+    setSavingPos(true);
+    try {
+      const next = await api.upsertPortfolioPosition({
+        symbol: posSymbol.trim(),
+        shares: Number(posShares),
+        avg_cost: Number(posCost),
+        stop_loss: posStop.trim() ? Number(posStop) : null,
+      });
+      queryClient.setQueryData(["portfolio"], next);
+      setPosSymbol("");
+      setPosShares("");
+      setPosCost("");
+      setPosStop("");
+      setPosTouched(false);
+      if (posValidation.warnings.length > 0) {
+        toast.warn("模拟持仓已录入", { detail: posValidation.warnings.join("；") });
+      } else {
+        toast.ok("模拟持仓已更新");
+      }
+    } catch (err) {
+      toast.error((err as Error).message || "保存模拟持仓失败");
+    } finally {
+      setSavingPos(false);
+    }
+  };
+
+  const handleDeletePosition = (sym: string, name: string) => {
+    const prevPortfolio = portfolioQuery.data;
+    scheduleUndoable({
+      key: `pos-del-${sym}`,
+      message: `已移除模拟持仓 ${name} (${sym})`,
+      applyOptimistic: () => {
+        queryClient.setQueryData(["portfolio"], (old: typeof prevPortfolio) =>
+          old ? { ...old, positions: old.positions.filter((p) => p.symbol !== sym) } : old
+        );
+      },
+      rollback: () => {
+        if (prevPortfolio) queryClient.setQueryData(["portfolio"], prevPortfolio);
+      },
+      commit: async () => {
+        const next = await api.deletePortfolioPosition(sym);
+        queryClient.setQueryData(["portfolio"], next);
+      },
+      keepaliveFlush: () => {
+        void api.deletePortfolioPosition(sym, { keepalive: true });
+      },
+    });
+  };
+
+  const handleSaveCapital = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = Number(capitalInput);
+    if (!Number.isFinite(val) || val <= 0) {
+      toast.error("账户总本金须为大于 0 的数字");
+      return;
+    }
+    try {
+      const next = await api.updatePortfolioCapital(val);
+      queryClient.setQueryData(["portfolio"], next);
+      setEditingCapital(false);
+      toast.ok(`账户总本金已更新为 ${(val / 10000).toFixed(2)} 万元`);
+    } catch (err) {
+      toast.error((err as Error).message || "更新本金失败");
+    }
+  };
+
+  const anyFetching =
+    indicesQuery.isFetching || watchlistQuery.isFetching || breadthQuery.isFetching;
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="市场全景"
+        meta={
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span>数据源：{ws.source || indicesQuery.data?.source || "—"}</span>
+            {breadthDist && breadthDist.sample_count > 0 && (
+              <>
+                <span className="text-line-strong">·</span>
+                <span className="num">全市场样本 {breadthDist.sample_count} 只</span>
+              </>
+            )}
+          </span>
+        }
+      >
+        <Button
+          size="sm"
+          loading={syncingEod}
+          onClick={() => void handleTriggerEodSync()}
+          title="拉取全市场 5300+ A 股当日 OHLCV 与估值快照批量写入本地 DuckDB 数据湖"
+        >
+          {!syncingEod && <Database className="h-3 w-3 text-accent" />}
+          {syncingEod ? "落湖同步中…" : "全市场落湖"}
+        </Button>
+        <AutoRefreshControl
+          page="overview"
+          updatedAt={indicesQuery.dataUpdatedAt || watchlistQuery.dataUpdatedAt}
+          isFetching={anyFetching}
+          onRefresh={refreshAll}
+        />
+      </PageHeader>
+
+      {/* 隔夜全球外盘与离岸人民币映射条 */}
+      {macro && macro.global_anchors.length > 0 && (
+        <section className="panel overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-medium text-fg-strong">外盘与跨市场锚</span>
+              {macro.global_anchors.map((g) => {
+                const isFx = g.code === "whUSDCNH";
+                const cls = isFx ? "text-fg" : trendClass(g.pct_chg);
+                return (
+                  <span key={g.code} className="inline-flex items-center gap-1.5">
+                    <span className="text-muted">{g.name}</span>
+                    <span className={`num font-medium ${cls}`}>
+                      {isFx ? g.price.toFixed(4) : formatPrice(g.price)}
+                    </span>
+                    <span className={`num ${cls}`}>{formatPct(g.pct_chg)}</span>
+                  </span>
+                );
+              })}
+            </div>
+            {macro.mapping_hints[0] && (
+              <span className="truncate text-accent">{macro.mapping_hints[0]}</span>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* 10 大核心宽基指数发丝网格 */}
+      <DataState
+        loading={indicesQuery.isLoading && liveIndices.length === 0}
+        error={liveIndices.length === 0 ? indicesQuery.error : null}
+        onRetry={() => void indicesQuery.refetch()}
+        skeleton={<SkeletonMetrics cols={5} />}
+      >
+        <section className="panel-hero overflow-hidden">
+          <div className="grid grid-cols-2 gap-px bg-line @[580px]/main:grid-cols-3 @[960px]/main:grid-cols-5">
+            {liveIndices.map((idx) => {
+              const cls = trendClass(idx.pct_chg);
+              return (
+                <button
+                  key={idx.symbol}
+                  type="button"
+                  onClick={() => navigate(`/technical/${encodeURIComponent(idx.symbol)}`)}
+                  className="flex flex-col justify-between bg-panel px-3 py-2.5 text-left transition-colors hover:bg-raised"
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="truncate text-sm font-medium text-fg-strong">
+                      {idx.name}
+                    </span>
+                    <span className="num text-2xs text-faint">{idx.symbol}</span>
+                  </div>
+                  <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                    <TickCell
+                      value={idx.price}
+                      className={`num text-lg font-semibold leading-none ${cls}`}
+                    >
+                      {formatPrice(idx.price)}
+                    </TickCell>
+                    <span className={`num text-sm font-medium ${cls}`}>
+                      {formatPct(idx.pct_chg)}
+                    </span>
+                  </div>
+                  <IndexSparkline
+                    points={idx.sparkline}
+                    prevClose={idx.prev_close}
+                    isUp={idx.pct_chg >= 0}
+                  />
+                  <div className="mt-1 flex items-center justify-between text-2xs text-faint">
+                    <span className="num">{formatSigned(idx.change)}</span>
+                    <span className="num">额 {formatAmount(idx.amount)}</span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      </DataState>
+
+      {/* 自选表格 + 全市场 5300+ 11档分布与黄白线剪刀差 */}
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+        <section className="@container panel xl:col-span-8">
+          <div className="panel-head flex-wrap gap-2 py-1.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="panel-title">自选观察</span>
+              {groupOptions.length > 1 && (
+                <Segmented
+                  size="sm"
+                  ariaLabel="自选分组筛选"
+                  value={groupFilter}
+                  onChange={setGroupFilter}
+                  options={groupOptions}
+                />
+              )}
+            </div>
+            <form onSubmit={(e) => void handleAddWatchlist(e)} className="flex items-center gap-1.5">
+              <Input
+                controlSize="sm"
+                mono
+                value={newSymbol}
+                onChange={(e) => setNewSymbol(e.target.value)}
+                placeholder="代码如 600519 / 510300"
+                aria-label="添加自选证券代码"
+                className="w-44"
+              />
+              <Button type="submit" size="sm" variant="primary" loading={addingWatch}>
+                {!addingWatch && <Plus className="h-3.5 w-3.5" />}
+                添加
+              </Button>
+            </form>
+          </div>
+
+          {watchlistQuery.isLoading && liveWatchlist.length === 0 ? (
+            <SkeletonTable rows={6} cols={6} />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="dt">
+                <thead>
+                  <tr>
+                    <th>标的</th>
+                    <SortableTh
+                      label="最新价"
+                      field="price"
+                      activeKey={sortKey}
+                      direction={sortDir}
+                      onToggle={toggleSort}
+                    />
+                    <SortableTh
+                      label="涨跌幅"
+                      field="pct_chg"
+                      activeKey={sortKey}
+                      direction={sortDir}
+                      onToggle={toggleSort}
+                    />
+                    <SortableTh
+                      label="成交额"
+                      field="amount"
+                      activeKey={sortKey}
+                      direction={sortDir}
+                      onToggle={toggleSort}
+                    />
+                    <SortableTh
+                      label="换手率"
+                      field="turnover"
+                      activeKey={sortKey}
+                      direction={sortDir}
+                      onToggle={toggleSort}
+                      className="hidden @[580px]:table-cell"
+                    />
+                    <SortableTh
+                      label="总市值(亿)"
+                      field="total_mv"
+                      activeKey={sortKey}
+                      direction={sortDir}
+                      onToggle={toggleSort}
+                      className="hidden @[680px]:table-cell"
+                    />
+                    <th className="w-24 text-right">快捷操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {sortedRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-10 text-center text-faint">
+                        当前分组暂无自选标的，可在右上角输入代码添加或按 <Kbd>Ctrl+K</Kbd> 检索全市场标的。
+                      </td>
+                    </tr>
+                  ) : (
+                    sortedRows.map((row) => {
+                      const q = row.quote;
+                      const digits = priceDigitsOf(row.symbol);
+                      const cls = trendClass(q?.pct_chg);
+                      const hasAlert = row.alert_above != null || row.alert_below != null;
+                      return (
+                        <tr
+                          key={row.id}
+                          {...interactiveRowProps(() =>
+                            navigate(`/technical/${encodeURIComponent(row.symbol)}`)
+                          )}
+                          className="group cursor-pointer"
+                        >
+                          <td className="whitespace-nowrap">
+                            <div className="flex items-center gap-2">
+                              <span className="font-medium text-fg-strong">{row.name}</span>
+                              <span className="num text-xs text-faint">{row.symbol}</span>
+                              {hasAlert && (
+                                <span
+                                  className="inline-flex items-center gap-0.5 text-2xs text-accent"
+                                  title={`盘中价格预警：上破 ${row.alert_above ?? "—"} / 下穿 ${row.alert_below ?? "—"}`}
+                                >
+                                  <Bell className="h-3 w-3" />
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className={`num text-right font-medium ${cls}`}>
+                            <TickCell value={q?.price}>{formatPrice(q?.price, digits)}</TickCell>
+                          </td>
+                          <td className={`num text-right font-medium ${cls}`}>
+                            {formatPct(q?.pct_chg)}
+                          </td>
+                          <td className="num text-right text-fg">
+                            <MicroBar value={q?.amount} max={maxAmount} tone="accent">
+                              {formatAmount(q?.amount)}
+                            </MicroBar>
+                          </td>
+                          <td className="num hidden text-right text-muted @[580px]:table-cell">
+                            {q?.turnover_rate ? `${q.turnover_rate.toFixed(2)}%` : "—"}
+                          </td>
+                          <td className="num hidden text-right text-muted @[680px]:table-cell">
+                            {q?.total_mv ? q.total_mv.toFixed(1) : "—"}
+                          </td>
+                          <td
+                            className="whitespace-nowrap text-right"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <QuickSymActions symbol={row.symbol} alwaysVisible />
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteWatchlist(row)}
+                                aria-label={`将 ${row.name} 移出自选`}
+                                className="p-1 text-faint opacity-60 transition-opacity hover:text-danger group-hover:opacity-100"
+                                title="移出自选（5秒内可撤销）"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {/* 全市场 5300+ 11档涨跌分布与黄白线剪刀差 */}
+        <section className="panel xl:col-span-4">
+          <div className="panel-head">
+            <span className="panel-title">市场赚钱效应结构</span>
+            <Segmented
+              size="sm"
+              ariaLabel="分布对比视图"
+              value={distTab}
+              onChange={setDistTab}
+              options={[
+                { value: "full", label: "全市场分布" },
+                { value: "indices", label: "宽基对比" },
+              ]}
+            />
+          </div>
+
+          {distTab === "full" && breadthDist && breadthDist.sample_count > 0 ? (
+            <div className="space-y-3 p-3.5">
+              <div className="grid grid-cols-3 gap-2 border-b border-line pb-2.5 text-xs">
+                <div>
+                  <div className="text-faint">全市场中位数</div>
+                  <div
+                    className={`num mt-0.5 text-lg font-semibold ${trendClass(
+                      breadthDist.median_pct
+                    )}`}
+                  >
+                    {formatPct(breadthDist.median_pct)}
+                  </div>
+                </div>
+                <div>
+                  <div className="inline-flex items-center gap-1 text-faint">
+                    <span>黄白线剪刀差</span>
+                    <Tooltip
+                      content={`全市场等权涨跌幅（黄线 ${formatPct(
+                        breadthDist.yellow_white_scissors.yellow_line_pct
+                      )}）减去上证加权指数涨跌幅（白线 ${formatPct(
+                        breadthDist.yellow_white_scissors.white_line_pct
+                      )}）。正值代表中小盘题材跑赢权重，赚钱效应扩散；负值代表权重护盘、个股失血。`}
+                    />
+                  </div>
+                  <div
+                    className={`num mt-0.5 text-lg font-semibold ${trendClass(
+                      breadthDist.yellow_white_scissors.scissors_diff
+                    )}`}
+                  >
+                    {formatPct(breadthDist.yellow_white_scissors.scissors_diff)}
+                  </div>
+                </div>
+                <div>
+                  <div className="inline-flex items-center gap-1 text-faint">
+                    <span>前5%拥挤度</span>
+                    <Tooltip
+                      align="right"
+                      content="成交额排名前 5% 的个股占全市场总成交额比重。超过 45% 往往意味着资金高度抱团少数核心票，需警惕拥挤瓦解与流动性虹吸。"
+                    />
+                  </div>
+                  <div className="num mt-0.5 text-lg font-semibold text-fg-strong">
+                    {breadthDist.crowding.top5_pct_turnover_share.toFixed(1)}%
+                  </div>
+                </div>
+              </div>
+
+              {/* 红平绿总览条 */}
+              <div className="space-y-1 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="num up">上涨 {breadthDist.up_count}</span>
+                  <span className="num text-muted">平盘 {breadthDist.flat_count}</span>
+                  <span className="num down">下跌 {breadthDist.down_count}</span>
+                </div>
+                <div className="flex h-1.5 w-full overflow-hidden rounded-[2px] bg-raised">
+                  <div
+                    style={{
+                      width: `${(breadthDist.up_count / breadthDist.sample_count) * 100}%`,
+                      background: "var(--color-up)",
+                    }}
+                  />
+                  <div
+                    style={{
+                      width: `${(breadthDist.flat_count / breadthDist.sample_count) * 100}%`,
+                      background: "var(--color-faint)",
+                    }}
+                  />
+                  <div
+                    style={{
+                      width: `${(breadthDist.down_count / breadthDist.sample_count) * 100}%`,
+                      background: "var(--color-down)",
+                    }}
+                  />
+                </div>
+              </div>
+
+              {/* 11 档涨跌分布直方条 */}
+              <div className="space-y-1">
+                {breadthDist.buckets.map((b) => {
+                  const isUp =
+                    b.label === "涨停" ||
+                    b.label === ">7%" ||
+                    b.label === "5~7%" ||
+                    b.label === "3~5%" ||
+                    b.label === "0~3%";
+                  const isFlat = b.label === "平盘";
+                  const barColor = isFlat
+                    ? "var(--color-flat)"
+                    : isUp
+                      ? "var(--color-up)"
+                      : "var(--color-down)";
+                  const widthPct = Math.max(1, (b.count / maxBucketCount) * 100);
+                  return (
+                    <div key={b.label} className="grid grid-cols-12 items-center gap-2 text-xs">
+                      <span className="num col-span-3 text-muted">{b.label}</span>
+                      <div className="col-span-7 h-3 rounded-[2px] bg-canvas">
+                        <div
+                          className="h-full rounded-[2px] opacity-55"
+                          style={{ width: `${widthPct}%`, background: barColor }}
+                        />
+                      </div>
+                      <span
+                        className={`num col-span-2 text-right ${
+                          isFlat ? "text-muted" : isUp ? "up" : "down"
+                        }`}
+                      >
+                        {b.count}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="border-t border-line pt-2 text-xs text-muted">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    涨停 <strong className="num up">{breadthDist.limit_up_count}</strong>
+                    {breadthDist.exclude_st && (breadthDist.st_limit_up_count ?? 0) > 0 && (
+                      <span className="text-2xs text-faint">
+                        {" "}
+                        (不含ST · ST涨停 {breadthDist.st_limit_up_count})
+                      </span>
+                    )}{" "}
+                    · 炸板 <strong className="num text-accent">{breadthDist.broken_board_count}</strong> ·
+                    跌停 <strong className="num down">{breadthDist.limit_down_count}</strong> · 大面{" "}
+                    <strong className="num text-warn">{breadthDist.big_drawdown_count}</strong>
+                  </span>
+                  <label className="inline-flex cursor-pointer items-center gap-1 text-2xs text-faint hover:text-fg">
+                    <input
+                      type="checkbox"
+                      checked={excludeStBreadth}
+                      onChange={(e) => setExcludeStBreadth(e.target.checked)}
+                      className="h-3 w-3 accent-accent"
+                    />
+                    剔除ST
+                  </label>
+                </div>
+                <div className="mt-1 text-faint">
+                  {breadthDist.yellow_white_scissors.structure_label}
+                </div>
+              </div>
+            </div>
+          ) : distTab === "full" ? (
+            <div className="p-4 text-center text-xs text-faint">
+              {breadthQuery.isLoading ? (
+                <div className="py-12">正在聚合全市场 5300+ 涨跌分布…</div>
+              ) : breadthQuery.isError ? (
+                <div className="space-y-2 py-10">
+                  <div className="text-muted">全市场涨跌分布暂不可用</div>
+                  <Button size="sm" onClick={() => void breadthQuery.refetch()}>
+                    重新获取
+                  </Button>
+                </div>
+              ) : (
+                <div className="py-12">暂无全市场分布样本，可点击顶部「全市场落湖」或切换至「宽基对比」。</div>
+              )}
+            </div>
+          ) : (
+            <div className="p-3">
+              <IndexOverviewChart indices={liveIndices} />
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* 本地隐私优先模拟持仓与组合暴露风控账本 */}
+      {portfolio && (
+        <section className="panel">
+          <div className="panel-head flex-wrap gap-2 py-1.5">
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="panel-title">模拟持仓与组合风控账本</span>
+              <span className="num text-xs text-muted">
+                总本金{" "}
+                <strong className="text-fg-strong">
+                  {(portfolio.total_capital / 10000).toFixed(2)}万
+                </strong>
+              </span>
+              <span className="num inline-flex items-center gap-1 text-xs text-muted">
+                <span>持仓暴露</span>
+                <strong
+                  className={
+                    portfolio.total_exposure_pct > portfolio.regime_cap_pct + 5
+                      ? "text-danger"
+                      : "text-fg-strong"
+                  }
+                >
+                  {portfolio.total_exposure_pct.toFixed(1)}%
+                </strong>
+                <span className="text-faint">
+                  (情绪建议上限 {portfolio.regime_cap_pct.toFixed(0)}%)
+                </span>
+                <Tooltip content="根据当日短线情绪温度自动动态校准建议最高总仓位上限；超配超过 5% 将触发风控红灯提醒。" />
+              </span>
+              <span className="num text-xs text-muted">
+                浮动盈亏{" "}
+                <strong className={trendClass(portfolio.total_unrealized_pnl)}>
+                  {formatSigned(portfolio.total_unrealized_pnl)} (
+                  {formatPct(portfolio.total_return_on_capital_pct)})
+                </strong>
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {editingCapital ? (
+                <form
+                  onSubmit={(e) => void handleSaveCapital(e)}
+                  className="flex items-center gap-1.5"
+                >
+                  <NumberInput
+                    controlSize="sm"
+                    step={10000}
+                    min={1000}
+                    value={capitalInput}
+                    onChange={setCapitalInput}
+                    className="w-28"
+                    placeholder="总本金(元)"
+                    aria-label="总本金(元)"
+                  />
+                  <Button type="submit" size="sm" variant="primary">
+                    保存
+                  </Button>
+                  <Button size="sm" onClick={() => setEditingCapital(false)}>
+                    取消
+                  </Button>
+                </form>
+              ) : (
+                <Button size="sm" onClick={() => setEditingCapital(true)}>
+                  调整本金
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {portfolio.discipline_warnings.length > 0 && (
+            <div className="space-y-1 border-b border-line bg-canvas px-3.5 py-2 text-xs">
+              {portfolio.discipline_warnings.map((w, idx) => (
+                <div key={idx} className="flex items-center gap-1.5 text-warn">
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-danger" aria-hidden="true" />
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* ADVICE-04：隐性赛道共振集中度穿透与单日压力测试 */}
+          {portfolio.concentration_report && portfolio.position_count > 0 && (
+            <div className="space-y-1.5 border-b border-line bg-canvas/50 px-3.5 py-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-fg-strong">隐性风格暴露穿透</span>
+                  {portfolio.concentration_report.style_breakdown.map((sb) => (
+                    <span
+                      key={sb.style}
+                      className={`tag num text-2xs ${
+                        sb.share_of_invested_pct >= 65
+                          ? "border-[var(--color-warn)] text-warn"
+                          : ""
+                      }`}
+                      title={`包含标的：${sb.members.join("、")}`}
+                    >
+                      {sb.style} {sb.share_of_invested_pct.toFixed(0)}% (占总资 {sb.weight_pct.toFixed(1)}%)
+                    </span>
+                  ))}
+                </div>
+                <span className="num text-2xs text-muted">
+                  极端压力单日波动估算{" "}
+                  <strong
+                    className={
+                      portfolio.concentration_report.stress_test_daily_swing_pct >= 4.0
+                        ? "text-danger"
+                        : "text-accent"
+                    }
+                  >
+                    ±{portfolio.concentration_report.stress_test_daily_swing_pct.toFixed(1)}%
+                  </strong>
+                </span>
+              </div>
+              {portfolio.concentration_report.warning && (
+                <div
+                  className={`flex items-start gap-1.5 text-2xs font-medium ${
+                    portfolio.concentration_report.risk_level === "red"
+                      ? "text-danger"
+                      : "text-warn"
+                  }`}
+                >
+                  <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{portfolio.concentration_report.warning}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ADVICE-02：四维卖点与移动保本/ATR追踪止盈教练提醒卡片 */}
+          {portfolio.exit_coach &&
+            portfolio.exit_coach.some((ec) => ec.alerts.length > 0) && (
+              <div className="space-y-1.5 border-b border-line bg-panel px-3.5 py-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-fg-strong">
+                    四维卖点与移动保本止盈教练（Exit Coach）
+                  </span>
+                  <span className="text-2xs text-faint">
+                    +7% 激活保本微利锁 · +15% 激活 2×ATR 追踪止盈
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 gap-2 @[760px]/main:grid-cols-2">
+                  {portfolio.exit_coach
+                    .filter((ec) => ec.alerts.length > 0)
+                    .map((ec) => {
+                      const topAlert = ec.alerts[0];
+                      const toneCls =
+                        topAlert.priority === "P0"
+                          ? "border-[var(--color-danger)]"
+                          : topAlert.priority === "P1"
+                            ? "border-[var(--color-warn)]"
+                            : "border-accent";
+                      return (
+                        <button
+                          key={ec.symbol}
+                          type="button"
+                          onClick={() => navigate(`/technical/${encodeURIComponent(ec.symbol)}`)}
+                          className={`rounded-[4px] border border-l-2 bg-canvas/70 px-3 py-2 text-left transition-colors hover:bg-raised ${toneCls}`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`tag text-2xs font-semibold ${
+                                  topAlert.priority === "P0"
+                                    ? "border-[var(--color-danger)] text-danger"
+                                    : topAlert.priority === "P1"
+                                      ? "border-[var(--color-warn)] text-warn"
+                                      : "border-accent text-accent"
+                                }`}
+                              >
+                                {topAlert.priority} · {topAlert.label}
+                              </span>
+                              <span className="font-semibold text-fg-strong">{ec.name}</span>
+                            </div>
+                            <span className={`num text-2xs font-medium ${trendClass(ec.pnl_pct)}`}>
+                              浮盈 {formatPct(ec.pnl_pct)}
+                              {ec.recommended_stop != null && (
+                                <span className="ml-1.5 text-accent">
+                                  保护线 ¥{ec.recommended_stop.toFixed(priceDigitsOf(ec.symbol))}
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                          <div className="mt-1 text-2xs leading-relaxed text-muted">
+                            {topAlert.detail}
+                          </div>
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
+
+          <div className="border-b border-line px-3.5 py-2">
+            <form
+              onSubmit={(e) => void handleSavePosition(e)}
+              className="flex flex-wrap items-start gap-2 text-sm"
+            >
+              <div>
+                <Input
+                  controlSize="sm"
+                  mono
+                  invalid={Boolean(posTouched && posValidation.errors.symbol)}
+                  value={posSymbol}
+                  onChange={(e) => setPosSymbol(e.target.value)}
+                  onBlur={() => {
+                    if (posSymbol) setPosTouched(true);
+                  }}
+                  placeholder="代码 如 600519"
+                  aria-label="持仓证券代码"
+                  className="w-32"
+                />
+                {posTouched && posValidation.errors.symbol && (
+                  <div className="field-error max-w-36">{posValidation.errors.symbol}</div>
+                )}
+              </div>
+
+              <div>
+                <NumberInput
+                  controlSize="sm"
+                  step={100}
+                  min={1}
+                  invalid={Boolean(posTouched && posValidation.errors.shares)}
+                  value={posShares}
+                  onChange={setPosShares}
+                  placeholder="持仓股数"
+                  aria-label="持仓股数"
+                  className="w-24"
+                />
+                {posTouched && posValidation.errors.shares && (
+                  <div className="field-error">{posValidation.errors.shares}</div>
+                )}
+              </div>
+
+              <div>
+                <NumberInput
+                  controlSize="sm"
+                  step={0.1}
+                  min={0.01}
+                  invalid={Boolean(posTouched && posValidation.errors.cost)}
+                  value={posCost}
+                  onChange={setPosCost}
+                  placeholder="成本均价"
+                  aria-label="成本均价"
+                  className="w-24"
+                />
+                {posTouched && posValidation.errors.cost && (
+                  <div className="field-error">{posValidation.errors.cost}</div>
+                )}
+              </div>
+
+              <div>
+                <NumberInput
+                  controlSize="sm"
+                  step={0.1}
+                  min={0.01}
+                  invalid={Boolean(posTouched && posValidation.errors.stop)}
+                  value={posStop}
+                  onChange={setPosStop}
+                  placeholder="硬止损价(选填)"
+                  aria-label="硬止损价"
+                  className="w-28"
+                />
+                {posTouched && posValidation.errors.stop && (
+                  <div className="field-error">{posValidation.errors.stop}</div>
+                )}
+              </div>
+
+              <Button
+                type="submit"
+                size="sm"
+                variant="primary"
+                loading={savingPos}
+                disabled={posTouched && posValidation.hasError}
+              >
+                {!savingPos && <Plus className="h-3 w-3" />}
+                录入/更新持仓
+              </Button>
+
+              {posSymbol && posShares && posValidation.warnings.length > 0 && (
+                <span className="self-center text-xs text-warn">
+                  提示：{posValidation.warnings[0]}
+                </span>
+              )}
+
+              <span className="ml-auto self-center text-xs text-faint">
+                {portfolio.compliance_note}
+              </span>
+            </form>
+          </div>
+
+          {portfolio.positions.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="dt">
+                <thead>
+                  <tr>
+                    <th>持仓标的</th>
+                    <th>所属方向</th>
+                    <th className="text-right">股数</th>
+                    <th className="text-right">成本 / 现价</th>
+                    <th className="text-right">浮动盈亏</th>
+                    <th className="text-right">仓位占比</th>
+                    <th className="text-right">预设止损位</th>
+                    <th className="w-16 text-right">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {portfolio.positions.map((pos) => {
+                    const liveQ = ws.quotes[pos.symbol];
+                    const livePx = liveQ?.price ?? pos.market_price;
+                    const pnl = (livePx - pos.avg_cost) * pos.shares;
+                    const pnlPct =
+                      pos.avg_cost > 0 ? ((livePx - pos.avg_cost) / pos.avg_cost) * 100 : 0;
+                    const pnlCls = trendClass(pnl);
+                    const digits = priceDigitsOf(pos.symbol);
+
+                    return (
+                      <tr
+                        key={pos.symbol}
+                        {...interactiveRowProps(() =>
+                          navigate(`/technical/${encodeURIComponent(pos.symbol)}`)
+                        )}
+                        className="group cursor-pointer"
+                      >
+                        <td className="whitespace-nowrap">
+                          <span className="font-medium text-fg-strong">{pos.name}</span>
+                          <span className="num ml-1.5 text-xs text-faint">{pos.symbol}</span>
+                        </td>
+                        <td>
+                          <span className="tag">{pos.theme}</span>
+                        </td>
+                        <td className="num text-right">{pos.shares}</td>
+                        <td className="num text-right">
+                          <span className="text-muted">{pos.avg_cost.toFixed(digits)}</span>
+                          <span className="mx-1 text-faint">/</span>
+                          <TickCell
+                            value={livePx}
+                            className={trendClass(liveQ?.pct_chg ?? pos.today_pct_chg)}
+                          >
+                            {livePx.toFixed(digits)}
+                          </TickCell>
+                        </td>
+                        <td className={`num text-right font-medium ${pnlCls}`}>
+                          {formatSigned(pnl)} ({formatPct(pnlPct)})
+                        </td>
+                        <td className="num text-right text-fg">{pos.weight_pct.toFixed(1)}%</td>
+                        <td className="num text-right">
+                          {(() => {
+                            const ec = portfolio.exit_coach?.find((x) => x.symbol === pos.symbol);
+                            const effStop = ec?.recommended_stop ?? pos.stop_loss;
+                            const isDynamic = ec && ec.stop_mode !== "initial";
+                            if (!effStop) return "—";
+                            const effBreached = livePx > 0 && livePx <= effStop;
+                            return (
+                              <span
+                                className={
+                                  effBreached
+                                    ? "font-semibold text-danger"
+                                    : isDynamic
+                                      ? "font-medium text-accent"
+                                      : "text-muted"
+                                }
+                                title={ec?.stop_mode_label || "预设止损位"}
+                              >
+                                {effStop.toFixed(digits)}
+                                {effBreached
+                                  ? " (破位触发)"
+                                  : isDynamic
+                                    ? ec.stop_mode === "trailing_atr"
+                                      ? " (ATR追踪)"
+                                      : " (保本锁)"
+                                    : ""}
+                              </span>
+                            );
+                          })()}
+                        </td>
+                        <td className="text-right" onClick={(e) => e.stopPropagation()}>
+                          <button
+                            type="button"
+                            onClick={() => handleDeletePosition(pos.symbol, pos.name)}
+                            aria-label={`移除模拟持仓 ${pos.name}`}
+                            className="p-1 text-faint opacity-65 transition-opacity hover:text-danger group-hover:opacity-100"
+                            title="移除该笔模拟持仓（5秒内可撤销）"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}

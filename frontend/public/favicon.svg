@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="ap-gold" x1="14" y1="12" x2="50" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F2C96B"/>
+      <stop offset="55%" stop-color="#D9A441"/>
+      <stop offset="100%" stop-color="#B8832A"/>
+    </linearGradient>
+    <radialGradient id="ap-red-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF6B6B"/>
+      <stop offset="55%" stop-color="#EF4D4D"/>
+      <stop offset="100%" stop-color="#EF4D4D" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="13" fill="#0B0C0E" stroke="#D9A441" stroke-opacity="0.32" stroke-width="1.5"/>
+  <!-- Geometric A legs -->
+  <path d="M16 49L27.5 17H33.5L45 49H38.6L35.4 39.6L30.5 24.8L22.4 49H16Z" fill="url(#ap-gold)"/>
+  <!-- Obsidian cutout for clean pulse traversal -->
+  <path d="M12 36H32.5L36.8 27.5L40.8 35.2L48.5 21" stroke="#0B0C0E" stroke-width="7.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Upward market pulse waveform -->
+  <path d="M13 36H32.5L36.8 27.5L40.8 35.2L48.5 21" stroke="url(#ap-gold)" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Bullish A-share peak spark -->
+  <circle cx="49" cy="20" r="6.5" fill="url(#ap-red-glow)" opacity="0.55"/>
+  <circle cx="49" cy="20" r="3.6" fill="#EF4D4D"/>
+</svg>

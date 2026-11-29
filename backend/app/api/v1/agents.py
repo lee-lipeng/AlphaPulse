@@ -1,0 +1,101 @@
+"""Phase 4 多角色投研辩论、AI 自然语言转 DSL 选股与全局上下文 Copilot API 路由。"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from app.container import get_container
+
+router = APIRouter(prefix="/agents", tags=["Phase4 多智能体投研与 Copilot"])
+
+
+class DebateStreamRequest(BaseModel):
+    """多智能体多空辩论流式请求。"""
+
+    symbol: str = Field(..., min_length=4, max_length=16, description="目标证券代码")
+    tier: Literal["default", "fast", "reasoning"] = Field(default="default")
+    use_llm: bool = Field(default=True, description="是否启用大模型推理（失败或关闭时自动使用量化专家引擎）")
+
+
+class NaturalLanguageScreenRequest(BaseModel):
+    """AI 自然语言转透明 JSON DSL 选股请求。"""
+
+    prompt: str = Field(..., min_length=2, max_length=500, description="中文自然语言选股描述")
+    use_llm: bool = Field(default=True)
+
+
+class CopilotChatRequest(BaseModel):
+    """全局上下文感知 Copilot 流式问答请求。"""
+
+    question: str = Field(..., min_length=1, max_length=1000)
+    page_context: str = Field(default="市场全景", max_length=64)
+    focus_symbol: str = Field(default="", max_length=20)
+    tier: Literal["default", "fast", "reasoning"] = Field(default="default")
+
+
+@router.post("/debate/stream")
+async def stream_multi_agent_debate(req: DebateStreamRequest) -> StreamingResponse:
+    """流式运行 7 节点多智能体投研 DAG（4 分析师 + Bull vs Bear + 首席策略官）。"""
+    c = get_container()
+
+    async def _event_stream() -> AsyncIterator[str]:
+        try:
+            async for evt in c.agent_service.stream_multi_agent_debate(
+                raw_symbol=req.symbol,
+                tier=req.tier,
+                use_llm=req.use_llm,
+            ):
+                yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(_event_stream(), media_type="text/event-stream")
+
+
+@router.get("/reports")
+async def list_archived_reports(
+    symbol: str = Query("", description="按证券代码过滤（可选）"),
+    limit: int = Query(20, ge=1, le=60),
+) -> dict[str, Any]:
+    """获取已归档的 AI 多空辩论研报及发布后真实收益回溯记录（OPT-22）。"""
+    items = await get_container().agent_service.list_research_reports(symbol=symbol, limit=limit)
+    return {"items": items}
+
+
+@router.post("/nl-screen")
+async def parse_nl_screen(req: NaturalLanguageScreenRequest) -> dict[str, Any]:
+    """将中文自然语言选股需求编译为透明、可编辑的 ScreenerEngine JSON DSL。"""
+    try:
+        return await get_container().agent_service.parse_natural_language_to_dsl(
+            prompt=req.prompt,
+            use_llm=req.use_llm,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/copilot/stream")
+async def stream_copilot(req: CopilotChatRequest) -> StreamingResponse:
+    """全局上下文感知 AI Copilot 副驾驶流式问答。"""
+    c = get_container()
+
+    async def _event_stream() -> AsyncIterator[str]:
+        try:
+            async for chunk in c.agent_service.stream_copilot_chat(
+                question=req.question,
+                page_context=req.page_context,
+                focus_symbol=req.focus_symbol,
+                tier=req.tier,
+            ):
+                yield f"data: {json.dumps({'type': 'delta', 'content': chunk}, ensure_ascii=False)}\n\n"
+            yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(_event_stream(), media_type="text/event-stream")

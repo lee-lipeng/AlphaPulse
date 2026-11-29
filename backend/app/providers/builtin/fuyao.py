@@ -1,0 +1,245 @@
+"""同花顺“扶摇”（fuyao.aicubes.cn）官方免费开发者 API 适配器。
+
+架构定位（ADR-003）：
+- 作为“可选一等优先源（priority=10）”，当用户填入免费申请的 X-api-key 时自动激活；
+- 未配置 Key、免费额度耗尽或接口策略调整时自动返回不可用/触发降级，由腾讯/AKShare/Baostock 无感接管。
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+from typing import Any
+
+from app.core.calendar import CN_TZ
+from app.core.http import create_direct_async_client
+from app.core.symbol import normalize_symbol
+from app.providers.base import (
+    BaseDataProvider,
+    DailyBar,
+    DataCapability,
+    ProviderUnsupportedError,
+    QuoteSnapshot,
+)
+from app.providers.circuit_breaker import AsyncTokenBucket
+
+
+class FuyaoProvider(BaseDataProvider):
+    """同花顺扶摇 Financial-API 适配器（https://fuyao.aicubes.cn）。"""
+
+    provider_id = "fuyao"
+    display_name = "同花顺·扶摇 (fuyao.aicubes.cn)"
+    description = "同花顺官方免费开发者 REST/MCP 数据源，配置免费 API Key 后作为高优先数据源激活"
+    priority = 10
+    requires_api_key = True
+    capabilities = {
+        DataCapability.SPOT_QUOTE,
+        DataCapability.DAILY_BAR,
+        DataCapability.INDEX_DAILY_BAR,
+    }
+
+    def __init__(self, api_key: str | None = None, base_url: str = "https://fuyao.aicubes.cn/api") -> None:
+        self._api_key = (api_key or "").strip()
+        self._base_url = base_url.rstrip("/")
+        self._bucket = AsyncTokenBucket(rate_per_sec=4.0, capacity=8, jitter_sec=0.02)
+        self._client = create_direct_async_client(
+            timeout_sec=4.0,
+            connect_timeout_sec=1.8,
+            headers={"Accept": "application/json"},
+        )
+
+    def is_available(self) -> bool:
+        return bool(self._api_key)
+
+    def configure(self, config: dict[str, Any]) -> None:
+        if "api_key" in config:
+            self._api_key = str(config["api_key"] or "").strip()
+        if "base_url" in config and config["base_url"]:
+            self._base_url = str(config["base_url"]).rstrip("/")
+
+    async def _request(self, path: str, params: dict[str, Any]) -> Any:
+        if not self._api_key:
+            raise RuntimeError("未配置同花顺扶摇 API Key")
+        await self._bucket.acquire()
+        resp = await self._client.get(
+            f"{self._base_url}{path}",
+            params=params,
+            headers={"X-api-key": self._api_key},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        # 扶摇统一信封格式：{"code": 0, "message": "success", "data": ...}
+        if isinstance(payload, dict) and payload.get("code", 0) != 0:
+            code_val = payload.get("code")
+            msg_val = str(payload.get("message") or "")
+            # DATA-FIX-09：code=3001 (Target not found) 或参数方言不兼容时静默移交降级源，不计入熔断故障
+            if (
+                code_val == 3001
+                or "target not found" in msg_val.lower()
+                or (code_val == 1001 and "interval" in msg_val.lower())
+            ):
+                raise ProviderUnsupportedError(f"扶摇不支持当前查询标的/路径 (code={code_val}): {msg_val}")
+            raise RuntimeError(
+                f"扶摇接口返回业务错误 code={code_val}: {msg_val}"
+            )
+        return payload.get("data", payload) if isinstance(payload, dict) else payload
+
+    async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
+        """调用扶摇 `/a-share/prices/snapshot` 批量获取 A 股实时行情快照（严格匹配实测字段）。"""
+        norms = [normalize_symbol(s) for s in symbols]
+        # 扶摇 `/a-share/prices/snapshot` 仅覆盖沪深京 A 股个股；指数/ETF 批量请求时静默移交全品种免费源，不计入错误熔断
+        if any(n.is_index or n.board.value in ("index", "etf") for n in norms):
+            raise ProviderUnsupportedError("请求包含指数或场内ETF，交由全品种行情通道统一批量拉取")
+
+        std_codes = [n.standard for n in norms]
+        results: list[QuoteSnapshot] = []
+        # 扶摇单次快照查询上限通常为 100 只，按 80 只分批请求
+        for idx in range(0, len(std_codes), 80):
+            chunk = std_codes[idx : idx + 80]
+            data = await self._request(
+                "/a-share/prices/snapshot",
+                {"thscodes": ",".join(chunk)},
+            )
+            items = (
+                data
+                if isinstance(data, list)
+                else (data.get("item") or data.get("items") or [])
+                if isinstance(data, dict)
+                else []
+            )
+            for item in items:
+                raw_code = str(item.get("thscode") or item.get("symbol") or "")
+                if not raw_code:
+                    continue
+                price = _safe_float(
+                    item.get("last_price") or item.get("latest") or item.get("close") or item.get("price")
+                )
+                prev_close = _safe_float(
+                    item.get("prev_price") or item.get("preClose") or item.get("prev_close") or price
+                )
+                if price <= 0:
+                    continue
+                change = (
+                    _safe_float(item.get("price_change"))
+                    if item.get("price_change") is not None
+                    else round(price - prev_close, 4)
+                )
+                raw_pct = (
+                    item.get("price_change_ratio_pct")
+                    if item.get("price_change_ratio_pct") is not None
+                    else item.get("changeRatio")
+                )
+                pct_chg = (
+                    round(_safe_float(raw_pct), 2)
+                    if raw_pct is not None
+                    else (round(change / prev_close * 100.0, 2) if prev_close > 0 else 0.0)
+                )
+                std_sym = normalize_symbol(raw_code).standard
+                raw_name = str(item.get("name") or "").strip()
+                raw_vol = _safe_float(item.get("volume"))
+                raw_amt = _safe_float(item.get("turnover") or item.get("amount"))
+                results.append(
+                    QuoteSnapshot(
+                        symbol=std_sym,
+                        name=raw_name,
+                        price=price,
+                        prev_close=prev_close,
+                        open=_safe_float(item.get("open_price") or item.get("open")),
+                        high=_safe_float(item.get("high_price") or item.get("high")),
+                        low=_safe_float(item.get("low_price") or item.get("low")),
+                        change=round(change, 4),
+                        pct_chg=pct_chg,
+                        volume=_normalize_volume_shares(raw_vol, raw_amt, price),
+                        amount=raw_amt,
+                        turnover_rate=_safe_opt_float(item.get("turnoverRatio") or item.get("turnover_rate")),
+                        source=self.provider_id,
+                        updated_at=datetime.now(CN_TZ),
+                    )
+                )
+        return results
+
+    async def fetch_daily_bars(
+        self,
+        symbol: str,
+        start_date: date,
+        end_date: date,
+        is_index: bool = False,
+        adjust: str = "qfq",
+    ) -> list[DailyBar]:
+        """调用扶摇历史日 K 接口（`/a-share/prices/historical`），自动适配复权、interval 与股数量纲。"""
+        norm = normalize_symbol(symbol, is_index=is_index)
+        if is_index or norm.board.value in ("index", "etf"):
+            raise ProviderUnsupportedError("指数/ETF 历史 K 线交由全品种直连源获取")
+        adj_map = {"qfq": "forward", "hfq": "backward", "none": "none"}
+        data = await self._request(
+            "/a-share/prices/historical",
+            {
+                "thscode": norm.standard,
+                "start": start_date.strftime("%Y%m%d"),
+                "end": end_date.strftime("%Y%m%d"),
+                "interval": "1d",
+                "adjust": adj_map.get(adjust, "forward"),
+            },
+        )
+        rows = (
+            data
+            if isinstance(data, list)
+            else (data.get("item") or data.get("items") or [])
+            if isinstance(data, dict)
+            else []
+        )
+        bars: list[DailyBar] = []
+        for row in rows:
+            dt_str = str(row.get("trade_date") or row.get("time") or row.get("date") or "")[:10]
+            if not dt_str:
+                continue
+            if len(dt_str) == 8 and dt_str.isdigit():
+                dt_str = f"{dt_str[:4]}-{dt_str[4:6]}-{dt_str[6:8]}"
+            close_p = _safe_float(row.get("close_price") or row.get("close"))
+            raw_vol = _safe_float(row.get("volume"))
+            raw_amt = _safe_float(row.get("turnover") or row.get("amount"))
+            bars.append(
+                DailyBar(
+                    symbol=norm.standard,
+                    trade_date=date.fromisoformat(dt_str),
+                    open=_safe_float(row.get("open_price") or row.get("open")),
+                    high=_safe_float(row.get("high_price") or row.get("high")),
+                    low=_safe_float(row.get("low_price") or row.get("low")),
+                    close=close_p,
+                    volume=_normalize_volume_shares(raw_vol, raw_amt, close_p),
+                    amount=raw_amt,
+                    pct_chg=_safe_opt_float(row.get("price_change_ratio_pct") or row.get("pct_chg")),
+                    turnover_rate=_safe_opt_float(row.get("turnover_rate") or row.get("turnoverRatio")),
+                    adj_factor=_safe_float(row.get("adj_factor"), default=1.0),
+                )
+            )
+        return bars
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+
+def _normalize_volume_shares(vol_raw: float, amount: float, price: float) -> float:
+    """将上游可能为『手(100股)』或『股』的成交量统一校准为标准『股』量纲。"""
+    if vol_raw <= 0:
+        return 0.0
+    if amount > 0 and price > 0:
+        est_shares = amount / price
+        if est_shares > 0:
+            r1 = abs((est_shares / vol_raw) - 1.0)
+            r100 = abs((est_shares / (vol_raw * 100.0)) - 1.0)
+            return round(vol_raw * 100.0, 2) if r100 < r1 else round(vol_raw, 2)
+    return vol_raw
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val) if val not in (None, "", "-") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_opt_float(val: Any) -> float | None:
+    try:
+        return float(val) if val not in (None, "", "-") else None
+    except (TypeError, ValueError):
+        return None

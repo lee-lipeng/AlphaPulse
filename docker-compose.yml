@@ -1,0 +1,61 @@
+# AlphaPulse 生产环境容器编排（Nginx 前端 + Python 3.12 单进程后端 + 本地持久化数据卷）
+# 启动命令：cp .env.example .env && docker compose up -d --build
+# 访问地址：http://127.0.0.1:15173
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: alphapulse-backend
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - ALPHAPULSE_ENV=production
+      - ALPHAPULSE_HOST=0.0.0.0
+      - ALPHAPULSE_PORT=18000
+      - ALPHAPULSE_DATA_DIR=/app/data
+      - ALPHAPULSE_PLUGINS_DIR=/app/plugins
+      - ALPHAPULSE_HOME_DIR=/app/home
+    ports:
+      # 默认仅绑定本机环回供本地 MCP / 调试访问；如需局域网直连 API 可按需调整
+      - "127.0.0.1:18000:18000"
+    volumes:
+      - ./data:/app/data
+      - ./plugins:/app/plugins
+      - alphapulse_home:/app/home
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18000/api/v1/system/health', timeout=4)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    container_name: alphapulse-frontend
+    restart: unless-stopped
+    ports:
+      - "15173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:80/"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  alphapulse_home:

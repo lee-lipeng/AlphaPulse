@@ -1,0 +1,916 @@
+"""V3.0 Sprint 4 实战交易建议与风控决策引擎（ADVICE-01 ~ 04）。
+
+职责边界：
+- 100% 确定性本地量化规则引擎，绝不伪造数据，绝不接入任何实盘自动下单接口；
+- ADVICE-01：个股结构化交易作战卡（四选一定性 + 低吸带/右侧突破位/硬止损&盈亏比 + T+1 隔夜风险）；
+- ADVICE-02：本地模拟持仓「四维卖点与移动保本止盈教练」（早盘不及预期 / BIAS5 乖离过热 / +7% 保本锁 & +15% ATR 追踪止盈 / 公告证伪）；
+- ADVICE-03：题材生命周期五阶段时钟（启动试错 / 发酵主升 / 高潮拥挤 / 强分歧检验 / 退潮出清）与高低切指引；
+- ADVICE-04：组合隐性赛道共振集中度穿透与单日压力测试评估。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, time, timedelta
+from typing import Any
+
+import numpy as np
+from sqlalchemy import desc, select
+
+from app.core.calendar import CN_TZ, trading_calendar
+from app.core.symbol import CORE_INDICES, MarketBoard, normalize_symbol
+from app.engines.technical import TechnicalEngine
+from app.providers.base import QuoteSnapshot
+from app.storage.cache import MemoryTTLCache
+from app.storage.db import DatabaseManager
+from app.storage.lake import MarketDataLake
+from app.storage.models import (
+    CorporateAnnouncement,
+    LimitUpDailyRecord,
+    Security,
+    SecurityConcept,
+)
+
+# 隐性宏观风格赛道映射字典（ADVICE-04：穿透不同代码/细分题材底层的共同风格贝塔）
+_STYLE_BUCKETS: list[tuple[str, float, tuple[str, ...]]] = [
+    (
+        "科技成长(AI/半导体/电子)",
+        3.6,
+        (
+            "半导体", "芯片", "算力", "人工智能", "AI", "光模块", "CPO", "信创",
+            "鸿蒙", "华为", "软件", "计算机", "通信", "消费电子", "电子", "机器人",
+            "低空", "游戏", "传媒", "互联网", "数据要素", "液冷", "服务器", "PCB",
+        ),
+    ),
+    (
+        "新能源与高端制造",
+        3.1,
+        (
+            "电池", "锂电", "光伏", "风电", "储能", "新能源", "汽车", "整车",
+            "智能驾驶", "电力设备", "特高压", "机械", "自动化", "工业母机", "航运",
+        ),
+    ),
+    (
+        "大金融与红利公用",
+        1.8,
+        (
+            "银行", "保险", "证券", "券商", "非银", "电力", "公用", "煤炭",
+            "石油", "运营商", "高速", "水电", "红利", "央企", "建筑", "基建",
+        ),
+    ),
+    (
+        "大消费与医药医疗",
+        2.3,
+        (
+            "白酒", "食品", "饮料", "家电", "零售", "旅游", "免税", "医药",
+            "医疗", "生物", "创新药", "中药", "农业", "养殖", "纺织", "美容",
+        ),
+    ),
+    (
+        "周期资源与国防军工",
+        3.0,
+        (
+            "有色", "黄金", "铜", "稀土", "化工", "钢铁", "地产", "房地产",
+            "建材", "军工", "国防", "航天", "卫星", "航空", "船舶",
+        ),
+    ),
+]
+
+
+def classify_theme_lifecycle(
+    *,
+    limit_up_count: int,
+    max_board: int,
+    broken_count: int = 0,
+    limit_down_count: int = 0,
+    heat_score: float = 50.0,
+    main_net_inflow: float = 0.0,
+    leader_locked: bool = True,
+    leader_pct: float = 9.9,
+) -> dict[str, str]:
+    """ADVICE-03：题材生命周期五阶段时钟与标准高低切战术指引。"""
+    total_touch = max(1, limit_up_count + broken_count)
+    broken_rate = broken_count / total_touch * 100.0
+
+    # ⑤ 退潮出清期：空间龙断板大跌或题材出现跌停+高炸板
+    if (limit_down_count >= 1 and broken_rate >= 45.0) or (leader_pct <= -5.0 and limit_up_count <= 2):
+        return {
+            "lifecycle_code": "recede",
+            "lifecycle_stage": "⑤ 退潮出清期",
+            "lifecycle_tone": "danger",
+            "lifecycle_action": "全面回避该题材抄底反抽，防 A 字杀跌接飞刀",
+        }
+
+    # ④ 强分歧检验期：炸板率飙升或主力明显流出但前排活口尚存
+    if broken_rate >= 38.0 or (main_net_inflow <= -3e8 and not leader_locked):
+        return {
+            "lifecycle_code": "divergence",
+            "lifecycle_stage": "④ 强分歧检验期",
+            "lifecycle_tone": "warn",
+            "lifecycle_action": "去弱留强，观察核心前排能否分歧转一致或切入低位新支线（高低切）",
+        }
+
+    # ③ 高潮拥挤期：单日涨停 ≥15 家或热度逼近饱和（后排杂毛普涨）
+    if limit_up_count >= 15 or (limit_up_count >= 10 and heat_score >= 88.0):
+        return {
+            "lifecycle_code": "climax",
+            "lifecycle_stage": "③ 高潮拥挤期",
+            "lifecycle_tone": "warn",
+            "lifecycle_action": "严禁次日早盘接力缩量加速后排，持仓准备次日冲高分批兑现",
+        }
+
+    # ② 发酵主升期：晋级顺畅（≥3连板或涨停 ≥5 家且龙头封死/资金流入）
+    if max_board >= 3 or (limit_up_count >= 5 and (leader_locked or main_net_inflow >= 0)):
+        return {
+            "lifecycle_code": "main_rise",
+            "lifecycle_stage": "② 发酵主升期",
+            "lifecycle_tone": "up",
+            "lifecycle_action": "重仓聚焦换手卡位龙与百亿容量中军分时均线低吸",
+        }
+
+    # ① 启动试错期：首日/次日涨停 2~6 家、空间 1~2 板
+    return {
+        "lifecycle_code": "ignition",
+        "lifecycle_stage": "① 启动试错期",
+        "lifecycle_tone": "accent",
+        "lifecycle_action": "聚焦首板早封先锋与逻辑最正宗的 20cm 弹性票",
+    }
+
+
+def resolve_macro_style(theme: str, industry: str = "", concepts: list[str] | None = None) -> tuple[str, float]:
+    """将标的行业与细分概念映射至宏观风格贝塔赛道（用于隐性集中度穿透）。"""
+    blob = " ".join([theme or "", industry or "", *(concepts or [])]).upper()
+    for style_name, daily_vol, keywords in _STYLE_BUCKETS:
+        for kw in keywords:
+            if kw.upper() in blob:
+                return style_name, daily_vol
+    return "独立逻辑/其他", 2.4
+
+
+class TradeAdvisorEngine:
+    """结构化交易作战卡、四维卖点止盈教练与组合隐性集中度引擎。"""
+
+    def __init__(
+        self,
+        *,
+        db: DatabaseManager,
+        lake: MarketDataLake,
+        cache: MemoryTTLCache,
+        market_sync: Any,
+        technical_engine: TechnicalEngine,
+        data_router: Any,
+        risk_engine: Any,
+        short_term_engine: Any,
+        intraday_engine: Any,
+    ) -> None:
+        self._db = db
+        self._lake = lake
+        self._cache = cache
+        self._market_sync = market_sync
+        self._tech = technical_engine
+        self._router = data_router
+        self._risk = risk_engine
+        self._short_term = short_term_engine
+        self._intraday = intraday_engine
+
+    # =========================================================================
+    # ADVICE-01：个股结构化交易作战卡（Actionable Trade Plan Card）
+    # =========================================================================
+    async def build_stock_trade_plan(
+        self, raw_symbol: str, *, now: datetime | None = None
+    ) -> dict[str, Any]:
+        """融合 GATE-01 总闸门、主线身位、多周期均线、筹码阻力、监管异动与公告排雷生成三档量化作战卡。"""
+        dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        upper_sym = raw_symbol.strip().upper()
+        is_index = upper_sym in CORE_INDICES or upper_sym.startswith("399")
+        norm = normalize_symbol(raw_symbol, is_index=is_index)
+        symbol = norm.standard
+
+        cache_key = f"advisor:trade_plan:{symbol}"
+        if now is None:
+            cached = await self._cache.get(cache_key)
+            if cached is not None:
+                return cached
+
+        # 并行读取日 K、实时快照、排雷、本地概念及最新缓存的大盘总闸门/连板环境
+        df, _ = await self._market_sync.ensure_period_bars(symbol, period="day", limit=180, adjust="qfq")
+        quote_obj: QuoteSnapshot | None = None
+        try:
+            qs, _ = await self._router.fetch_spot_quotes([symbol])
+            quote_obj = qs[0] if qs else None
+        except Exception:  # noqa: BLE001
+            quote_obj = None
+
+        if quote_obj is not None and not df.is_empty():
+            df = self._market_sync.fuse_live_quote_into_df(
+                df, quote_obj, is_index=norm.is_index, persist_post_market=False
+            )
+
+        async with self._db.session() as sess:
+            sec = await sess.get(Security, symbol)
+            c_rows = (
+                await sess.execute(
+                    select(SecurityConcept.concept_name)
+                    .where(SecurityConcept.symbol == symbol)
+                    .limit(6)
+                )
+            ).scalars().all()
+        concepts = [str(x).strip() for x in c_rows if str(x).strip()]
+        name = (
+            (quote_obj.name if quote_obj and quote_obj.name else "")
+            or (sec.name if sec else "")
+            or CORE_INDICES.get(symbol, symbol)
+        )
+
+        analysis = self._tech.analyze(df, symbol=symbol, name=name)
+        risk_radar = None
+        if not norm.is_index:
+            try:
+                risk_radar = await self._risk.scan_stock_risk(symbol, spot=quote_obj)
+            except Exception:  # noqa: BLE001
+                risk_radar = None
+
+        # 读取热缓存中的 GATE-01、主线题材矩阵与连板监管红线（若未命中则按轻量安全默认降级，不拖慢个股页）
+        cached_intraday = await self._cache.get("intraday:overview:v2:ALL:1")
+        cached_sent = await self._cache.get("short_term:sentiment_ladder")
+        gate = (cached_intraday or {}).get("gate") or {}
+        theme_matrix = (cached_intraday or {}).get("theme_matrix") or []
+        reg_list = (cached_sent or {}).get("regulatory_watch") or []
+        lu_pool = ((cached_sent or {}).get("pools") or {}).get("limit_up") or []
+
+        return await self._compute_plan_and_cache(
+            cache_key=cache_key if now is None else None,
+            symbol=symbol,
+            name=name,
+            board=norm.board,
+            industry=sec.industry if sec else "",
+            concepts=concepts,
+            quote=quote_obj,
+            analysis=analysis,
+            risk_radar=risk_radar,
+            gate=gate,
+            theme_matrix=theme_matrix,
+            reg_list=reg_list,
+            lu_pool=lu_pool,
+            dt=dt,
+        )
+
+    async def _compute_plan_and_cache(
+        self,
+        *,
+        cache_key: str | None,
+        symbol: str,
+        name: str,
+        board: MarketBoard,
+        industry: str,
+        concepts: list[str],
+        quote: QuoteSnapshot | None,
+        analysis: dict[str, Any],
+        risk_radar: dict[str, Any] | None,
+        gate: dict[str, Any],
+        theme_matrix: list[dict[str, Any]],
+        reg_list: list[dict[str, Any]],
+        lu_pool: list[dict[str, Any]],
+        dt: datetime,
+    ) -> dict[str, Any]:
+        plan = self.compose_trade_plan_deterministic(
+            symbol=symbol,
+            name=name,
+            board=board,
+            industry=industry,
+            concepts=concepts,
+            quote=quote,
+            analysis=analysis,
+            risk_radar=risk_radar,
+            gate=gate,
+            theme_matrix=theme_matrix,
+            reg_list=reg_list,
+            lu_pool=lu_pool,
+            dt=dt,
+        )
+        if cache_key:
+            ttl = 15.0 if trading_calendar.is_market_live(dt) else 60.0
+            await self._cache.set(cache_key, plan, ttl_seconds=ttl)
+        return plan
+
+    @staticmethod
+    def compose_trade_plan_deterministic(
+        *,
+        symbol: str,
+        name: str,
+        board: MarketBoard,
+        industry: str,
+        concepts: list[str],
+        quote: QuoteSnapshot | None,
+        analysis: dict[str, Any],
+        risk_radar: dict[str, Any] | None,
+        gate: dict[str, Any],
+        theme_matrix: list[dict[str, Any]],
+        reg_list: list[dict[str, Any]],
+        lu_pool: list[dict[str, Any]],
+        dt: datetime,
+    ) -> dict[str, Any]:
+        """纯确定性作战卡合成函数（便于单元测试直接验证全部 4 档结论与盈亏比告警）。"""
+        bars = analysis.get("bars") or []
+        inds = analysis.get("indicators") or {}
+        chip = analysis.get("chip_summary") or {}
+        levels = analysis.get("levels") or {}
+        divs = analysis.get("divergences") or []
+
+        def _last(key: str) -> float | None:
+            arr = inds.get(key) or []
+            for v in reversed(arr):
+                if v is not None:
+                    return float(v)
+            return None
+
+        price = (
+            float(quote.price)
+            if (quote and quote.price > 0)
+            else (float(bars[-1]["close"]) if bars else 0.0)
+        )
+        pct_chg = float(quote.pct_chg) if quote else 0.0
+        digits = 3 if board == MarketBoard.ETF else 2
+
+        ma5 = _last("ma5") or price
+        ma10 = _last("ma10") or price
+        ma20 = _last("ma20") or price
+        ma60 = _last("ma60") or ma20
+        atr14 = _last("atr14") or (price * 0.03 if price > 0 else 0.1)
+        bias5 = _last("bias5") or 0.0
+        adx = _last("dmi_adx")
+
+        profit_ratio = float(chip.get("profit_ratio") if chip.get("profit_ratio") is not None else 50.0)
+        avg_cost = float(chip.get("avg_cost") or price)
+        peak_price = float(chip.get("peak_price") or price)
+        cost_90 = chip.get("cost_range_90") or [price * 0.92, price * 1.08]
+        sup20 = float(levels.get("support_20d") or (price * 0.92))
+        res20 = float(levels.get("resistance_20d") or (price * 1.08))
+        res60 = float(levels.get("resistance_60d") or (price * 1.15))
+
+        # 实时 VWAP 估计
+        vwap = price
+        if quote and quote.volume > 0 and quote.amount > 0:
+            raw_v = quote.amount / quote.volume
+            if quote.low > 0 and quote.high > 0 and quote.low * 0.95 <= raw_v <= quote.high * 1.05:
+                vwap = raw_v
+
+        # 检索主线身位、涨停状态与监管红线
+        gate_mode = str(gate.get("mode") or "STRUCTURAL_DIVERGENCE")
+        gate_score = float(gate.get("gate_score") if gate.get("gate_score") is not None else 55.0)
+        im_basis = gate.get("im_basis_annualized_pct")
+
+        risk_level = str((risk_radar or {}).get("risk_level") or "green")
+        red_flags = list((risk_radar or {}).get("red_flags") or [])
+
+        reg_hit = next((r for r in reg_list if r.get("symbol") == symbol), None)
+        lu_hit = next((x for x in lu_pool if x.get("symbol") == symbol), None)
+
+        theme_rank_label = ""
+        is_mainline_core = False
+        my_themes = {t for t in [industry, *concepts] if t}
+        for rank_idx, tm in enumerate(theme_matrix[:5], start=1):
+            sp = tm.get("space_leader") or {}
+            p20 = tm.get("pioneer_20cm") or {}
+            cc = tm.get("capacity_core") or {}
+            if symbol in (sp.get("symbol"), p20.get("symbol"), cc.get("symbol")):
+                is_mainline_core = True
+                role = (
+                    "空间龙头"
+                    if symbol == sp.get("symbol")
+                    else ("20cm先锋" if symbol == p20.get("symbol") else "容量中军")
+                )
+                theme_rank_label = f"主线 Top{rank_idx}「{tm.get('theme')}」{role}（热度 {tm.get('heat_score')}）"
+                break
+            if tm.get("theme") in my_themes and not theme_rank_label:
+                theme_rank_label = f"隶属主线 Top{rank_idx}「{tm.get('theme')}」（热度 {tm.get('heat_score')}）"
+
+        # 1. 三档精确量化价位带计算
+        # 1a. 低吸观察带：结合 VWAP / MA5 / MA10 与下方筹码峰
+        low_anchors = [x for x in (vwap, ma5, ma10) if x > 0 and x <= price * 1.02]
+        if peak_price > 0 and peak_price <= price:
+            low_anchors.append(peak_price)
+        if not low_anchors:
+            low_anchors = [price * 0.96, price * 0.985]
+        pullback_low = round(min(max(min(low_anchors), price * 0.91), price * 0.995), digits)
+        pullback_high = round(min(max(max(low_anchors), pullback_low * 1.005), price * 1.008), digits)
+
+        # 1b. 右侧突破确认位：近 20 日压力位 / 90%筹码上沿
+        raw_breakout = max(res20, float(cost_90[1]) if len(cost_90) == 2 else res20)
+        breakout_px = round(max(raw_breakout, price * 1.015), digits)
+        breakout_vol_req = 1.6 if board != MarketBoard.ETF else 1.3
+
+        # 1c. 硬证伪止损位 & 第一理论目标位 & 实时盈亏比核算
+        stop_candidates = [
+            price - 1.8 * atr14,
+            min(ma20, ma10) * 0.985,
+            sup20 * 0.992,
+        ]
+        valid_stops = [s for s in stop_candidates if 0 < s < price * 0.985]
+        stop_loss_px = round(max(valid_stops) if valid_stops else price * 0.94, digits)
+        stop_loss_px = min(stop_loss_px, round(price * 0.98, digits))
+
+        target_candidates = [res20, res60, price + 2.6 * atr14]
+        valid_targets = [t for t in target_candidates if t > price * 1.03]
+        target_px_1 = round(min(valid_targets) if valid_targets else price * 1.10, digits)
+        if target_px_1 <= price * 1.04:
+            target_px_1 = round(max(res60, price + 2.4 * atr14, price * 1.08), digits)
+
+        risk_per_share = max(0.01, price - stop_loss_px)
+        reward_per_share = max(0.0, target_px_1 - price)
+        rr_ratio = round(reward_per_share / risk_per_share, 2) if price > 0 else 0.0
+        rr_warning = (
+            f"当前位置追入止损宽（-{risk_per_share / price * 100:.1f}%）、上方压力近，盈亏比仅 {rr_ratio:.2f}:1（<1.8），建议等回踩低吸带再介入"
+            if price > 0 and rr_ratio < 1.8
+            else ""
+        )
+
+        # 2. 四选一明确环境定性（绝不模棱两可）
+        is_bull_align = price >= ma10 >= ma20 and ma20 >= ma60 * 0.98
+        is_broken_down = price < ma20 * 0.985 and ma10 < ma20 and ma20 < ma60
+        has_top_div = any(d.get("kind") == "top" for d in divs)
+        has_bottom_div = any(d.get("kind") == "bottom" for d in divs)
+        high_reg_danger = bool(reg_hit and float(reg_hit.get("dev_10d_pct") or 0.0) >= 85.0)
+
+        verdict_code: str
+        verdict_label: str
+        verdict_tone: str
+        reasons: list[str] = []
+
+        if (
+            risk_level == "red"
+            or (gate_mode == "DEFENSIVE_FREEZE" and not is_mainline_core)
+            or (is_broken_down and not has_bottom_div)
+        ):
+            verdict_code = "forbidden"
+            verdict_label = "⛔ 触发排雷红灯 / 破位下降通道 / 退潮期冻结 · 严禁左侧盲接"
+            verdict_tone = "danger"
+            if risk_level == "red":
+                reasons.append(f"公告/交易排雷红灯：{red_flags[0] if red_flags else '存在高危风险项'}")
+            if gate_mode == "DEFENSIVE_FREEZE":
+                reasons.append(f"大盘总闸门处于退潮防守局（{gate_score:.0f}分），冻结普通标的左侧抄底")
+            if is_broken_down:
+                reasons.append(f"日线空头破位（现价低于 MA20 ¥{ma20:.2f} 且均线空排），防接飞刀")
+        elif (is_mainline_core or (lu_hit is not None and not high_reg_danger)) and gate_mode != "DEFENSIVE_FREEZE":
+            verdict_code = "core_focus"
+            verdict_label = "★ 主线前排核心 · 顺势重点关注"
+            verdict_tone = "up"
+            if theme_rank_label:
+                reasons.append(theme_rank_label)
+            if lu_hit:
+                reasons.append(
+                    f"当日强势封板（{lu_hit.get('continuous_boards', 1)}连板 · {lu_hit.get('board_type') or '换手板'}）"
+                )
+            reasons.append(f"筹码获利盘 {profit_ratio:.1f}%，均成本 ¥{avg_cost:.2f}，顺势承接较强")
+        elif is_bull_align and profit_ratio >= 45.0 and not high_reg_danger:
+            verdict_code = "pullback_only"
+            verdict_label = "◎ 趋势多头回踩 · 仅限分时均线/MA10低吸（忌追高）"
+            verdict_tone = "accent"
+            reasons.append(f"日线处于多头结构（现价 ≥ MA10 ¥{ma10:.2f} ≥ MA20 ¥{ma20:.2f}）")
+            if bias5 >= 8.0:
+                reasons.append(f"短期 BIAS5 达 +{bias5:.1f}%，忌盘中追高，耐心等回踩低吸观察带")
+            if adx is not None and adx >= 25.0:
+                reasons.append(f"DMI 趋向指标 ADX={adx:.1f}（≥25），单边趋势有效")
+        else:
+            verdict_code = "watch_wait"
+            verdict_label = "⚠ 后排跟风 / 上方筹码套牢密集 · 盈亏比不足建议观望"
+            verdict_tone = "warn"
+            if profit_ratio < 45.0:
+                reasons.append(f"上方套牢筹码偏重（当前获利盘仅 {profit_ratio:.1f}%，主峰 ¥{peak_price:.2f} 压制）")
+            if high_reg_danger and reg_hit:
+                reasons.append(f"触近交易所严重异动红线（10日偏离 {reg_hit['dev_10d_pct']:.1f}%），随时面临核按钮")
+            if adx is not None and adx < 20.0:
+                reasons.append(f"ADX={adx:.1f}（<20）处于无趋势横盘震荡区，突破胜率偏低")
+            if not reasons:
+                reasons.append("缺乏主线核心共振或当前盈亏比不足，建议等待放量突破确认位再出手")
+
+        if has_top_div:
+            reasons.append("技术面检出阶段顶背离结构，注意逢高控制仓位")
+        elif has_bottom_div:
+            reasons.append("技术面检出底背离信号，可作为右侧放量拐点的辅助观察依据")
+
+        # 3. T+1 隔夜锁仓风险评估（结合交易时段与 IM 期指基差）
+        now_t = dt.time()
+        session = trading_calendar.get_session(dt).value
+        if session in ("morning", "auction_match") and now_t < time(10, 30):
+            t1_level = "high"
+            t1_note = "早盘 09:30–10:30 波动剧烈期：A股 T+1 买入当日锁仓，若未封板需防范午后炸板或冲高回落日内大面风险"
+        elif session == "afternoon" and now_t >= time(14, 20):
+            t1_level = "low"
+            t1_note = "尾盘 14:20–15:00 高确定性窗口：全天承接与分时均线结构已明朗，当日 T+1 锁仓日内回撤风险最低"
+        elif session in ("post_market", "closed"):
+            t1_level = "medium"
+            t1_note = "当前已休市：建议在次日 09:20–09:25 竞价结合核按钮/弱转强强度与低吸观察带二次确认后执行"
+        else:
+            t1_level = "medium"
+            t1_note = "盘中震荡换手时段：优先依托分时 VWAP 承接介入，避免在远离均价线 +4% 以上位置盲目追高锁仓"
+
+        if im_basis is not None and float(im_basis) <= -8.0:
+            t1_level = "high"
+            t1_note += f"；叠加 IM 期指贴水 {float(im_basis):.1f}%（对冲情绪偏空），中小盘隔夜溢价承压"
+
+        return {
+            "symbol": symbol,
+            "name": name,
+            "as_of": dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "current_price": round(price, digits),
+            "pct_chg": round(pct_chg, 2),
+            "verdict_code": verdict_code,
+            "verdict_label": verdict_label,
+            "verdict_tone": verdict_tone,
+            "gate_mode": gate_mode,
+            "gate_score": round(gate_score, 1),
+            "theme_position": theme_rank_label or (f"{industry}（非当日主线前5）" if industry else "常规标的"),
+            "pullback_zone": [pullback_low, pullback_high],
+            "pullback_basis": f"锚定分时 VWAP(¥{vwap:.2f}) / MA5(¥{ma5:.2f}) / MA10(¥{ma10:.2f})",
+            "breakout_trigger": {
+                "price": breakout_px,
+                "volume_ratio_req": breakout_vol_req,
+                "label": f"放量突破 ¥{breakout_px:.{digits}f} 且量比 ≥ {breakout_vol_req:.1f}",
+            },
+            "stop_loss_price": stop_loss_px,
+            "target_price_1": target_px_1,
+            "risk_reward_ratio": rr_ratio,
+            "rr_warning": rr_warning,
+            "t1_overnight_risk": {
+                "level": t1_level,
+                "note": t1_note,
+            },
+            "reasons": reasons[:4],
+        }
+
+    # =========================================================================
+    # ADVICE-02：「会卖才是师父」四维卖点与移动保本止盈教练
+    # =========================================================================
+    async def evaluate_portfolio_exits(
+        self,
+        positions: list[dict[str, Any]],
+        quote_map: dict[str, QuoteSnapshot],
+        *,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """针对本地模拟持仓逐笔检测四维卖点与移动保本/ATR追踪止盈线（ADVICE-02）。"""
+        if not positions:
+            return []
+
+        dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        session = trading_calendar.get_session(dt).value
+        syms = [p["symbol"] for p in positions]
+        bars_map = self._lake.get_daily_bars_batch(syms, limit_per_symbol=60)
+
+        # 读取近 30 日红灯公告 & 昨日涨停记录（判断是否为昨板接力股）
+        cutoff_ann = (dt.date() - timedelta(days=30)).isoformat()
+        eff_td = trading_calendar.effective_data_trading_day(dt).isoformat()
+        red_ann_map: dict[str, str] = {}
+        prev_lu_syms: set[str] = set()
+        try:
+            async with self._db.session() as sess:
+                ann_rows = (
+                    await sess.execute(
+                        select(CorporateAnnouncement)
+                        .where(
+                            CorporateAnnouncement.symbol.in_(syms),
+                            CorporateAnnouncement.risk_level == "red",
+                            CorporateAnnouncement.publish_date >= cutoff_ann,
+                        )
+                        .order_by(desc(CorporateAnnouncement.publish_date))
+                    )
+                ).scalars().all()
+                for a in ann_rows:
+                    red_ann_map.setdefault(a.symbol, f"[{a.category}] {a.title[:40]}")
+
+                prev_dt = await sess.scalar(
+                    select(LimitUpDailyRecord.trade_date)
+                    .where(LimitUpDailyRecord.trade_date < eff_td)
+                    .order_by(desc(LimitUpDailyRecord.trade_date))
+                    .limit(1)
+                )
+                if prev_dt:
+                    lu_rows = (
+                        await sess.execute(
+                            select(LimitUpDailyRecord.symbol).where(
+                                LimitUpDailyRecord.trade_date == prev_dt,
+                                LimitUpDailyRecord.pool_type == "limit_up",
+                                LimitUpDailyRecord.symbol.in_(syms),
+                            )
+                        )
+                    ).scalars().all()
+                    prev_lu_syms = {str(s) for s in lu_rows}
+        except Exception:  # noqa: BLE001
+            pass
+
+        results: list[dict[str, Any]] = []
+        for pos in positions:
+            sym = pos["symbol"]
+            q = quote_map.get(sym)
+            df = bars_map.get(sym)
+            coach = self.evaluate_single_position_exit(
+                pos=pos,
+                quote=q,
+                df=df,
+                was_prev_limit_up=sym in prev_lu_syms,
+                red_announcement=red_ann_map.get(sym),
+                session=session,
+            )
+            results.append(coach)
+
+        # 按紧急级别排序（P0 > P1 > P2 > hold）
+        priority_order = {"P0": 0, "P1": 1, "P2": 2, "HOLD": 3}
+        results.sort(key=lambda x: (priority_order.get(x["priority"], 9), -abs(x["pnl_pct"])))
+        return results
+
+    @staticmethod
+    def evaluate_single_position_exit(
+        *,
+        pos: dict[str, Any],
+        quote: QuoteSnapshot | None,
+        df: Any,
+        was_prev_limit_up: bool,
+        red_announcement: str | None,
+        session: str,
+    ) -> dict[str, Any]:
+        """单只持仓四维卖点与移动止盈锁确定性评估（纯函数，便于单测全覆盖）。"""
+        sym = pos["symbol"]
+        board = normalize_symbol(sym).board
+        digits = 3 if board == MarketBoard.ETF else 2
+        avg_cost = float(pos.get("avg_cost") or 0.0)
+        mkt_px = float(quote.price) if (quote and quote.price > 0) else float(pos.get("market_price") or avg_cost)
+        pnl_pct = round((mkt_px / avg_cost - 1.0) * 100.0, 2) if avg_cost > 0 else 0.0
+        opened_at = str(pos.get("opened_at") or "")
+
+        # 从历史日线提取建仓以来最高价、MA5、BIAS5 与 ATR14
+        peak_px = max(avg_cost, mkt_px, float(quote.high) if (quote and quote.high > 0) else mkt_px)
+        atr14 = mkt_px * 0.03 if mkt_px > 0 else 0.1
+        bias5 = 0.0
+        ma5 = mkt_px
+        has_long_upper_shadow = False
+
+        if df is not None and not df.is_empty():
+            rows = df.to_dicts()
+            closes = np.asarray([float(r["close"]) for r in rows], dtype=np.float64)
+            highs = np.asarray([float(r["high"]) for r in rows], dtype=np.float64)
+            lows = np.asarray([float(r["low"]) for r in rows], dtype=np.float64)
+            if len(closes) >= 5:
+                ma5 = float(np.mean(closes[-5:]))
+                if ma5 > 0:
+                    bias5 = round((mkt_px - ma5) / ma5 * 100.0, 2)
+            if len(closes) >= 3:
+                atr_arr = TechnicalEngine._calc_atr(highs, lows, closes, min(14, len(closes) - 1))
+                if len(atr_arr) > 0 and not np.isnan(float(atr_arr[-1])):
+                    atr14 = float(atr_arr[-1])
+            for r in rows:
+                td = str(r.get("trade_date") or "")[:10]
+                if not opened_at or td >= opened_at:
+                    peak_px = max(peak_px, float(r.get("high") or 0.0))
+
+        if quote and quote.high > 0 and quote.low > 0 and quote.high > quote.low:
+            body_top = max(quote.open if quote.open > 0 else mkt_px, mkt_px)
+            upper_shadow = quote.high - body_top
+            if upper_shadow / max(quote.high - quote.low, 1e-4) >= 0.45 and quote.pct_chg > 0:
+                has_long_upper_shadow = True
+
+        max_pnl_pct = round((peak_px / avg_cost - 1.0) * 100.0, 2) if avg_cost > 0 else pnl_pct
+
+        # 计算移动保本止盈锁 & ATR 追踪止盈线（ADVICE-02 规则 3）
+        breakeven_stop = round(avg_cost * 1.012, digits) if avg_cost > 0 else None
+        trailing_stop: float | None = None
+        stop_mode = "initial"
+        stop_mode_label = "初始预设止损"
+        recommended_stop: float | None = pos.get("stop_loss")
+
+        if max_pnl_pct >= 15.0 and avg_cost > 0:
+            trailing_stop = round(max(avg_cost * 1.012, peak_px - 2.0 * atr14), digits)
+            recommended_stop = trailing_stop
+            stop_mode = "trailing_atr"
+            stop_mode_label = f"ATR移动追踪止盈（曾浮盈+{max_pnl_pct:.1f}%）"
+        elif max_pnl_pct >= 7.0 and breakeven_stop is not None:
+            trailing_stop = breakeven_stop
+            recommended_stop = max(recommended_stop or 0.0, breakeven_stop)
+            stop_mode = "breakeven_lock"
+            stop_mode_label = f"移动保本微利锁（成本×1.012，曾浮盈+{max_pnl_pct:.1f}%）"
+
+        alerts: list[dict[str, str]] = []
+
+        # 维度 4：基本面 / 公告证伪（最高优先级 P0）
+        if red_announcement:
+            alerts.append(
+                {
+                    "dimension": "falsification",
+                    "priority": "P0",
+                    "label": "基本面证伪清仓警报",
+                    "detail": f"检出红灯风险公告：{red_announcement}，建议果断证伪离场",
+                }
+            )
+
+        # 维度 1：短线接力「不及预期早盘纪律卖点」
+        open_pct = (
+            round((quote.open - quote.prev_close) / quote.prev_close * 100.0, 2)
+            if (quote and quote.open > 0 and quote.prev_close > 0)
+            else 0.0
+        )
+        vwap_est = (
+            quote.amount / quote.volume
+            if (quote and quote.volume > 0 and quote.amount > 0)
+            else mkt_px
+        )
+        if was_prev_limit_up and (open_pct <= -2.0 or (session in ("morning", "auction_match") and mkt_px < vwap_est and quote and quote.pct_chg < 0)):
+            alerts.append(
+                {
+                    "dimension": "morning_under_expect",
+                    "priority": "P0",
+                    "label": "不及预期早盘纪律卖点",
+                    "detail": f"昨日涨停股今日开盘 {open_pct:+.2f}% 且弱于分时均价，杜绝幻想，逢反抽纪律止盈/止损",
+                }
+            )
+
+        # 维度 3：硬止损 / 移动保本 / 追踪止盈线触发
+        if recommended_stop is not None and mkt_px > 0 and mkt_px <= recommended_stop:
+            alerts.append(
+                {
+                    "dimension": "trailing_stop_hit",
+                    "priority": "P0",
+                    "label": f"触及{stop_mode_label}",
+                    "detail": f"现价 ¥{mkt_px:.{digits}f} 已跌破动态保护线 ¥{recommended_stop:.{digits}f}，执行锁定利润/风控离场",
+                }
+            )
+
+        # 维度 2：主升趋势股「BIAS5 乖离极值分批止盈」
+        is_20cm = board in (MarketBoard.CHINEXT, MarketBoard.STAR, MarketBoard.BSE)
+        bias_thresh = 18.0 if is_20cm else 12.0
+        if bias5 >= bias_thresh:
+            extra = "并伴随长上影派发迹象" if has_long_upper_shadow else ""
+            alerts.append(
+                {
+                    "dimension": "bias5_overheat",
+                    "priority": "P1",
+                    "label": "乖离极值分批止盈",
+                    "detail": f"BIAS5 达 +{bias5:.1f}%（≥+{bias_thresh:.0f}% 过热阈值）{extra}，建议高抛兑现 1/2 锁定利润，余仓沿 MA5(¥{ma5:.{digits}f}) 格局持有",
+                }
+            )
+        elif stop_mode in ("breakeven_lock", "trailing_atr"):
+            alerts.append(
+                {
+                    "dimension": "stop_raised",
+                    "priority": "P2",
+                    "label": f"已激活{stop_mode_label}",
+                    "detail": f"建议将止损保护上移至 ¥{recommended_stop:.{digits}f}，严防大幅浮盈坐过山车倒亏出局",
+                }
+            )
+
+        top_priority = alerts[0]["priority"] if alerts else "HOLD"
+        return {
+            "symbol": sym,
+            "name": pos.get("name") or sym,
+            "avg_cost": avg_cost,
+            "market_price": round(mkt_px, digits),
+            "peak_price": round(peak_px, digits),
+            "pnl_pct": pnl_pct,
+            "max_pnl_pct": max_pnl_pct,
+            "bias5": bias5,
+            "atr14": round(atr14, digits),
+            "stop_mode": stop_mode,
+            "stop_mode_label": stop_mode_label,
+            "recommended_stop": recommended_stop,
+            "priority": top_priority,
+            "alerts": alerts,
+        }
+
+    # =========================================================================
+    # ADVICE-04：组合「隐性赛道共振集中度」与单日压力测试
+    # =========================================================================
+    async def evaluate_hidden_sector_concentration(
+        self,
+        positions: list[dict[str, Any]],
+        total_capital: float,
+    ) -> dict[str, Any]:
+        """穿透个股行业与细分概念，识别不同代码背后的单一宏观风格贝塔过度集中风险（ADVICE-04）。"""
+        if not positions or total_capital <= 0:
+            return {
+                "dominant_style": "空仓/无暴露",
+                "dominant_style_share_pct": 0.0,
+                "dominant_style_weight_pct": 0.0,
+                "stress_test_daily_swing_pct": 0.0,
+                "risk_level": "green",
+                "warning": "",
+                "style_breakdown": [],
+            }
+
+        syms = [p["symbol"] for p in positions]
+        ind_map: dict[str, str] = {}
+        concept_map: dict[str, list[str]] = {}
+        try:
+            async with self._db.session() as sess:
+                sec_rows = (
+                    await sess.execute(select(Security).where(Security.symbol.in_(syms)))
+                ).scalars().all()
+                ind_map = {s.symbol: s.industry or "" for s in sec_rows}
+                c_rows = (
+                    await sess.execute(select(SecurityConcept).where(SecurityConcept.symbol.in_(syms)))
+                ).scalars().all()
+                for c in c_rows:
+                    concept_map.setdefault(c.symbol, []).append(c.concept_name)
+        except Exception:  # noqa: BLE001
+            pass
+
+        return self.compute_concentration_deterministic(
+            positions=positions,
+            total_capital=total_capital,
+            ind_map=ind_map,
+            concept_map=concept_map,
+        )
+
+    @staticmethod
+    def compute_concentration_deterministic(
+        *,
+        positions: list[dict[str, Any]],
+        total_capital: float,
+        ind_map: dict[str, str] | None = None,
+        concept_map: dict[str, list[str]] | None = None,
+    ) -> dict[str, Any]:
+        """纯函数版隐性赛道集中度与单日压力测试核算（便于直接单测）。"""
+        ind_map = ind_map or {}
+        concept_map = concept_map or {}
+        total_mv = sum(float(p.get("market_value") or 0.0) for p in positions)
+        if total_mv <= 0 or total_capital <= 0:
+            return {
+                "dominant_style": "空仓/无暴露",
+                "dominant_style_share_pct": 0.0,
+                "dominant_style_weight_pct": 0.0,
+                "stress_test_daily_swing_pct": 0.0,
+                "risk_level": "green",
+                "warning": "",
+                "style_breakdown": [],
+            }
+
+        bucket_mv: dict[str, float] = {}
+        bucket_members: dict[str, list[str]] = {}
+        bucket_vol: dict[str, float] = {}
+
+        for p in positions:
+            sym = p["symbol"]
+            mv = float(p.get("market_value") or 0.0)
+            style_name, base_vol = resolve_macro_style(
+                str(p.get("theme") or ""),
+                ind_map.get(sym, ""),
+                concept_map.get(sym, []),
+            )
+            # 20cm/30cm 弹性票放大单日波动弹性系数
+            board = normalize_symbol(sym).board
+            vol_mult = 1.35 if board in (MarketBoard.CHINEXT, MarketBoard.STAR, MarketBoard.BSE) else 1.0
+            eff_vol = base_vol * vol_mult
+
+            bucket_mv[style_name] = bucket_mv.get(style_name, 0.0) + mv
+            bucket_members.setdefault(style_name, []).append(str(p.get("name") or sym))
+            bucket_vol[style_name] = max(bucket_vol.get(style_name, 0.0), eff_vol)
+
+        breakdown = [
+            {
+                "style": st,
+                "market_value": round(mv, 2),
+                "weight_pct": round(mv / total_capital * 100.0, 1),
+                "share_of_invested_pct": round(mv / total_mv * 100.0, 1),
+                "members": bucket_members[st],
+            }
+            for st, mv in sorted(bucket_mv.items(), key=lambda kv: kv[1], reverse=True)
+        ]
+
+        top = breakdown[0]
+        # 压力测试：同赛道内部相关性按 0.88 叠加，跨赛道按 0.35 分散计算极端单日组合波动幅度(%)
+        variance_sum = 0.0
+        for b in breakdown:
+            w = b["weight_pct"] / 100.0
+            v = bucket_vol.get(b["style"], 2.5)
+            variance_sum += (w * v) ** 2
+        # 跨赛道协方差项
+        for i in range(len(breakdown)):
+            for j in range(i + 1, len(breakdown)):
+                wi = breakdown[i]["weight_pct"] / 100.0
+                wj = breakdown[j]["weight_pct"] / 100.0
+                vi = bucket_vol.get(breakdown[i]["style"], 2.5)
+                vj = bucket_vol.get(breakdown[j]["style"], 2.5)
+                variance_sum += 2.0 * 0.35 * wi * wj * vi * vj
+
+        # 极端风格回调冲击按 1.6 倍单日波动率估算
+        stress_swing = round((variance_sum**0.5) * 1.6, 2)
+
+        warning = ""
+        risk_level = "green"
+        if top["share_of_invested_pct"] >= 65.0 and top["weight_pct"] >= 35.0:
+            risk_level = "red" if top["weight_pct"] >= 55.0 else "yellow"
+            warning = (
+                f"组合单一风格暴露过高（【{top['style']}】占已投仓位 {top['share_of_invested_pct']:.0f}% / 总资金 {top['weight_pct']:.1f}%，"
+                f"含 {'、'.join(top['members'][:4])}）；若遇该风格退潮回调，预计组合单日极端波动 ±{stress_swing:.1f}%，"
+                "建议搭配红利/低相关独立逻辑标的分散或严控总仓位"
+            )
+        elif stress_swing >= 4.0:
+            risk_level = "yellow"
+            warning = f"高弹性组合压力提醒：当前仓位结构预计极端风格切换单日波动可达 ±{stress_swing:.1f}%，注意分批止盈降波动"
+
+        return {
+            "dominant_style": top["style"],
+            "dominant_style_share_pct": top["share_of_invested_pct"],
+            "dominant_style_weight_pct": top["weight_pct"],
+            "stress_test_daily_swing_pct": stress_swing,
+            "risk_level": risk_level,
+            "warning": warning,
+            "style_breakdown": breakdown,
+        }

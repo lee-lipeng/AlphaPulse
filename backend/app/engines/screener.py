@@ -1,0 +1,1074 @@
+"""多策略选股工厂、扩展因子库与 A 股 T+1 真实摩擦回测引擎（OPT-16 & OPT-17）。
+
+核心升级（v2.1）：
+1. OPT-16 因子库扩容至 22 项核心高胜率因子：
+   - 新增横截面欧奈尔 RPS(20/60)、换手率、总市值、动态市盈率 PE-TTM、市净率 PB、口袋支点(Pocket Pivot)、筹码90%集中度、获利盘比例；
+   - 新增标准选股前置过滤开关（剔除 ST/*ST、剔除北交所、剔除低流动性股、剔除红灯排雷股），全数据湖扫描放开至 5500+ 容量。
+2. OPT-17 A 股真实交易规则回测验证：
+   - 采用 T+1 开盘价入场（自动识别并剔除 T+1 一字涨停无法买入信号）；
+   - 严格执行 T+1 锁定期，出场日若一字跌停封死无法卖出则顺延至首个开板日收盘成交；
+   - 扣除真实交易摩擦（股票卖出印花税 0.05% + 双向佣金 0.04% + 滑点 0.10% = 0.19%；ETF 自动豁免印花税）；
+   - 输出扣费净收益、毛收益、相对沪深300超额 Alpha、盈亏比及大盘行情环境三切片表现。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+import polars as pl
+from loguru import logger
+from sqlalchemy import delete, select
+
+from app.core.calendar import trading_calendar
+from app.core.plugin_manager import PluginCategory, PluginManager
+from app.core.symbol import MarketBoard, calc_limit_prices, normalize_symbol
+from app.engines.market_sync import MarketSyncService
+from app.engines.short_term import ACTIVE_UNIVERSE, UNIVERSE_NAME_MAP, UNIVERSE_THEME_MAP
+from app.engines.technical import TechnicalEngine
+from app.providers.router import DataRouter
+from app.storage.cache import MemoryTTLCache
+from app.storage.db import DatabaseManager
+from app.storage.lake import MarketDataLake
+from app.storage.models import CustomStrategy, Security, WatchlistItem
+from app.strategies.base import BaseStrategy
+
+if TYPE_CHECKING:
+    from app.engines.universe import MarketUniverseEngine
+
+# OPT-16 扩容后的 22 项可视化条件因子目录
+DSL_FIELD_CATALOG: list[dict[str, Any]] = [
+    {"field": "pct_chg", "label": "当日涨跌幅 (%)", "unit": "%"},
+    {"field": "ret_5d", "label": "5日累计涨跌幅 (%)", "unit": "%"},
+    {"field": "ret_20d", "label": "20日累计涨跌幅 (%)", "unit": "%"},
+    {"field": "rps20", "label": "欧奈尔 RPS20 相对强弱 (0-100)", "unit": ""},
+    {"field": "rps60", "label": "欧奈尔 RPS60 相对强弱 (0-100)", "unit": ""},
+    {"field": "drawdown_60d", "label": "60日最高回撤 (%)", "unit": "%"},
+    {"field": "volume_ratio", "label": "今日量比 (vs 20日均量)", "unit": "x"},
+    {"field": "turnover_rate", "label": "换手率 (%)", "unit": "%"},
+    {"field": "pocket_pivot", "label": "口袋支点放量信号 (1=是, 0=否)", "unit": ""},
+    {"field": "rsi14", "label": "RSI(14)", "unit": ""},
+    {"field": "bias20", "label": "20日乖离率 BIAS20 (%)", "unit": "%"},
+    {"field": "macd_hist", "label": "MACD 柱状值", "unit": ""},
+    {"field": "above_ma20", "label": "站上20日线 (1=是, 0=否)", "unit": ""},
+    {"field": "above_ma60", "label": "站上60日线 (1=是, 0=否)", "unit": ""},
+    {"field": "ma_bullish", "label": "MA5>MA10>MA20多头 (1=是, 0=否)", "unit": ""},
+    {"field": "dist_high20_pct", "label": "距20日高点距离 (%)", "unit": "%"},
+    {"field": "chip_conc90", "label": "90%筹码集中度 (%)", "unit": "%"},
+    {"field": "profit_ratio", "label": "当前获利盘比例 (%)", "unit": "%"},
+    {"field": "amount_yi", "label": "当日成交额 (亿元)", "unit": "亿"},
+    {"field": "total_mv_yi", "label": "总市值 (亿元)", "unit": "亿"},
+    {"field": "pe_ttm", "label": "市盈率 PE-TTM", "unit": "x"},
+    {"field": "pb", "label": "市净率 PB", "unit": "x"},
+]
+
+BUILTIN_STRATEGIES: list[dict[str, Any]] = [
+    {
+        "strategy_id": "builtin_right_ma_bull",
+        "name": "均线多头 + MACD零轴强势",
+        "category": "右侧趋势",
+        "description": "MA5>MA10>MA20 多头排列、价格站稳 60 日生命线且 MACD 红柱扩张，适合右侧波段主升跟踪。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "ma_bullish", "op": "==", "value": 1},
+                {"field": "above_ma60", "op": "==", "value": 1},
+                {"field": "macd_hist", "op": ">", "value": 0},
+            ],
+        },
+    },
+    {
+        "strategy_id": "builtin_rps_pocket_pivot",
+        "name": "欧奈尔高 RPS + 口袋支点突破",
+        "category": "右侧趋势",
+        "description": "RPS20 >= 80 领跑横截面且触发口袋支点（当日阳线成交量超越过去10日最大阴线量），捕捉主升起爆点。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "rps20", "op": ">=", "value": 80},
+                {"field": "pocket_pivot", "op": "==", "value": 1},
+                {"field": "above_ma20", "op": "==", "value": 1},
+            ],
+        },
+    },
+    {
+        "strategy_id": "builtin_right_breakout20",
+        "name": "放量逼近/突破20日新高",
+        "category": "右侧趋势",
+        "description": "价格位于 20 日高点 3.5% 范围内、量比 >= 1.1 且 20 日动量为正，捕捉平台突破启动点。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "dist_high20_pct", "op": ">=", "value": -3.5},
+                {"field": "volume_ratio", "op": ">=", "value": 1.1},
+                {"field": "ret_20d", "op": ">", "value": 0},
+            ],
+        },
+    },
+    {
+        "strategy_id": "builtin_short_pullback_ma20",
+        "name": "多头趋势缩量回踩承接",
+        "category": "短线波段",
+        "description": "站稳 60 日线上升通道中，乖离率回到 -2.5% ~ +4% 合理区且 RSI 保持强势，买在分歧低吸点。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "above_ma60", "op": "==", "value": 1},
+                {"field": "bias20", "op": ">=", "value": -2.5},
+                {"field": "bias20", "op": "<=", "value": 4.0},
+                {"field": "rsi14", "op": ">=", "value": 42},
+            ],
+        },
+    },
+    {
+        "strategy_id": "builtin_short_momentum_burst",
+        "name": "放量脉冲强势领涨",
+        "category": "短线波段",
+        "description": "单日涨幅 >= 1.5%、量比放大且成交额超过 15 亿元的高流动性容量先锋。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "pct_chg", "op": ">=", "value": 1.5},
+                {"field": "volume_ratio", "op": ">=", "value": 1.15},
+                {"field": "amount_yi", "op": ">=", "value": 15.0},
+            ],
+        },
+    },
+    {
+        "strategy_id": "builtin_left_oversold_shrink",
+        "name": "左侧深跌缩量企稳 (防飞刀)",
+        "category": "左侧潜伏",
+        "description": "60日回撤超过 12%、RSI 偏低且量能萎缩、当日止跌回稳，剔除放量杀跌飞刀股。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "drawdown_60d", "op": "<=", "value": -12.0},
+                {"field": "rsi14", "op": "<=", "value": 45.0},
+                {"field": "volume_ratio", "op": "<=", "value": 1.05},
+                {"field": "pct_chg", "op": ">=", "value": -1.5},
+            ],
+        },
+    },
+    {
+        "strategy_id": "builtin_value_low_pe",
+        "name": "低估值高安全边际蓝筹",
+        "category": "左侧潜伏",
+        "description": "0 < PE-TTM <= 22、PB <= 2.5 且站上 20 日均线企稳，兼顾估值保护垫与右侧止跌确认。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "pe_ttm", "op": ">", "value": 0},
+                {"field": "pe_ttm", "op": "<=", "value": 22.0},
+                {"field": "pb", "op": "<=", "value": 2.5},
+                {"field": "above_ma20", "op": "==", "value": 1},
+            ],
+        },
+    },
+    {
+        "strategy_id": "builtin_capital_capacity_core",
+        "name": "大资金容量核心趋势",
+        "category": "资金动量",
+        "description": "日成交额 >= 25 亿元、筹码集中且站上 20 日均线的大容量机构主升标的。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "amount_yi", "op": ">=", "value": 25.0},
+                {"field": "above_ma20", "op": "==", "value": 1},
+                {"field": "ret_20d", "op": ">=", "value": 2.0},
+            ],
+        },
+    },
+]
+
+
+class ScreenerEngine:
+    """多策略选股工厂、可视化 DSL 编排与 A 股 T+1 真实摩擦验证引擎。"""
+
+    def __init__(
+        self,
+        router: DataRouter,
+        lake: MarketDataLake,
+        db: DatabaseManager,
+        market_sync: MarketSyncService,
+        technical_engine: TechnicalEngine,
+        plugin_manager: PluginManager,
+        cache: MemoryTTLCache,
+        universe_engine: MarketUniverseEngine | None = None,
+    ) -> None:
+        self._router = router
+        self._lake = lake
+        self._db = db
+        self._market_sync = market_sync
+        self._technical = technical_engine
+        self._plugins = plugin_manager
+        self._cache = cache
+        self._universe = universe_engine
+
+    async def list_strategies(self) -> dict[str, Any]:
+        """列出全部内置策略、自定义 DSL 策略及 Python 外部策略插件。"""
+        items: list[dict[str, Any]] = [{**s, "source": "builtin"} for s in BUILTIN_STRATEGIES]
+
+        for desc in self._plugins.list_by_category(PluginCategory.STRATEGY, enabled_only=True):
+            if isinstance(desc.instance, BaseStrategy):
+                items.append(
+                    {
+                        "strategy_id": desc.instance.strategy_id,
+                        "name": desc.instance.name,
+                        "category": desc.instance.category,
+                        "description": desc.instance.description or desc.description,
+                        "dsl": None,
+                        "source": "plugin",
+                    }
+                )
+
+        async with self._db.session() as sess:
+            rows = (
+                await sess.execute(
+                    select(CustomStrategy).order_by(CustomStrategy.updated_at.desc())
+                )
+            ).scalars().all()
+        for r in rows:
+            items.append(
+                {
+                    "strategy_id": r.strategy_id,
+                    "name": r.name,
+                    "category": r.category,
+                    "description": r.description,
+                    "dsl": json.loads(r.dsl_json or "{}"),
+                    "source": "custom",
+                }
+            )
+
+        lake_stats = self._lake.get_stats()
+        hyd = self._lake.get_hydration_stats(min_bars=25)
+        cov = max(hyd["covered_count"], hyd["mature_count"], 1)
+        return {
+            "strategies": items,
+            "field_catalog": DSL_FIELD_CATALOG,
+            "universe_size": max(len(ACTIVE_UNIVERSE), lake_stats.get("covered_symbols", 0)),
+            "lake_hydration": {
+                "mature_count": hyd["mature_count"],
+                "covered_count": hyd["covered_count"],
+                "progress_pct": round(hyd["mature_count"] / cov * 100.0, 1) if hyd["covered_count"] > 0 else 0.0,
+            },
+        }
+
+    async def save_custom_strategy(self, payload: dict[str, Any]) -> dict[str, Any]:
+        sid = str(payload.get("strategy_id") or f"custom_{uuid.uuid4().hex[:8]}").strip()
+        name = str(payload.get("name") or "未命名策略").strip()
+        category = str(payload.get("category") or "自定义策略").strip()
+        description = str(payload.get("description") or "").strip()
+        dsl = payload.get("dsl") or {"logic": "AND", "rules": []}
+        self._validate_dsl(dsl)
+
+        async with self._db.session() as sess:
+            row = await sess.get(CustomStrategy, sid)
+            if row is None:
+                row = CustomStrategy(
+                    strategy_id=sid,
+                    name=name,
+                    category=category,
+                    description=description,
+                    dsl_json=json.dumps(dsl, ensure_ascii=False),
+                    updated_at=datetime.now(UTC),
+                )
+                sess.add(row)
+            else:
+                row.name = name
+                row.category = category
+                row.description = description
+                row.dsl_json = json.dumps(dsl, ensure_ascii=False)
+                row.updated_at = datetime.now(UTC)
+
+        return {"strategy_id": sid, "name": name, "saved": True}
+
+    async def delete_custom_strategy(self, strategy_id: str) -> bool:
+        async with self._db.session() as sess:
+            res = await sess.execute(
+                delete(CustomStrategy).where(CustomStrategy.strategy_id == strategy_id)
+            )
+            return (res.rowcount or 0) > 0
+
+    async def run_screen(
+        self,
+        strategy_id: str | None = None,
+        custom_dsl: dict[str, Any] | None = None,
+        run_backtest: bool = True,
+        universe_scope: str = "core",
+        exclude_st: bool = True,
+        exclude_bse: bool = False,
+    ) -> dict[str, Any]:
+        """执行多股票池策略扫描与 A 股 T+1 摩擦成本历史验证（OPT-16 & OPT-17）。"""
+        dsl: dict[str, Any] | None = None
+        plugin_strategy: BaseStrategy | None = None
+        strategy_name = "自定义条件组合"
+        strategy_desc = ""
+
+        if custom_dsl is not None:
+            self._validate_dsl(custom_dsl)
+            dsl = custom_dsl
+        elif strategy_id:
+            builtin = next(
+                (s for s in BUILTIN_STRATEGIES if s["strategy_id"] == strategy_id), None
+            )
+            if builtin:
+                dsl = builtin["dsl"]
+                strategy_name = builtin["name"]
+                strategy_desc = builtin["description"]
+            else:
+                for desc in self._plugins.list_by_category(
+                    PluginCategory.STRATEGY, enabled_only=True
+                ):
+                    if (
+                        isinstance(desc.instance, BaseStrategy)
+                        and desc.instance.strategy_id == strategy_id
+                    ):
+                        plugin_strategy = desc.instance
+                        strategy_name = desc.instance.name
+                        strategy_desc = desc.instance.description
+                        break
+                if plugin_strategy is None:
+                    async with self._db.session() as sess:
+                        row = await sess.get(CustomStrategy, strategy_id)
+                        if row is not None:
+                            dsl = json.loads(row.dsl_json or "{}")
+                            strategy_name = row.name
+                            strategy_desc = row.description
+
+        if dsl is None and plugin_strategy is None:
+            raise ValueError(f"未找到指定策略: {strategy_id}")
+
+        universe = await self._resolve_universe(
+            universe_scope, exclude_st=exclude_st, exclude_bse=exclude_bse
+        )
+        syms = [s for s, _, _ in universe]
+        if not syms:
+            return {
+                "as_of": trading_calendar.last_trading_day().isoformat(),
+                "source": "none",
+                "universe_scope": universe_scope,
+                "strategy_id": strategy_id or "adhoc_dsl",
+                "strategy_name": strategy_name,
+                "strategy_description": strategy_desc,
+                "dsl": dsl,
+                "scanned_count": 0,
+                "matched_count": 0,
+                "matches": [],
+                "validation": None,
+            }
+
+        # FIX-08：大池（lake 模式 > 80 只）直接走 DuckDB 单次批量窗口查询 + 复用 universe 内存快照，耗时压至 <= 2.5s
+        if len(syms) > 80:
+            async def _fetch_fast_quotes() -> tuple[list[Any], str]:
+                if self._universe is not None:
+                    snaps, src = await self._universe.get_market_snapshot()
+                    if snaps:
+                        return snaps, src
+                return [], "local_duckdb"
+
+            (quotes, source), batch_bars, bench_df = await asyncio.gather(
+                _fetch_fast_quotes(),
+                asyncio.to_thread(self._lake.get_daily_bars_batch, syms, 220),
+                self._load_benchmark_bars(),
+            )
+            qmap = {q.symbol: q for q in quotes}
+            dfs = [batch_bars.get(s, pl.DataFrame()) for s in syms]
+        else:
+            sem = asyncio.Semaphore(16)
+
+            async def _guarded_bars(sym: str) -> pl.DataFrame:
+                async with sem:
+                    return await self._load_bars(sym, sync_if_missing=True)
+
+            quotes_tuple, dfs, bench_df = await asyncio.gather(
+                self._router.fetch_spot_quotes(syms),
+                asyncio.gather(*[_guarded_bars(s) for s in syms]),
+                self._load_benchmark_bars(),
+            )
+            quotes, source = quotes_tuple
+            qmap = {q.symbol: q for q in quotes}
+
+        # 第一遍提取全部有效标的快照，并计算全池真实横截面欧奈尔 RPS20 / RPS60 百分位排名（OPT-16）
+        raw_snaps: list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]] = []
+        for (sym, name, theme), df in zip(universe, dfs, strict=False):
+            if df.is_empty() or len(df) < 25:
+                continue
+            spot = qmap.get(sym)
+            if exclude_st and ("ST" in name.upper() or (spot and "ST" in spot.name.upper())):
+                continue
+            # 过滤面值退市红灯股（股价 < 1.5 元）
+            cur_px = spot.price if (spot and spot.price > 0) else float(df["close"][-1])
+            if cur_px < 1.5 and normalize_symbol(sym).board != MarketBoard.ETF:
+                continue
+            snap = self._extract_factor_snapshot(sym, name, theme, df, spot)
+            raw_snaps.append((sym, name, theme, df, snap))
+
+        self._assign_cross_sectional_rps([x[4] for x in raw_snaps])
+
+        matched_rows: list[dict[str, Any]] = []
+        valid_bar_bundles: list[tuple[str, str, str, pl.DataFrame]] = []
+
+        for sym, name, theme, df, snap in raw_snaps:
+            valid_bar_bundles.append((sym, name, theme, df))
+            if plugin_strategy is not None:
+                ok, score, reasons = plugin_strategy.evaluate(snap)
+            else:
+                assert dsl is not None
+                ok, score, reasons = self.evaluate_dsl(snap, dsl)
+
+            if ok:
+                matched_rows.append(
+                    {
+                        "symbol": sym,
+                        "name": snap["name"],
+                        "theme": theme,
+                        "price": snap["price"],
+                        "pct_chg": snap["pct_chg"],
+                        "ret_5d": snap["ret_5d"],
+                        "ret_20d": snap["ret_20d"],
+                        "rps20": snap["rps20"],
+                        "rps60": snap["rps60"],
+                        "drawdown_60d": snap["drawdown_60d"],
+                        "volume_ratio": snap["volume_ratio"],
+                        "turnover_rate": snap["turnover_rate"],
+                        "rsi14": snap["rsi14"],
+                        "bias20": snap["bias20"],
+                        "amount_yi": snap["amount_yi"],
+                        "pe_ttm": snap["pe_ttm"],
+                        "pb": snap["pb"],
+                        "score": round(score, 1),
+                        "reasons": reasons,
+                    }
+                )
+
+        matched_rows.sort(key=lambda x: (x["score"], x["rps20"], x["ret_20d"]), reverse=True)
+
+        # FIX-08：彻底移除 valid_bar_bundles[:160] 字母序截断，改用按四大板块真实占比分层无偏抽样（>= 600 只）
+        sampled_bundles = self.select_stratified_bundles(valid_bar_bundles, target_size=640)
+        validation = (
+            self._run_realistic_t1_validation(
+                sampled_bundles, dsl, plugin_strategy, bench_df
+            )
+            if run_backtest
+            else None
+        )
+
+        return {
+            "as_of": trading_calendar.effective_data_trading_day().isoformat(),
+            "source": source,
+            "universe_scope": universe_scope,
+            "strategy_id": strategy_id or "adhoc_dsl",
+            "strategy_name": strategy_name,
+            "strategy_description": strategy_desc,
+            "dsl": dsl,
+            "scanned_count": len(valid_bar_bundles),
+            "matched_count": len(matched_rows),
+            "matches": matched_rows[:120],
+            "validation": validation,
+        }
+
+    @staticmethod
+    def select_stratified_bundles(
+        bundles: list[tuple[str, str, str, pl.DataFrame]], target_size: int = 640
+    ) -> list[tuple[str, str, str, pl.DataFrame]]:
+        """按沪主板(60)/深主板(00)/创业板(300)/科创板(688)真实占比执行确定性分层抽样，消除字母序偏差（FIX-08）。"""
+        if len(bundles) <= target_size:
+            return list(bundles)
+
+        buckets: dict[str, list[tuple[str, str, str, pl.DataFrame]]] = {
+            "sh_main": [],
+            "sz_main": [],
+            "chinext": [],
+            "star": [],
+            "other": [],
+        }
+        for item in bundles:
+            sym = item[0].upper()
+            if sym.startswith("60"):
+                buckets["sh_main"].append(item)
+            elif sym.startswith(("000", "001", "002", "003")):
+                buckets["sz_main"].append(item)
+            elif sym.startswith(("300", "301")):
+                buckets["chinext"].append(item)
+            elif sym.startswith("688"):
+                buckets["star"].append(item)
+            else:
+                buckets["other"].append(item)
+
+        total = len(bundles)
+        quotas: dict[str, int] = {}
+        core_keys = ("sh_main", "sz_main", "chinext", "star")
+        min_core = max(1, target_size // 12)
+        for k, items in buckets.items():
+            if not items:
+                quotas[k] = 0
+                continue
+            raw_q = round(target_size * (len(items) / total))
+            if k in core_keys:
+                raw_q = max(min(len(items), min_core), raw_q)
+            quotas[k] = min(len(items), max(1, raw_q))
+
+        # 精确回补或微调配额至 target_size
+        diff = target_size - sum(quotas.values())
+        if diff > 0:
+            for k in sorted(buckets.keys(), key=lambda x: len(buckets[x]) - quotas[x], reverse=True):
+                avail = len(buckets[k]) - quotas[k]
+                if avail <= 0 or diff <= 0:
+                    continue
+                add = min(avail, diff)
+                quotas[k] += add
+                diff -= add
+        elif diff < 0:
+            excess = -diff
+            for k in sorted(buckets.keys(), key=lambda x: quotas[x], reverse=True):
+                floor = min(len(buckets[k]), min_core) if k in core_keys else 0
+                reducible = max(0, quotas[k] - floor)
+                if reducible <= 0 or excess <= 0:
+                    continue
+                sub = min(reducible, excess)
+                quotas[k] -= sub
+                excess -= sub
+
+        selected: list[tuple[str, str, str, pl.DataFrame]] = []
+        for k in ("sh_main", "sz_main", "chinext", "star", "other"):
+            items = buckets[k]
+            q = quotas.get(k, 0)
+            if q <= 0 or not items:
+                continue
+            if q >= len(items):
+                selected.extend(items)
+            else:
+                step = len(items) / q
+                for idx in range(q):
+                    selected.append(items[min(len(items) - 1, int(idx * step))])
+        return selected
+
+    @staticmethod
+    def _assign_cross_sectional_rps(snaps: list[dict[str, Any]]) -> None:
+        """为当前横截面全部有效股票精确计算欧奈尔 RPS20 与 RPS60 百分位排名 (0-100)（OPT-16）。"""
+        n = len(snaps)
+        if n == 0:
+            return
+        for key_ret, key_rps in (("ret_20d", "rps20"), ("ret_60d", "rps60")):
+            ordered = sorted(range(n), key=lambda idx: float(snaps[idx].get(key_ret, 0.0)))
+            for rank_pos, orig_idx in enumerate(ordered):
+                pctile = round((rank_pos + 1) / n * 100.0, 1) if n > 1 else 50.0
+                snaps[orig_idx][key_rps] = pctile
+
+    async def _resolve_universe(
+        self, scope: str, exclude_st: bool = True, exclude_bse: bool = False
+    ) -> list[tuple[str, str, str]]:
+        """解析选股股票池：core（核心龙头）/ watchlist（自选池）/ lake（DuckDB 全市场已落湖池，上限放开至 5500）。"""
+        if scope == "watchlist":
+            async with self._db.session() as sess:
+                rows = (await sess.execute(select(WatchlistItem))).scalars().all()
+            seen: set[str] = set()
+            out: list[tuple[str, str, str]] = []
+            for r in rows:
+                if r.symbol in seen:
+                    continue
+                seen.add(r.symbol)
+                name = r.name or UNIVERSE_NAME_MAP.get(r.symbol, r.symbol)
+                theme = UNIVERSE_THEME_MAP.get(r.symbol, r.group_name or "自选池")
+                out.append((r.symbol, name, theme))
+            return out
+
+        if scope == "lake":
+            lake_syms = self._lake.list_mature_symbols(min_bars=25, limit=5500)
+            if not lake_syms:
+                lake_syms = self._lake.list_covered_symbols(limit=5500)
+            async with self._db.session() as sess:
+                sec_rows = (
+                    (await sess.execute(select(Security).where(Security.symbol.in_(lake_syms))))
+                    .scalars()
+                    .all()
+                    if lake_syms
+                    else []
+                )
+            sec_map = {s.symbol: s for s in sec_rows}
+            out_lake: list[tuple[str, str, str]] = []
+            for sym in lake_syms:
+                if exclude_bse and sym.endswith(".BJ"):
+                    continue
+                sec = sec_map.get(sym)
+                if sec and sec.is_index:
+                    continue
+                name = (sec.name if sec and sec.name else "") or UNIVERSE_NAME_MAP.get(sym, sym)
+                if exclude_st and "ST" in name.upper():
+                    continue
+                theme = (
+                    (sec.industry if sec and sec.industry else "")
+                    or UNIVERSE_THEME_MAP.get(sym, "全市场池")
+                )
+                out_lake.append((sym, name, theme))
+            return out_lake or list(ACTIVE_UNIVERSE)
+
+        return list(ACTIVE_UNIVERSE)
+
+    # =========================================================================
+    # DSL 求值与 OPT-17 A 股真实 T+1 摩擦成本回测
+    # =========================================================================
+    @staticmethod
+    def _validate_dsl(dsl: dict[str, Any]) -> None:
+        if not isinstance(dsl, dict):
+            raise ValueError("策略 DSL 必须为 JSON 对象")
+        logic = str(dsl.get("logic") or "AND").upper()
+        if logic not in ("AND", "OR"):
+            raise ValueError("策略逻辑运算符仅支持 AND 或 OR")
+        rules = dsl.get("rules")
+        if not isinstance(rules, list) or len(rules) == 0:
+            raise ValueError("策略至少需要包含 1 条筛选条件")
+        valid_ops = {">", ">=", "<", "<=", "==", "!="}
+        valid_fields = {f["field"] for f in DSL_FIELD_CATALOG}
+        for r in rules:
+            if r.get("field") not in valid_fields:
+                raise ValueError(f"不支持的因子字段: {r.get('field')}")
+            if r.get("op") not in valid_ops:
+                raise ValueError(f"不支持的比较运算符: {r.get('op')}")
+            float(r.get("value"))
+
+    @staticmethod
+    def evaluate_dsl(snap: dict[str, Any], dsl: dict[str, Any]) -> tuple[bool, float, list[str]]:
+        logic = str(dsl.get("logic") or "AND").upper()
+        rules = dsl.get("rules") or []
+        label_map = {f["field"]: f["label"] for f in DSL_FIELD_CATALOG}
+
+        results: list[bool] = []
+        reasons: list[str] = []
+        for rule in rules:
+            field = str(rule["field"])
+            op = str(rule["op"])
+            target = float(rule["value"])
+            raw_val = snap.get(field)
+            if raw_val is None:
+                results.append(False)
+                continue
+            val = float(raw_val)
+
+            passed = False
+            if op == ">":
+                passed = val > target
+            elif op == ">=":
+                passed = val >= target
+            elif op == "<":
+                passed = val < target
+            elif op == "<=":
+                passed = val <= target
+            elif op == "==":
+                passed = abs(val - target) < 1e-6
+            elif op == "!=":
+                passed = abs(val - target) >= 1e-6
+
+            results.append(passed)
+            if passed:
+                reasons.append(f"{label_map.get(field, field)}={val:.2f} ({op} {target:g})")
+
+        matched = all(results) if logic == "AND" else any(results)
+        if not matched:
+            return False, 0.0, []
+
+        hit_ratio = sum(1 for x in results if x) / max(1, len(results))
+        score = min(
+            99.0,
+            max(
+                40.0,
+                hit_ratio * 60.0
+                + float(snap.get("rps20", 50.0)) * 0.22
+                + min(15.0, float(snap.get("volume_ratio", 1.0)) * 4.5),
+            ),
+        )
+        return True, score, reasons
+
+    def _run_realistic_t1_validation(
+        self,
+        bundles: list[tuple[str, str, str, pl.DataFrame]],
+        dsl: dict[str, Any] | None,
+        plugin_strategy: BaseStrategy | None,
+        bench_df: pl.DataFrame,
+    ) -> dict[str, Any]:
+        """执行 A 股真实撮合与摩擦成本历史回测验证（OPT-17）：
+        - T 日收盘出信号 → T+1 日开盘价买入（若 T+1 一字涨停封死买不进则自动剔除并计数）；
+        - 持仓 h 个交易日后收盘卖出（若当日一字跌停封死卖不出则顺延至首个开板日收盘成交）；
+        - 扣除交易摩擦：A股股票 0.19%（卖出印花税 0.05% + 双向佣金 0.04% + 滑点 0.10%），场内 ETF 0.14%（免印花税）；
+        - 对照同期沪深300指数精确核算超额收益 Alpha 与分行情环境表现。
+        """
+        horizons = (1, 3, 5, 10)
+        net_rets: dict[int, list[float]] = {h: [] for h in horizons}
+        gross_rets: dict[int, list[float]] = {h: [] for h in horizons}
+        alphas: dict[int, list[float]] = {h: [] for h in horizons}
+        drawdowns: dict[int, list[float]] = {h: [] for h in horizons}
+        regime_rets5: dict[str, list[float]] = {"上升趋势期": [], "震荡分化期": [], "下跌退潮期": []}
+
+        bench_map: dict[str, tuple[float, float, str]] = {}
+        if not bench_df.is_empty():
+            b_dates = [str(x) for x in bench_df["trade_date"].to_list()]
+            b_opens = [float(x) for x in bench_df["open"].to_list()]
+            b_closes = [float(x) for x in bench_df["close"].to_list()]
+            for bi, d_str in enumerate(b_dates):
+                ma20 = sum(b_closes[max(0, bi - 19) : bi + 1]) / max(1, min(20, bi + 1))
+                ma60 = sum(b_closes[max(0, bi - 59) : bi + 1]) / max(1, min(60, bi + 1))
+                reg = (
+                    "上升趋势期"
+                    if b_closes[bi] >= ma20 and ma20 >= ma60
+                    else "下跌退潮期"
+                    if b_closes[bi] < ma20 and ma20 < ma60
+                    else "震荡分化期"
+                )
+                bench_map[d_str] = (b_opens[bi], b_closes[bi], reg)
+
+        sample_signals = 0
+        skipped_unbuyable = 0
+
+        for sym, name, theme, df in bundles:
+            if len(df) < 75:
+                continue
+            is_etf = normalize_symbol(sym).board == MarketBoard.ETF
+            friction_pct = 0.14 if is_etf else 0.19
+
+            dates = [str(x) for x in df["trade_date"].to_list()]
+            opens = [float(x) for x in df["open"].to_list()]
+            closes = [float(x) for x in df["close"].to_list()]
+            highs = [float(x) for x in df["high"].to_list()]
+            lows = [float(x) for x in df["low"].to_list()]
+            vols = [float(x) for x in df["volume"].to_list()]
+            amounts = [float(x) for x in df["amount"].to_list()]
+            turns = (
+                [float(x) if x is not None else 0.0 for x in df["turnover_rate"].to_list()]
+                if "turnover_rate" in df.columns
+                else [0.0] * len(closes)
+            )
+            n = len(closes)
+
+            start_i = max(60, n - 180)
+            end_i = n - 13
+            last_hit = -10
+            for i in range(start_i, end_i):
+                if i - last_hit < 5:
+                    continue
+                snap = self._fast_historical_snapshot(
+                    sym, name, theme, opens, closes, highs, lows, vols, amounts, turns, i
+                )
+                if plugin_strategy is not None:
+                    ok, _, _ = plugin_strategy.evaluate(snap)
+                else:
+                    assert dsl is not None
+                    ok, _, _ = self.evaluate_dsl(snap, dsl)
+                if not ok:
+                    continue
+
+                # T+1 日开盘入场可买性校验：若 T+1 开盘即封涨停且全天最低价 == 涨停价（一字涨停板），实盘无法成交，予以剔除
+                entry_idx = i + 1
+                entry_open = opens[entry_idx]
+                up_lim_t1, _ = calc_limit_prices(closes[i], sym, name)
+                if entry_open <= 0 or (
+                    up_lim_t1 > 0
+                    and entry_open >= up_lim_t1 - 0.01
+                    and lows[entry_idx] >= up_lim_t1 - 0.01
+                ):
+                    skipped_unbuyable += 1
+                    continue
+
+                last_hit = i
+                sample_signals += 1
+                entry_dt = dates[entry_idx]
+                b_entry_open, _, entry_regime = bench_map.get(
+                    entry_dt, (1.0, 1.0, "震荡分化期")
+                )
+
+                for h in horizons:
+                    raw_exit_idx = entry_idx + h
+                    if raw_exit_idx >= n:
+                        continue
+                    # T+1 锁定期后若出场日一字跌停封死（最高价 <= 跌停价），顺延至首个开板日卖出
+                    exit_idx = raw_exit_idx
+                    while exit_idx < n - 1:
+                        _, dn_lim = calc_limit_prices(closes[exit_idx - 1], sym, name)
+                        if dn_lim > 0 and highs[exit_idx] <= dn_lim + 0.01:
+                            exit_idx += 1
+                        else:
+                            break
+
+                    exit_p = closes[exit_idx]
+                    gross_r = (exit_p / entry_open - 1.0) * 100.0
+                    net_r = gross_r - friction_pct
+                    min_low = min(lows[entry_idx : exit_idx + 1])
+                    dd = (min_low / entry_open - 1.0) * 100.0
+
+                    exit_dt = dates[exit_idx]
+                    _, b_exit_close, _ = bench_map.get(exit_dt, (1.0, b_entry_open, entry_regime))
+                    bench_r = (
+                        (b_exit_close / b_entry_open - 1.0) * 100.0
+                        if b_entry_open > 0
+                        else 0.0
+                    )
+
+                    gross_rets[h].append(gross_r)
+                    net_rets[h].append(net_r)
+                    alphas[h].append(net_r - bench_r)
+                    drawdowns[h].append(dd)
+                    if h == 5:
+                        regime_rets5.setdefault(entry_regime, []).append(net_r)
+
+        horizon_stats: list[dict[str, Any]] = []
+        for h in horizons:
+            rets = net_rets[h]
+            grets = gross_rets[h]
+            alps = alphas[h]
+            dds = drawdowns[h]
+            cnt = len(rets)
+            if cnt == 0:
+                horizon_stats.append(
+                    {
+                        "horizon": f"T+{h}",
+                        "days": h,
+                        "samples": 0,
+                        "win_rate": 0.0,
+                        "avg_return": 0.0,
+                        "gross_return": 0.0,
+                        "alpha_vs_hs300": 0.0,
+                        "profit_loss_ratio": 0.0,
+                        "max_drawdown": 0.0,
+                    }
+                )
+            else:
+                wins = [r for r in rets if r > 0]
+                losses = [abs(r) for r in rets if r < 0]
+                avg_win = sum(wins) / len(wins) if wins else 0.0
+                avg_loss = sum(losses) / len(losses) if losses else 1.0
+                plr = round(avg_win / max(0.01, avg_loss), 2) if wins else 0.0
+                horizon_stats.append(
+                    {
+                        "horizon": f"T+{h}",
+                        "days": h,
+                        "samples": cnt,
+                        "win_rate": round(len(wins) / cnt * 100.0, 1),
+                        "avg_return": round(sum(rets) / cnt, 2),
+                        "gross_return": round(sum(grets) / cnt, 2),
+                        "alpha_vs_hs300": round(sum(alps) / cnt, 2),
+                        "profit_loss_ratio": plr,
+                        "max_drawdown": round(min(dds), 2),
+                    }
+                )
+
+        regime_breakdown = [
+            {
+                "regime": reg_name,
+                "samples": len(vals),
+                "win_rate": round(sum(1 for v in vals if v > 0) / len(vals) * 100.0, 1) if vals else 0.0,
+                "avg_net_return_t5": round(sum(vals) / len(vals), 2) if vals else 0.0,
+            }
+            for reg_name, vals in regime_rets5.items()
+        ]
+
+        return {
+            "lookback_window": "近 180 交易日（T+1开盘入场 · 5日冷却去重）",
+            "total_signals": sample_signals,
+            "skipped_unbuyable_limit_up": skipped_unbuyable,
+            "horizons": horizon_stats,
+            "regime_slices": regime_breakdown,
+            "note": (
+                f"真实撮合口径：T+1开盘买入（已自动剔除 {skipped_unbuyable} 次一字涨停不可买信号，跌停封死顺延开板卖出），"
+                "已实扣卖出印花税 0.05%(ETF免) + 双向佣金 0.04% + 滑点 0.10%。"
+            ),
+        }
+
+    async def _load_benchmark_bars(self) -> pl.DataFrame:
+        try:
+            df, _ = await self._market_sync.ensure_daily_bars(
+                "000300.SH", lookback_days=380, limit=240
+            )
+            return df
+        except Exception:  # noqa: BLE001
+            return self._lake.get_daily_bars("000300.SH", limit=240, is_index=True)
+
+    async def _load_bars(self, symbol: str, sync_if_missing: bool = True) -> pl.DataFrame:
+        local_df = self._lake.get_daily_bars(symbol, limit=220, is_index=False, adjust="qfq")
+        if not sync_if_missing and not local_df.is_empty():
+            return local_df
+        try:
+            df, _ = await asyncio.wait_for(
+                self._market_sync.ensure_daily_bars(
+                    symbol=symbol, lookback_days=300, limit=220, adjust="qfq"
+                ),
+                timeout=8.0,
+            )
+            return df
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"选股引擎加载 {symbol} 历史日线回退本地: {exc}")
+            return local_df
+
+    def _extract_factor_snapshot(
+        self, symbol: str, name: str, theme: str, df: pl.DataFrame, spot: Any
+    ) -> dict[str, Any]:
+        opens = [float(x) for x in df["open"].to_list()]
+        closes = [float(x) for x in df["close"].to_list()]
+        highs = [float(x) for x in df["high"].to_list()]
+        lows = [float(x) for x in df["low"].to_list()]
+        vols = [float(x) for x in df["volume"].to_list()]
+        amounts = [float(x) for x in df["amount"].to_list()]
+        turns = (
+            [float(x) if x is not None else 0.0 for x in df["turnover_rate"].to_list()]
+            if "turnover_rate" in df.columns
+            else [0.0] * len(closes)
+        )
+        snap = self._fast_historical_snapshot(
+            symbol, name, theme, opens, closes, highs, lows, vols, amounts, turns, len(closes) - 1
+        )
+        if spot is not None and spot.price > 0:
+            snap["name"] = spot.name or name
+            snap["price"] = round(spot.price, 2)
+            snap["pct_chg"] = round(spot.pct_chg, 2)
+            if spot.amount > 0:
+                snap["amount_yi"] = round(spot.amount / 1e8, 2)
+            if getattr(spot, "volume_ratio", None) is not None and float(spot.volume_ratio) > 0:
+                snap["volume_ratio"] = round(float(spot.volume_ratio), 2)
+            elif spot.amount > 0 and len(amounts) >= 2:
+                amt_seg = [a for a in amounts[-20:] if a > 0]
+                amt_ma20 = sum(amt_seg) / len(amt_seg) if amt_seg else 0.0
+                if amt_ma20 > 0 and (snap["volume_ratio"] < 0.08 or snap["volume_ratio"] > 25.0):
+                    snap["volume_ratio"] = round(spot.amount / amt_ma20, 2)
+            if spot.turnover_rate is not None:
+                snap["turnover_rate"] = round(spot.turnover_rate, 2)
+            if spot.pe_ttm is not None:
+                snap["pe_ttm"] = round(spot.pe_ttm, 2)
+            if spot.pb is not None:
+                snap["pb"] = round(spot.pb, 2)
+            if spot.total_mv is not None:
+                snap["total_mv_yi"] = round(spot.total_mv, 2)
+        return snap
+
+    @staticmethod
+    def _fast_historical_snapshot(
+        symbol: str,
+        name: str,
+        theme: str,
+        opens: list[float],
+        closes: list[float],
+        highs: list[float],
+        lows: list[float],
+        vols: list[float],
+        amounts: list[float],
+        turns: list[float],
+        idx: int,
+    ) -> dict[str, Any]:
+        """无未来函数快速计算第 idx 交易日处的 22 项选股因子。"""
+        c = closes[idx]
+        prev = closes[idx - 1] if idx >= 1 else c
+        pct_chg = round((c - prev) / prev * 100.0, 2) if prev > 0 else 0.0
+        ret_5d = round((c / closes[idx - 5] - 1.0) * 100.0, 2) if idx >= 5 and closes[idx - 5] > 0 else 0.0
+        ret_20d = round((c / closes[idx - 20] - 1.0) * 100.0, 2) if idx >= 20 and closes[idx - 20] > 0 else 0.0
+        ret_60d = round((c / closes[idx - 60] - 1.0) * 100.0, 2) if idx >= 60 and closes[idx - 60] > 0 else ret_20d
+
+        def _ma(n: int) -> float:
+            seg = closes[max(0, idx - n + 1) : idx + 1]
+            return sum(seg) / len(seg) if seg else c
+
+        ma5, ma10, ma20, ma60 = _ma(5), _ma(10), _ma(20), _ma(60)
+        bias20 = round((c - ma20) / ma20 * 100.0, 2) if ma20 > 0 else 0.0
+
+        gains = 0.0
+        losses = 0.0
+        for k in range(max(1, idx - 13), idx + 1):
+            diff = closes[k] - closes[k - 1]
+            if diff >= 0:
+                gains += diff
+            else:
+                losses -= diff
+        rsi14 = round(100.0 - 100.0 / (1.0 + gains / losses), 1) if losses > 1e-9 else 85.0
+
+        # DATA-FIX-06：扩大 EMA12/EMA26 递推预热窗口至 130 根日线，保证 MACD 柱与技术分析页小数级一致
+        w = closes[max(0, idx - 130) : idx + 1]
+        ema12 = w[0]
+        ema26 = w[0]
+        dea = 0.0
+        dif = 0.0
+        for p in w[1:]:
+            ema12 = ema12 * (11 / 13) + p * (2 / 13)
+            ema26 = ema26 * (25 / 27) + p * (2 / 27)
+            dif = ema12 - ema26
+            dea = dea * 0.8 + dif * 0.2
+        macd_hist = round((dif - dea) * 2.0, 4)
+
+        win20_high = max(highs[max(0, idx - 19) : idx + 1])
+        win60_high = max(highs[max(0, idx - 59) : idx + 1])
+        dist_high20_pct = round((c - win20_high) / win20_high * 100.0, 2) if win20_high > 0 else 0.0
+        drawdown_60d = round((c - win60_high) / win60_high * 100.0, 2) if win60_high > 0 else 0.0
+
+        vol_seg = vols[max(0, idx - 19) : idx + 1]
+        vol_ma20 = sum(vol_seg) / max(1, len(vol_seg))
+        vol_ratio = round(vols[idx] / vol_ma20, 2) if vol_ma20 > 0 else 1.0
+        # 防御历史库中手/股百倍单位混用导致的量比失真（如 0.03x），自动回退成交额比口径
+        if vol_ratio < 0.08 or vol_ratio > 25.0:
+            amt_seg = [a for a in amounts[max(0, idx - 19) : idx + 1] if a > 0]
+            amt_ma20 = sum(amt_seg) / len(amt_seg) if amt_seg else 0.0
+            if amt_ma20 > 0 and amounts[idx] > 0:
+                vol_ratio = round(amounts[idx] / amt_ma20, 2)
+
+        # 欧奈尔口袋支点 (Pocket Pivot)：当日收阳且成交量大于过去 10 个交易日内所有下跌日的最高成交量
+        max_down_vol10 = 0.0
+        for k in range(max(1, idx - 10), idx):
+            if closes[k] < closes[k - 1] or closes[k] < opens[k]:
+                max_down_vol10 = max(max_down_vol10, vols[k])
+        is_pocket = 1.0 if (c > prev and c >= opens[idx] and max_down_vol10 > 0 and vols[idx] > max_down_vol10) else 0.0
+
+        # 60日成交量加权筹码获利盘与 90% 集中度快速近似
+        w_start = max(0, idx - 59)
+        w_closes = closes[w_start : idx + 1]
+        w_vols = vols[w_start : idx + 1]
+        tot_w_vol = sum(w_vols)
+        if tot_w_vol > 0:
+            prof_vol = sum(v for px, v in zip(w_closes, w_vols, strict=False) if px <= c)
+            profit_ratio = round(prof_vol / tot_w_vol * 100.0, 1)
+            pairs = sorted(zip(w_closes, w_vols, strict=False), key=lambda x: x[0])
+            cum = 0.0
+            p05 = pairs[0][0]
+            p95 = pairs[-1][0]
+            for px, v in pairs:
+                prev_r = cum / tot_w_vol
+                cum += v
+                cur_r = cum / tot_w_vol
+                if prev_r <= 0.05 <= cur_r:
+                    p05 = px
+                if prev_r <= 0.95 <= cur_r:
+                    p95 = px
+            chip_conc90 = round((p95 - p05) / max(0.01, p95 + p05) * 100.0, 2)
+        else:
+            profit_ratio = 50.0
+            chip_conc90 = 15.0
+
+        # 历史时点 RPS 代理（横截面扫描阶段会被全池精确百分位覆盖）
+        rps20_est = min(99.0, max(1.0, 50.0 + ret_20d * 2.2))
+        rps60_est = min(99.0, max(1.0, 50.0 + ret_60d * 1.4))
+
+        return {
+            "symbol": symbol,
+            "name": name,
+            "theme": theme,
+            "price": round(c, 2),
+            "pct_chg": pct_chg,
+            "ret_5d": ret_5d,
+            "ret_20d": ret_20d,
+            "ret_60d": ret_60d,
+            "rps20": round(rps20_est, 1),
+            "rps60": round(rps60_est, 1),
+            "drawdown_60d": drawdown_60d,
+            "volume_ratio": vol_ratio,
+            "turnover_rate": round(turns[idx], 2) if idx < len(turns) else 0.0,
+            "pocket_pivot": is_pocket,
+            "rsi14": rsi14,
+            "bias20": bias20,
+            "macd_hist": macd_hist,
+            "above_ma20": 1.0 if c >= ma20 else 0.0,
+            "above_ma60": 1.0 if c >= ma60 else 0.0,
+            "ma_bullish": 1.0 if (c >= ma5 and ma5 >= ma10 and ma10 >= ma20) else 0.0,
+            "dist_high20_pct": dist_high20_pct,
+            "chip_conc90": chip_conc90,
+            "profit_ratio": profit_ratio,
+            "amount_yi": round(amounts[idx] / 1e8, 2),
+            "total_mv_yi": None,
+            "pe_ttm": None,
+            "pb": None,
+        }

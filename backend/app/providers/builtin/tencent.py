@@ -1,0 +1,621 @@
+"""腾讯财经完全免费直连行情适配器（免 Key、高并发、全周期、五档微观盘口底座）。
+
+提供四类完全免密的高可用原生异步接口：
+1. `https://qt.gtimg.cn/q=...`：支持高并发分批拉取全市场 5300+ A 股/ETF/指数实时快照 + 完整五档盘口/内外盘；
+2. `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get`：日/周/月 K 线直连拉取（支持 qfq/hfq/none）；
+3. `https://web.ifzq.gtimg.cn/appstock/app/kline/mkline`：5m / 15m / 30m / 60m 分钟级 K 线直连；
+4. `https://web.ifzq.gtimg.cn/appstock/app/minute/query`：当日逐分钟分时与真实累计成交均价线 (VWAP)。
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import date, datetime
+from typing import Any
+
+import httpx
+
+from app.core.calendar import CN_TZ
+from app.core.http import create_direct_async_client
+from app.core.symbol import CORE_INDICES, NormalizedSymbol, normalize_symbol
+from app.providers.base import (
+    BaseDataProvider,
+    DailyBar,
+    DataCapability,
+    OrderBookLevel,
+    QuoteSnapshot,
+)
+from app.providers.circuit_breaker import AsyncTokenBucket
+
+
+class TencentQuoteProvider(BaseDataProvider):
+    """腾讯财经免费直连适配器。"""
+
+    provider_id = "tencent"
+    display_name = "腾讯财经高速直连 (qt.gtimg.cn)"
+    description = "完全免密的全市场高并发快照、五档盘口、分时VWAP与多周期K线底座"
+    priority = 15
+    requires_api_key = False
+    capabilities = {
+        DataCapability.SPOT_QUOTE,
+        DataCapability.DAILY_BAR,
+        DataCapability.INDEX_DAILY_BAR,
+        DataCapability.PERIOD_BAR,
+    }
+
+    def __init__(self) -> None:
+        self._bucket = AsyncTokenBucket(rate_per_sec=24.0, capacity=48, jitter_sec=0.005)
+        self._client = create_direct_async_client(
+            timeout_sec=4.5,
+            connect_timeout_sec=1.8,
+            max_connections=36,
+            max_keepalive_connections=20,
+            headers={"Referer": "https://gu.qq.com/"},
+        )
+
+    def _parse_quote_chunk(
+        self, text: str, norm_map: dict[str, NormalizedSymbol]
+    ) -> list[QuoteSnapshot]:
+        snapshots: list[QuoteSnapshot] = []
+        now_dt = datetime.now(CN_TZ)
+        for line in text.strip().splitlines():
+            if "=" not in line or '"' not in line:
+                continue
+            lhs, rhs = line.split("=", 1)
+            t_code = lhs.replace("v_", "").strip()
+            norm = norm_map.get(t_code)
+            if norm is None:
+                continue
+            body = rhs.strip().strip(";").strip('"')
+            parts = body.split("~")
+            if len(parts) < 36:
+                continue
+
+            name = parts[1].strip()
+            price = _to_float(parts[3])
+            prev_close = _to_float(parts[4])
+            if price <= 0 and prev_close > 0:
+                price = prev_close
+            if price <= 0:
+                continue
+
+            open_p = _to_float(parts[5])
+            vol_raw = _to_float(parts[6])
+            volume = vol_raw * 100.0
+            outer_vol = _to_opt_float(parts[7]) if len(parts) > 7 else None
+            inner_vol = _to_opt_float(parts[8]) if len(parts) > 8 else None
+
+            # 解析完整买一至买五 (parts[9..18]) 与卖一至卖五 (parts[19..28])
+            bids: list[OrderBookLevel] = []
+            asks: list[OrderBookLevel] = []
+            bid_sum = 0.0
+            ask_sum = 0.0
+            if len(parts) > 28 and not norm.is_index:
+                for i in range(5):
+                    bp = _to_float(parts[9 + i * 2])
+                    bv = _to_float(parts[10 + i * 2])
+                    if bp > 0:
+                        bids.append(OrderBookLevel(price=bp, volume_lots=bv))
+                        bid_sum += bv
+                    ap = _to_float(parts[19 + i * 2])
+                    av = _to_float(parts[20 + i * 2])
+                    if ap > 0:
+                        asks.append(OrderBookLevel(price=ap, volume_lots=av))
+                        ask_sum += av
+
+            committee_ratio: float | None = None
+            if bid_sum + ask_sum > 0:
+                committee_ratio = round((bid_sum - ask_sum) / (bid_sum + ask_sum) * 100.0, 2)
+
+            amount = 0.0
+            if len(parts) > 35 and "/" in parts[35]:
+                seg = parts[35].split("/")
+                if len(seg) >= 3:
+                    amount = _to_float(seg[2])
+            if amount <= 0 and len(parts) > 37:
+                amount = _to_float(parts[37]) * 10_000.0
+
+            high_p = _to_float(parts[33]) if len(parts) > 33 else 0.0
+            low_p = _to_float(parts[34]) if len(parts) > 34 else 0.0
+            change = _to_float(parts[31]) if len(parts) > 31 else round(price - prev_close, 4)
+            pct_chg = (
+                _to_float(parts[32])
+                if len(parts) > 32
+                else (round((price - prev_close) / prev_close * 100.0, 2) if prev_close > 0 else 0.0)
+            )
+
+            snapshots.append(
+                QuoteSnapshot(
+                    symbol=norm.standard,
+                    name=name or norm.standard,
+                    price=price,
+                    prev_close=prev_close,
+                    open=open_p,
+                    high=high_p,
+                    low=low_p,
+                    change=change,
+                    pct_chg=pct_chg,
+                    volume=volume,
+                    amount=amount,
+                    turnover_rate=_to_opt_float(parts[38]) if len(parts) > 38 else None,
+                    pe_ttm=_to_opt_float(parts[39]) if len(parts) > 39 else None,
+                    circ_mv=_to_opt_float(parts[44]) if len(parts) > 44 else None,
+                    total_mv=_to_opt_float(parts[45]) if len(parts) > 45 else None,
+                    pb=_to_opt_float(parts[46]) if len(parts) > 46 else None,
+                    volume_ratio=_to_opt_float(parts[49]) if len(parts) > 49 else None,
+                    bid1_price=bids[0].price if bids else (_to_opt_float(parts[9]) if len(parts) > 9 else None),
+                    ask1_price=asks[0].price if asks else (_to_opt_float(parts[19]) if len(parts) > 19 else None),
+                    outer_vol=outer_vol,
+                    inner_vol=inner_vol,
+                    committee_ratio=committee_ratio,
+                    bids=bids,
+                    asks=asks,
+                    source=self.provider_id,
+                    updated_at=now_dt,
+                )
+            )
+        return snapshots
+
+    async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
+        """批量拉取实时行情快照（支持 5300+ 全市场高并发分块拉取，每批 80 只）。"""
+        norm_map: dict[str, NormalizedSymbol] = {}
+        for s in symbols:
+            try:
+                is_idx = s.strip().upper() in CORE_INDICES or s.strip().startswith("399")
+                n = normalize_symbol(s, is_index=is_idx)
+                norm_map[n.tencent_code] = n
+            except ValueError:
+                continue
+
+        t_codes = list(norm_map.keys())
+        if not t_codes:
+            return []
+
+        chunks = [t_codes[i : i + 80] for i in range(0, len(t_codes), 80)]
+
+        # 小批量走轻量串行限流；大批量（如全市场 5300+ 股票）走受控并发信号量 + 单分片快速超时重试保护
+        if len(chunks) <= 3:
+            results: list[QuoteSnapshot] = []
+            for ch in chunks:
+                await self._bucket.acquire()
+                resp = await self._client.get(f"https://qt.gtimg.cn/q={','.join(ch)}")
+                resp.raise_for_status()
+                results.extend(self._parse_quote_chunk(resp.content.decode("gbk", errors="ignore"), norm_map))
+            return results
+
+        sem = asyncio.Semaphore(14)
+
+        async def _pull_one(ch: list[str]) -> list[QuoteSnapshot]:
+            url = f"https://qt.gtimg.cn/q={','.join(ch)}"
+            async with sem:
+                for attempt in range(2):
+                    try:
+                        resp = await self._client.get(
+                            url,
+                            timeout=httpx.Timeout(2.8 if attempt == 0 else 3.5, connect=1.5),
+                        )
+                        resp.raise_for_status()
+                        return self._parse_quote_chunk(
+                            resp.content.decode("gbk", errors="ignore"), norm_map
+                        )
+                    except Exception:  # noqa: BLE001
+                        if attempt == 0:
+                            continue
+                        return []
+            return []
+
+        batch_lists = await asyncio.gather(*[_pull_one(c) for c in chunks], return_exceptions=True)
+        merged: list[QuoteSnapshot] = []
+        for item in batch_lists:
+            if isinstance(item, list):
+                merged.extend(item)
+        return merged
+
+    async def fetch_daily_bars(
+        self,
+        symbol: str,
+        start_date: date,
+        end_date: date,
+        is_index: bool = False,
+        adjust: str = "qfq",
+    ) -> list[DailyBar]:
+        """从腾讯免费 K 线端点拉取历史日 K（支持 qfq/hfq/none 三种复权模式）。"""
+        norm = normalize_symbol(symbol, is_index=is_index)
+        t_code = norm.tencent_code
+        days_span = max(60, int((end_date - start_date).days * 0.75) + 40)
+        count = min(days_span, 640)
+
+        await self._bucket.acquire()
+        adjust_mode = "" if (is_index or adjust == "none") else adjust
+        url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+        params = {"param": f"{t_code},day,{start_date.isoformat()},{end_date.isoformat()},{count},{adjust_mode}"}
+        resp = await self._client.get(url, params=params)
+        resp.raise_for_status()
+        payload: dict[str, Any] = resp.json()
+
+        stock_node = (payload.get("data") or {}).get(t_code) or {}
+        key_pref = f"{adjust_mode}day" if adjust_mode else "day"
+        raw_rows = stock_node.get(key_pref) or stock_node.get("day") or []
+        return self._parse_kline_rows(norm.standard, raw_rows, start_date=start_date, end_date=end_date)
+
+    async def fetch_period_bars(
+        self,
+        symbol: str,
+        period: str = "5m",
+        count: int = 240,
+        is_index: bool = False,
+        adjust: str = "qfq",
+    ) -> list[dict[str, Any]]:
+        """获取分时(1m含VWAP均价线)、分钟线(5m/15m/30m/60m)或周/月线数据（OPT-13）。"""
+        norm = normalize_symbol(symbol, is_index=is_index)
+        t_code = norm.tencent_code
+        await self._bucket.acquire()
+
+        # 1. 当日分时 + 真实累计 VWAP 均价线
+        if period == "1m":
+            url = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
+            resp = await self._client.get(url, params={"code": t_code})
+            resp.raise_for_status()
+            payload = resp.json()
+            node = (payload.get("data") or {}).get(t_code) or {}
+            min_data = (node.get("data") or {}).get("data") or []
+            trade_dt = str((node.get("data") or {}).get("date") or date.today().strftime("%Y%m%d"))
+            fmt_dt = (
+                f"{trade_dt[:4]}-{trade_dt[4:6]}-{trade_dt[6:8]}"
+                if len(trade_dt) == 8
+                else date.today().isoformat()
+            )
+
+            out: list[dict[str, Any]] = []
+            prev_cum_shares = 0.0
+            prev_cum_amt = 0.0
+            prev_px: float | None = None
+            is_star_sym = norm.standard.startswith(("688", "689"))
+            for raw_line in min_data:
+                # 格式: "0930 1510.00 1234 186334000.00" (主板 seg[2] 为累计手数，科创板 688 seg[2] 为累计股数)
+                seg = str(raw_line).strip().split()
+                if len(seg) < 3:
+                    continue
+                hhmm = seg[0].zfill(4)
+                px = _to_float(seg[1])
+                cum_raw = _to_float(seg[2])
+                if px <= 0:
+                    continue
+                vol_mult = 1.0 if is_star_sym else 100.0
+                if len(seg) >= 4 and _to_float(seg[3]) > 0 and cum_raw > 0:
+                    cum_amt = _to_float(seg[3])
+                    cand_shares_vwap = cum_amt / cum_raw
+                    cand_lots_vwap = cum_amt / (cum_raw * 100.0)
+                    vol_mult = (
+                        1.0
+                        if abs(cand_shares_vwap / px - 1.0) < abs(cand_lots_vwap / px - 1.0)
+                        else 100.0
+                    )
+                else:
+                    cum_amt = cum_raw * vol_mult * px
+                cum_shares = cum_raw * vol_mult
+                delta_vol = max(0.0, cum_shares - prev_cum_shares)
+                delta_amt = max(0.0, cum_amt - prev_cum_amt)
+                raw_vwap = (
+                    cum_amt / cum_shares
+                    if cum_shares > 0 and cum_amt > 0
+                    else px
+                )
+                vwap = round(raw_vwap if (0.5 * px <= raw_vwap <= 1.5 * px) else px, 4)
+                o_px = prev_px if prev_px is not None else px
+                out.append(
+                    {
+                        "time": f"{fmt_dt} {hhmm[:2]}:{hhmm[2:]}",
+                        "open": o_px,
+                        "high": max(o_px, px),
+                        "low": min(o_px, px),
+                        "close": px,
+                        "volume": delta_vol,
+                        "amount": delta_amt,
+                        "vwap": vwap,
+                    }
+                )
+                prev_cum_shares = cum_shares
+                prev_cum_amt = cum_amt
+                prev_px = px
+            return out
+
+        # 2. 分钟级 K 线 (5m / 15m / 30m / 60m)：优先直连新浪 json_v2 分钟线通道（免重定向、百毫秒级 JSON），腾讯 mkline 作备源
+        if period in ("5m", "15m", "30m", "60m"):
+            scale_num = period.replace("m", "")
+            sina_url = "https://quotes.sina.cn/cn/api/json_v2.php/CN_MarketDataService.getKLineData"
+            try:
+                resp_s = await self._client.get(
+                    sina_url,
+                    params={
+                        "symbol": t_code,
+                        "scale": scale_num,
+                        "ma": "no",
+                        "datalen": str(min(count, 320)),
+                    },
+                    headers={"Referer": "https://finance.sina.com.cn"},
+                )
+                resp_s.raise_for_status()
+                s_rows = resp_s.json()
+                if isinstance(s_rows, list) and s_rows:
+                    out_sina: list[dict[str, Any]] = []
+                    for sr in s_rows:
+                        if not isinstance(sr, dict):
+                            continue
+                        day_str = str(sr.get("day") or "").strip()[:16]
+                        o_p = _to_float(sr.get("open"))
+                        h_p = _to_float(sr.get("high"))
+                        l_p = _to_float(sr.get("low"))
+                        c_p = _to_float(sr.get("close"))
+                        vol_sh = _to_float(sr.get("volume"))
+                        if not day_str or c_p <= 0:
+                            continue
+                        out_sina.append(
+                            {
+                                "time": day_str,
+                                "open": o_p,
+                                "high": h_p,
+                                "low": l_p,
+                                "close": c_p,
+                                "volume": vol_sh,
+                                "amount": _to_float(sr.get("amount"))
+                                or round(vol_sh * ((o_p + c_p) / 2.0), 2),
+                            }
+                        )
+                    if out_sina:
+                        return out_sina
+            except Exception:  # noqa: BLE001
+                pass
+
+            m_code = f"m{scale_num}"
+            url = "https://web.ifzq.gtimg.cn/appstock/app/kline/mkline"
+            resp = await self._client.get(url, params={"param": f"{t_code},{m_code},,{min(count, 320)}"})
+            resp.raise_for_status()
+            payload = resp.json()
+            node = (payload.get("data") or {}).get(t_code) or {}
+            rows = node.get(m_code) or []
+            out_min: list[dict[str, Any]] = []
+            for r in rows:
+                if not isinstance(r, list) or len(r) < 6:
+                    continue
+                raw_ts = str(r[0]).strip()
+                # 格式: "202611241030" -> "2026-11-24 10:30"
+                fmt_ts = (
+                    f"{raw_ts[:4]}-{raw_ts[4:6]}-{raw_ts[6:8]} {raw_ts[8:10]}:{raw_ts[10:12]}"
+                    if len(raw_ts) >= 12
+                    else raw_ts
+                )
+                o_p, c_p, h_p, l_p = _to_float(r[1]), _to_float(r[2]), _to_float(r[3]), _to_float(r[4])
+                vol_sh = _to_float(r[5]) if norm.standard.startswith(("688", "689")) else _to_float(r[5]) * 100.0
+                if c_p <= 0:
+                    continue
+                out_min.append(
+                    {
+                        "time": fmt_ts,
+                        "open": o_p,
+                        "high": h_p,
+                        "low": l_p,
+                        "close": c_p,
+                        "volume": vol_sh,
+                        "amount": round(vol_sh * ((o_p + c_p) / 2.0), 2),
+                    }
+                )
+            return out_min
+
+        # 3. 周线 / 月线 (week / month)
+        if period in ("week", "month"):
+            adjust_mode = "" if (is_index or adjust == "none") else adjust
+            url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+            resp = await self._client.get(
+                url,
+                params={"param": f"{t_code},{period},,,{min(count, 260)},{adjust_mode}"},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            node = (payload.get("data") or {}).get(t_code) or {}
+            key_pref = f"{adjust_mode}{period}" if adjust_mode else period
+            raw_rows = node.get(key_pref) or node.get(period) or []
+            daily_like = self._parse_kline_rows(norm.standard, raw_rows)
+            return [
+                {
+                    "time": b.trade_date.isoformat(),
+                    "open": b.open,
+                    "high": b.high,
+                    "low": b.low,
+                    "close": b.close,
+                    "volume": b.volume,
+                    "amount": b.amount,
+                }
+                for b in daily_like
+            ]
+
+        raise ValueError(f"不支持的 K 线周期: {period}")
+
+    @staticmethod
+    def _parse_kline_rows(
+        std_symbol: str,
+        raw_rows: list[Any],
+        start_date: date | None = None,
+        end_date: date | None = None,
+    ) -> list[DailyBar]:
+        bars: list[DailyBar] = []
+        prev_close: float | None = None
+        for row in raw_rows:
+            if not isinstance(row, list) or len(row) < 6:
+                continue
+            dt_str = str(row[0])[:10]
+            try:
+                bar_date = date.fromisoformat(dt_str)
+            except ValueError:
+                continue
+            if (start_date and bar_date < start_date) or (end_date and bar_date > end_date):
+                prev_close = _to_float(row[2])
+                continue
+            open_p = _to_float(row[1])
+            close_p = _to_float(row[2])
+            high_p = _to_float(row[3])
+            low_p = _to_float(row[4])
+            vol_hands = _to_float(row[5])
+            if close_p <= 0 or open_p <= 0:
+                continue
+            pct = (
+                round((close_p - prev_close) / prev_close * 100.0, 2)
+                if prev_close and prev_close > 0
+                else None
+            )
+            prev_close = close_p
+            is_star = std_symbol.startswith(("688", "689"))
+            # 腾讯 fqkline row[8] 为真实成交额（单位：万元）；科创板(688/689) row[5] 本身已是股数，严禁无差别 ×100
+            raw_amt_wan = _to_float(row[8]) if len(row) > 8 else 0.0
+            if raw_amt_wan > 0:
+                real_amount = round(raw_amt_wan * 10_000.0, 2)
+                if vol_hands > 0 and close_p > 0:
+                    est_shares = real_amount / close_p
+                    ratio_1 = abs((est_shares / vol_hands) - 1.0)
+                    ratio_100 = abs((est_shares / (vol_hands * 100.0)) - 1.0)
+                    volume_shares = vol_hands if ratio_1 < ratio_100 else vol_hands * 100.0
+                else:
+                    volume_shares = vol_hands if is_star else vol_hands * 100.0
+            else:
+                volume_shares = vol_hands if is_star else vol_hands * 100.0
+                is_idx = std_symbol in ("000001.SH", "399001.SZ", "399006.SZ", "000300.SH", "000905.SH", "000852.SH", "000688.SH", "899050.BJ", "399303.SZ", "000922.SH")
+                real_amount = 0.0 if is_idx else round(volume_shares * ((open_p + close_p) / 2.0), 2)
+            bars.append(
+                DailyBar(
+                    symbol=std_symbol,
+                    trade_date=bar_date,
+                    open=open_p,
+                    high=high_p,
+                    low=low_p,
+                    close=close_p,
+                    volume=volume_shares,
+                    amount=real_amount,
+                    pct_chg=pct,
+                    turnover_rate=None,
+                    adj_factor=1.0,
+                )
+            )
+        return bars
+
+    async def fetch_intraday_ticks(
+        self, symbol: str, limit: int = 50
+    ) -> tuple[list[dict[str, Any]], str]:
+        """拉取当日最新分时逐笔成交明细（东财 push2ex 优先 + 腾讯 detail 备源，零付费零伪造，DATA-COMP-02）。"""
+        norm = normalize_symbol(symbol)
+        if norm.is_index:
+            return [], "index_no_ticks"
+
+        # 通道 1：东方财富免费公开分笔成交 JSON（按时间倒序取最新 N 笔）
+        em_market = 1 if norm.exchange == "SH" else 0
+        em_id = f"{norm.code}{1 if norm.exchange == 'SH' else 2}"
+        try:
+            await self._bucket.acquire()
+            resp = await self._client.get(
+                "https://push2ex.eastmoney.com/getStockFenShi",
+                params={
+                    "pagesize": str(min(max(limit, 20), 100)),
+                    "ut": "7eea3edcaed734bea9cbfc24409ed989",
+                    "dpt": "wzfscj",
+                    "pageindex": "0",
+                    "id": em_id,
+                    "sort": "2",
+                    "ft": "1",
+                    "code": norm.code,
+                    "market": str(em_market),
+                },
+                headers={"Referer": "https://quote.eastmoney.com/"},
+                timeout=httpx.Timeout(3.2, connect=1.5),
+            )
+            if resp.status_code == 200 and resp.text.startswith("{"):
+                data_node = resp.json().get("data") or {}
+                raw_list = data_node.get("data") or []
+                ticks: list[dict[str, Any]] = []
+                for row in raw_list[:limit]:
+                    t_raw = str(row.get("t") or "").zfill(6)
+                    t_fmt = f"{t_raw[:2]}:{t_raw[2:4]}:{t_raw[4:6]}" if len(t_raw) >= 6 else t_raw
+                    px = _to_float(row.get("p")) / 1000.0
+                    vol_lots = int(_to_float(row.get("v")))
+                    bs_code = int(row.get("bs") or 4)
+                    side = "B" if bs_code == 2 else ("S" if bs_code == 1 else "N")
+                    if px <= 0 or vol_lots <= 0:
+                        continue
+                    amt = round(px * vol_lots * 100.0, 2)
+                    ticks.append(
+                        {
+                            "time": t_fmt,
+                            "price": round(px, 3),
+                            "volume_lots": vol_lots,
+                            "amount": amt,
+                            "side": side,
+                            "is_large": amt >= 1_000_000.0,
+                            "is_super_large": amt >= 5_000_000.0,
+                        }
+                    )
+                if ticks:
+                    return ticks, "eastmoney_tick"
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 通道 2：腾讯财经分笔明细公开端点
+        try:
+            await self._bucket.acquire()
+            resp_t = await self._client.get(
+                "https://stock.gtimg.cn/data/index.php",
+                params={"appn": "detail", "action": "data", "c": norm.tencent_code, "p": "0"},
+                timeout=httpx.Timeout(3.2, connect=1.5),
+            )
+            if resp_t.status_code == 200:
+                text = resp_t.content.decode("gbk", errors="ignore")
+                if '"' in text:
+                    inner = text.split('"', 1)[1].rsplit('"', 1)[0]
+                    rows = [r for r in inner.split("|") if "/" in r]
+                    ticks_t: list[dict[str, Any]] = []
+                    for r in reversed(rows[-limit:]):
+                        parts = r.split("/")
+                        if len(parts) < 7:
+                            continue
+                        t_fmt = parts[1].strip()
+                        px = _to_float(parts[2])
+                        vol_lots = int(_to_float(parts[4]))
+                        amt = _to_float(parts[5])
+                        if amt <= 0 and px > 0 and vol_lots > 0:
+                            amt = round(px * vol_lots * 100.0, 2)
+                        raw_side = parts[6].strip().upper()
+                        side = "B" if raw_side == "B" else ("S" if raw_side == "S" else "N")
+                        if px <= 0 or vol_lots <= 0:
+                            continue
+                        ticks_t.append(
+                            {
+                                "time": t_fmt,
+                                "price": round(px, 3),
+                                "volume_lots": vol_lots,
+                                "amount": round(amt, 2),
+                                "side": side,
+                                "is_large": amt >= 1_000_000.0,
+                                "is_super_large": amt >= 5_000_000.0,
+                            }
+                        )
+                    if ticks_t:
+                        return ticks_t, "tencent_tick"
+        except Exception:  # noqa: BLE001
+            pass
+
+        return [], "unavailable"
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+
+def _to_float(val: Any) -> float:
+    try:
+        return float(val) if val not in (None, "", "-") else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _to_opt_float(val: Any) -> float | None:
+    try:
+        v = float(val)
+        return v if v != 0.0 else None
+    except (TypeError, ValueError):
+        return None

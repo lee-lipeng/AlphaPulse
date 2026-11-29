@@ -1,0 +1,212 @@
+"""Phase 2 短线盘中与情绪复盘接口（/api/v1/short-term）。
+
+覆盖：
+- /auction          —— FR-01 集合竞价两阶段分析雷达
+- /anomaly-capital  —— FR-02 盘中异动与板块共振 + FR-03 主力资金与后北向时代资金全景
+- /sentiment-ladder —— FR-04 短线连板四池、连板天梯与龙虎榜 + FR-05 0-100 情绪周期状态机
+- /review           —— FR-12 每日自动化复盘工作台、笔记保存、AI 流式复盘与飞书卡片推送
+- /journal          —— FR-12 个人交易日志与错题本 CRUD
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from app.container import get_container
+from app.providers.router import AllProvidersFailedError
+
+router = APIRouter(prefix="/short-term", tags=["短线盘中与情绪复盘"])
+
+
+class ReviewNoteSaveRequest(BaseModel):
+    """保存个人复盘笔记请求体。"""
+
+    trade_date: str
+    user_note: str = ""
+    ai_summary: str | None = None
+
+
+class ReviewAIStreamRequest(BaseModel):
+    """基于当日复盘结构化数据流式生成 AI 复盘报告请求体。"""
+
+    trade_date: str | None = None
+    tier: Literal["default", "fast", "reasoning"] = "default"
+
+
+class JournalCreateRequest(BaseModel):
+    """新增个人交易日志 / 错题本请求体。"""
+
+    trade_date: str | None = None
+    symbol: str = Field(..., min_length=1, max_length=16)
+    name: str = ""
+    direction: Literal["buy", "sell", "observe"] = "observe"
+    mistake_tag: str = "严守纪律"
+    pnl_pct: float | None = None
+    reflection: str = ""
+    next_plan: str = ""
+
+
+@router.get("/auction")
+async def get_auction_radar() -> dict[str, Any]:
+    """获取 09:15-09:20 试盘 vs 09:20-09:25 定盘集合竞价全景雷达。"""
+    c = get_container()
+    try:
+        return await c.short_term_engine.get_auction_analysis()
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/anomaly-capital")
+async def get_anomaly_and_capital() -> dict[str, Any]:
+    """获取盘中异动流、板块共振事件、主力资金流向与后北向时代宏观资金全景。"""
+    c = get_container()
+    try:
+        return await c.short_term_engine.get_anomaly_and_capital_flow()
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/sentiment-ladder")
+async def get_sentiment_and_ladder(
+    exclude_st: bool = Query(True, description="是否默认剔除 ST/*ST 股不进入主板连板天梯"),
+) -> dict[str, Any]:
+    """获取涨跌停四池、连板天梯图、分层晋级率、0-100 情绪周期状态机与龙虎榜焦点。"""
+    c = get_container()
+    try:
+        return await c.short_term_engine.get_sentiment_and_ladder(exclude_st=exclude_st)
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/review")
+async def get_daily_review(
+    trade_date: str | None = Query(None, description="交易日 YYYY-MM-DD，默认最近交易日"),
+) -> dict[str, Any]:
+    """获取每日全景复盘工作台数据。"""
+    c = get_container()
+    try:
+        return await c.short_term_engine.get_daily_review(trade_date)
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/pre-market-plan")
+async def get_pre_market_plan(
+    trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD，默认当前有效交易日"),
+) -> dict[str, Any]:
+    """获取 08:45–09:25 盘前作战图聚合数据（外盘映射 + 持仓自选隔夜公告 + 昨日观察池实时竞价兑现，OPT-25）。"""
+    c = get_container()
+    try:
+        return await c.short_term_engine.get_pre_market_plan(trade_date)
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.put("/review/note")
+async def save_daily_review_note(req: ReviewNoteSaveRequest) -> dict[str, Any]:
+    """保存个人复盘笔记或 AI 复盘正文。"""
+    c = get_container()
+    return await c.short_term_engine.save_review_note(
+        req.trade_date, req.user_note, req.ai_summary
+    )
+
+
+@router.post("/review/push")
+async def push_daily_review() -> dict[str, Any]:
+    """将当日复盘核心摘要卡片推送至所有已启用的社交渠道（飞书优先）。"""
+    c = get_container()
+    results = await c.short_term_engine.push_review_notification(c.settings.web_base_url)
+    if not results:
+        raise HTTPException(
+            status_code=400,
+            detail="尚未配置或启用任何订阅了 review.daily / * 的推送渠道，请先前往「推送通道」配置。",
+        )
+    return {"results": results}
+
+
+@router.post("/review/ai-stream")
+async def stream_ai_daily_review(req: ReviewAIStreamRequest) -> StreamingResponse:
+    """基于当日真实八大复盘模块结构化数据，流式生成 AI 每日深度复盘综述并自动持久化。"""
+    c = get_container()
+    try:
+        review_data = await c.short_term_engine.get_daily_review(req.trade_date)
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    grounded_review = {
+        "trade_date": review_data["trade_date"],
+        "indices": [
+            {"name": i["name"], "price": i["price"], "pct_chg": i["pct_chg"], "amount": i["amount"]}
+            for i in review_data["indices"]
+        ],
+        "liquidity": review_data["liquidity"],
+        "sentiment": review_data["sentiment"],
+        "top_sectors": review_data["top_sectors"],
+        "ladder_top": [
+            {"level": g["label"], "count": g["count"], "stocks": [s["name"] for s in g["stocks"][:4]]}
+            for g in review_data["ladder_summary"][:4]
+        ],
+        "next_day_watch_pool": review_data["next_day_watch_pool"],
+    }
+
+    async def _event_stream():
+        meta_evt = {
+            "type": "meta",
+            "model": c.llm_config_mgr.current.default_model,
+            "gateway_mode": c.llm_config_mgr.current.gateway_mode,
+            "trade_date": review_data["trade_date"],
+        }
+        yield f"data: {json.dumps(meta_evt, ensure_ascii=False)}\n\n"
+        collected: list[str] = []
+        question = (
+            "请基于以上当日市场指数、量能、0-100情绪周期、连板梯队、主线板块资金流向与次日锚定观察池，"
+            "撰写一份结构清晰、拒绝套话的《A股每日深度复盘报告》（包含：一、大盘量价与情绪定位；"
+            "二、主线题材与连板梯队拆解；三、次日竞价锚定与操作策略）。"
+        )
+        try:
+            async for delta in c.llm_gateway.stream_stock_diagnosis(
+                grounded_context=grounded_review,
+                user_question=question,
+                tier=req.tier,
+            ):
+                collected.append(delta)
+                yield f"data: {json.dumps({'type': 'delta', 'content': delta}, ensure_ascii=False)}\n\n"
+            full_text = "".join(collected).strip()
+            if full_text:
+                await c.short_term_engine.save_review_note(
+                    review_data["trade_date"],
+                    review_data["user_note"],
+                    ai_summary=full_text,
+                )
+            yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+        except Exception as exc:  # noqa: BLE001
+            err_evt = {"type": "error", "message": f"AI 复盘生成失败: {exc}"}
+            yield f"data: {json.dumps(err_evt, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/journal")
+async def create_journal_entry(req: JournalCreateRequest) -> dict[str, Any]:
+    """新增一条个人交易日志或错题本记录。"""
+    c = get_container()
+    return await c.short_term_engine.add_journal_entry(req.model_dump())
+
+
+@router.delete("/journal/{entry_id}")
+async def remove_journal_entry(entry_id: int) -> dict[str, Any]:
+    """删除一条个人交易日志记录。"""
+    c = get_container()
+    ok = await c.short_term_engine.delete_journal_entry(entry_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到该交易日志记录")
+    return {"deleted": True, "id": entry_id}

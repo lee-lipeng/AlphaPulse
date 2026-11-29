@@ -1,0 +1,144 @@
+"""微内核插件注册与外部热发现管理器。
+
+统一管理 AlphaPulse 五大扩展点：
+1. provider  —— 零付费数据源适配器插件
+2. indicator —— 技术指标计算插件
+3. strategy  —— 多策略选股插件
+4. notifier  —— 第三方社交推送渠道插件
+5. agent     —— AI 分析师智能体插件
+
+外部用户只需在仓库根目录 `plugins/<category>/` 下放置 Python 模块，
+并在模块内实现 `register(manager)` 函数即可被系统自动发现与加载，无需改动内核代码。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from dataclasses import dataclass, field
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from loguru import logger
+
+
+class PluginCategory(StrEnum):
+    """系统支持的核心插件扩展点分类。"""
+
+    PROVIDER = "providers"
+    INDICATOR = "indicators"
+    STRATEGY = "strategies"
+    NOTIFIER = "notifiers"
+    AGENT = "agents"
+
+
+@dataclass(slots=True)
+class PluginDescriptor:
+    """已注册插件的元信息描述，用于前端插件管理中心展示。"""
+
+    plugin_id: str
+    name: str
+    category: PluginCategory
+    version: str = "1.0.0"
+    builtin: bool = True
+    enabled: bool = True
+    description: str = ""
+    author: str = "AlphaPulse"
+    instance: Any = field(default=None, repr=False)
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """导出供前端展示的序列化结构（剔除运行时对象引用）。"""
+        return {
+            "plugin_id": self.plugin_id,
+            "name": self.name,
+            "category": self.category.value,
+            "version": self.version,
+            "builtin": self.builtin,
+            "enabled": self.enabled,
+            "description": self.description,
+            "author": self.author,
+        }
+
+
+class PluginManager:
+    """微内核插件生命周期与注册中心。"""
+
+    def __init__(self) -> None:
+        self._registry: dict[PluginCategory, dict[str, PluginDescriptor]] = {
+            cat: {} for cat in PluginCategory
+        }
+
+    def register(self, descriptor: PluginDescriptor) -> None:
+        """注册插件实例（同 ID 覆盖更新以支持热重载）。"""
+        self._registry[descriptor.category][descriptor.plugin_id] = descriptor
+        logger.info(
+            f"插件已注册 [{descriptor.category.value}] {descriptor.plugin_id} "
+            f"(v{descriptor.version}, builtin={descriptor.builtin})"
+        )
+
+    def get(self, category: PluginCategory, plugin_id: str) -> PluginDescriptor | None:
+        """按分类与 ID 获取插件描述。"""
+        return self._registry[category].get(plugin_id)
+
+    def list_by_category(
+        self, category: PluginCategory, enabled_only: bool = False
+    ) -> list[PluginDescriptor]:
+        """列出指定扩展点下的全部插件。"""
+        items = list(self._registry[category].values())
+        if enabled_only:
+            return [item for item in items if item.enabled]
+        return items
+
+    def list_all(self) -> list[dict[str, Any]]:
+        """导出全量插件状态清单。"""
+        result: list[dict[str, Any]] = []
+        for cat in PluginCategory:
+            for desc in self._registry[cat].values():
+                result.append(desc.to_public_dict())
+        return result
+
+    def set_enabled(self, category: PluginCategory, plugin_id: str, enabled: bool) -> bool:
+        """动态启用或禁用插件。"""
+        desc = self.get(category, plugin_id)
+        if not desc:
+            return False
+        desc.enabled = enabled
+        return True
+
+    def discover_external_plugins(self, plugins_root: Path) -> int:
+        """扫描 `plugins/<category>/*.py` 动态加载外部插件。
+
+        约定：外部插件模块导出 `register(manager: PluginManager) -> None`。
+        """
+        loaded = 0
+        if not plugins_root.exists():
+            return 0
+
+        for cat in PluginCategory:
+            cat_dir = plugins_root / cat.value
+            if not cat_dir.exists():
+                continue
+            for py_file in sorted(cat_dir.glob("*.py")):
+                if py_file.name.startswith("_"):
+                    continue
+                try:
+                    module_name = f"alphapulse_ext_{cat.value}_{py_file.stem}"
+                    spec = importlib.util.spec_from_file_location(module_name, py_file)
+                    if spec is None or spec.loader is None:
+                        continue
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    register_fn = getattr(module, "register", None) or getattr(
+                        module, "register_plugin", None
+                    )
+                    if callable(register_fn):
+                        register_fn(self)
+                        loaded += 1
+                    else:
+                        logger.warning(f"跳过外部插件 {py_file}：未定义 register(manager) 入口")
+                except Exception as exc:  # noqa: BLE001
+                    logger.error(f"加载外部插件失败 [{py_file}]: {exc}")
+        return loaded
+
+
+plugin_manager = PluginManager()

@@ -1,0 +1,18 @@
+{
+  "name": "magpie-plugin-alphapulse",
+  "version": "1.0.0",
+  "description": "Magpie ecosystem agent plugin for AlphaPulse A-Share AI Workbench",
+  "type": "module",
+  "main": "./agent.js",
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "alphapulse",
+    "llm-gateway",
+    "a-share"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "agent": "./agent.js"
+  }
+}

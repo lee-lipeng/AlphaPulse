@@ -1,0 +1,15 @@
+{
+  "name": "alphapulse-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AlphaPulse A 股智能投研与交易决策工作台原生桌面端（Windows / macOS / Linux）",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "check": "cargo check --manifest-path src-tauri/Cargo.toml"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.0"
+  }
+}

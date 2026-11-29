@@ -1,0 +1,46 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+coverage/
+htmlcov/
+.coverage
+
+# Node / Frontend / Desktop (Tauri)
+node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/.eslintcache
+desktop/node_modules/
+desktop/src-tauri/target/
+*.local
+
+# 本地数据湖、业务库、日志与敏感凭据
+data/
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+*.duckdb
+*.duckdb.wal
+*.parquet
+*.log
+*.bak
+*.pid
+.env
+.env.*
+!.env.example
+.master.key
+llm.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

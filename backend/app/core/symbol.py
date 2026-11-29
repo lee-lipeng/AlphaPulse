@@ -1,0 +1,222 @@
+"""A 股证券代码标准化与板块规则工具。
+
+系统内部统一采用标准代码格式 `XXXXXX.SH` / `XXXXXX.SZ` / `XXXXXX.BJ`（与同花顺扶摇 thscode 一致），
+由各数据源适配器通过本模块方法双向转换，彻底消除多源格式不一致引发的错配问题。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from enum import StrEnum
+
+
+class Exchange(StrEnum):
+    """中国证券交易所代码枚举。"""
+
+    SH = "SH"  # 上海证券交易所
+    SZ = "SZ"  # 深圳证券交易所
+    BJ = "BJ"  # 北京证券交易所
+
+
+class MarketBoard(StrEnum):
+    """A 股细分区块/品种类型。"""
+
+    MAIN = "main"          # 主板 (10% / ST 5%)
+    CHINEXT = "chinext"    # 创业板 (20%)
+    STAR = "star"          # 科创板 (20%)
+    BSE = "bse"            # 北交所 (30%)
+    ETF = "etf"            # 场内 ETF (10% / 20%)
+    INDEX = "index"        # 市场指数
+
+
+# 核心宽基与风格指数标准码映射（OPT-09 补充中证红利与国证2000小微盘标尺）
+CORE_INDICES: dict[str, str] = {
+    "000001.SH": "上证指数",
+    "399001.SZ": "深证成指",
+    "399006.SZ": "创业板指",
+    "000300.SH": "沪深300",
+    "000905.SH": "中证500",
+    "000852.SH": "中证1000",
+    "399303.SZ": "国证2000",
+    "000922.SH": "中证红利",
+    "000688.SH": "科创50",
+    "899050.BJ": "北证50",
+}
+
+_STD_RE = re.compile(r"^(\d{6})\.(SH|SZ|BJ)$", re.IGNORECASE)
+_PREFIX_RE = re.compile(r"^(sh|sz|bj)\.?(\d{6})$", re.IGNORECASE)
+_DIGITS_RE = re.compile(r"^(\d{6})$")
+
+
+@dataclass(frozen=True, slots=True)
+class NormalizedSymbol:
+    """标准化证券标识。"""
+
+    code: str
+    exchange: Exchange
+    is_index: bool = False
+
+    @property
+    def standard(self) -> str:
+        """标准格式 / 扶摇 thscode 格式，例如 600519.SH。"""
+        return f"{self.code}.{self.exchange.value}"
+
+    @property
+    def tencent_code(self) -> str:
+        """腾讯/新浪行情前缀格式，例如 sh600519。"""
+        return f"{self.exchange.value.lower()}{self.code}"
+
+    @property
+    def baostock_code(self) -> str:
+        """Baostock 格式，例如 sh.600519。"""
+        return f"{self.exchange.value.lower()}.{self.code}"
+
+    @property
+    def eastmoney_secid(self) -> str:
+        """东方财富 secid 格式：沪市 1.xxxxxx，深市/北交所 0.xxxxxx。"""
+        market_id = "1" if self.exchange == Exchange.SH else "0"
+        return f"{market_id}.{self.code}"
+
+    @property
+    def board(self) -> MarketBoard:
+        """根据证券代码前缀推断所属板块。"""
+        if self.is_index or self.standard in CORE_INDICES:
+            return MarketBoard.INDEX
+        if self.exchange == Exchange.BJ:
+            return MarketBoard.BSE
+        if self.exchange == Exchange.SH:
+            if self.code.startswith(("688", "689")):
+                return MarketBoard.STAR
+            if self.code.startswith(("51", "56", "58")):
+                return MarketBoard.ETF
+            return MarketBoard.MAIN
+        # 深交所
+        if self.code.startswith(("300", "301")):
+            return MarketBoard.CHINEXT
+        if self.code.startswith(("15", "16")):
+            return MarketBoard.ETF
+        if self.code.startswith("399"):
+            return MarketBoard.INDEX
+        return MarketBoard.MAIN
+
+
+def infer_exchange(code: str, is_index: bool = False) -> Exchange:
+    """仅根据 6 位纯数字代码推断交易所。"""
+    if is_index:
+        if code.startswith("399"):
+            return Exchange.SZ
+        if code.startswith("899"):
+            return Exchange.BJ
+        return Exchange.SH
+
+    if code.startswith(("60", "68", "51", "56", "58", "90")):
+        return Exchange.SH
+    if code.startswith(("00", "30", "15", "16", "20", "39")):
+        return Exchange.SZ
+    if code.startswith(("4", "8", "92")):
+        return Exchange.BJ
+    raise ValueError(f"无法从代码 {code!r} 自动推断交易所，请显式附带 .SH/.SZ/.BJ 后缀")
+
+
+def normalize_symbol(raw: str, is_index: bool = False) -> NormalizedSymbol:
+    """将任意常见格式的 A 股代码统一转换为 NormalizedSymbol。"""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("证券代码不能为空")
+
+    if m := _STD_RE.match(cleaned):
+        code, exch = m.group(1), Exchange(m.group(2).upper())
+        detected_index = is_index or f"{code}.{exch.value}" in CORE_INDICES or code.startswith("399")
+        return NormalizedSymbol(code=code, exchange=exch, is_index=detected_index)
+
+    if m := _PREFIX_RE.match(cleaned):
+        exch, code = Exchange(m.group(1).upper()), m.group(2)
+        detected_index = is_index or f"{code}.{exch.value}" in CORE_INDICES or code.startswith("399")
+        return NormalizedSymbol(code=code, exchange=exch, is_index=detected_index)
+
+    if m := _DIGITS_RE.match(cleaned):
+        code = m.group(1)
+        exch = infer_exchange(code, is_index=is_index)
+        return NormalizedSymbol(code=code, exchange=exch, is_index=is_index)
+
+    raise ValueError(f"不支持的证券代码格式: {raw!r}")
+
+
+def get_limit_pct(symbol: str, name: str = "") -> float:
+    """获取个股当日涨跌幅限制比例（如 0.10 / 0.20 / 0.30 / 0.05）。"""
+    norm = normalize_symbol(symbol)
+    upper_name = name.upper()
+    if norm.board == MarketBoard.BSE:
+        return 0.30
+    if norm.board in (MarketBoard.STAR, MarketBoard.CHINEXT):
+        return 0.20
+    if "ST" in upper_name:
+        return 0.05
+    return 0.10
+
+
+def calc_limit_prices(prev_close: float, symbol: str, name: str = "") -> tuple[float, float]:
+    """按 A 股最小变动价位四舍五入规则精确计算当日涨停价与跌停价（自动跳过 N/C 无涨跌幅限制新股）。"""
+    if prev_close <= 0:
+        return 0.0, 0.0
+    clean_name = name.strip().upper()
+    if clean_name.startswith(("N", "C")) and not clean_name.startswith(("ST", "*ST")):
+        return 0.0, 0.0
+    norm = normalize_symbol(symbol)
+    digits = 3 if norm.board == MarketBoard.ETF else 2
+    pct = get_limit_pct(symbol, name)
+    # 加 1e-8 修正 IEEE 754 浮点半数截断（如 10.05 * 1.10 = 11.055 -> 11.06）
+    up_limit = round(prev_close * (1.0 + pct) + 1e-8, digits)
+    down_limit = round(prev_close * (1.0 - pct) + 1e-8, digits)
+    return up_limit, down_limit
+
+
+# 东方财富 push2ex / hybk 等接口常见 4 字截断行业名还原字典
+_TRUNCATED_THEME_MAP: dict[str, str] = {
+    "汽车零部": "汽车零部件",
+    "计算机设": "计算机设备",
+    "自动化设": "自动化设备",
+    "互联网服": "互联网服务",
+    "房地产开": "房地产开发",
+    "房地产服": "房地产服务",
+    "非金属材": "非金属材料",
+    "电子化学": "电子化学品",
+    "光学光电": "光学光电子",
+    "工程咨询": "工程咨询服务",
+    "生物制品": "生物制品",
+    "其他电源": "其他电源设备",
+    "家用轻工": "家用轻工",
+    "商业百货": "商业百货",
+    "化学制药": "化学制药",
+    "中药Ⅱ": "中药",
+    "白酒Ⅱ": "白酒",
+    "IT服务Ⅱ": "IT服务",
+    "软件开发": "软件开发",
+}
+
+
+def normalize_theme_name(raw: str) -> str:
+    """还原上游 4 字截断行业简称并去除申万二级罗马数字后缀噪音。"""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if s in _TRUNCATED_THEME_MAP:
+        return _TRUNCATED_THEME_MAP[s]
+    if s.endswith(("Ⅱ", "Ⅲ")) and len(s) >= 3:
+        s = s[:-1].strip()
+    return _TRUNCATED_THEME_MAP.get(s, s)
+
+
+def get_regulatory_benchmark(symbol: str) -> str:
+    """返回交易所严重异常波动偏离值计算所对标的基准指数代码（OPT-11）。"""
+    norm = normalize_symbol(symbol)
+    if norm.board == MarketBoard.STAR:
+        return "000688.SH"
+    if norm.board == MarketBoard.CHINEXT:
+        return "399006.SZ"
+    if norm.board == MarketBoard.BSE:
+        return "899050.BJ"
+    if norm.exchange == Exchange.SZ:
+        return "399001.SZ"
+    return "000001.SH"

@@ -1,0 +1,795 @@
+/**
+ * 系统配置页（SettingsPage · v2.0）：
+ * 1. 终端界面与实时交互偏好（标准/紧凑密度模式、盘中自动轮询总开关、报价跳动闪烁开关）；
+ * 2. 模型网关（Magpie 本地网关探测与接管 / LiteLLM 多供应商直连，支持 Ctrl+S 保存）；
+ * 3. 免费数据源健康监控与同花顺·扶摇掩码密钥配置；
+ * 4. 已注册插件启停治理。
+ */
+
+import { useCallback, useEffect, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { RefreshCw, RotateCcw, Save } from "lucide-react";
+import {
+  Button,
+  Field,
+  Input,
+  Kbd,
+  PageHeader,
+  Panel,
+  SecretInput,
+  Segmented,
+  Select,
+  Switch,
+} from "../components/ui/primitives";
+import { api } from "../lib/api";
+import {
+  QUOTE_MODE_OPTIONS,
+  THEME_CATALOG,
+  useSettings,
+  type Density,
+  type QuoteColorMode,
+} from "../stores/settings";
+import { toast } from "../stores/toast";
+
+export function SettingsPage() {
+  const queryClient = useQueryClient();
+
+  // 界面与交互全局设置
+  const theme = useSettings((s) => s.theme);
+  const setTheme = useSettings((s) => s.setTheme);
+  const quoteColorMode = useSettings((s) => s.quoteColorMode);
+  const setQuoteColorMode = useSettings((s) => s.setQuoteColorMode);
+  const density = useSettings((s) => s.density);
+  const setDensity = useSettings((s) => s.setDensity);
+  const autoRefresh = useSettings((s) => s.autoRefresh);
+  const setAutoRefresh = useSettings((s) => s.setAutoRefresh);
+  const tickFlash = useSettings((s) => s.tickFlash);
+  const setTickFlash = useSettings((s) => s.setTickFlash);
+  const refreshOverrides = useSettings((s) => s.refreshOverrides);
+  const setRefreshOverride = useSettings((s) => s.setRefreshOverride);
+
+  const [fuyaoKey, setFuyaoKey] = useState("");
+  const [gatewayMode, setGatewayMode] = useState<"magpie" | "litellm_direct">("litellm_direct");
+  const [magpieUrl, setMagpieUrl] = useState("http://127.0.0.1:3425");
+  const [defaultModel, setDefaultModel] = useState("deepseek/deepseek-chat");
+  const [fastModel, setFastModel] = useState("");
+  const [reasoningModel, setReasoningModel] = useState("");
+  const [directKey, setDirectKey] = useState("");
+  const [directBase, setDirectBase] = useState("");
+  const [magpieModels, setMagpieModels] = useState<string[]>([]);
+  const [manualModelInput, setManualModelInput] = useState(false);
+  const [hydratedLlm, setHydratedLlm] = useState(false);
+
+  const [busyAction, setBusyAction] = useState<string>("");
+
+  const healthQuery = useQuery({
+    queryKey: ["system-health"],
+    queryFn: ({ signal }) => api.getSystemHealth({ signal }),
+  });
+
+  const llmQuery = useQuery({
+    queryKey: ["llm-config"],
+    queryFn: ({ signal }) => api.getLLMConfig({ signal }),
+  });
+
+  const pluginsQuery = useQuery({
+    queryKey: ["system-plugins"],
+    queryFn: ({ signal }) => api.getPlugins({ signal }),
+  });
+
+  const toMagpieModelValue = (rawId: string) =>
+    rawId.startsWith("openai/") ? rawId : `openai/${rawId}`;
+
+  // 首次获取后端 LLM 配置时同步至表单状态
+  useEffect(() => {
+    const cfg = llmQuery.data?.config;
+    if (!cfg || hydratedLlm) return;
+    setHydratedLlm(true);
+    setGatewayMode(cfg.gateway_mode);
+    setMagpieUrl(cfg.magpie_gateway_url || "http://127.0.0.1:3425");
+    setDefaultModel(cfg.default_model);
+    setFastModel(cfg.fast_model);
+    setReasoningModel(cfg.reasoning_model);
+    setMagpieModels(cfg.available_models_snapshot || []);
+
+    if (
+      cfg.gateway_mode === "magpie" &&
+      (!cfg.available_models_snapshot || cfg.available_models_snapshot.length === 0)
+    ) {
+      api
+        .probeMagpie(cfg.magpie_gateway_url || "http://127.0.0.1:3425", false)
+        .then((probeRes) => {
+          if (probeRes.online && probeRes.models.length > 0) {
+            setMagpieModels(probeRes.models);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [llmQuery.data?.config, hydratedLlm]);
+
+  const saveLLMConfig = useCallback(async () => {
+    if (!defaultModel.trim()) {
+      toast.error("主力模型名称不能为空");
+      return;
+    }
+    setBusyAction("save-llm");
+    try {
+      const providerPrefix = defaultModel.includes("/") ? defaultModel.split("/")[0] : "openai";
+      const directProviders =
+        gatewayMode === "litellm_direct" && (directKey.trim() || directBase.trim())
+          ? {
+              [providerPrefix]: {
+                ...(directKey.trim() ? { api_key: directKey.trim() } : {}),
+                ...(directBase.trim() ? { api_base: directBase.trim() } : {}),
+              },
+            }
+          : {};
+
+      const res = await api.updateLLMConfig({
+        gateway_mode: gatewayMode,
+        magpie_gateway_url: magpieUrl.trim(),
+        api_base: `${magpieUrl.trim().replace(/\/+$/, "")}/v1`,
+        default_model: defaultModel.trim(),
+        fast_model: fastModel.trim(),
+        reasoning_model: reasoningModel.trim(),
+        direct_providers: directProviders,
+      });
+      setDirectKey("");
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["llm-config"] }),
+        queryClient.invalidateQueries({ queryKey: ["system-health"] }),
+      ]);
+      toast.ok(`模型网关配置已写入 ${res.config.config_path} 并热重载`);
+    } catch (err) {
+      toast.error((err as Error).message || "保存模型配置失败");
+    } finally {
+      setBusyAction("");
+    }
+  }, [defaultModel, gatewayMode, directKey, directBase, magpieUrl, fastModel, reasoningModel, queryClient]);
+
+  // 支持 Ctrl+S 保存模型配置
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void saveLLMConfig();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [saveLLMConfig]);
+
+  const handleSaveFuyao = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fuyaoKey.trim()) {
+      toast.error("请输入同花顺·扶摇 API Key");
+      return;
+    }
+    setBusyAction("fuyao");
+    try {
+      await api.updateProviderConfig("fuyao", {
+        enabled: true,
+        priority: 10,
+        api_key: fuyaoKey.trim(),
+      });
+      setFuyaoKey("");
+      await healthQuery.refetch();
+      toast.ok("同花顺·扶摇 API Key 已加密保存并激活");
+    } catch (err) {
+      toast.error((err as Error).message || "保存扶摇 Key 失败");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleProbeMagpie = async (autoActivate: boolean) => {
+    setBusyAction("probe-magpie");
+    try {
+      const res = await api.probeMagpie(magpieUrl.trim(), autoActivate);
+      if (res.online) toast.ok(res.message);
+      else toast.error(res.message);
+
+      if (res.online && res.models.length > 0) {
+        setMagpieModels(res.models);
+        setManualModelInput(false);
+      }
+      if (res.activated && res.config) {
+        setGatewayMode("magpie");
+        setDefaultModel(res.config.default_model);
+        setFastModel(res.config.fast_model);
+        setReasoningModel(res.config.reasoning_model);
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ["llm-config"] }),
+          queryClient.invalidateQueries({ queryKey: ["system-health"] }),
+        ]);
+      }
+    } catch (err) {
+      toast.error((err as Error).message || "探测 Magpie 网关失败");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleTestLLM = async () => {
+    setBusyAction("test-llm");
+    try {
+      const res = await api.testLLMConnection();
+      toast.ok(`[${res.gateway_mode} · ${res.model}] 连通正常`, { detail: res.content });
+    } catch (err) {
+      toast.error((err as Error).message || "模型连通性测试失败");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleSyncSecurities = async () => {
+    setBusyAction("sync-sec");
+    try {
+      const res = await api.syncSecurities();
+      toast.ok(`证券目录同步完成：${res.synced} 只标的（${res.source}）`);
+      void healthQuery.refetch();
+    } catch (err) {
+      toast.error((err as Error).message || "同步证券目录失败");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const providers = healthQuery.data?.providers || [];
+  const llmCfg = llmQuery.data?.config ?? null;
+  const presets = llmQuery.data?.presets || [];
+  const plugins = pluginsQuery.data?.items || [];
+  const pluginsDir = pluginsQuery.data?.plugins_dir || "";
+  const overrideCount = Object.keys(refreshOverrides).length;
+
+  return (
+    <div className="space-y-4">
+      <PageHeader title="系统配置" meta="界面与实时交互偏好、模型网关、零付费多源路由与插件治理" />
+
+      {/* 1. 终端皮肤、涨跌语义色与实时交互偏好 */}
+      <Panel
+        title="外观皮肤与实时交互偏好"
+        meta="6 套金融级深浅皮肤 · 切换后全站与图表零闪烁热重载并持久化至本地"
+      >
+        {/* 主题皮肤与涨跌色模式 */}
+        <div className="space-y-3 border-b border-line bg-panel p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-fg-strong">终端主题皮肤（6 套专业预设）</div>
+              <div className="mt-0.5 text-xs text-faint">
+                也可在顶部状态栏随时一键切换或悬停预览
+              </div>
+            </div>
+            <Segmented<QuoteColorMode>
+              size="sm"
+              ariaLabel="涨跌语义色切换"
+              value={quoteColorMode}
+              onChange={setQuoteColorMode}
+              options={QUOTE_MODE_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2 @[640px]/main:grid-cols-3 @[1020px]/main:grid-cols-6">
+            {THEME_CATALOG.map((item) => {
+              const active = item.id === theme;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTheme(item.id)}
+                  className={`flex flex-col gap-1.5 rounded-[5px] border p-2 text-left transition-colors ${
+                    active
+                      ? "border-accent bg-raised text-fg-strong"
+                      : "border-line bg-canvas/60 text-muted hover:border-line-strong hover:text-fg"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="truncate text-xs font-semibold">{item.name}</span>
+                    <span
+                      className="flex h-3.5 w-8 shrink-0 overflow-hidden rounded-[2px] border border-line-strong"
+                      aria-hidden="true"
+                    >
+                      <span className="h-full flex-1" style={{ background: item.canvas }} />
+                      <span className="h-full flex-1" style={{ background: item.panel }} />
+                      <span className="h-full w-2.5" style={{ background: item.accent }} />
+                    </span>
+                  </div>
+                  <span className="truncate text-2xs text-faint">{item.subtitle}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-px bg-line @[760px]/main:grid-cols-2 @[1080px]/main:grid-cols-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-panel p-3.5">
+            <div className="min-w-[160px] flex-1">
+              <div className="text-sm font-semibold text-fg-strong">表格与控件密度</div>
+              <div className="mt-0.5 text-xs text-faint">
+                紧凑模式将行高由 34px 收敛为 28px，单屏可多容纳约 20% 标的行
+              </div>
+            </div>
+            <Segmented<Density>
+              size="sm"
+              ariaLabel="界面密度切换"
+              value={density}
+              onChange={setDensity}
+              options={[
+                { value: "standard", label: "标准" },
+                { value: "compact", label: "紧凑" },
+              ]}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-panel p-3.5">
+            <div className="min-w-[160px] flex-1">
+              <div className="text-sm font-semibold text-fg-strong">盘中自适应自动刷新</div>
+              <div className="mt-0.5 text-xs text-faint">
+                开启后按竞价/连续交易时段自动轮询，切到后台标签页自动暂停
+                {overrideCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      Object.keys(refreshOverrides).forEach((k) => setRefreshOverride(k, undefined));
+                      toast.ok("已恢复全部页面的默认时段轮询策略", { durationMs: 2000 });
+                    }}
+                    className="ml-1.5 text-accent hover:underline"
+                  >
+                    (重置 {overrideCount} 个页面自定义频率)
+                  </button>
+                )}
+              </div>
+            </div>
+            <Switch
+              ariaLabel="盘中自动刷新总开关"
+              on={autoRefresh}
+              onChange={() => setAutoRefresh(!autoRefresh)}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-panel p-3.5">
+            <div className="min-w-[160px] flex-1">
+              <div className="text-sm font-semibold text-fg-strong">实时报价跳动闪烁</div>
+              <div className="mt-0.5 text-xs text-faint">
+                WebSocket 推送价格变动时触发 600ms 红/绿微弱底色脉冲
+              </div>
+            </div>
+            <Switch
+              ariaLabel="报价跳动闪烁开关"
+              on={tickFlash}
+              onChange={() => setTickFlash(!tickFlash)}
+            />
+          </div>
+        </div>
+      </Panel>
+
+      {/* 2. 模型网关 */}
+      <section className="panel">
+        <div className="panel-head flex-wrap py-1.5">
+          <div className="flex items-center gap-3">
+            <span className="panel-title">模型网关</span>
+            <Segmented
+              size="sm"
+              ariaLabel="模型网关模式"
+              value={gatewayMode}
+              onChange={setGatewayMode}
+              options={[
+                { value: "magpie", label: "Magpie 本地网关" },
+                { value: "litellm_direct", label: "LiteLLM 直连" },
+              ]}
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              loading={busyAction === "probe-magpie"}
+              disabled={Boolean(busyAction)}
+              onClick={() => void handleProbeMagpie(true)}
+            >
+              探测并切入 Magpie
+            </Button>
+            <Button
+              size="sm"
+              loading={busyAction === "test-llm"}
+              disabled={Boolean(busyAction)}
+              onClick={() => void handleTestLLM()}
+            >
+              连通测试
+            </Button>
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void saveLLMConfig();
+          }}
+          className="grid grid-cols-1 gap-4 p-4 lg:grid-cols-2"
+        >
+          <div className="space-y-3">
+            {gatewayMode === "magpie" ? (
+              <Field
+                label="Magpie 网关地址"
+                hint={
+                  <>
+                    已内置插件{" "}
+                    <code className="num text-muted">integrations/magpie-plugin-alphapulse</code>
+                    。在 Magpie 中切换模型会自动写入{" "}
+                    <code className="num text-muted">
+                      {llmCfg?.config_path || "~/.alphapulse/llm.json"}
+                    </code>{" "}
+                    并热重载。
+                  </>
+                }
+              >
+                <Input
+                  mono
+                  value={magpieUrl}
+                  onChange={(e) => setMagpieUrl(e.target.value)}
+                />
+              </Field>
+            ) : (
+              <>
+                <Field label="直连供应商 API Key（按主力模型前缀匹配，留空沿用已存密钥）">
+                  <SecretInput
+                    value={directKey}
+                    onChange={(e) => setDirectKey(e.target.value)}
+                    placeholder="Ollama 本地模型可留空"
+                  />
+                </Field>
+                <Field label="自定义 API Base（可选）">
+                  <Input
+                    mono
+                    value={directBase}
+                    onChange={(e) => setDirectBase(e.target.value)}
+                    placeholder="例如本地 Ollama：http://127.0.0.1:11434"
+                  />
+                </Field>
+                {llmCfg && Object.keys(llmCfg.direct_providers).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.entries(llmCfg.direct_providers).map(([pid, info]) => (
+                      <span key={pid} className="tag num">
+                        {pid}: {info.has_api_key ? info.api_key_masked : "无 Key"}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="space-y-3">
+            {(() => {
+              const useMagpieSelect =
+                gatewayMode === "magpie" && magpieModels.length > 0 && !manualModelInput;
+              const optionItems = magpieModels.map((m) => ({
+                label: m,
+                value: toMagpieModelValue(m),
+              }));
+              const hasDefaultInOptions = optionItems.some((o) => o.value === defaultModel);
+              const hasFastInOptions =
+                !fastModel || optionItems.some((o) => o.value === fastModel);
+              const hasReasoningInOptions =
+                !reasoningModel || optionItems.some((o) => o.value === reasoningModel);
+
+              return (
+                <>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="label mb-0">
+                        主力模型
+                        {useMagpieSelect
+                          ? `（Magpie 已探测 ${magpieModels.length} 个可用模型）`
+                          : "（LiteLLM 格式）"}
+                      </label>
+                      {gatewayMode === "magpie" && magpieModels.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setManualModelInput((v) => !v)}
+                          className="text-xs text-accent hover:underline"
+                        >
+                          {manualModelInput ? "切回下拉选择" : "改为手动输入"}
+                        </button>
+                      )}
+                    </div>
+                    {useMagpieSelect ? (
+                      <Select
+                        value={defaultModel}
+                        onChange={(e) => setDefaultModel(e.target.value)}
+                        className="num"
+                      >
+                        {!hasDefaultInOptions && defaultModel && (
+                          <option value={defaultModel}>{defaultModel}（当前配置）</option>
+                        )}
+                        {optionItems.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </Select>
+                    ) : (
+                      <Input
+                        mono
+                        value={defaultModel}
+                        onChange={(e) => setDefaultModel(e.target.value)}
+                      />
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label="快速模型（可选）">
+                      {useMagpieSelect ? (
+                        <Select
+                          value={fastModel}
+                          onChange={(e) => setFastModel(e.target.value)}
+                          className="num"
+                        >
+                          <option value="">（留空沿用主力模型）</option>
+                          {!hasFastInOptions && fastModel && (
+                            <option value={fastModel}>{fastModel}</option>
+                          )}
+                          {optionItems.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </Select>
+                      ) : (
+                        <Input
+                          mono
+                          value={fastModel}
+                          onChange={(e) => setFastModel(e.target.value)}
+                          placeholder="留空沿用主力"
+                        />
+                      )}
+                    </Field>
+                    <Field label="推理模型（可选）">
+                      {useMagpieSelect ? (
+                        <Select
+                          value={reasoningModel}
+                          onChange={(e) => setReasoningModel(e.target.value)}
+                          className="num"
+                        >
+                          <option value="">（留空沿用主力模型）</option>
+                          {!hasReasoningInOptions && reasoningModel && (
+                            <option value={reasoningModel}>{reasoningModel}</option>
+                          )}
+                          {optionItems.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </Select>
+                      ) : (
+                        <Input
+                          mono
+                          value={reasoningModel}
+                          onChange={(e) => setReasoningModel(e.target.value)}
+                          placeholder="deepseek/deepseek-reasoner"
+                        />
+                      )}
+                    </Field>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    {gatewayMode === "magpie" ? (
+                      <div className="flex items-center gap-2 text-xs text-faint">
+                        <span>
+                          {magpieModels.length > 0
+                            ? `下拉列表已同步 Magpie /v1/models（共 ${magpieModels.length} 项）`
+                            : "点击右上角「探测并切入 Magpie」自动获取可用模型下拉列表"}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="flex flex-wrap gap-1.5">
+                        {presets.slice(0, 6).map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => setDefaultModel(p.example_models[0])}
+                            className="tag transition-colors hover:border-line-hover hover:text-fg-strong"
+                          >
+                            {p.name.replace(/\s*\(.*\)$/, "")}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      loading={busyAction === "save-llm"}
+                      disabled={Boolean(busyAction)}
+                    >
+                      {busyAction !== "save-llm" && <Save className="h-3 w-3" />}
+                      保存配置 <Kbd className="ml-1">Ctrl+S</Kbd>
+                    </Button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </form>
+      </section>
+
+      {/* 3. 数据源路由与健康表格 */}
+      <section className="panel">
+        <div className="panel-head flex-wrap py-1.5">
+          <span className="panel-title">零付费数据源路由</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <form onSubmit={(e) => void handleSaveFuyao(e)} className="flex items-center gap-1.5">
+              <SecretInput
+                controlSize="sm"
+                value={fuyaoKey}
+                onChange={(e) => setFuyaoKey(e.target.value)}
+                placeholder="fuyao.aicubes.cn 免费 API Key"
+                className="w-56"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                variant="primary"
+                loading={busyAction === "fuyao"}
+                disabled={Boolean(busyAction)}
+              >
+                保存扶摇 Key
+              </Button>
+            </form>
+            <Button
+              size="sm"
+              loading={busyAction === "sync-sec"}
+              disabled={Boolean(busyAction)}
+              onClick={() => void handleSyncSecurities()}
+            >
+              {busyAction !== "sync-sec" && <RefreshCw className="h-3 w-3" />}
+              同步证券目录
+            </Button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="dt">
+            <thead>
+              <tr>
+                <th>数据源</th>
+                <th>优先级</th>
+                <th>状态</th>
+                <th className="text-right">调用 / 成功率</th>
+                <th className="text-right">均耗</th>
+                <th>能力</th>
+              </tr>
+            </thead>
+            <tbody>
+              {providers.map((p) => (
+                <tr key={p.provider_id}>
+                  <td className="whitespace-nowrap">
+                    <div className="font-medium text-fg-strong">{p.name}</div>
+                    {p.health.last_error && (
+                      <div className="max-w-xs truncate text-xs text-danger">
+                        {p.health.last_error}
+                      </div>
+                    )}
+                  </td>
+                  <td className="num whitespace-nowrap text-muted">P{p.priority}</td>
+                  <td className="whitespace-nowrap">
+                    {(() => {
+                      const isDegraded =
+                        p.available &&
+                        p.health.state === "closed" &&
+                        p.health.total_calls >= 3 &&
+                        p.health.success_rate < 60;
+                      const dotBg = !p.available
+                        ? "var(--color-disabled)"
+                        : p.health.state !== "closed"
+                          ? "var(--color-danger)"
+                          : isDegraded
+                            ? "var(--color-warn)"
+                            : "var(--color-ok)";
+                      const textCls = !p.available
+                        ? "text-faint"
+                        : p.health.state !== "closed"
+                          ? "text-danger"
+                          : isDegraded
+                            ? "text-warn"
+                            : "text-fg";
+                      const statusText = !p.available
+                        ? "待配置 Key"
+                        : p.health.state !== "closed"
+                          ? `熔断 (${p.health.state})`
+                          : isDegraded
+                            ? "部分降级"
+                            : "正常";
+                      return (
+                        <span className="inline-flex items-center gap-1.5 text-sm">
+                          <span className="dot" style={{ background: dotBg }} />
+                          <span className={textCls}>{statusText}</span>
+                          {p.health.state !== "closed" && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                api
+                                  .resetProviderBreaker(p.provider_id)
+                                  .then(() => {
+                                    void healthQuery.refetch();
+                                    toast.ok(`已重置 ${p.name} 熔断器`);
+                                  })
+                                  .catch((err: unknown) =>
+                                    toast.error((err as Error).message || "重置失败")
+                                  )
+                              }
+                              aria-label={`重置 ${p.name} 熔断器`}
+                              className="btn btn-sm btn-ghost px-1"
+                              title="重置熔断器"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })()}
+                  </td>
+                  <td className="num whitespace-nowrap text-right text-fg">
+                    {p.health.total_calls} / {p.health.success_rate}%
+                  </td>
+                  <td className="num whitespace-nowrap text-right text-muted">
+                    {p.health.avg_latency_ms}ms
+                  </td>
+                  <td>
+                    <div className="flex flex-wrap gap-1">
+                      {p.capabilities.map((cap) => (
+                        <span key={cap} className="tag num">
+                          {cap}
+                        </span>
+                      ))}
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* 4. 插件管理 */}
+      <Panel
+        title="已注册插件"
+        meta={`${plugins.length} 项`}
+        actions={<span className="num panel-meta truncate">外部目录：{pluginsDir}</span>}
+      >
+        <div className="grid grid-cols-1 gap-px bg-line @[560px]/main:grid-cols-2 @[980px]/main:grid-cols-4">
+          {plugins.map((plg) => (
+            <div
+              key={`${plg.category}-${plg.plugin_id}`}
+              className="flex items-center justify-between gap-3 bg-panel px-3.5 py-2.5"
+            >
+              <div className="min-w-0">
+                <div className="truncate text-sm font-medium text-fg-strong">{plg.name}</div>
+                <div className="mt-0.5 flex items-center gap-2 text-xs text-faint">
+                  <span className="num">{plg.category}</span>
+                  <span>·</span>
+                  <span>{plg.builtin ? "内置" : "外部"}</span>
+                  <span className="num">v{plg.version}</span>
+                </div>
+              </div>
+              <Switch
+                on={plg.enabled}
+                onChange={() => {
+                  api
+                    .togglePlugin(plg.category, plg.plugin_id, !plg.enabled)
+                    .then(() => {
+                      void pluginsQuery.refetch();
+                      toast.ok(`插件「${plg.name}」已${!plg.enabled ? "启用" : "停用"}`, {
+                        durationMs: 1800,
+                      });
+                    })
+                    .catch((err: unknown) =>
+                      toast.error((err as Error).message || "切换插件状态失败")
+                    );
+                }}
+                title={plg.enabled ? "停用插件" : "启用插件"}
+              />
+            </div>
+          ))}
+        </div>
+      </Panel>
+    </div>
+  );
+}

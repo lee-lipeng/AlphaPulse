@@ -1,0 +1,421 @@
+"""应用依赖装配容器（AppContainer）。
+
+集中管理微内核生命周期：
+- 初始化配置、加密器、SQLite 业务库与 DuckDB 数据湖；
+- 注册内置零付费数据源与社交推送适配器，并扫描 `plugins/` 加载用户外部扩展；
+- 恢复持久化的数据源凭据（如加密保存的同花顺扶摇免费 Key）；
+- 启动 `~/.alphapulse/llm.json` 文件热监听与定时同步任务调度器。
+"""
+
+from __future__ import annotations
+
+import json
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from loguru import logger
+from sqlalchemy import select
+
+from app.ai.agents import MultiAgentResearchService
+from app.ai.gateway import LLMGatewayService
+from app.ai.llm_config import LLMConfigManager
+from app.core.calendar import CN_TZ, trading_calendar
+from app.core.config import Settings, get_settings
+from app.core.crypto import SecretCipher
+from app.core.event_bus import EventBus, event_bus
+from app.core.http import patch_mini_racer_thread_safety, shared_http_pool
+from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager, plugin_manager
+from app.engines.automation import AutomationAlertEngine
+from app.engines.etf_national import NationalEtfEngine
+from app.engines.intraday_strategy import IntradayStrategyEngine
+from app.engines.macro_timing import MacroTimingEngine
+from app.engines.market_sync import MarketSyncService
+from app.engines.news_catalyst import NewsCatalystEngine
+from app.engines.risk_radar import RiskRadarEngine
+from app.engines.screener import ScreenerEngine
+from app.engines.short_term import ShortTermEngine
+from app.engines.technical import TechnicalEngine
+from app.engines.trade_advisor import TradeAdvisorEngine
+from app.engines.trend_sides import TrendAndSidesEngine
+from app.engines.universe import MarketUniverseEngine
+from app.mcp.fuyao_client import FuyaoMcpClient
+from app.mcp.server import AlphaPulseMcpServer
+from app.notifiers.builtin.dingtalk import DingTalkNotifier
+from app.notifiers.builtin.email_smtp import EmailSMTPNotifier
+from app.notifiers.builtin.feishu import FeishuNotifier
+from app.notifiers.builtin.wechat import WeChatNotifier
+from app.notifiers.dispatcher import NotifierDispatcher
+from app.providers.builtin.akshare_provider import AkShareProvider
+from app.providers.builtin.baostock_provider import BaostockProvider
+from app.providers.builtin.eastmoney import EastmoneyDirectProvider
+from app.providers.builtin.fuyao import FuyaoProvider
+from app.providers.builtin.sina import SinaQuoteProvider
+from app.providers.builtin.tdx import TdxNativeProvider
+from app.providers.builtin.tencent import TencentQuoteProvider
+from app.providers.router import DataRouter
+from app.storage.cache import MemoryTTLCache, hot_cache
+from app.storage.db import DatabaseManager
+from app.storage.lake import MarketDataLake
+from app.storage.models import ProviderConfig
+
+
+class AppContainer:
+    """AlphaPulse 全局服务容器。"""
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        self.settings = settings or get_settings()
+        self.cipher = SecretCipher(self.settings.master_key_path)
+        self.event_bus: EventBus = event_bus
+        self.plugin_manager: PluginManager = plugin_manager
+        self.cache: MemoryTTLCache = hot_cache
+        self.db = DatabaseManager(self.settings.sqlite_url)
+        self.lake = MarketDataLake(self.settings.duckdb_path, self.settings.parquet_dir)
+        self.data_router = DataRouter(self.plugin_manager)
+        self.technical_engine = TechnicalEngine(self.plugin_manager)
+        self.market_sync = MarketSyncService(self.data_router, self.lake, self.db)
+        self.llm_config_mgr = LLMConfigManager(self.settings.llm_config_path, self.cipher)
+        self.llm_gateway = LLMGatewayService(self.llm_config_mgr)
+        self.notifier_dispatcher = NotifierDispatcher(self.plugin_manager, self.db, self.cipher)
+        self.fuyao_mcp = FuyaoMcpClient(api_key=self.settings.fuyao_api_key)
+        self.universe_engine = MarketUniverseEngine(
+            self.data_router,
+            self.lake,
+            self.db,
+            self.market_sync,
+            self.cache,
+        )
+        self.macro_engine = MacroTimingEngine(
+            self.data_router,
+            self.lake,
+            self.cache,
+        )
+        self.risk_engine = RiskRadarEngine(
+            self.data_router,
+            self.lake,
+            self.db,
+            self.cache,
+        )
+        self.short_term_engine = ShortTermEngine(
+            self.data_router,
+            self.lake,
+            self.db,
+            self.cache,
+            self.notifier_dispatcher,
+            self.fuyao_mcp,
+            universe_engine=self.universe_engine,
+            market_sync=self.market_sync,
+            macro_engine=self.macro_engine,
+            risk_engine=self.risk_engine,
+        )
+        self.intraday_strategy_engine = IntradayStrategyEngine(
+            self.data_router,
+            self.lake,
+            self.db,
+            self.cache,
+            universe_engine=self.universe_engine,
+            short_term_engine=self.short_term_engine,
+            macro_engine=self.macro_engine,
+            risk_engine=self.risk_engine,
+        )
+        self.trade_advisor = TradeAdvisorEngine(
+            db=self.db,
+            lake=self.lake,
+            cache=self.cache,
+            market_sync=self.market_sync,
+            technical_engine=self.technical_engine,
+            data_router=self.data_router,
+            risk_engine=self.risk_engine,
+            short_term_engine=self.short_term_engine,
+            intraday_engine=self.intraday_strategy_engine,
+        )
+        self.trend_sides_engine = TrendAndSidesEngine(
+            self.data_router,
+            self.lake,
+            self.market_sync,
+            self.technical_engine,
+            self.cache,
+            universe_engine=self.universe_engine,
+            macro_engine=self.macro_engine,
+            risk_engine=self.risk_engine,
+        )
+        self.national_etf_engine = NationalEtfEngine(
+            self.data_router,
+            self.lake,
+            self.market_sync,
+            self.cache,
+            db=self.db,
+        )
+        self.news_engine = NewsCatalystEngine(
+            self.data_router,
+            self.db,
+            self.cache,
+            self.fuyao_mcp,
+        )
+        self.screener_engine = ScreenerEngine(
+            self.data_router,
+            self.lake,
+            self.db,
+            self.market_sync,
+            self.technical_engine,
+            self.plugin_manager,
+            self.cache,
+            universe_engine=self.universe_engine,
+        )
+        self.agent_service = MultiAgentResearchService(
+            self.llm_gateway,
+            self.short_term_engine,
+            self.trend_sides_engine,
+            self.national_etf_engine,
+            self.news_engine,
+            self.screener_engine,
+            db=self.db,
+            router=self.data_router,
+        )
+        self.automation_engine = AutomationAlertEngine(
+            self.data_router,
+            self.db,
+            self.short_term_engine,
+            self.national_etf_engine,
+            self.notifier_dispatcher,
+            web_base_url=self.settings.web_base_url,
+            risk_engine=self.risk_engine,
+            macro_engine=self.macro_engine,
+            universe_engine=self.universe_engine,
+            intraday_engine=self.intraday_strategy_engine,
+        )
+        self.mcp_server = AlphaPulseMcpServer(self)
+        self.scheduler = AsyncIOScheduler(timezone=CN_TZ)
+        self._started = False
+
+    async def startup(self) -> None:
+        """执行全链路启动初始化。"""
+        if self._started:
+            return
+
+        patch_mini_racer_thread_safety()
+        self.settings.ensure_directories()
+        self.lake.initialize()
+        await self.db.initialize()
+        self._register_builtin_plugins()
+        ext_count = self.plugin_manager.discover_external_plugins(self.settings.plugins_dir)
+        if ext_count > 0:
+            logger.info(f"已动态加载 {ext_count} 个外部扩展插件")
+
+        await self._restore_provider_configs()
+        self.llm_config_mgr.load()
+        self.llm_config_mgr.start_watcher()
+        self._configure_scheduler()
+        self._started = True
+        logger.info("AlphaPulse 后端微内核启动完成")
+
+    async def shutdown(self) -> None:
+        """优雅释放所有后台任务与连接池。"""
+        if not self._started:
+            return
+        if self.scheduler.running:
+            self.scheduler.shutdown(wait=False)
+        await self.llm_config_mgr.stop_watcher()
+        await self.cache.clear()
+        await self.data_router.close_all()
+        await shared_http_pool.close()
+        await self.db.close()
+        self.lake.close()
+        self._started = False
+        logger.info("AlphaPulse 后端微内核已优雅关闭")
+
+    def _register_builtin_plugins(self) -> None:
+        """注册所有内置零付费数据源与社交推送适配器。"""
+        providers = [
+            FuyaoProvider(
+                api_key=self.settings.fuyao_api_key,
+                base_url=self.settings.fuyao_base_url,
+            ),
+            TencentQuoteProvider(),
+            TdxNativeProvider(),
+            SinaQuoteProvider(),
+            EastmoneyDirectProvider(),
+            AkShareProvider(),
+            BaostockProvider(),
+        ]
+        for prov in providers:
+            self.plugin_manager.register(
+                PluginDescriptor(
+                    plugin_id=prov.provider_id,
+                    name=prov.display_name,
+                    category=PluginCategory.PROVIDER,
+                    builtin=True,
+                    enabled=True,
+                    description=prov.description,
+                    instance=prov,
+                )
+            )
+
+        # 按 ADR-005：飞书优先，其次微信、钉钉、邮箱
+        notifiers = [
+            FeishuNotifier(),
+            WeChatNotifier(),
+            DingTalkNotifier(),
+            EmailSMTPNotifier(),
+        ]
+        for notif in notifiers:
+            self.plugin_manager.register(
+                PluginDescriptor(
+                    plugin_id=notif.channel_type,
+                    name=notif.display_name,
+                    category=PluginCategory.NOTIFIER,
+                    builtin=True,
+                    enabled=True,
+                    description=notif.description,
+                    instance=notif,
+                )
+            )
+
+    async def _restore_provider_configs(self) -> None:
+        """从 SQLite 恢复用户已保存的加密数据源配置（例如扶摇 API Key）。"""
+        async with self.db.session() as sess:
+            rows = (await sess.execute(select(ProviderConfig))).scalars().all()
+        for row in rows:
+            try:
+                raw_cfg = json.loads(row.config_json or "{}")
+                if raw_cfg.get("api_key"):
+                    raw_cfg["api_key"] = self.cipher.decrypt(str(raw_cfg["api_key"]))
+                    if row.provider_id == "fuyao":
+                        self.fuyao_mcp.configure(api_key=str(raw_cfg["api_key"]))
+                self.data_router.configure_provider(row.provider_id, raw_cfg)
+                self.plugin_manager.set_enabled(PluginCategory.PROVIDER, row.provider_id, row.enabled)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"恢复数据源配置失败 [{row.provider_id}]: {exc}")
+
+    def _configure_scheduler(self) -> None:
+        """配置交易日历感知的定时同步任务（盘前证券目录刷新）。"""
+        async def _daily_directory_job() -> None:
+            if not trading_calendar.is_trading_day():
+                return
+            try:
+                await self.market_sync.sync_security_directory()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"定时同步证券目录失败: {exc}")
+
+        self.scheduler.add_job(
+            _daily_directory_job,
+            trigger="cron",
+            hour=8,
+            minute=35,
+            id="daily_security_directory_sync",
+            replace_existing=True,
+        )
+        # FIX-01：交易日集合竞价三时点自动定格（单次全市场快照落 DuckDB auction_ticks，零额外逐票请求）
+        self.scheduler.add_job(
+            self.automation_engine.run_auction_tick_capture,
+            trigger="cron",
+            hour=9,
+            minute=19,
+            second=50,
+            args=["0919_trial"],
+            id="auction_capture_0919_trial",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self.automation_engine.run_auction_tick_capture,
+            trigger="cron",
+            hour=9,
+            minute=20,
+            second=8,
+            args=["0920_locked"],
+            id="auction_capture_0920_locked",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self.automation_engine.run_auction_tick_capture,
+            trigger="cron",
+            hour=9,
+            minute=25,
+            second=5,
+            args=["0925_final"],
+            id="auction_capture_0925_final",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self.automation_engine.run_auction_brief,
+            trigger="cron",
+            hour=9,
+            minute=26,
+            id="auto_auction_brief_push",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self.automation_engine.run_intraday_alerts,
+            trigger="interval",
+            seconds=60,
+            id="auto_intraday_alerts_poll",
+            replace_existing=True,
+        )
+
+        async def _daily_eod_lake_persist() -> None:
+            if not trading_calendar.is_trading_day():
+                return
+            try:
+                await self.universe_engine.persist_eod_snapshot_to_lake()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"盘后全市场快照批量落湖失败: {exc}")
+
+        self.scheduler.add_job(
+            self.intraday_strategy_engine.record_tail_t1_signals,
+            trigger="cron",
+            hour=14,
+            minute=45,
+            id="intraday_tail_t1_signal_archive",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            _daily_eod_lake_persist,
+            trigger="cron",
+            hour=15,
+            minute=12,
+            id="daily_eod_full_market_lake_sync",
+            replace_existing=True,
+        )
+        async def _daily_concepts_sync() -> None:
+            if not trading_calendar.is_trading_day():
+                return
+            try:
+                await self.universe_engine.sync_security_concepts()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"盘后细分题材概念映射同步失败: {exc}")
+
+        self.scheduler.add_job(
+            _daily_concepts_sync,
+            trigger="cron",
+            hour=15,
+            minute=25,
+            id="daily_security_concepts_sync",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self.automation_engine.run_daily_review_push,
+            trigger="cron",
+            hour=15,
+            minute=35,
+            id="auto_daily_review_push",
+            replace_existing=True,
+        )
+        # DATA-FIX-02：后台渐进式历史日线水合（每 2 分钟静默补齐 60 只活跃股完整历史日线，扩展数据湖成熟池）
+        self.scheduler.add_job(
+            self.market_sync.hydrate_lake_batch,
+            trigger="interval",
+            minutes=2,
+            kwargs={"batch_size": 60},
+            id="background_lake_history_hydrator",
+            replace_existing=True,
+        )
+        self.scheduler.start()
+
+
+_container: AppContainer | None = None
+
+
+def get_container() -> AppContainer:
+    """获取全局应用容器实例。"""
+    global _container
+    if _container is None:
+        _container = AppContainer()
+    return _container

@@ -1,0 +1,200 @@
+"""基于 LiteLLM 的全模型统一网关与 Magpie 生态协同服务。
+
+核心能力：
+1. 借助 LiteLLM 覆盖市面上几乎全部大模型（OpenAI/Claude/Gemini/DeepSeek/Qwen/GLM/Kimi/Ollama/vLLM 等）；
+2. 原生支持 Magpie (`yetone/magpie`) 本地网关自动探测、模型列表同步与流量标识 (`User-Agent: alphapulse/... litellm`)；
+3. 提供防幻觉数据注入的流式（SSE）个股技术面快速诊股能力，强制附带数据溯源与非投资建议免责声明。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import AsyncIterator
+from typing import Any, Literal
+
+# 强制 LiteLLM 使用内置本地模型价格表，避免离线或弱网环境下导入时请求 GitHub 导致启动阻塞
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
+import httpx
+from loguru import logger
+
+from app import __version__
+from app.ai.llm_config import LLMConfigManager
+
+
+def _get_litellm() -> Any:
+    """按需懒加载 LiteLLM，避免应用冷启动时因重量级依赖拖慢首屏响应。"""
+    import litellm
+
+    litellm.telemetry = False
+    litellm.suppress_debug_info = True
+    return litellm
+
+# 常用直连模型供应商预设，供前端快速下拉选择
+SUPPORTED_PROVIDER_PRESETS: list[dict[str, Any]] = [
+    {"id": "magpie", "name": "Magpie 本地统一网关 (推荐)", "example_models": ["openai/deepseek-chat", "openai/claude-sonnet-4", "openai/gemini-2.5-pro"]},
+    {"id": "deepseek", "name": "DeepSeek", "example_models": ["deepseek/deepseek-chat", "deepseek/deepseek-reasoner"]},
+    {"id": "openai", "name": "OpenAI", "example_models": ["openai/gpt-4o", "openai/gpt-4o-mini", "openai/o3-mini"]},
+    {"id": "anthropic", "name": "Anthropic Claude", "example_models": ["anthropic/claude-3-7-sonnet-latest", "anthropic/claude-3-5-haiku-latest"]},
+    {"id": "gemini", "name": "Google Gemini", "example_models": ["gemini/gemini-2.5-pro", "gemini/gemini-2.5-flash"]},
+    {"id": "dashscope", "name": "阿里通义千问 (DashScope)", "example_models": ["dashscope/qwen-max", "dashscope/qwen-plus", "dashscope/qwen-turbo"]},
+    {"id": "zai", "name": "智谱 GLM", "example_models": ["openai/glm-4-plus", "openai/glm-4-flash"]},
+    {"id": "moonshot", "name": "月之暗面 Kimi", "example_models": ["moonshot/moonshot-v1-8k", "moonshot/kimi-k2-0711-preview"]},
+    {"id": "ollama", "name": "本地 Ollama (零成本)", "example_models": ["ollama/qwen2.5:14b", "ollama/deepseek-r1:14b"]},
+    {"id": "openrouter", "name": "OpenRouter 聚合", "example_models": ["openrouter/deepseek/deepseek-r1", "openrouter/anthropic/claude-3.7-sonnet"]},
+]
+
+
+class LLMGatewayService:
+    """AlphaPulse AI 模型网关统一门面。"""
+
+    def __init__(self, config_mgr: LLMConfigManager) -> None:
+        self._cfg_mgr = config_mgr
+        self._ua = f"alphapulse/{__version__} litellm"
+
+    async def probe_magpie(self, gateway_url: str | None = None) -> dict[str, Any]:
+        """探测本地 Magpie 网关存活状态并拉取其 `/v1/models` 模型池列表。"""
+        base = (gateway_url or self._cfg_mgr.current.magpie_gateway_url or "http://127.0.0.1:3425").rstrip("/")
+        v1_url = base if base.endswith("/v1") else f"{base}/v1"
+        headers = {"User-Agent": self._ua}
+        if self._cfg_mgr.current.api_key:
+            headers["Authorization"] = f"Bearer {self._cfg_mgr.current.api_key}"
+
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(3.5, connect=2.0)) as client:
+                resp = await client.get(f"{v1_url}/models", headers=headers)
+                resp.raise_for_status()
+                payload = resp.json()
+                raw_list = payload.get("data", []) if isinstance(payload, dict) else []
+                models = [
+                    str(item.get("id"))
+                    for item in raw_list
+                    if isinstance(item, dict) and item.get("id")
+                ]
+                return {
+                    "online": True,
+                    "gateway_url": base,
+                    "v1_url": v1_url,
+                    "models": models,
+                    "message": f"已探测到 Magpie 网关在线，共发现 {len(models)} 个可用模型/路由组",
+                }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "online": False,
+                "gateway_url": base,
+                "v1_url": v1_url,
+                "models": [],
+                "message": f"未检测到 Magpie 网关运行 ({type(exc).__name__}: {exc})",
+            }
+
+    def _resolve_call_kwargs(
+        self,
+        tier: Literal["default", "fast", "reasoning"] = "default",
+        model_override: str | None = None,
+    ) -> dict[str, Any]:
+        """按网关模式（Magpie / LiteLLM 直连）与任务分级解析 LiteLLM 调用参数。"""
+        cfg = self._cfg_mgr.current
+        if model_override:
+            model = model_override
+        elif tier == "fast" and cfg.fast_model:
+            model = cfg.fast_model
+        elif tier == "reasoning" and cfg.reasoning_model:
+            model = cfg.reasoning_model
+        else:
+            model = cfg.default_model
+
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "extra_headers": {"User-Agent": self._ua},
+            "timeout": 90,
+        }
+
+        if cfg.gateway_mode == "magpie":
+            # 通过 Magpie 本地 OpenAI 兼容网关统一转发，确保模型名带 openai/ 前缀供 LiteLLM 路由
+            if not model.startswith("openai/"):
+                kwargs["model"] = f"openai/{model}"
+            kwargs["api_base"] = cfg.api_base or f"{cfg.magpie_gateway_url.rstrip('/')}/v1"
+            kwargs["api_key"] = cfg.api_key or "magpie-local"
+            return kwargs
+
+        # LiteLLM 直连模式：根据模型前缀自动匹配用户在 direct_providers 中配置的 Key/Base
+        provider_prefix = model.split("/", 1)[0] if "/" in model else "openai"
+        cred = cfg.direct_providers.get(provider_prefix) or cfg.direct_providers.get("default")
+        if cred:
+            if cred.api_key:
+                kwargs["api_key"] = cred.api_key
+            if cred.api_base:
+                kwargs["api_base"] = cred.api_base
+        elif cfg.api_key:
+            kwargs["api_key"] = cfg.api_key
+            if cfg.api_base and provider_prefix == "openai":
+                kwargs["api_base"] = cfg.api_base
+        return kwargs
+
+    async def complete_text(
+        self,
+        messages: list[dict[str, str]],
+        tier: Literal["default", "fast", "reasoning"] = "default",
+        model_override: str | None = None,
+        temperature: float = 0.3,
+    ) -> dict[str, Any]:
+        """执行一次非流式文本补全，返回正文与用量统计。"""
+        litellm = _get_litellm()
+        kwargs = self._resolve_call_kwargs(tier=tier, model_override=model_override)
+        resp = await litellm.acompletion(
+            messages=messages,
+            temperature=temperature,
+            stream=False,
+            **kwargs,
+        )
+        content = resp.choices[0].message.content or ""
+        usage = getattr(resp, "usage", None)
+        return {
+            "model": kwargs["model"],
+            "gateway_mode": self._cfg_mgr.current.gateway_mode,
+            "content": content,
+            "usage": {
+                "prompt_tokens": getattr(usage, "prompt_tokens", 0) if usage else 0,
+                "completion_tokens": getattr(usage, "completion_tokens", 0) if usage else 0,
+                "total_tokens": getattr(usage, "total_tokens", 0) if usage else 0,
+            },
+        }
+
+    async def stream_stock_diagnosis(
+        self,
+        grounded_context: dict[str, Any],
+        user_question: str | None = None,
+        tier: Literal["default", "fast", "reasoning"] = "default",
+    ) -> AsyncIterator[str]:
+        """流式生成基于确定性数据的个股技术面与交易视角速评（严格防幻觉）。"""
+        system_prompt = (
+            "你是 AlphaPulse A 股专业量化投研分析助手。你必须严格遵守以下铁律：\n"
+            "1. 严禁编造任何未在【确定性事实数据包】中出现的价格、涨跌幅、指标数值、财务数据或日期；\n"
+            "2. 必须同时从【右侧趋势视角】与【左侧赔率视角】客观分析，并明确指出看多依据、潜在风险与逻辑证伪条件；\n"
+            "3. 语言简洁专业，使用结构化 Markdown 输出（核心结论 / 技术与量价拆解 / 左右侧双视角观察 / 关键价位与风控提示）；\n"
+            "4. 结尾必须附带“以上分析基于公开历史与实时行情计算，仅供研究参考，不构成任何投资建议”。"
+        )
+        context_json = json.dumps(grounded_context, ensure_ascii=False, indent=2)
+        question = user_question.strip() if user_question else "请基于上述实时行情、均线/MACD/KDJ/RSI/布林带、筹码分布近似与支撑压力位，给出客观的深度技术面诊断。"
+        user_prompt = f"【确定性事实数据包】\n```json\n{context_json}\n```\n\n【分析指令】\n{question}"
+
+        litellm = _get_litellm()
+        kwargs = self._resolve_call_kwargs(tier=tier)
+        logger.info(
+            f"发起 AI 个股流式诊股 [mode={self._cfg_mgr.current.gateway_mode}, model={kwargs['model']}]"
+        )
+        stream_resp = await litellm.acompletion(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.25,
+            stream=True,
+            **kwargs,
+        )
+        async for chunk in stream_resp:
+            delta = chunk.choices[0].delta if chunk.choices else None
+            text = getattr(delta, "content", None) if delta else None
+            if text:
+                yield text

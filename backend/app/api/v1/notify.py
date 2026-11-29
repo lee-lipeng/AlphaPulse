@@ -1,0 +1,244 @@
+"""第三方社交推送中心接口（/api/v1/notify）：飞书优先、微信、钉钉、邮箱管理与测试。"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, select
+
+from app.container import get_container
+from app.core.crypto import SecretCipher
+from app.notifiers.base import MetricItem, NotificationPayload, NotifyPriority
+from app.storage.models import NotifyChannel, NotifyLog
+
+router = APIRouter(prefix="/notify", tags=["社交推送中心"])
+
+# 需做前端脱敏掩码展示的渠道敏感配置字段
+_SENSITIVE_FIELDS = {"webhook_url", "secret", "token", "password"}
+
+
+class NotifyChannelUpsertRequest(BaseModel):
+    """新增或更新推送渠道请求体。"""
+
+    name: str = Field(..., min_length=1, max_length=64)
+    channel_type: str = Field(..., description="feishu / wechat / dingtalk / email 或外部插件类型")
+    enabled: bool = True
+    config: dict[str, Any] = Field(default_factory=dict)
+    topics: list[str] = Field(default_factory=lambda: ["*"])
+    min_priority: NotifyPriority = NotifyPriority.P2
+
+
+def _mask_channel_config(raw: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in raw.items():
+        if k in _SENSITIVE_FIELDS and isinstance(v, str) and v:
+            out[k] = SecretCipher.mask(v)
+            out[f"has_{k}"] = True
+        else:
+            out[k] = v
+    return out
+
+
+@router.get("/types")
+async def list_channel_types() -> dict[str, Any]:
+    """返回全部已注册的社交推送插件类型（飞书排在首位）。"""
+    c = get_container()
+    return {"items": c.notifier_dispatcher.list_supported_channel_types()}
+
+
+@router.get("/channels")
+async def list_channels() -> dict[str, Any]:
+    """查询全部已配置的推送渠道（敏感字段已脱敏）。"""
+    c = get_container()
+    async with c.db.session() as sess:
+        rows = (await sess.execute(select(NotifyChannel).order_by(NotifyChannel.id.asc()))).scalars().all()
+
+    items = []
+    for r in rows:
+        decrypted = json.loads(c.cipher.decrypt(r.encrypted_config) or "{}") if r.encrypted_config else {}
+        items.append(
+            {
+                "id": r.id,
+                "name": r.name,
+                "channel_type": r.channel_type,
+                "enabled": r.enabled,
+                "config": _mask_channel_config(decrypted),
+                "topics": json.loads(r.topics_json or '["*"]'),
+                "min_priority": r.min_priority,
+                "updated_at": r.updated_at.isoformat(),
+            }
+        )
+    return {"items": items}
+
+
+@router.post("/channels")
+async def create_channel(req: NotifyChannelUpsertRequest) -> dict[str, Any]:
+    """创建新的社交推送渠道并加密落库。"""
+    c = get_container()
+    notifier = c.notifier_dispatcher.get_notifier(req.channel_type)
+    if notifier is None:
+        raise HTTPException(status_code=400, detail=f"不支持的推送渠道类型: {req.channel_type}")
+    try:
+        notifier.validate_config(req.config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async with c.db.session() as sess:
+        exists = await sess.scalar(select(NotifyChannel).where(NotifyChannel.name == req.name))
+        if exists:
+            raise HTTPException(status_code=409, detail=f"渠道名称 [{req.name}] 已存在")
+        ch = NotifyChannel(
+            name=req.name.strip(),
+            channel_type=req.channel_type,
+            enabled=req.enabled,
+            encrypted_config=c.notifier_dispatcher.encrypt_config(req.config),
+            topics_json=json.dumps(req.topics, ensure_ascii=False),
+            min_priority=req.min_priority.value,
+            updated_at=datetime.now(UTC),
+        )
+        sess.add(ch)
+        await sess.flush()
+        return {"id": ch.id, "name": ch.name, "channel_type": ch.channel_type}
+
+
+@router.put("/channels/{channel_id}")
+async def update_channel(channel_id: int, req: NotifyChannelUpsertRequest) -> dict[str, Any]:
+    """更新推送渠道（若敏感字段留空，则自动保留既有密文值）。"""
+    c = get_container()
+    notifier = c.notifier_dispatcher.get_notifier(req.channel_type)
+    if notifier is None:
+        raise HTTPException(status_code=400, detail=f"不支持的推送渠道类型: {req.channel_type}")
+
+    async with c.db.session() as sess:
+        ch = await sess.scalar(select(NotifyChannel).where(NotifyChannel.id == channel_id))
+        if ch is None:
+            raise HTTPException(status_code=404, detail="推送渠道不存在")
+
+        old_cfg = json.loads(c.cipher.decrypt(ch.encrypted_config) or "{}") if ch.encrypted_config else {}
+        merged = dict(old_cfg)
+        for k, v in req.config.items():
+            if k in _SENSITIVE_FIELDS and (v is None or v == "" or "***" in str(v)):
+                continue
+            merged[k] = v
+
+        try:
+            notifier.validate_config(merged)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        ch.name = req.name.strip()
+        ch.channel_type = req.channel_type
+        ch.enabled = req.enabled
+        ch.encrypted_config = c.notifier_dispatcher.encrypt_config(merged)
+        ch.topics_json = json.dumps(req.topics, ensure_ascii=False)
+        ch.min_priority = req.min_priority.value
+        ch.updated_at = datetime.now(UTC)
+        return {"updated": True, "id": ch.id}
+
+
+@router.delete("/channels/{channel_id}")
+async def delete_channel(channel_id: int) -> dict[str, Any]:
+    """删除推送渠道。"""
+    c = get_container()
+    async with c.db.session() as sess:
+        res = await sess.execute(delete(NotifyChannel).where(NotifyChannel.id == channel_id))
+        if res.rowcount == 0:
+            raise HTTPException(status_code=404, detail="推送渠道不存在")
+    return {"deleted": True, "id": channel_id}
+
+
+@router.post("/channels/{channel_id}/test")
+async def test_channel(channel_id: int) -> dict[str, Any]:
+    """向指定渠道发送一条高颜值示例金融卡片消息，即时验证连通性与排版效果。"""
+    c = get_container()
+    async with c.db.session() as sess:
+        ch = await sess.scalar(select(NotifyChannel).where(NotifyChannel.id == channel_id))
+    if ch is None:
+        raise HTTPException(status_code=404, detail="推送渠道不存在")
+
+    sample_payload = NotificationPayload(
+        topic="system.test",
+        priority=NotifyPriority.P1,
+        title="AlphaPulse 推送通道连通性测试",
+        summary="飞书 / 微信 / 钉钉 / 邮箱多渠道推送中心已就绪，支持盘中异动、集合竞价与每日 AI 复盘卡片。",
+        metrics=[
+            MetricItem(label="上证指数 (示例)", value="+0.86%", trend="up"),
+            MetricItem(label="沪深300ETF 净申购", value="+18.4 亿", trend="up"),
+            MetricItem(label="市场情绪温度", value="68 / 发酵期", trend="warn"),
+            MetricItem(label="数据源路由", value="全免费双轨正常", trend="neutral"),
+        ],
+        markdown_body="**测试说明**：若您看到此条格式化卡片，说明该渠道签名、网络与模板渲染均配置成功。",
+        tags=["测试消息", "AlphaPulse"],
+        action_url=c.settings.web_base_url,
+    )
+    result = await c.notifier_dispatcher.send_to_channel(
+        ch, sample_payload, bypass_cooldown=True, max_retries=1
+    )
+    if result["status"] != "success":
+        raise HTTPException(status_code=502, detail=f"测试推送失败: {result['error']}")
+    return result
+
+
+@router.get("/logs")
+async def list_notify_logs(limit: int = Query(50, ge=1, le=200)) -> dict[str, Any]:
+    """查询最近推送审计日志。"""
+    c = get_container()
+    async with c.db.session() as sess:
+        rows = (
+            await sess.execute(select(NotifyLog).order_by(NotifyLog.id.desc()).limit(limit))
+        ).scalars().all()
+    return {
+        "items": [
+            {
+                "id": r.id,
+                "channel_name": r.channel_name,
+                "channel_type": r.channel_type,
+                "topic": r.topic,
+                "priority": r.priority,
+                "title": r.title,
+                "status": r.status,
+                "error_message": r.error_message,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ]
+    }
+
+
+class AutomationConfigPatch(BaseModel):
+    """定时自动推送与预警规则配置更新。"""
+
+    auction_brief_enabled: bool | None = None
+    intraday_alert_enabled: bool | None = None
+    intervention_threshold: float | None = Field(default=None, ge=40.0, le=95.0)
+    daily_review_enabled: bool | None = None
+
+
+@router.get("/automation")
+async def get_automation_status() -> dict[str, Any]:
+    """获取定时自动推送任务状态、开关配置与当前生效的自选股价格预警列表。"""
+    return await get_container().automation_engine.get_status()
+
+
+@router.put("/automation")
+async def update_automation_config(req: AutomationConfigPatch) -> dict[str, Any]:
+    """保存定时推送任务开关与护盘监测预警阈值。"""
+    cfg = await get_container().automation_engine.save_config(req.model_dump(exclude_none=True))
+    return {"saved": True, "config": cfg}
+
+
+@router.post("/automation/trigger/{job_name}")
+async def trigger_automation_job(job_name: str) -> dict[str, Any]:
+    """手动立即演练执行指定自动推送/预警任务（auction_brief / intraday_alerts / daily_review）。"""
+    eng = get_container().automation_engine
+    if job_name == "auction_brief":
+        return await eng.run_auction_brief(force=True)
+    if job_name == "intraday_alerts":
+        return await eng.run_intraday_alerts(force=True)
+    if job_name == "daily_review":
+        return await eng.run_daily_review_push(force=True)
+    raise HTTPException(status_code=400, detail=f"未知的自动化任务名: {job_name}")

@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "AlphaPulse 桌面端默认窗口权限集",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

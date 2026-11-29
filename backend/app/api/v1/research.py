@@ -1,0 +1,292 @@
+"""Phase 3 深度投研、趋势左右侧、国家队宽基 ETF、消息面与多策略选股 API 路由。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from app.container import get_container
+
+router = APIRouter(prefix="/research", tags=["Phase3 深度投研与选股"])
+
+
+# =========================================================================
+# FR-06 & FR-09: 趋势周期、市场宽度、风格轮动与左侧/右侧双视角交易分析
+# =========================================================================
+@router.get("/trend")
+async def get_trend_overview() -> dict[str, Any]:
+    """获取多指数趋势周期、市场宽度曲线、宏观择时与风格轮动矩阵（FR-06 / OPT-07~10）。"""
+    return await get_container().trend_sides_engine.get_trend_overview()
+
+
+@router.get("/macro")
+async def get_macro_timing_overview() -> dict[str, Any]:
+    """获取隔夜全球跨市场映射、沪深300股债性价比(ERP)、IF/IH/IC/IM期指基差与股债跷跷板全景（OPT-07 & OPT-08）。"""
+    return await get_container().macro_engine.get_macro_overview()
+
+
+@router.get("/left-right/{symbol}")
+async def get_left_right_analysis(symbol: str) -> dict[str, Any]:
+    """获取单只 A 股或场内 ETF 的左侧安全边际 vs 右侧趋势动量双视角深度分析（FR-09）。"""
+    try:
+        return await get_container().trend_sides_engine.analyze_left_right(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# =========================================================================
+# FR-10 & FR-11: 国家队持仓穿透、三因子疑似护盘监测与各大宽基 ETF 资金流
+# =========================================================================
+@router.get("/national-etf")
+async def get_national_etf_overview(
+    focus_symbol: str = Query("510300.SH", description="查看份额-指数双轴曲线的焦点宽基 ETF 代码"),
+    holder_category: str = Query("ALL", description="国家队机构类别筛选"),
+    window_days: int = Query(250, ge=20, le=600, description="历史份额时间线回溯交易日窗口（如 60/120/250/500）"),
+    report_period: str = Query("LATEST", description="国家队持仓报告期筛选（LATEST/ALL 或具体报告期）"),
+    refresh: bool = Query(False, description="是否强制重新向交易所与数据中心校准最新数据"),
+) -> dict[str, Any]:
+    """获取 18 大宽基 ETF 严格份额资金流矩阵、长周期历史曲线、三因子疑似护盘模型与多季度国家队持仓穿透。"""
+    return await get_container().national_etf_engine.get_overview(
+        focus_symbol=focus_symbol,
+        holder_category=holder_category,
+        window_days=window_days,
+        report_period=report_period,
+        force_refresh=refresh,
+    )
+
+
+# =========================================================================
+# FR-08: 消息面与舆情催化剂聚合引擎
+# =========================================================================
+@router.get("/news")
+async def get_news_feed(
+    importance: str = Query("ALL", description="重要度过滤: ALL/S/A/B/C"),
+    sentiment: str = Query("ALL", description="情绪倾向过滤: ALL/bullish/neutral/bearish"),
+    source: str = Query("ALL", description="来源过滤: ALL/财联社电报/金十数据/同花顺扶摇"),
+    keyword: str = Query("", description="全文或题材关键词"),
+    symbol: str = Query("", description="关联个股代码过滤"),
+    limit: int = Query(50, ge=5, le=120),
+    refresh: bool = Query(False, description="是否强制拉取最新三源电报"),
+) -> dict[str, Any]:
+    """获取财联社 + 金十数据 + 同花顺扶摇三源去重消息面流（含 S/A/B/C 分级与个股关联）。"""
+    return await get_container().news_engine.get_news_feed(
+        importance=importance,
+        sentiment=sentiment,
+        source_filter=source,
+        keyword=keyword,
+        symbol=symbol,
+        limit=limit,
+        force_refresh=refresh,
+    )
+
+
+# =========================================================================
+# FR-13: 多策略选股工厂、可视化 DSL 编排与 T+1/3/5/10 轻量化历史验证
+# =========================================================================
+class ScreenRunRequest(BaseModel):
+    """选股扫描请求体（支持内置策略 ID、自定义策略 ID 或临时可视化 DSL，支持多股票池与 ST/北交所过滤）。"""
+
+    strategy_id: str | None = Field(default=None, description="内置/自定义/插件策略 ID")
+    dsl: dict[str, Any] | None = Field(default=None, description="临时可视化 JSON DSL 条件树")
+    run_backtest: bool = Field(default=True, description="是否同步运行 T+1/3/5/10 真实摩擦成本历史验证")
+    universe_scope: str = Field(default="core", pattern="^(core|watchlist|lake)$", description="股票池范围")
+    exclude_st: bool = Field(default=True, description="是否自动剔除 ST/*ST/退市风险标的")
+    exclude_bse: bool = Field(default=False, description="是否剔除北交所 30% 涨跌幅标的")
+
+
+class CustomStrategyRequest(BaseModel):
+    """创建或更新自定义 DSL 策略请求体。"""
+
+    strategy_id: str | None = Field(default=None)
+    name: str = Field(..., min_length=1, max_length=80)
+    category: str = Field(default="自定义策略", max_length=32)
+    description: str = Field(default="", max_length=400)
+    dsl: dict[str, Any]
+
+
+class PositionSizerRequest(BaseModel):
+    """「以损定仓」动态头寸测算请求体（OPT-19）。"""
+
+    capital: float = Field(default=500_000.0, gt=0, description="账户总资金（元）")
+    risk_pct: float = Field(default=1.5, ge=0.1, le=10.0, description="单笔最大可承受亏损占总本金比例(%)")
+    symbol: str = Field(..., min_length=4, max_length=16, description="计划交易证券代码")
+    entry_price: float = Field(..., gt=0, description="计划买入价")
+    stop_loss_price: float = Field(..., gt=0, description="计划止损价")
+    target_price: float | None = Field(default=None, description="预期目标价（可选，用于测算净盈亏比）")
+    max_single_weight_pct: float = Field(default=35.0, ge=5.0, le=100.0, description="单票最大仓位上限(%)")
+
+
+class PortfolioPositionRequest(BaseModel):
+    """本地模拟持仓新增或更新请求体（OPT-18）。"""
+
+    symbol: str = Field(..., min_length=4, max_length=16)
+    shares: int = Field(..., gt=0)
+    avg_cost: float = Field(..., gt=0)
+    stop_loss: float | None = Field(default=None)
+    target_price: float | None = Field(default=None)
+    theme: str = Field(default="", max_length=64)
+    thesis: str = Field(default="", max_length=255)
+
+
+class PortfolioCapitalRequest(BaseModel):
+    """更新本地模拟账户总本金请求体。"""
+
+    total_capital: float = Field(..., gt=0)
+
+
+@router.get("/screener/strategies")
+async def list_screener_strategies() -> dict[str, Any]:
+    """获取内置经典策略库、外部 Python 策略插件、用户自定义策略与可用因子字段字典。"""
+    return await get_container().screener_engine.list_strategies()
+
+
+@router.post("/screener/run")
+async def run_screener(req: ScreenRunRequest) -> dict[str, Any]:
+    """执行多策略扫描与 A 股 T+1 次日开盘真实摩擦历史胜率验证（OPT-16 & OPT-17）。"""
+    try:
+        return await get_container().screener_engine.run_screen(
+            strategy_id=req.strategy_id,
+            custom_dsl=req.dsl,
+            run_backtest=req.run_backtest,
+            universe_scope=req.universe_scope,
+            exclude_st=req.exclude_st,
+            exclude_bse=req.exclude_bse,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/screener/strategies")
+async def save_custom_strategy(req: CustomStrategyRequest) -> dict[str, Any]:
+    """保存用户自定义可视化 DSL 选股策略。"""
+    try:
+        return await get_container().screener_engine.save_custom_strategy(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/screener/strategies/{strategy_id}")
+async def delete_custom_strategy(strategy_id: str) -> dict[str, Any]:
+    """删除指定用户自定义策略。"""
+    deleted = await get_container().screener_engine.delete_custom_strategy(strategy_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="未找到该自定义策略")
+    return {"deleted": True, "strategy_id": strategy_id}
+
+
+# =========================================================================
+# OPT-18 & OPT-19: 「以损定仓」测算器与本地隐私优先模拟组合风控账本
+# =========================================================================
+@router.post("/position-sizer")
+async def calculate_position_size(req: PositionSizerRequest) -> dict[str, Any]:
+    """执行「以损定仓」头寸规模与扣费后净盈亏比测算（适配科创板 200 股起购与主板百股整手）。"""
+    try:
+        return get_container().risk_engine.calculate_position_size(
+            capital=req.capital,
+            risk_pct=req.risk_pct,
+            raw_symbol=req.symbol,
+            entry_price=req.entry_price,
+            stop_loss_price=req.stop_loss_price,
+            target_price=req.target_price,
+            max_single_weight_pct=req.max_single_weight_pct,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+async def _enrich_portfolio_payload(c: Any, pf: dict[str, Any]) -> dict[str, Any]:
+    """统一为模拟持仓响应挂载 ADVICE-02 移动止盈教练与 ADVICE-04 隐性赛道集中度评估。"""
+    positions = pf.get("positions") or []
+    q_map: dict[str, Any] = {}
+    if positions:
+        try:
+            qs, _ = await c.data_router.fetch_spot_quotes([p["symbol"] for p in positions])
+            q_map = {q.symbol: q for q in qs}
+        except Exception:  # noqa: BLE001
+            q_map = {}
+    pf["exit_coach"] = await c.trade_advisor.evaluate_portfolio_exits(positions, q_map)
+    pf["concentration_report"] = await c.trade_advisor.evaluate_hidden_sector_concentration(
+        positions, float(pf.get("total_capital") or 0.0)
+    )
+    return pf
+
+
+@router.get("/portfolio")
+async def get_simulated_portfolio() -> dict[str, Any]:
+    """获取本地模拟持仓账本、实时浮动盈亏、方向集中度与情绪周期仓位纪律体检（OPT-18）。"""
+    c = get_container()
+    sent_score: float | None = None
+    sent_stage = ""
+    try:
+        cached_sent = await c.cache.get("short_term:sentiment_ladder")
+        if cached_sent and isinstance(cached_sent, dict):
+            s = cached_sent.get("sentiment") or {}
+            sent_score = float(s.get("score")) if s.get("score") is not None else None
+            sent_stage = str(s.get("stage") or "")
+    except Exception:  # noqa: BLE001
+        pass
+    pf = await c.risk_engine.get_portfolio_overview(
+        sentiment_score=sent_score, sentiment_stage=sent_stage
+    )
+    return await _enrich_portfolio_payload(c, pf)
+
+
+@router.get("/portfolio/exit-coach")
+async def get_portfolio_exit_coach() -> dict[str, Any]:
+    """获取模拟持仓四维卖点与移动保本/ATR追踪止盈教练诊断（ADVICE-02）。"""
+    c = get_container()
+    pf = await c.risk_engine.get_portfolio_overview()
+    positions = pf.get("positions") or []
+    q_map: dict[str, Any] = {}
+    if positions:
+        try:
+            qs, _ = await c.data_router.fetch_spot_quotes([p["symbol"] for p in positions])
+            q_map = {q.symbol: q for q in qs}
+        except Exception:  # noqa: BLE001
+            q_map = {}
+    items = await c.trade_advisor.evaluate_portfolio_exits(positions, q_map)
+    return {"items": items, "count": len(items)}
+
+
+@router.post("/portfolio")
+async def upsert_simulated_position(req: PortfolioPositionRequest) -> dict[str, Any]:
+    """新增或更新一笔本地模拟持仓（同步返回最新止盈教练与集中度诊断）。"""
+    c = get_container()
+    try:
+        pf = await c.risk_engine.upsert_position(
+            raw_symbol=req.symbol,
+            shares=req.shares,
+            avg_cost=req.avg_cost,
+            stop_loss=req.stop_loss,
+            target_price=req.target_price,
+            theme=req.theme,
+            thesis=req.thesis,
+        )
+        return await _enrich_portfolio_payload(c, pf)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/portfolio/{symbol}")
+async def delete_simulated_position(symbol: str) -> dict[str, Any]:
+    """删除指定本地模拟持仓记录。"""
+    c = get_container()
+    try:
+        pf = await c.risk_engine.delete_position(symbol)
+        return await _enrich_portfolio_payload(c, pf)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/portfolio/capital")
+async def update_portfolio_capital(req: PortfolioCapitalRequest) -> dict[str, Any]:
+    """修改本地模拟账户总本金规模。"""
+    c = get_container()
+    try:
+        await c.risk_engine.set_total_capital(req.total_capital)
+        pf = await c.risk_engine.get_portfolio_overview()
+        return await _enrich_portfolio_payload(c, pf)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

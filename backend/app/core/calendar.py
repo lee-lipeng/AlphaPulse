@@ -1,0 +1,162 @@
+"""中国 A 股交易日历与盘面时段状态机。
+
+用于交易日历感知调度：
+- 非交易日与午休时段自动暂停高频外部轮询，保护免费接口免遭限流；
+- 精准识别 09:15-09:20（可撤单试盘）与 09:20-09:25（不可撤单真实竞价）两阶段。
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, time, timedelta
+from enum import StrEnum
+from zoneinfo import ZoneInfo
+
+CN_TZ = ZoneInfo("Asia/Shanghai")
+
+
+class MarketSession(StrEnum):
+    """A 股盘面运行阶段。"""
+
+    CLOSED = "closed"                  # 休市（周末/节假日/夜盘前）
+    PRE_MARKET = "pre_market"          # 盘前准备 (08:30 - 09:15)
+    AUCTION_CANCEL = "auction_cancel"  # 集合竞价可撤单试盘 (09:15 - 09:20)
+    AUCTION_LOCKED = "auction_locked"  # 集合竞价不可撤单真实博弈 (09:20 - 09:25)
+    AUCTION_MATCH = "auction_match"    # 竞价撮合定盘等待开盘 (09:25 - 09:30)
+    MORNING = "morning"                # 上午连续竞价 (09:30 - 11:30)
+    LUNCH_BREAK = "lunch_break"        # 午间休市 (11:30 - 13:00)
+    AFTERNOON = "afternoon"            # 下午连续竞价 (13:00 - 14:57)
+    CLOSING_AUCTION = "closing_auction"  # 尾盘集合竞价 (14:57 - 15:00)
+    POST_MARKET = "post_market"        # 盘后清算与复盘窗口 (15:00 - 20:00)
+
+
+# 内置常见法定节假日休市集合（支持启动时从外部免费源热更新覆盖）
+_DEFAULT_HOLIDAYS: set[date] = {
+    # 2025-2026 核心法定休市示例，运行时可通过 calendar.update_holidays() 动态同步
+    date(2025, 1, 1),
+    date(2025, 1, 28), date(2025, 1, 29), date(2025, 1, 30), date(2025, 1, 31),
+    date(2025, 2, 3), date(2025, 2, 4),
+    date(2025, 4, 4),
+    date(2025, 5, 1), date(2025, 5, 2), date(2025, 5, 5),
+    date(2025, 6, 2),
+    date(2025, 10, 1), date(2025, 10, 2), date(2025, 10, 3),
+    date(2025, 10, 6), date(2025, 10, 7), date(2025, 10, 8),
+    date(2026, 1, 1), date(2026, 1, 2),
+    date(2026, 2, 16), date(2026, 2, 17), date(2026, 2, 18),
+    date(2026, 2, 19), date(2026, 2, 20),
+    date(2026, 4, 6),
+    date(2026, 5, 1), date(2026, 5, 4), date(2026, 5, 5),
+    date(2026, 6, 19),
+    date(2026, 9, 25),
+    date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 5),
+    date(2026, 10, 6), date(2026, 10, 7),
+}
+
+
+class TradingCalendar:
+    """中国 A 股交易日历管理器。"""
+
+    def __init__(self, holidays: set[date] | None = None) -> None:
+        self._holidays: set[date] = set(holidays or _DEFAULT_HOLIDAYS)
+        # 若同步到了权威交易日集合，则优先以精确集合为准
+        self._exact_trade_days: set[date] | None = None
+
+    def update_holidays(self, holidays: set[date]) -> None:
+        """动态补充节假日列表。"""
+        self._holidays.update(holidays)
+
+    def load_exact_trade_days(self, trade_days: set[date]) -> None:
+        """从免费交易日历接口加载权威交易日集合。"""
+        if trade_days:
+            self._exact_trade_days = set(trade_days)
+
+    def is_trading_day(self, d: date | None = None) -> bool:
+        """判断指定日期是否为 A 股交易日。"""
+        target = d or datetime.now(CN_TZ).date()
+        if self._exact_trade_days is not None:
+            return target in self._exact_trade_days
+        if target.weekday() >= 5:
+            return False
+        return target not in self._holidays
+
+    def last_trading_day(self, d: date | None = None) -> date:
+        """返回不晚于 d 的最近一个交易日（纯日期语义）。"""
+        cursor = d or datetime.now(CN_TZ).date()
+        for _ in range(30):
+            if self.is_trading_day(cursor):
+                return cursor
+            cursor -= timedelta(days=1)
+        return cursor
+
+    def previous_trading_day(self, d: date | None = None) -> date:
+        """返回严格早于 d 的上一交易日。"""
+        base = d or datetime.now(CN_TZ).date()
+        return self.last_trading_day(base - timedelta(days=1))
+
+    def effective_data_trading_day(self, now: datetime | None = None) -> date:
+        """盘面有效数据交易日（FIX-04）：
+        - 交易日北京时间 < 09:25:00（尚未产生当日竞价定盘数据）返回上一交易日；
+        - 交易日 >= 09:25:00 返回今日；非交易日返回最近交易日。
+        """
+        dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        d = dt.date()
+        if not self.is_trading_day(d):
+            return self.last_trading_day(d)
+        if dt.time() < time(9, 25):
+            return self.previous_trading_day(d)
+        return d
+
+    def latest_completed_trading_day(self, now: datetime | None = None) -> date:
+        """最近已收盘完成交易日（FIX-04）：
+        - 交易日北京时间 < 15:00:00 返回上一交易日（防止盘前/盘中误归档或对齐 T-1 份额串位）；
+        - 交易日 >= 15:00:00 返回今日；非交易日返回最近交易日。
+        """
+        dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        d = dt.date()
+        if not self.is_trading_day(d):
+            return self.last_trading_day(d)
+        if dt.time() < time(15, 0):
+            return self.previous_trading_day(d)
+        return d
+
+    def get_session(self, now: datetime | None = None) -> MarketSession:
+        """根据北京时间返回当前盘面运行阶段。"""
+        dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        if not self.is_trading_day(dt.date()):
+            return MarketSession.CLOSED
+
+        t = dt.time()
+        if t < time(8, 30):
+            return MarketSession.CLOSED
+        if t < time(9, 15):
+            return MarketSession.PRE_MARKET
+        if t < time(9, 20):
+            return MarketSession.AUCTION_CANCEL
+        if t < time(9, 25):
+            return MarketSession.AUCTION_LOCKED
+        if t < time(9, 30):
+            return MarketSession.AUCTION_MATCH
+        if t < time(11, 30):
+            return MarketSession.MORNING
+        if t < time(13, 0):
+            return MarketSession.LUNCH_BREAK
+        if t < time(14, 57):
+            return MarketSession.AFTERNOON
+        if t < time(15, 0):
+            return MarketSession.CLOSING_AUCTION
+        if t < time(20, 0):
+            return MarketSession.POST_MARKET
+        return MarketSession.CLOSED
+
+    def is_market_live(self, now: datetime | None = None) -> bool:
+        """判断当前是否处于需要高频刷新行情的实时交易阶段。"""
+        return self.get_session(now) in {
+            MarketSession.AUCTION_CANCEL,
+            MarketSession.AUCTION_LOCKED,
+            MarketSession.AUCTION_MATCH,
+            MarketSession.MORNING,
+            MarketSession.AFTERNOON,
+            MarketSession.CLOSING_AUCTION,
+        }
+
+
+trading_calendar = TradingCalendar()

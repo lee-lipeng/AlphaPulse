@@ -1,0 +1,335 @@
+"""L3 关系型业务数据库 ORM 模型定义（SQLAlchemy 2.0 异步风格）。
+
+默认落地 SQLite，所有字段类型均兼容 PostgreSQL，确保后续可无痛平滑切换。
+包含 v2.1 新增的真实涨跌停每日记录、国家队季报持仓穿透、上市公司公告排雷、本地模拟持仓账本与 AI 研报归档表。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class Base(DeclarativeBase):
+    """ORM 模型基类。"""
+
+
+class Security(Base):
+    """A 股与场内 ETF/指数证券基础元数据表（支持代码/名称/拼音首字母秒搜）。"""
+
+    __tablename__ = "securities"
+
+    symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
+    code: Mapped[str] = mapped_column(String(10), index=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    pinyin_abbr: Mapped[str] = mapped_column(String(32), index=True, default="")
+    exchange: Mapped[str] = mapped_column(String(8), index=True)
+    board: Mapped[str] = mapped_column(String(16), default="main")
+    industry: Mapped[str] = mapped_column(String(64), default="")
+    is_st: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_index: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class WatchlistItem(Base):
+    """用户自选股与分组监控池。"""
+
+    __tablename__ = "watchlist_items"
+    __table_args__ = (UniqueConstraint("symbol", "group_name", name="uq_watchlist_symbol_group"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    group_name: Mapped[str] = mapped_column(String(32), default="默认自选", index=True)
+    note: Mapped[str] = mapped_column(String(255), default="")
+    alert_above: Mapped[float | None] = mapped_column(Float, nullable=True)
+    alert_below: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class ProviderConfig(Base):
+    """数据源适配器持久化配置（敏感 API Key 使用 AES-256-GCM 密文落库）。"""
+
+    __tablename__ = "provider_configs"
+
+    provider_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    priority: Mapped[int] = mapped_column(Integer, default=50)
+    config_json: Mapped[str] = mapped_column(Text, default="{}")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class NotifyChannel(Base):
+    """第三方社交推送渠道配置表（飞书优先、微信、钉钉、邮箱等）。"""
+
+    __tablename__ = "notify_channels"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    name: Mapped[str] = mapped_column(String(64), unique=True)
+    channel_type: Mapped[str] = mapped_column(String(32), index=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    encrypted_config: Mapped[str] = mapped_column(Text, default="{}")
+    topics_json: Mapped[str] = mapped_column(Text, default='["*"]')
+    min_priority: Mapped[str] = mapped_column(String(8), default="P2")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class NotifyLog(Base):
+    """推送历史与失败重试审计日志表。"""
+
+    __tablename__ = "notify_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    channel_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    channel_name: Mapped[str] = mapped_column(String(64), default="")
+    channel_type: Mapped[str] = mapped_column(String(32), default="")
+    topic: Mapped[str] = mapped_column(String(64), index=True)
+    priority: Mapped[str] = mapped_column(String(8), default="P2")
+    title: Mapped[str] = mapped_column(String(200), default="")
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+
+
+class SystemSetting(Base):
+    """通用键值对系统设置表。"""
+
+    __tablename__ = "system_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class TradeJournalEntry(Base):
+    """个人交易日志与错题本复盘表（FR-12 / OPT-21）。"""
+
+    __tablename__ = "trade_journal_entries"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True, default="")
+    name: Mapped[str] = mapped_column(String(64), default="")
+    direction: Mapped[str] = mapped_column(String(16), default="observe")
+    mistake_tag: Mapped[str] = mapped_column(String(64), default="")
+    pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reflection: Mapped[str] = mapped_column(Text, default="")
+    next_plan: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class DailyReviewSnapshot(Base):
+    """每日自动化复盘快照与个人复盘笔记表（支持历史任意交易日回放，OPT-21）。"""
+
+    __tablename__ = "daily_review_snapshots"
+
+    trade_date: Mapped[str] = mapped_column(String(16), primary_key=True)
+    summary_json: Mapped[str] = mapped_column(Text, default="{}")
+    watch_pool_json: Mapped[str] = mapped_column(Text, default="[]")
+    user_note: Mapped[str] = mapped_column(Text, default="")
+    ai_summary: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class NewsArticle(Base):
+    """消息面与舆情催化剂聚合表（FR-08 / OPT-22）。"""
+
+    __tablename__ = "news_articles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    content_hash: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    source: Mapped[str] = mapped_column(String(32), default="财联社电报", index=True)
+    title: Mapped[str] = mapped_column(String(255), default="")
+    content: Mapped[str] = mapped_column(Text, default="")
+    importance: Mapped[str] = mapped_column(String(4), default="B", index=True)
+    sentiment: Mapped[str] = mapped_column(String(16), default="neutral", index=True)
+    sentiment_score: Mapped[float] = mapped_column(Float, default=0.0)
+    symbols_json: Mapped[str] = mapped_column(Text, default="[]")
+    themes_json: Mapped[str] = mapped_column(Text, default="[]")
+    published_at: Mapped[str] = mapped_column(String(32), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class CustomStrategy(Base):
+    """用户自定义可视化条件选股策略表（FR-13）。"""
+
+    __tablename__ = "custom_strategies"
+
+    strategy_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    category: Mapped[str] = mapped_column(String(32), default="自定义策略")
+    description: Mapped[str] = mapped_column(Text, default="")
+    dsl_json: Mapped[str] = mapped_column(Text, default="{}")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class LimitUpDailyRecord(Base):
+    """每日真实涨停/炸板/跌停历史固化表（OPT-05 / OPT-11，用于零前视偏差核算真晋级率与昨涨停溢价）。"""
+
+    __tablename__ = "limit_up_daily_records"
+    __table_args__ = (
+        UniqueConstraint("trade_date", "symbol", "pool_type", name="uq_lu_daily_date_sym_pool"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    theme: Mapped[str] = mapped_column(String(64), default="")
+    pool_type: Mapped[str] = mapped_column(String(16), index=True)  # limit_up / broken / limit_down
+    continuous_boards: Mapped[int] = mapped_column(Integer, default=1)
+    first_seal_time: Mapped[str] = mapped_column(String(16), default="09:30:00")
+    seal_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    price: Mapped[float] = mapped_column(Float, default=0.0)
+    pct_chg: Mapped[float] = mapped_column(Float, default=0.0)
+    turnover_rate: Mapped[float] = mapped_column(Float, default=0.0)
+    amount: Mapped[float] = mapped_column(Float, default=0.0)
+    dev_10d_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    dev_30d_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class NationalTeamHolding(Base):
+    """国家队季报公开披露十大流通股东/基金持仓穿透表（OPT-04）。"""
+
+    __tablename__ = "national_team_holdings"
+    __table_args__ = (
+        UniqueConstraint("symbol", "report_period", "holder_name", name="uq_nt_sym_period_holder"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    report_period: Mapped[str] = mapped_column(String(24), index=True)
+    announce_date: Mapped[str] = mapped_column(String(16), default="")
+    holder_name: Mapped[str] = mapped_column(String(128))
+    holder_category: Mapped[str] = mapped_column(String(32), index=True)
+    holding_shares: Mapped[float] = mapped_column(Float, default=0.0)
+    holding_ratio_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    est_market_value_yi: Mapped[float] = mapped_column(Float, default=0.0)
+    change_type: Mapped[str] = mapped_column(String(24), default="不变")
+    change_desc: Mapped[str] = mapped_column(String(200), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class CorporateAnnouncement(Base):
+    """巨潮资讯（CNINFO）正式上市公司公告与排雷标记表（OPT-15）。"""
+
+    __tablename__ = "corporate_announcements"
+
+    ann_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    title: Mapped[str] = mapped_column(String(300))
+    category: Mapped[str] = mapped_column(String(32), default="常规公告", index=True)
+    risk_level: Mapped[str] = mapped_column(String(12), default="green", index=True)  # red / yellow / green
+    publish_date: Mapped[str] = mapped_column(String(24), index=True)
+    url: Mapped[str] = mapped_column(String(500), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class PortfolioPosition(Base):
+    """本地隐私优先模拟持仓与风控纪律账本（OPT-18，绝不连接实盘交易）。"""
+
+    __tablename__ = "portfolio_positions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    theme: Mapped[str] = mapped_column(String(64), default="")
+    shares: Mapped[int] = mapped_column(Integer, default=0)
+    avg_cost: Mapped[float] = mapped_column(Float, default=0.0)
+    stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
+    target_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    thesis: Mapped[str] = mapped_column(String(255), default="")
+    opened_at: Mapped[str] = mapped_column(String(16), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class AiResearchReport(Base):
+    """AI 多智能体对抗辩论研报归档与 T+N 胜率追踪表（OPT-22）。"""
+
+    __tablename__ = "ai_research_reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    base_price: Mapped[float] = mapped_column(Float, default=0.0)
+    verdict: Mapped[str] = mapped_column(String(64), default="")
+    engine_mode: Mapped[str] = mapped_column(String(16), default="quant")
+    dossier_json: Mapped[str] = mapped_column(Text, default="{}")
+    report_md: Mapped[str] = mapped_column(Text, default="")
+    ret_t3: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ret_t5: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ret_t10: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+
+
+class IntradaySignalLog(Base):
+    """盘中策略实时信号持久化与次日 T+1 兑现胜率追踪表（STRAT-01 ~ STRAT-07）。"""
+
+    __tablename__ = "intraday_signal_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    signal_id: Mapped[str] = mapped_column(String(80), unique=True, index=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    strategy_id: Mapped[str] = mapped_column(String(40), index=True)
+    strategy_name: Mapped[str] = mapped_column(String(64), default="")
+    sub_tag: Mapped[str] = mapped_column(String(48), default="")
+    triggered_at: Mapped[str] = mapped_column(String(16), default="")
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    theme: Mapped[str] = mapped_column(String(64), default="")
+    trigger_price: Mapped[float] = mapped_column(Float, default=0.0)
+    vwap: Mapped[float] = mapped_column(Float, default=0.0)
+    dist_vwap_pct: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence_score: Mapped[float] = mapped_column(Float, default=0.0)
+    entry_zone: Mapped[str] = mapped_column(String(120), default="")
+    stop_loss_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_rule: Mapped[str] = mapped_column(String(255), default="")
+    reasons_json: Mapped[str] = mapped_column(Text, default="[]")
+    t1_open_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    t1_high_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    t1_close_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class SecurityConcept(Base):
+    """个股与核心细分题材/概念多对多映射表（OPT-23，剔除宽泛噪音标签）。"""
+
+    __tablename__ = "security_concepts"
+
+    symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
+    concept_code: Mapped[str] = mapped_column(String(32), primary_key=True)
+    concept_name: Mapped[str] = mapped_column(String(64), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class AlertRule(Base):
+    """用户自定义与内置盘中动态结构预警规则及 30 分钟冷却状态表（OPT-26）。"""
+
+    __tablename__ = "alert_rules"
+    __table_args__ = (UniqueConstraint("symbol", "rule_type", name="uq_alert_rule_symbol_type"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True, default="*")
+    rule_type: Mapped[str] = mapped_column(String(48), index=True)
+    threshold: Mapped[float] = mapped_column(Float, default=0.0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    cooldown_minutes: Mapped[int] = mapped_column(Integer, default=30)
+    last_triggered_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    note: Mapped[str] = mapped_column(String(256), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)

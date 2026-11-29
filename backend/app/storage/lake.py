@@ -1,0 +1,1043 @@
+"""L2 本地分析型量化数据湖（DuckDB + Parquet）。
+
+负责高频读写全市场历史日 K 线、指数日线、估值横截面、真实主力资金流及宏观择时序列：
+- 列式存储 + 向量化执行，全市场 5000+ 股票策略扫描控制在秒级；
+- 内置单事务分块批量参数化写入与线程锁保障并发安全。
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import polars as pl
+from loguru import logger
+
+# 允许动态拼接的表名白名单与合法 SQL 标识符正则（防范 SQL 注入与静态审计告警）
+_ALLOWED_LAKE_TABLES: frozenset[str] = frozenset(
+    {
+        "daily_bars",
+        "index_daily_bars",
+        "sentiment_daily",
+        "etf_share_daily",
+        "market_breadth_daily",
+        "daily_valuation_snapshot",
+        "capital_flow_daily",
+        "macro_market_daily",
+        "auction_ticks",
+    }
+)
+_SQL_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+
+
+class MarketDataLake:
+    """基于 DuckDB 的本地量化时序数据湖。"""
+
+    def __init__(self, db_path: Path, parquet_dir: Path) -> None:
+        self._db_path = db_path
+        self._parquet_dir = parquet_dir
+        self._lock = threading.RLock()
+        self._conn: duckdb.DuckDBPyConnection | None = None
+
+    def initialize(self) -> None:
+        """初始化连接并创建核心量化时序表（含 v2.1 全市场估值、真实资金流与宏观基差表）。"""
+        with self._lock:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._parquet_dir.mkdir(parents=True, exist_ok=True)
+            self._conn = duckdb.connect(str(self._db_path))
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_bars (
+                    symbol        VARCHAR NOT NULL,
+                    trade_date    DATE    NOT NULL,
+                    open          DOUBLE  NOT NULL,
+                    high          DOUBLE  NOT NULL,
+                    low           DOUBLE  NOT NULL,
+                    close         DOUBLE  NOT NULL,
+                    volume        DOUBLE  NOT NULL,
+                    amount        DOUBLE  NOT NULL,
+                    pct_chg       DOUBLE,
+                    turnover_rate DOUBLE,
+                    adj_factor    DOUBLE  DEFAULT 1.0,
+                    PRIMARY KEY (symbol, trade_date)
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS index_daily_bars (
+                    symbol     VARCHAR NOT NULL,
+                    trade_date DATE    NOT NULL,
+                    open       DOUBLE  NOT NULL,
+                    high       DOUBLE  NOT NULL,
+                    low        DOUBLE  NOT NULL,
+                    close      DOUBLE  NOT NULL,
+                    volume     DOUBLE  NOT NULL,
+                    amount     DOUBLE  NOT NULL,
+                    pct_chg    DOUBLE,
+                    PRIMARY KEY (symbol, trade_date)
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sentiment_daily (
+                    trade_date         DATE    PRIMARY KEY,
+                    score              DOUBLE  NOT NULL,
+                    stage              VARCHAR NOT NULL,
+                    limit_up_count     INTEGER NOT NULL,
+                    limit_down_count   INTEGER NOT NULL,
+                    broken_board_rate  DOUBLE  NOT NULL,
+                    max_continuous     INTEGER NOT NULL,
+                    prev_zt_premium    DOUBLE  NOT NULL,
+                    promotion_rate     DOUBLE  NOT NULL,
+                    up_ratio           DOUBLE  NOT NULL,
+                    total_amount_yi    DOUBLE  NOT NULL,
+                    index_pct_chg      DOUBLE  DEFAULT 0.0
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS etf_share_daily (
+                    symbol         VARCHAR NOT NULL,
+                    trade_date     DATE    NOT NULL,
+                    shares         DOUBLE  NOT NULL,
+                    nav            DOUBLE  NOT NULL,
+                    net_flow_yuan  DOUBLE  NOT NULL,
+                    close          DOUBLE  NOT NULL,
+                    amount         DOUBLE  NOT NULL,
+                    pct_chg        DOUBLE  DEFAULT 0.0,
+                    source         VARCHAR DEFAULT 'official',
+                    PRIMARY KEY (symbol, trade_date)
+                );
+                """
+            )
+            # 历史旧库平滑升级：旧库既有记录自动标记为 legacy，待交易所官方日度回补后自动清洗
+            self._conn.execute(
+                """
+                ALTER TABLE etf_share_daily
+                ADD COLUMN IF NOT EXISTS source VARCHAR DEFAULT 'legacy'
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS market_breadth_daily (
+                    trade_date       DATE    PRIMARY KEY,
+                    pct_above_ma20   DOUBLE  NOT NULL,
+                    pct_above_ma60   DOUBLE  NOT NULL,
+                    pct_above_ma120  DOUBLE  NOT NULL,
+                    pct_above_ma250  DOUBLE  NOT NULL,
+                    nh_count         INTEGER NOT NULL,
+                    nl_count         INTEGER NOT NULL,
+                    nh_nl_diff       INTEGER NOT NULL,
+                    regime           VARCHAR NOT NULL
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_valuation_snapshot (
+                    symbol        VARCHAR NOT NULL,
+                    trade_date    DATE    NOT NULL,
+                    name          VARCHAR DEFAULT '',
+                    close         DOUBLE  NOT NULL,
+                    pct_chg       DOUBLE  DEFAULT 0.0,
+                    amount        DOUBLE  DEFAULT 0.0,
+                    turnover_rate DOUBLE,
+                    volume_ratio  DOUBLE,
+                    pe_ttm        DOUBLE,
+                    pb            DOUBLE,
+                    total_mv      DOUBLE,
+                    circ_mv       DOUBLE,
+                    is_st         BOOLEAN DEFAULT FALSE,
+                    is_suspended  BOOLEAN DEFAULT FALSE,
+                    PRIMARY KEY (symbol, trade_date)
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS capital_flow_daily (
+                    symbol          VARCHAR NOT NULL,
+                    trade_date      DATE    NOT NULL,
+                    name            VARCHAR DEFAULT '',
+                    pct_chg         DOUBLE  DEFAULT 0.0,
+                    main_net        DOUBLE  NOT NULL,
+                    main_net_ratio  DOUBLE  DEFAULT 0.0,
+                    super_large_net DOUBLE  DEFAULT 0.0,
+                    large_net       DOUBLE  DEFAULT 0.0,
+                    mid_net         DOUBLE  DEFAULT 0.0,
+                    small_net       DOUBLE  DEFAULT 0.0,
+                    PRIMARY KEY (symbol, trade_date)
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS macro_market_daily (
+                    trade_date        DATE   PRIMARY KEY,
+                    cn10y_yield       DOUBLE,
+                    hs300_pe          DOUBLE,
+                    erp_pct           DOUBLE,
+                    margin_balance_yi DOUBLE,
+                    margin_net_buy_yi DOUBLE,
+                    hsgt_turnover_yi  DOUBLE,
+                    usd_cnh           DOUBLE,
+                    if_basis          DOUBLE,
+                    ic_basis          DOUBLE,
+                    im_basis          DOUBLE
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS auction_ticks (
+                    symbol         VARCHAR NOT NULL,
+                    trade_date     DATE    NOT NULL,
+                    phase          VARCHAR NOT NULL, -- '0919_trial' | '0920_locked' | '0925_final'
+                    tick_time      VARCHAR NOT NULL,
+                    price          DOUBLE  NOT NULL,
+                    prev_close     DOUBLE  NOT NULL,
+                    open_pct       DOUBLE  NOT NULL,
+                    matched_vol    DOUBLE  DEFAULT 0.0,
+                    matched_amount DOUBLE  DEFAULT 0.0,
+                    bid1_vol       DOUBLE  DEFAULT 0.0,
+                    ask1_vol       DOUBLE  DEFAULT 0.0,
+                    PRIMARY KEY (symbol, trade_date, phase)
+                );
+                """
+            )
+            # DATA-FIX-01 & 03 & V3.1 启动自愈清洗：
+            # 1. 修正历史科创板 100 倍成交额/成交量污染（科创板单只单日历史峰值 <350亿，>600亿必为百倍错位）
+            # 2. 修正所有非指数日线「手 vs 股」100 倍成交量量纲混用（确保 close * volume 与 amount 同量级）
+            self._conn.execute(
+                """
+                UPDATE daily_bars
+                SET volume = volume / 100.0, amount = amount / 100.0
+                WHERE (symbol LIKE '688%' OR symbol LIKE '689%') AND amount > 60000000000.0
+                """
+            )
+            self._conn.execute(
+                """
+                UPDATE daily_bars
+                SET volume = volume * 100.0
+                WHERE close > 0 AND amount > 0 AND volume > 0
+                  AND ((amount / close) / volume) > 35.0
+                """
+            )
+            self._conn.execute(
+                """
+                UPDATE daily_bars
+                SET volume = volume / 100.0
+                WHERE close > 0 AND amount > 0 AND volume > 0
+                  AND (volume / (amount / close)) > 35.0
+                """
+            )
+            self._conn.execute(
+                """
+                DELETE FROM index_daily_bars
+                WHERE symbol IN ('000001.SH', '399001.SZ') AND (amount IS NULL OR amount <= 0)
+                """
+            )
+            logger.info(f"DuckDB 量化数据湖初始化完成: {self._db_path}")
+
+    def close(self) -> None:
+        """关闭数据库连接。"""
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
+
+    @property
+    def conn(self) -> duckdb.DuckDBPyConnection:
+        if self._conn is None:
+            self.initialize()
+        assert self._conn is not None
+        return self._conn
+
+    def _bulk_upsert_tx(
+        self, table: str, columns: list[str], params_list: list[tuple[Any, ...]]
+    ) -> None:
+        """在单个显式事务中使用分块多行 VALUES 参数化写入，支持 5000+ 行百毫秒级落盘。"""
+        if not params_list:
+            return
+        if table not in _ALLOWED_LAKE_TABLES:
+            raise ValueError(f"非法的数据湖表名: {table}")
+        if not columns or any(not _SQL_IDENT_RE.match(c) for c in columns):
+            raise ValueError("非法的写入列名")
+        col_sql = ", ".join(columns)
+        row_ph = "(" + ", ".join(["?"] * len(columns)) + ")"
+        chunk_size = 250
+        with self._lock:
+            self.conn.execute("BEGIN TRANSACTION")
+            try:
+                for start in range(0, len(params_list), chunk_size):
+                    chunk = params_list[start : start + chunk_size]
+                    values_sql = ", ".join([row_ph] * len(chunk))
+                    flat_params = [v for row in chunk for v in row]
+                    self.conn.execute(
+                        f"INSERT OR REPLACE INTO {table} ({col_sql}) VALUES {values_sql}",
+                        flat_params,
+                    )
+                self.conn.execute("COMMIT")
+            except Exception:
+                self.conn.execute("ROLLBACK")
+                raise
+
+    def upsert_daily_bars(self, rows: list[dict[str, Any]], is_index: bool = False) -> int:
+        """幂等写入或更新日 K 线数据，自动过滤非法异常记录。"""
+        if not rows:
+            return 0
+
+        valid_rows = [
+            r
+            for r in rows
+            if r.get("open", 0) > 0
+            and r.get("high", 0) > 0
+            and r.get("low", 0) > 0
+            and r.get("close", 0) > 0
+            and r.get("volume", 0) >= 0
+        ]
+        if not valid_rows:
+            return 0
+
+        table = "index_daily_bars" if is_index else "daily_bars"
+
+        if is_index:
+            params_list = [
+                (
+                    str(r["symbol"]),
+                    r["trade_date"],
+                    float(r["open"]),
+                    float(r["high"]),
+                    float(r["low"]),
+                    float(r["close"]),
+                    float(r["volume"]),
+                    float(r["amount"]),
+                    float(r["pct_chg"]) if r.get("pct_chg") is not None else None,
+                )
+                for r in valid_rows
+            ]
+            self._bulk_upsert_tx(
+                table,
+                ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "pct_chg"],
+                params_list,
+            )
+        else:
+            params_list = []
+            for r in valid_rows:
+                sym_str = str(r["symbol"])
+                close_v = float(r["close"])
+                vol_v = float(r["volume"])
+                amt_v = float(r["amount"])
+                # DATA-FIX-01 异常量纲守卫：科创板 >600 亿或普通个股 >5000 亿视为百倍单位异常
+                is_star_sym = sym_str.startswith(("688", "689"))
+                if is_star_sym and amt_v > 60_000_000_000.0:
+                    vol_v /= 100.0
+                    amt_v /= 100.0
+                elif amt_v > 500_000_000_000.0:
+                    logger.warning(f"[DATA-FIX-01 守卫] 拒绝异常巨额日线写入 {sym_str} {r['trade_date']} amount={amt_v}")
+                    continue
+                # 统一校准非指数日线成交量为『股』(防止上游手/股混写)
+                if close_v > 0 and amt_v > 0 and vol_v > 0:
+                    est_shares = amt_v / close_v
+                    if (est_shares / vol_v) > 35.0:
+                        vol_v *= 100.0
+                    elif (vol_v / est_shares) > 35.0:
+                        vol_v /= 100.0
+                params_list.append(
+                    (
+                        sym_str,
+                        r["trade_date"],
+                        float(r["open"]),
+                        float(r["high"]),
+                        float(r["low"]),
+                        close_v,
+                        vol_v,
+                        amt_v,
+                        float(r["pct_chg"]) if r.get("pct_chg") is not None else None,
+                        float(r["turnover_rate"]) if r.get("turnover_rate") is not None else None,
+                        float(r.get("adj_factor") or 1.0),
+                    )
+                )
+            if not params_list:
+                return 0
+            self._bulk_upsert_tx(
+                table,
+                [
+                    "symbol", "trade_date", "open", "high", "low", "close",
+                    "volume", "amount", "pct_chg", "turnover_rate", "adj_factor",
+                ],
+                params_list,
+            )
+        return len(params_list) if not is_index else len(valid_rows)
+
+    def get_close_map(self, symbol: str, limit: int = 15, is_index: bool = False) -> dict[date, float]:
+        """获取指定标的最近若干交易日的日期→收盘价映射（用于 OPT-02 除权跳变连续性校验）。"""
+        table = "index_daily_bars" if is_index else "daily_bars"
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT trade_date, close FROM {table} WHERE symbol = ? ORDER BY trade_date DESC LIMIT ?",
+                [symbol, limit],
+            ).fetchall()
+        return {r[0]: float(r[1]) for r in rows if r and r[0] is not None and r[1] is not None}
+
+    def get_daily_bars(
+        self,
+        symbol: str,
+        limit: int = 360,
+        start_date: date | None = None,
+        end_date: date | None = None,
+        is_index: bool = False,
+        adjust: str = "qfq",
+    ) -> pl.DataFrame:
+        """查询指定标的日 K 线，支持按复权因子动态输出前复权(qfq)/后复权(hfq)/不复权(none)。"""
+        table = "index_daily_bars" if is_index else "daily_bars"
+        clauses = ["symbol = ?"]
+        params: list[Any] = [symbol]
+
+        if start_date is not None:
+            clauses.append("trade_date >= ?")
+            params.append(start_date)
+        if end_date is not None:
+            clauses.append("trade_date <= ?")
+            params.append(end_date)
+
+        where_sql = " AND ".join(clauses)
+        query = f"""
+            SELECT * FROM (
+                SELECT * FROM {table}
+                WHERE {where_sql}
+                ORDER BY trade_date DESC
+                LIMIT ?
+            ) sub
+            ORDER BY trade_date ASC
+        """
+        params.append(limit)
+
+        with self._lock:
+            cur = self.conn.execute(query, params)
+            cols = [desc[0] for desc in cur.description] if cur.description else []
+            rows = cur.fetchall()
+
+        if not rows or not cols:
+            return pl.DataFrame()
+
+        typed_schema: dict[str, pl.DataType] = {}
+        for col in cols:
+            if col == "symbol":
+                typed_schema[col] = pl.String
+            elif col == "trade_date":
+                typed_schema[col] = pl.Date
+            else:
+                typed_schema[col] = pl.Float64
+        df = pl.DataFrame(rows, schema=typed_schema, orient="row")
+
+        if df.is_empty() or is_index or adjust == "none" or "adj_factor" not in df.columns:
+            return df
+
+        factors = df["adj_factor"].fill_null(1.0)
+        latest_factor = float(factors[-1]) if len(factors) > 0 and float(factors[-1]) > 0 else 1.0
+        if adjust == "qfq":
+            ratio = pl.col("adj_factor").fill_null(1.0) / latest_factor
+        elif adjust == "hfq":
+            ratio = pl.col("adj_factor").fill_null(1.0)
+        else:
+            return df
+
+        return df.with_columns(
+            [
+                (pl.col("open") * ratio).round(4).alias("open"),
+                (pl.col("high") * ratio).round(4).alias("high"),
+                (pl.col("low") * ratio).round(4).alias("low"),
+                (pl.col("close") * ratio).round(4).alias("close"),
+            ]
+        )
+
+    def get_latest_trade_date(self, symbol: str, is_index: bool = False) -> date | None:
+        """获取指定标的在本地数据湖中的最新交易日，用于增量同步。"""
+        table = "index_daily_bars" if is_index else "daily_bars"
+        with self._lock:
+            row = self.conn.execute(
+                f"SELECT MAX(trade_date) FROM {table} WHERE symbol = ?", [symbol]
+            ).fetchone()
+        return row[0] if row and row[0] is not None else None
+
+    def get_bar_stats(self, symbol: str, is_index: bool = False) -> tuple[date | None, int]:
+        """返回指定标的本地数据湖中的 (最新交易日, 历史条数)，用于 DATA-FIX-02 历史深度自检。"""
+        table = "index_daily_bars" if is_index else "daily_bars"
+        with self._lock:
+            row = self.conn.execute(
+                f"SELECT MAX(trade_date), COUNT(*) FROM {table} WHERE symbol = ?", [symbol]
+            ).fetchone()
+        if not row:
+            return None, 0
+        return (row[0] if row[0] is not None else None), int(row[1] or 0)
+
+    def get_hydration_stats(self, min_bars: int = 30) -> dict[str, int]:
+        """统计数据湖中已覆盖标的数与具备完整日线历史 (>= min_bars) 的成熟标的数。"""
+        with self._lock:
+            row = self.conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS covered,
+                    COALESCE(SUM(CASE WHEN cnt >= ? THEN 1 ELSE 0 END), 0) AS mature
+                FROM (
+                    SELECT symbol, COUNT(*) AS cnt FROM daily_bars GROUP BY symbol
+                ) sub
+                """,
+                [min_bars],
+            ).fetchone()
+        if not row:
+            return {"covered_count": 0, "mature_count": 0}
+        return {"covered_count": int(row[0] or 0), "mature_count": int(row[1] or 0)}
+
+    def list_underhydrated_symbols(self, min_bars: int = 60, limit: int = 80) -> list[str]:
+        """按最近成交额降序筛选历史日线不足 min_bars 根的活跃股票，供后台渐进水合。"""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT symbol, COUNT(*) AS cnt, MAX(amount) AS max_amt
+                FROM daily_bars
+                GROUP BY symbol
+                HAVING COUNT(*) < ?
+                ORDER BY max_amt DESC NULLS LAST
+                LIMIT ?
+                """,
+                [min_bars, limit],
+            ).fetchall()
+        return [str(r[0]) for r in rows if r and r[0]]
+
+    def export_parquet_snapshot(self) -> Path:
+        """将日 K 表以 ZSTD 高压缩比导出为 Parquet 归档。"""
+        out_path = self._parquet_dir / "daily_bars.parquet"
+        safe_posix = out_path.as_posix().replace("'", "''")
+        with self._lock:
+            self.conn.execute(
+                f"COPY daily_bars TO '{safe_posix}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+        return out_path
+
+    def get_stats(self) -> dict[str, int]:
+        """返回数据湖基础统计信息。"""
+        with self._lock:
+            bar_count = self.conn.execute("SELECT COUNT(*) FROM daily_bars").fetchone()
+            symbol_count = self.conn.execute(
+                "SELECT COUNT(DISTINCT symbol) FROM daily_bars"
+            ).fetchone()
+            idx_count = self.conn.execute("SELECT COUNT(*) FROM index_daily_bars").fetchone()
+        return {
+            "daily_bar_rows": int(bar_count[0]) if bar_count else 0,
+            "covered_symbols": int(symbol_count[0]) if symbol_count else 0,
+            "index_bar_rows": int(idx_count[0]) if idx_count else 0,
+        }
+
+    def list_covered_symbols(self, limit: int = 6000) -> list[str]:
+        """列出本地 DuckDB 日 K 数据湖中已入库的所有股票/ETF 代码（OPT-01 放开至全市场容量）。"""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT DISTINCT symbol FROM daily_bars WHERE symbol NOT LIKE '%.BJ' OR 1=1 ORDER BY symbol ASC LIMIT ?",
+                [limit],
+            ).fetchall()
+        return [str(r[0]) for r in rows if r and r[0]]
+
+    def list_mature_symbols(self, min_bars: int = 30, limit: int = 6000) -> list[str]:
+        """列出本地拥有足够历史日 K 条数（如 ≥30 根）的标的，用于计算全市场均线宽度与选股因子。"""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT symbol FROM daily_bars
+                GROUP BY symbol
+                HAVING COUNT(*) >= ?
+                ORDER BY symbol ASC
+                LIMIT ?
+                """,
+                [min_bars, limit],
+            ).fetchall()
+        return [str(r[0]) for r in rows if r and r[0]]
+
+    def upsert_valuation_snapshots(self, rows: list[dict[str, Any]]) -> int:
+        """批量写入全市场每日估值与市值横截面快照（OPT-01）。"""
+        if not rows:
+            return 0
+        params_list = [
+            (
+                str(r["symbol"]),
+                r["trade_date"],
+                str(r.get("name") or ""),
+                float(r["close"]),
+                float(r.get("pct_chg") or 0.0),
+                float(r.get("amount") or 0.0),
+                float(r["turnover_rate"]) if r.get("turnover_rate") is not None else None,
+                float(r["volume_ratio"]) if r.get("volume_ratio") is not None else None,
+                float(r["pe_ttm"]) if r.get("pe_ttm") is not None else None,
+                float(r["pb"]) if r.get("pb") is not None else None,
+                float(r["total_mv"]) if r.get("total_mv") is not None else None,
+                float(r["circ_mv"]) if r.get("circ_mv") is not None else None,
+                bool(r.get("is_st", False)),
+                bool(r.get("is_suspended", False)),
+            )
+            for r in rows
+            if r.get("close", 0) > 0
+        ]
+        self._bulk_upsert_tx(
+            "daily_valuation_snapshot",
+            [
+                "symbol", "trade_date", "name", "close", "pct_chg", "amount",
+                "turnover_rate", "volume_ratio", "pe_ttm", "pb", "total_mv",
+                "circ_mv", "is_st", "is_suspended",
+            ],
+            params_list,
+        )
+        return len(params_list)
+
+    def get_latest_valuations(self, symbols: list[str] | None = None) -> dict[str, dict[str, Any]]:
+        """批量查询每个标的最新的估值与市值快照（PE_TTM / PB / 总市值 / ST 状态）。"""
+        if symbols is not None and not symbols:
+            return {}
+        with self._lock:
+            if symbols:
+                ph = ", ".join(["?"] * len(symbols))
+                cur = self.conn.execute(
+                    f"""
+                    SELECT symbol, trade_date, pe_ttm, pb, total_mv, circ_mv, turnover_rate, is_st
+                    FROM daily_valuation_snapshot
+                    WHERE symbol IN ({ph})
+                    QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) = 1
+                    """,
+                    list(symbols),
+                )
+            else:
+                cur = self.conn.execute(
+                    """
+                    SELECT symbol, trade_date, pe_ttm, pb, total_mv, circ_mv, turnover_rate, is_st
+                    FROM daily_valuation_snapshot
+                    QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) = 1
+                    """
+                )
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            item = dict(zip(cols, row, strict=False))
+            out[str(item["symbol"])] = item
+        return out
+
+    def get_daily_bars_batch(
+        self, symbols: list[str], limit_per_symbol: int = 260
+    ) -> dict[str, pl.DataFrame]:
+        """利用 DuckDB 窗口函数单次查询批量拉取多标的近 N 日前复权日线（全市场宽度秒级计算）。"""
+        if not symbols:
+            return {}
+        with self._lock:
+            # 当标的数超过 500 时直接全表窗口扫描再过滤，避免超长占位符
+            if len(symbols) <= 400:
+                ph = ", ".join(["?"] * len(symbols))
+                cur = self.conn.execute(
+                    f"""
+                    SELECT symbol, trade_date, open, high, low, close, volume, amount, pct_chg, turnover_rate, adj_factor
+                    FROM (
+                        SELECT * FROM daily_bars
+                        WHERE symbol IN ({ph})
+                        QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) <= ?
+                    ) sub
+                    ORDER BY symbol ASC, trade_date ASC
+                    """,
+                    [*symbols, limit_per_symbol],
+                )
+            else:
+                cur = self.conn.execute(
+                    """
+                    SELECT symbol, trade_date, open, high, low, close, volume, amount, pct_chg, turnover_rate, adj_factor
+                    FROM (
+                        SELECT * FROM daily_bars
+                        QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) <= ?
+                    ) sub
+                    ORDER BY symbol ASC, trade_date ASC
+                    """,
+                    [limit_per_symbol],
+                )
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+
+        if not rows or not cols:
+            return {}
+
+        sym_set = set(symbols)
+        typed_schema: dict[str, pl.DataType] = {
+            c: (pl.String if c == "symbol" else (pl.Date if c == "trade_date" else pl.Float64))
+            for c in cols
+        }
+        df_all = pl.DataFrame(rows, schema=typed_schema, orient="row")
+        if len(symbols) > 400:
+            df_all = df_all.filter(pl.col("symbol").is_in(list(sym_set)))
+        if df_all.is_empty():
+            return {}
+
+        # 按标的分组计算前复权价格
+        out: dict[str, pl.DataFrame] = {}
+        for part in df_all.partition_by("symbol", maintain_order=True):
+            sym = str(part["symbol"][0])
+            factors = part["adj_factor"].fill_null(1.0)
+            latest_f = float(factors[-1]) if len(factors) > 0 and float(factors[-1]) > 0 else 1.0
+            if abs(latest_f - 1.0) > 1e-6:
+                ratio = pl.col("adj_factor").fill_null(1.0) / latest_f
+                part = part.with_columns(
+                    [
+                        (pl.col("open") * ratio).round(4).alias("open"),
+                        (pl.col("high") * ratio).round(4).alias("high"),
+                        (pl.col("low") * ratio).round(4).alias("low"),
+                        (pl.col("close") * ratio).round(4).alias("close"),
+                    ]
+                )
+            out[sym] = part
+        return out
+
+    def upsert_capital_flows(self, rows: list[dict[str, Any]]) -> int:
+        """批量持久化个股真实主力资金流（OPT-03）。"""
+        if not rows:
+            return 0
+        params_list = [
+            (
+                str(r["symbol"]),
+                r["trade_date"],
+                str(r.get("name") or ""),
+                float(r.get("pct_chg") or 0.0),
+                float(r["main_net"]),
+                float(r.get("main_net_ratio") or 0.0),
+                float(r.get("super_large_net") or 0.0),
+                float(r.get("large_net") or 0.0),
+                float(r.get("mid_net") or 0.0),
+                float(r.get("small_net") or 0.0),
+            )
+            for r in rows
+        ]
+        self._bulk_upsert_tx(
+            "capital_flow_daily",
+            [
+                "symbol", "trade_date", "name", "pct_chg", "main_net",
+                "main_net_ratio", "super_large_net", "large_net", "mid_net", "small_net",
+            ],
+            params_list,
+        )
+        return len(params_list)
+
+    def upsert_sentiment_daily(self, rows: list[dict[str, Any]]) -> int:
+        """写入或更新每日情绪周期量化记录。"""
+        if not rows:
+            return 0
+        params_list = [
+            (
+                r["trade_date"],
+                float(r["score"]),
+                str(r["stage"]),
+                int(r["limit_up_count"]),
+                int(r["limit_down_count"]),
+                float(r["broken_board_rate"]),
+                int(r["max_continuous"]),
+                float(r["prev_zt_premium"]),
+                float(r["promotion_rate"]),
+                float(r["up_ratio"]),
+                float(r["total_amount_yi"]),
+                float(r.get("index_pct_chg") or 0.0),
+            )
+            for r in rows
+        ]
+        self._bulk_upsert_tx(
+            "sentiment_daily",
+            [
+                "trade_date", "score", "stage", "limit_up_count", "limit_down_count",
+                "broken_board_rate", "max_continuous", "prev_zt_premium",
+                "promotion_rate", "up_ratio", "total_amount_yi", "index_pct_chg",
+            ],
+            params_list,
+        )
+        return len(params_list)
+
+    def get_sentiment_history(self, limit: int = 60) -> list[dict[str, Any]]:
+        """获取按日期升序排列的历史情绪周期序列。"""
+        query = """
+            SELECT * FROM (
+                SELECT * FROM sentiment_daily
+                ORDER BY trade_date DESC
+                LIMIT ?
+            ) sub
+            ORDER BY trade_date ASC
+        """
+        with self._lock:
+            cur = self.conn.execute(query, [limit])
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(zip(cols, row, strict=False))
+            item["trade_date"] = str(item["trade_date"])
+            out.append(item)
+        return out
+
+    def upsert_etf_shares(self, rows: list[dict[str, Any]]) -> int:
+        """幂等写入宽基 ETF 每日份额、净值与严格份额净申购资金流。"""
+        if not rows:
+            return 0
+        params_list = [
+            (
+                str(r["symbol"]),
+                r["trade_date"],
+                float(r["shares"]),
+                float(r["nav"]),
+                float(r["net_flow_yuan"]),
+                float(r["close"]),
+                float(r["amount"]),
+                float(r.get("pct_chg") or 0.0),
+                str(r.get("source") or "official"),
+            )
+            for r in rows
+        ]
+        self._bulk_upsert_tx(
+            "etf_share_daily",
+            [
+                "symbol",
+                "trade_date",
+                "shares",
+                "nav",
+                "net_flow_yuan",
+                "close",
+                "amount",
+                "pct_chg",
+                "source",
+            ],
+            params_list,
+        )
+        return len(params_list)
+
+    def get_etf_share_history(
+        self, symbol: str, limit: int = 60, *, verified_only: bool = False
+    ) -> list[dict[str, Any]]:
+        """查询单只宽基 ETF 按交易日升序排列的份额与净流历史。"""
+        where_clause = "WHERE symbol = ? AND COALESCE(source, 'legacy') != 'legacy'" if verified_only else "WHERE symbol = ?"
+        query = f"""
+            SELECT * FROM (
+                SELECT * FROM etf_share_daily
+                {where_clause}
+                ORDER BY trade_date DESC
+                LIMIT ?
+            ) sub
+            ORDER BY trade_date ASC
+        """
+        with self._lock:
+            cur = self.conn.execute(query, [symbol, limit])
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(zip(cols, row, strict=False))
+            item["trade_date"] = str(item["trade_date"])
+            out.append(item)
+        return out
+
+    def purge_legacy_etf_shares(self, symbol: str | None = None) -> int:
+        """清除旧版本未核验/平线插值残留的 `legacy` 份额记录，避免与交易所官方数据拼接产生假断崖。"""
+        with self._lock:
+            if symbol:
+                cnt_row = self.conn.execute(
+                    "SELECT COUNT(*) FROM etf_share_daily WHERE symbol = ? AND COALESCE(source, 'legacy') = 'legacy'",
+                    [symbol],
+                ).fetchone()
+                self.conn.execute(
+                    "DELETE FROM etf_share_daily WHERE symbol = ? AND COALESCE(source, 'legacy') = 'legacy'",
+                    [symbol],
+                )
+            else:
+                cnt_row = self.conn.execute(
+                    "SELECT COUNT(*) FROM etf_share_daily WHERE COALESCE(source, 'legacy') = 'legacy'"
+                ).fetchone()
+                self.conn.execute(
+                    "DELETE FROM etf_share_daily WHERE COALESCE(source, 'legacy') = 'legacy'"
+                )
+        return int(cnt_row[0]) if cnt_row else 0
+
+    def delete_etf_shares(self, symbol: str | None = None) -> None:
+        """强制清空指定或全部宽基 ETF 本地份额缓存，用于全量重新校准。"""
+        with self._lock:
+            if symbol:
+                self.conn.execute("DELETE FROM etf_share_daily WHERE symbol = ?", [symbol])
+            else:
+                self.conn.execute("DELETE FROM etf_share_daily")
+
+    def upsert_market_breadth(self, rows: list[dict[str, Any]]) -> int:
+        """写入或更新每日市场宽度指标快照。"""
+        if not rows:
+            return 0
+        params_list = [
+            (
+                r["trade_date"],
+                float(r["pct_above_ma20"]),
+                float(r["pct_above_ma60"]),
+                float(r["pct_above_ma120"]),
+                float(r["pct_above_ma250"]),
+                int(r["nh_count"]),
+                int(r["nl_count"]),
+                int(r["nh_nl_diff"]),
+                str(r["regime"]),
+            )
+            for r in rows
+        ]
+        self._bulk_upsert_tx(
+            "market_breadth_daily",
+            [
+                "trade_date", "pct_above_ma20", "pct_above_ma60", "pct_above_ma120",
+                "pct_above_ma250", "nh_count", "nl_count", "nh_nl_diff", "regime",
+            ],
+            params_list,
+        )
+        return len(params_list)
+
+    def get_market_breadth_history(self, limit: int = 60) -> list[dict[str, Any]]:
+        """获取按日期升序排列的市场宽度历史曲线。"""
+        query = """
+            SELECT * FROM (
+                SELECT * FROM market_breadth_daily
+                ORDER BY trade_date DESC
+                LIMIT ?
+            ) sub
+            ORDER BY trade_date ASC
+        """
+        with self._lock:
+            cur = self.conn.execute(query, [limit])
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(zip(cols, row, strict=False))
+            item["trade_date"] = str(item["trade_date"])
+            out.append(item)
+        return out
+
+    def upsert_auction_ticks(self, rows: list[dict[str, Any]]) -> int:
+        """批量幂等写入全市场集合竞价三时点定格切片（0919_trial / 0920_locked / 0925_final, FIX-01）。"""
+        if not rows:
+            return 0
+        params_list = [
+            (
+                str(r["symbol"]),
+                r["trade_date"],
+                str(r["phase"]),
+                str(r.get("tick_time") or ""),
+                float(r["price"]),
+                float(r["prev_close"]),
+                float(r["open_pct"]),
+                float(r.get("matched_vol") or 0.0),
+                float(r.get("matched_amount") or 0.0),
+                float(r.get("bid1_vol") or 0.0),
+                float(r.get("ask1_vol") or 0.0),
+            )
+            for r in rows
+            if r.get("symbol") and r.get("prev_close", 0) > 0 and r.get("price", 0) > 0
+        ]
+        if not params_list:
+            return 0
+        self._bulk_upsert_tx(
+            "auction_ticks",
+            [
+                "symbol", "trade_date", "phase", "tick_time", "price", "prev_close",
+                "open_pct", "matched_vol", "matched_amount", "bid1_vol", "ask1_vol",
+            ],
+            params_list,
+        )
+        return len(params_list)
+
+    def get_auction_ticks(
+        self, trade_date: date, phase: str | None = None
+    ) -> dict[str, Any]:
+        """读取指定交易日集合竞价切片：传 phase 返回 {symbol: row}，不传返回 {phase: {symbol: row}}。"""
+        with self._lock:
+            if phase is not None:
+                cur = self.conn.execute(
+                    "SELECT * FROM auction_ticks WHERE trade_date = ? AND phase = ?",
+                    [trade_date, phase],
+                )
+            else:
+                cur = self.conn.execute(
+                    "SELECT * FROM auction_ticks WHERE trade_date = ?",
+                    [trade_date],
+                )
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+
+        if phase is not None:
+            out_single: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                item = dict(zip(cols, row, strict=False))
+                item["trade_date"] = str(item["trade_date"])
+                out_single[str(item["symbol"])] = item
+            return out_single
+
+        out_grouped: dict[str, dict[str, dict[str, Any]]] = {}
+        for row in rows:
+            item = dict(zip(cols, row, strict=False))
+            item["trade_date"] = str(item["trade_date"])
+            ph = str(item["phase"])
+            out_grouped.setdefault(ph, {})[str(item["symbol"])] = item
+        return out_grouped
+
+    def upsert_macro_market_daily(self, rows: list[dict[str, Any]]) -> int:
+        """幂等写入宏观择时日频序列（中债10Y / 沪深300真实滚动PE / ERP，FIX-07）。"""
+        if not rows:
+            return 0
+        params_list = [
+            (
+                r["trade_date"],
+                float(r["cn10y_yield"]) if r.get("cn10y_yield") is not None else None,
+                float(r["hs300_pe"]) if r.get("hs300_pe") is not None else None,
+                float(r["erp_pct"]) if r.get("erp_pct") is not None else None,
+                float(r["margin_balance_yi"]) if r.get("margin_balance_yi") is not None else None,
+                float(r["margin_net_buy_yi"]) if r.get("margin_net_buy_yi") is not None else None,
+                float(r["hsgt_turnover_yi"]) if r.get("hsgt_turnover_yi") is not None else None,
+                float(r["usd_cnh"]) if r.get("usd_cnh") is not None else None,
+                float(r["if_basis"]) if r.get("if_basis") is not None else None,
+                float(r["ic_basis"]) if r.get("ic_basis") is not None else None,
+                float(r["im_basis"]) if r.get("im_basis") is not None else None,
+            )
+            for r in rows
+            if r.get("trade_date") is not None
+        ]
+        if not params_list:
+            return 0
+        self._bulk_upsert_tx(
+            "macro_market_daily",
+            [
+                "trade_date", "cn10y_yield", "hs300_pe", "erp_pct",
+                "margin_balance_yi", "margin_net_buy_yi", "hsgt_turnover_yi",
+                "usd_cnh", "if_basis", "ic_basis", "im_basis",
+            ],
+            params_list,
+        )
+        return len(params_list)
+
+    def get_macro_pe_history(self, limit: int = 1300) -> list[dict[str, Any]]:
+        """获取按日期升序排列的沪深300真实 PE_TTM 与中债收益率历史序列（FIX-07）。"""
+        query = """
+            SELECT * FROM (
+                SELECT trade_date, cn10y_yield, hs300_pe, erp_pct
+                FROM macro_market_daily
+                WHERE hs300_pe IS NOT NULL AND hs300_pe > 0
+                ORDER BY trade_date DESC
+                LIMIT ?
+            ) sub
+            ORDER BY trade_date ASC
+        """
+        with self._lock:
+            cur = self.conn.execute(query, [limit])
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(zip(cols, row, strict=False))
+            item["trade_date"] = str(item["trade_date"])
+            out.append(item)
+        return out

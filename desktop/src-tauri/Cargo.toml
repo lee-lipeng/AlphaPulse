@@ -1,0 +1,22 @@
+[package]
+name = "alphapulse-desktop"
+version = "1.0.0"
+description = "AlphaPulse A 股全维度智能投研与交易决策工作台桌面端"
+authors = ["AlphaPulse Contributors"]
+edition = "2021"
+
+[lib]
+name = "alphapulse_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+# 生产发布构建启用此特性以将 frontend/dist 静态资源直接内嵌进桌面客户端二进制
+custom-protocol = ["tauri/custom-protocol"]
