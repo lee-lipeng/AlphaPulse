@@ -16,6 +16,7 @@ from loguru import logger
 from sqlalchemy import select
 
 from app.ai.agents import MultiAgentResearchService
+from app.ai.copilot import CopilotAgentService
 from app.ai.gateway import LLMGatewayService
 from app.ai.llm_config import LLMConfigManager
 from app.core.calendar import CN_TZ, trading_calendar
@@ -25,11 +26,14 @@ from app.core.event_bus import EventBus, event_bus
 from app.core.http import patch_mini_racer_thread_safety, shared_http_pool
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager, plugin_manager
 from app.engines.automation import AutomationAlertEngine
+from app.engines.backtest import PortfolioBacktestEngine
 from app.engines.etf_national import NationalEtfEngine
 from app.engines.intraday_strategy import IntradayStrategyEngine
 from app.engines.macro_timing import MacroTimingEngine
 from app.engines.market_sync import MarketSyncService
 from app.engines.news_catalyst import NewsCatalystEngine
+from app.engines.options_derivatives import OptionsDerivativesEngine
+from app.engines.portfolio_analytics import PortfolioAnalyticsEngine
 from app.engines.risk_radar import RiskRadarEngine
 from app.engines.screener import ScreenerEngine
 from app.engines.short_term import ShortTermEngine
@@ -56,6 +60,8 @@ from app.storage.cache import MemoryTTLCache, hot_cache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
 from app.storage.models import ProviderConfig
+from app.tools.builtin import register_builtin_tools
+from app.tools.registry import AlphaPulseToolRegistry
 
 
 class AppContainer:
@@ -106,6 +112,12 @@ class AppContainer:
             macro_engine=self.macro_engine,
             risk_engine=self.risk_engine,
         )
+        self.options_engine = OptionsDerivativesEngine(
+            self.data_router,
+            self.lake,
+            self.cache,
+            market_sync=self.market_sync,
+        )
         self.intraday_strategy_engine = IntradayStrategyEngine(
             self.data_router,
             self.lake,
@@ -115,6 +127,7 @@ class AppContainer:
             short_term_engine=self.short_term_engine,
             macro_engine=self.macro_engine,
             risk_engine=self.risk_engine,
+            options_engine=self.options_engine,
         )
         self.trade_advisor = TradeAdvisorEngine(
             db=self.db,
@@ -126,6 +139,7 @@ class AppContainer:
             risk_engine=self.risk_engine,
             short_term_engine=self.short_term_engine,
             intraday_engine=self.intraday_strategy_engine,
+            options_engine=self.options_engine,
         )
         self.trend_sides_engine = TrendAndSidesEngine(
             self.data_router,
@@ -160,6 +174,16 @@ class AppContainer:
             self.cache,
             universe_engine=self.universe_engine,
         )
+        self.portfolio_analytics = PortfolioAnalyticsEngine(
+            self.db,
+            self.lake,
+            self.risk_engine,
+            self.data_router,
+        )
+        self.backtest_engine = PortfolioBacktestEngine(
+            self.lake,
+            self.screener_engine,
+        )
         self.agent_service = MultiAgentResearchService(
             self.llm_gateway,
             self.short_term_engine,
@@ -169,6 +193,7 @@ class AppContainer:
             self.screener_engine,
             db=self.db,
             router=self.data_router,
+            options_engine=self.options_engine,
         )
         self.automation_engine = AutomationAlertEngine(
             self.data_router,
@@ -181,8 +206,17 @@ class AppContainer:
             macro_engine=self.macro_engine,
             universe_engine=self.universe_engine,
             intraday_engine=self.intraday_strategy_engine,
+            options_engine=self.options_engine,
+            trade_advisor=self.trade_advisor,
         )
-        self.mcp_server = AlphaPulseMcpServer(self)
+        self.tool_registry = AlphaPulseToolRegistry(self)
+        register_builtin_tools(self.tool_registry)
+        self.copilot_service = CopilotAgentService(
+            container=self,
+            llm_gateway=self.llm_gateway,
+            tool_registry=self.tool_registry,
+        )
+        self.mcp_server = AlphaPulseMcpServer(self, registry=self.tool_registry)
         self.scheduler = AsyncIOScheduler(timezone=CN_TZ)
         self._started = False
 
@@ -215,6 +249,7 @@ class AppContainer:
             self.scheduler.shutdown(wait=False)
         await self.llm_config_mgr.stop_watcher()
         await self.cache.clear()
+        await self.options_engine.close()
         await self.data_router.close_all()
         await shared_http_pool.close()
         await self.db.close()
@@ -335,6 +370,15 @@ class AppContainer:
             replace_existing=True,
         )
         self.scheduler.add_job(
+            self.automation_engine.run_personal_brief,
+            trigger="cron",
+            hour=8,
+            minute=45,
+            kwargs={"push": True, "force": False},
+            id="auto_personal_tactical_brief_push",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
             self.automation_engine.run_auction_brief,
             trigger="cron",
             hour=9,
@@ -396,6 +440,23 @@ class AppContainer:
             hour=15,
             minute=35,
             id="auto_daily_review_push",
+            replace_existing=True,
+        )
+
+        async def _daily_options_eod_sync() -> None:
+            if not trading_calendar.is_trading_day():
+                return
+            try:
+                await self.options_engine.sync_daily_options_to_lake(backfill_days=2)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"盘后每日股票期权与中金所机构多空落湖失败: {exc}")
+
+        self.scheduler.add_job(
+            _daily_options_eod_sync,
+            trigger="cron",
+            hour=16,
+            minute=5,
+            id="daily_options_derivatives_sync",
             replace_existing=True,
         )
         # DATA-FIX-02：后台渐进式历史日线水合（每 2 分钟静默补齐 60 只活跃股完整历史日线，扩展数据湖成熟池）

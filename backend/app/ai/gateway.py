@@ -198,3 +198,97 @@ class LLMGatewayService:
             text = getattr(delta, "content", None) if delta else None
             if text:
                 yield text
+
+    async def stream_chat_round(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        tier: Literal["default", "fast", "reasoning"] = "default",
+        model_override: str | None = None,
+        temperature: float = 0.25,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """执行单轮流式对话补全（原生支持 OpenAI/LiteLLM Function Calling 增量工具调用流）。
+
+        产出事件格式：
+        - `{"type": "text", "content": "..."}`：实时增量正文 Token；
+        - `{"type": "round_end", "content": "...", "tool_calls": [...], "model": "..."}`：本轮结束汇总。
+        """
+        litellm = _get_litellm()
+        kwargs = self._resolve_call_kwargs(tier=tier, model_override=model_override)
+        call_kwargs: dict[str, Any] = {
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+            **kwargs,
+        }
+        if tools:
+            call_kwargs["tools"] = tools
+            call_kwargs["tool_choice"] = "auto"
+
+        stream_resp = await litellm.acompletion(**call_kwargs)
+
+        text_parts: list[str] = []
+        tc_acc: dict[int, dict[str, Any]] = {}
+
+        async for chunk in stream_resp:
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            if delta is None:
+                continue
+
+            text = getattr(delta, "content", None)
+            if text:
+                text_parts.append(text)
+                yield {"type": "text", "content": text}
+
+            raw_tcs = getattr(delta, "tool_calls", None) or []
+            for pos, tc in enumerate(raw_tcs):
+                idx = getattr(tc, "index", None)
+                if idx is None:
+                    idx = tc.get("index", pos) if isinstance(tc, dict) else pos
+                idx = int(idx)
+                entry = tc_acc.setdefault(
+                    idx,
+                    {
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                tc_id = getattr(tc, "id", None) if not isinstance(tc, dict) else tc.get("id")
+                if tc_id:
+                    entry["id"] = str(tc_id)
+
+                fn = getattr(tc, "function", None) if not isinstance(tc, dict) else tc.get("function")
+                if fn is not None:
+                    fn_name = (
+                        getattr(fn, "name", None) if not isinstance(fn, dict) else fn.get("name")
+                    )
+                    fn_args = (
+                        getattr(fn, "arguments", None)
+                        if not isinstance(fn, dict)
+                        else fn.get("arguments")
+                    )
+                    if fn_name:
+                        entry["function"]["name"] += str(fn_name)
+                    if fn_args:
+                        entry["function"]["arguments"] += str(fn_args)
+
+        tool_calls_out: list[dict[str, Any]] = []
+        for idx in sorted(tc_acc.keys()):
+            item = tc_acc[idx]
+            if not item["function"]["name"]:
+                continue
+            if not item["id"]:
+                item["id"] = f"call_{idx}"
+            tool_calls_out.append(item)
+
+        yield {
+            "type": "round_end",
+            "content": "".join(text_parts),
+            "tool_calls": tool_calls_out,
+            "model": kwargs["model"],
+        }

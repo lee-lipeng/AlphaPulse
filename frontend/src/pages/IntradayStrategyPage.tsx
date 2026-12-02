@@ -371,6 +371,62 @@ export function IntradayStrategyPage() {
                 </div>
               </div>
             </div>
+            {gate.derivatives_context &&
+              (gate.derivatives_context.option_oi_pcr != null ||
+                gate.derivatives_context.option_net_gex_yi != null ||
+                gate.derivatives_context.cffex_im_net_chg != null ||
+                gate.derivatives_context.notes.length > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-canvas/80 px-3.5 py-1.5 text-2xs">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="font-medium text-fg-strong">衍生品总闸门校准</span>
+                    {gate.derivatives_context.option_oi_pcr != null && (
+                      <span className="num text-muted">
+                        期权持仓PCR{" "}
+                        <strong className="text-fg">
+                          {gate.derivatives_context.option_oi_pcr.toFixed(1)}%
+                        </strong>
+                      </span>
+                    )}
+                    {gate.derivatives_context.option_net_gex_yi != null && (
+                      <span className="num text-muted">
+                        Net GEX{" "}
+                        <strong
+                          className={
+                            gate.derivatives_context.option_net_gex_yi >= 0
+                              ? "text-ok"
+                              : "text-danger"
+                          }
+                        >
+                          {gate.derivatives_context.option_net_gex_yi >= 0 ? "+" : ""}
+                          {gate.derivatives_context.option_net_gex_yi.toFixed(2)}亿
+                        </strong>
+                      </span>
+                    )}
+                    {gate.derivatives_context.cffex_im_net_chg != null && (
+                      <span className="num text-muted">
+                        中金所IM机构净变{" "}
+                        <strong className={trendClass(gate.derivatives_context.cffex_im_net_chg)}>
+                          {gate.derivatives_context.cffex_im_net_chg > 0 ? "+" : ""}
+                          {Math.round(gate.derivatives_context.cffex_im_net_chg)}手
+                        </strong>
+                      </span>
+                    )}
+                    {gate.factors?.derivatives_adj != null && gate.factors.derivatives_adj !== 0 && (
+                      <span
+                        className={`num font-semibold ${
+                          gate.factors.derivatives_adj > 0 ? "text-ok" : "text-danger"
+                        }`}
+                      >
+                        闸门微调 {gate.factors.derivatives_adj > 0 ? "+" : ""}
+                        {gate.factors.derivatives_adj.toFixed(1)}分
+                      </span>
+                    )}
+                  </div>
+                  {gate.derivatives_context.notes.length > 0 && (
+                    <span className="text-warn">{gate.derivatives_context.notes[0]}</span>
+                  )}
+                </div>
+              )}
           </section>
         )}
 

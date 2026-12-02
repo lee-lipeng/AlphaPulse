@@ -1,6 +1,6 @@
 [package]
 name = "alphapulse-desktop"
-version = "1.0.0"
+version = "1.1.0"
 description = "AlphaPulse A 股全维度智能投研与交易决策工作台桌面端"
 authors = ["AlphaPulse Contributors"]
 edition = "2021"

@@ -11,6 +11,7 @@ import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell, Database, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { IndexOverviewChart } from "../components/charts/IndexOverviewChart";
+import { MarketCycleResonanceCard } from "../components/widgets/MarketCycleResonanceCard";
 import {
   AutoRefreshControl,
   Button,
@@ -457,6 +458,9 @@ export function OverviewPage() {
           </div>
         </section>
       )}
+
+      {/* 五维跨市场周期顶底共振灯 */}
+      <MarketCycleResonanceCard compact />
 
       {/* 10 大核心宽基指数发丝网格 */}
       <DataState

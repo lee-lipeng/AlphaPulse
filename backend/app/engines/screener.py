@@ -59,6 +59,12 @@ DSL_FIELD_CATALOG: list[dict[str, Any]] = [
     {"field": "dist_high20_pct", "label": "距20日高点距离 (%)", "unit": "%"},
     {"field": "chip_conc90", "label": "90%筹码集中度 (%)", "unit": "%"},
     {"field": "profit_ratio", "label": "当前获利盘比例 (%)", "unit": "%"},
+    {"field": "overhead_supply_pct", "label": "上方套牢盘占比 (+3%~15%)", "unit": "%"},
+    {"field": "vcp_score", "label": "VCP 波动收缩评分 (0-100)", "unit": ""},
+    {"field": "squeeze_on", "label": "TTM Squeeze 波动挤压 (1=是, 0=否)", "unit": ""},
+    {"field": "rs_excess_20d", "label": "相对沪深300的20日超额收益 (%)", "unit": "%"},
+    {"field": "main_net_5d_wan", "label": "近5日主力净流入 (万元)", "unit": "万"},
+    {"field": "main_net_ratio", "label": "最新主力净流占比 (%)", "unit": "%"},
     {"field": "amount_yi", "label": "当日成交额 (亿元)", "unit": "亿"},
     {"field": "total_mv_yi", "label": "总市值 (亿元)", "unit": "亿"},
     {"field": "pe_ttm", "label": "市盈率 PE-TTM", "unit": "x"},
@@ -178,6 +184,50 @@ BUILTIN_STRATEGIES: list[dict[str, Any]] = [
                 {"field": "amount_yi", "op": ">=", "value": 25.0},
                 {"field": "above_ma20", "op": "==", "value": 1},
                 {"field": "ret_20d", "op": ">=", "value": 2.0},
+            ],
+        },
+    },
+    {
+        "strategy_id": "builtin_vcp_squeeze_breakout",
+        "name": "VCP 波动收缩 + 挤压蓄势",
+        "category": "右侧趋势",
+        "description": "捕捉振幅逐级收敛（VCP>=60）且站在 60 日线上方的低抛压蓄势临界点，适合潜伏起爆。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "vcp_score", "op": ">=", "value": 60.0},
+                {"field": "above_ma60", "op": "==", "value": 1},
+                {"field": "overhead_supply_pct", "op": "<=", "value": 20.0},
+            ],
+        },
+    },
+    {
+        "strategy_id": "builtin_low_overhead_rs_leader",
+        "name": "低套牢阻力 + RS 领跑主升",
+        "category": "右侧趋势",
+        "description": "相对沪深300 20日超额收益 >= 6%、RPS20 >= 80 且上方套牢筹码 <= 15%，轻装上阵。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "rs_excess_20d", "op": ">=", "value": 6.0},
+                {"field": "rps20", "op": ">=", "value": 80.0},
+                {"field": "overhead_supply_pct", "op": "<=", "value": 15.0},
+                {"field": "above_ma20", "op": "==", "value": 1},
+            ],
+        },
+    },
+    {
+        "strategy_id": "builtin_main_accumulation_pullback",
+        "name": "主力吸筹 + 均线缩量回踩",
+        "category": "资金动量",
+        "description": "近5日主力净流入为正、站稳60日线且乖离率回到 -3%~+4% 的机构承接低吸区。",
+        "dsl": {
+            "logic": "AND",
+            "rules": [
+                {"field": "main_net_5d_wan", "op": ">", "value": 500.0},
+                {"field": "above_ma60", "op": "==", "value": 1},
+                {"field": "bias20", "op": ">=", "value": -3.0},
+                {"field": "bias20", "op": "<=", "value": 4.0},
             ],
         },
     },
@@ -407,6 +457,24 @@ class ScreenerEngine:
             raw_snaps.append((sym, name, theme, df, snap))
 
         self._assign_cross_sectional_rps([x[4] for x in raw_snaps])
+
+        # V4 批量注入相对沪深300的 20 日超额收益（RS）与本地 5 日主力净流入
+        bench_ret_20d = 0.0
+        if not bench_df.is_empty() and len(bench_df) >= 21:
+            b_closes = bench_df["close"].to_list()
+            if b_closes[-21] and float(b_closes[-21]) > 0:
+                bench_ret_20d = (float(b_closes[-1]) / float(b_closes[-21]) - 1.0) * 100.0
+        cap_map = await asyncio.to_thread(
+            self._lake.get_latest_capital_flows_batch,
+            [x[0] for x in raw_snaps],
+            5,
+        )
+        for sym, _, _, _, snap in raw_snaps:
+            snap["rs_excess_20d"] = round(float(snap.get("ret_20d") or 0.0) - bench_ret_20d, 2)
+            cf = cap_map.get(sym)
+            if cf:
+                snap["main_net_5d_wan"] = cf["main_net_5d_wan"]
+                snap["main_net_ratio"] = cf["main_net_ratio"]
 
         matched_rows: list[dict[str, Any]] = []
         valid_bar_bundles: list[tuple[str, str, str, pl.DataFrame]] = []
@@ -1014,7 +1082,7 @@ class ScreenerEngine:
                 max_down_vol10 = max(max_down_vol10, vols[k])
         is_pocket = 1.0 if (c > prev and c >= opens[idx] and max_down_vol10 > 0 and vols[idx] > max_down_vol10) else 0.0
 
-        # 60日成交量加权筹码获利盘与 90% 集中度快速近似
+        # 60日成交量加权筹码获利盘、90%集中度与上方套牢盘阻力占比 (+3%~+15%)
         w_start = max(0, idx - 59)
         w_closes = closes[w_start : idx + 1]
         w_vols = vols[w_start : idx + 1]
@@ -1022,6 +1090,10 @@ class ScreenerEngine:
         if tot_w_vol > 0:
             prof_vol = sum(v for px, v in zip(w_closes, w_vols, strict=False) if px <= c)
             profit_ratio = round(prof_vol / tot_w_vol * 100.0, 1)
+            overhead_vol = sum(
+                v for px, v in zip(w_closes, w_vols, strict=False) if c * 1.03 < px <= c * 1.15
+            )
+            overhead_supply_pct = round(overhead_vol / tot_w_vol * 100.0, 1)
             pairs = sorted(zip(w_closes, w_vols, strict=False), key=lambda x: x[0])
             cum = 0.0
             p05 = pairs[0][0]
@@ -1037,7 +1109,55 @@ class ScreenerEngine:
             chip_conc90 = round((p95 - p05) / max(0.01, p95 + p05) * 100.0, 2)
         else:
             profit_ratio = 50.0
+            overhead_supply_pct = 0.0
             chip_conc90 = 15.0
+
+        # V4 快速 VCP 波动收缩评分与 TTM Squeeze 挤压检测（无未来函数）
+        vcp_score = 0.0
+        if idx >= 54:
+            def _seg_amp(a: int, b: int) -> float:
+                hi = max(highs[a:b])
+                lo = min(lows[a:b])
+                return (hi - lo) / hi * 100.0 if hi > 0 else 99.0
+
+            a1 = _seg_amp(idx - 54, idx - 29)
+            a2 = _seg_amp(idx - 29, idx - 11)
+            a3 = _seg_amp(idx - 11, idx + 1)
+            if a1 > a2 > a3:
+                vcp_score += 40.0
+            elif a1 > a3 and a3 <= 10.0:
+                vcp_score += 22.0
+            if a3 <= 7.0:
+                vcp_score += 25.0
+            elif a3 <= 11.0:
+                vcp_score += 15.0
+            v50 = sum(vols[idx - 49 : idx + 1]) / 50.0
+            v5 = sum(vols[idx - 4 : idx + 1]) / 5.0
+            if v50 > 0:
+                vr5 = v5 / v50
+                if vr5 <= 0.65:
+                    vcp_score += 20.0
+                elif vr5 <= 0.85:
+                    vcp_score += 12.0
+            if c >= ma60 and dist_high20_pct >= -6.0:
+                vcp_score += 15.0
+
+        squeeze_on = 0.0
+        if idx >= 20:
+            c20 = closes[idx - 19 : idx + 1]
+            mean20 = sum(c20) / 20.0
+            std20 = (sum((p - mean20) ** 2 for p in c20) / 20.0) ** 0.5
+            tr_vals = [
+                max(
+                    highs[k] - lows[k],
+                    abs(highs[k] - closes[k - 1]),
+                    abs(lows[k] - closes[k - 1]),
+                )
+                for k in range(idx - 19, idx + 1)
+            ]
+            atr20 = sum(tr_vals) / 20.0
+            if atr20 > 0 and (2.0 * std20) < (1.5 * atr20):
+                squeeze_on = 1.0
 
         # 历史时点 RPS 代理（横截面扫描阶段会被全池精确百分位覆盖）
         rps20_est = min(99.0, max(1.0, 50.0 + ret_20d * 2.2))
@@ -1054,6 +1174,7 @@ class ScreenerEngine:
             "ret_60d": ret_60d,
             "rps20": round(rps20_est, 1),
             "rps60": round(rps60_est, 1),
+            "rs_excess_20d": ret_20d,
             "drawdown_60d": drawdown_60d,
             "volume_ratio": vol_ratio,
             "turnover_rate": round(turns[idx], 2) if idx < len(turns) else 0.0,
@@ -1067,6 +1188,11 @@ class ScreenerEngine:
             "dist_high20_pct": dist_high20_pct,
             "chip_conc90": chip_conc90,
             "profit_ratio": profit_ratio,
+            "overhead_supply_pct": overhead_supply_pct,
+            "vcp_score": round(vcp_score, 1),
+            "squeeze_on": squeeze_on,
+            "main_net_5d_wan": 0.0,
+            "main_net_ratio": 0.0,
             "amount_yi": round(amounts[idx] / 1e8, 2),
             "total_mv_yi": None,
             "pe_ttm": None,

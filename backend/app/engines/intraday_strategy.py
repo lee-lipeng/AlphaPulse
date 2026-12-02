@@ -130,6 +130,9 @@ class IntradayRegimeGate:
         im_basis_annualized_pct: float | None,
         if_basis_annualized_pct: float | None = None,
         volume_vs_ma5_pct: float = 0.0,
+        option_oi_pcr: float | None = None,
+        option_net_gex_yi: float | None = None,
+        cffex_im_net_chg: float | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """根据五维客观实时指标计算总闸门得分 (0~100) 与三档许可状态机（GATE-01）。"""
@@ -178,6 +181,25 @@ class IntradayRegimeGate:
         # 5. 动态量能预期比 vs 近5日均量（权重 10%）
         s_vol = max(0.0, min(100.0, 55.0 + float(volume_vs_ma5_pct) * 1.1))
 
+        # 6. V4 衍生品微调项（期权 Net GEX / 持仓 PCR + 中金所 IM 机构净变，上限 ±6 分，温和防踩踏）
+        deriv_adj = 0.0
+        deriv_notes: list[str] = []
+        if option_net_gex_yi is not None:
+            if option_net_gex_yi <= -0.8:
+                deriv_adj -= 3.0
+                deriv_notes.append(f"期权负Gamma ({option_net_gex_yi:+.2f}亿)：日内波动易放大，忌盲目左侧重仓抄底")
+            elif option_net_gex_yi >= 0.8:
+                deriv_notes.append(f"期权正Gamma ({option_net_gex_yi:+.2f}亿)：做市商高抛低吸有助于收敛振幅")
+        if cffex_im_net_chg is not None:
+            if cffex_im_net_chg <= -3000.0:
+                deriv_adj -= 3.0
+                deriv_notes.append(f"中金所IM机构单日净增空 {cffex_im_net_chg:.0f}手：中小盘对冲压力偏大")
+            elif cffex_im_net_chg >= 3000.0:
+                deriv_adj += 2.5
+                deriv_notes.append(f"中金所IM机构单日净加多/平空 +{cffex_im_net_chg:.0f}手：中小盘风偏改善")
+        if option_oi_pcr is not None and option_oi_pcr >= 95.0:
+            deriv_notes.append(f"股票期权持仓PCR {option_oi_pcr:.1f}% 偏高：恐慌接近极值，警惕情绪反抽")
+
         gate_score = round(
             max(
                 0.0,
@@ -187,7 +209,8 @@ class IntradayRegimeGate:
                     + s_broken * 0.25
                     + s_breadth * 0.20
                     + s_basis * 0.15
-                    + s_vol * 0.10,
+                    + s_vol * 0.10
+                    + deriv_adj,
                 ),
             ),
             1,
@@ -244,6 +267,13 @@ class IntradayRegimeGate:
                 "breadth_score": round(s_breadth, 1),
                 "basis_score": round(s_basis, 1),
                 "volume_score": round(s_vol, 1),
+                "derivatives_adj": round(deriv_adj, 1),
+            },
+            "derivatives_context": {
+                "option_oi_pcr": option_oi_pcr,
+                "option_net_gex_yi": option_net_gex_yi,
+                "cffex_im_net_chg": cffex_im_net_chg,
+                "notes": deriv_notes,
             },
         }
 
@@ -261,6 +291,7 @@ class IntradayStrategyEngine:
         short_term_engine: ShortTermEngine,
         macro_engine: MacroTimingEngine,
         risk_engine: RiskRadarEngine,
+        options_engine: Any | None = None,
     ) -> None:
         self._router = router
         self._lake = lake
@@ -270,6 +301,7 @@ class IntradayStrategyEngine:
         self._short_term = short_term_engine
         self._macro = macro_engine
         self._risk = risk_engine
+        self._options = options_engine
         self.gate = IntradayRegimeGate()
         # 首次触发时间戳去重缓存：(trade_date, strategy_id, symbol) -> (HH:MM:SS, epoch_ts)
         self._signal_first_ts: dict[tuple[str, str, str], tuple[str, float]] = {}
@@ -452,13 +484,24 @@ class IntradayStrategyEngine:
                 out[sym]["rps20"] = round((idx + 1) / total_n * 100.0, 1) if total_n > 1 else 80.0
         return out
 
+    async def _load_derivatives_pulse_safe(self) -> dict[str, Any]:
+        if self._options is None:
+            return {}
+        try:
+            return await asyncio.wait_for(
+                self._options.get_intraday_derivatives_pulse(), timeout=0.8
+            )
+        except Exception:  # noqa: BLE001
+            return {}
+
     async def evaluate_live_gate(self, now: datetime | None = None) -> dict[str, Any]:
-        """聚合全市场广度、情绪炸板、动态量能与期指基差计算实时盘中红绿灯总闸门（GATE-01）。"""
+        """聚合全市场广度、情绪炸板、动态量能、期指基差与期权/机构衍生品脉搏计算实时总闸门。"""
         sent_pack = await self._short_term.get_sentiment_and_ladder(exclude_st=True)
         dist = await self._universe.get_market_breadth_distribution(exclude_st=True)
         anom = await self._short_term.get_anomaly_and_capital_flow(now=now)
         macro = await self._macro.get_macro_overview()
-        return self._evaluate_gate_from_inputs(sent_pack, dist, anom, macro, now=now)
+        deriv = await self._load_derivatives_pulse_safe()
+        return self._evaluate_gate_from_inputs(sent_pack, dist, anom, macro, deriv=deriv, now=now)
 
     def _evaluate_gate_from_inputs(
         self,
@@ -466,10 +509,12 @@ class IntradayStrategyEngine:
         dist: dict[str, Any],
         anom: dict[str, Any],
         macro: dict[str, Any],
+        deriv: dict[str, Any] | None = None,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         s_obj = sent_pack.get("sentiment") or {}
         liq = anom.get("liquidity_overview") or {}
+        d_obj = deriv or {}
         im_row = next(
             (r for r in (macro.get("futures_basis") or []) if r.get("contract") == "IM0"),
             None,
@@ -492,6 +537,9 @@ class IntradayStrategyEngine:
                 float(if_row["annualized_basis_pct"]) if if_row is not None else None
             ),
             volume_vs_ma5_pct=float(liq.get("vs_baseline_pct") or 0.0),
+            option_oi_pcr=d_obj.get("oi_pcr"),
+            option_net_gex_yi=d_obj.get("net_gex_yi"),
+            cffex_im_net_chg=d_obj.get("cffex_im_net_chg"),
             now=now,
         )
 
@@ -617,8 +665,11 @@ class IntradayStrategyEngine:
         # 加载细粒度概念映射（OPT-23 落库后自动生效，否则无缝回退 Security.industry / 涨停题材）
         concept_map = await self._load_symbol_concepts_map()
 
-        # 2. GATE-01 大盘红绿灯总闸门
-        gate_status = self._evaluate_gate_from_inputs(sent_pack, dist, anom, macro, now=dt)
+        # 2. GATE-01 大盘红绿灯总闸门（V4 融入本地期权与中金所衍生品脉搏）
+        deriv_pulse = await self._load_derivatives_pulse_safe()
+        gate_status = self._evaluate_gate_from_inputs(
+            sent_pack, dist, anom, macro, deriv=deriv_pulse, now=dt
+        )
 
         # 通用前置排雷过滤（适用于 STRAT-01 ~ STRAT-06）：剔除 ST、停牌、面值 <1.5 元与公告红灯
         eligible_quotes: dict[str, QuoteSnapshot] = {}

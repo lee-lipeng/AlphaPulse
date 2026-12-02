@@ -21,6 +21,7 @@ import {
   Tooltip,
   interactiveRowProps,
 } from "../components/ui/primitives";
+import { MarketCycleResonanceCard } from "../components/widgets/MarketCycleResonanceCard";
 import { useEChart } from "../hooks/useEChart";
 import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
 import { api } from "../lib/api";
@@ -523,6 +524,9 @@ export function TrendSidesPage() {
             )}
           </section>
         )}
+
+        {/* 跨市场五维周期顶底共振温度计 */}
+        <MarketCycleResonanceCard />
 
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
           <Panel

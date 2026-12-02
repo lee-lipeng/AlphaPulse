@@ -6,7 +6,7 @@ AlphaPulse 内置热插拔插件发现机制：**无需修改内核代码**，�
 
 ---
 
-## 五大插件扩展点
+## 六大插件扩展点
 
 | 子目录 | 扩展能力 | 需继承基类 | 对应分类枚举 |
 | :--- | :--- | :--- | :--- |
@@ -15,6 +15,7 @@ AlphaPulse 内置热插拔插件发现机制：**无需修改内核代码**，�
 | `plugins/strategies/` | 自定义量化选股策略（出现在「多策略选股」列表） | `app.strategies.base.BaseStrategy` | `PluginCategory.STRATEGY` |
 | `plugins/notifiers/` | 自定义社交软件 / Webhook / 通知推送渠道 | `app.notifiers.base.BaseNotifier` | `PluginCategory.NOTIFIER` |
 | `plugins/agents/` | 自定义 AI 投研分析师角色 | 自定义角色对象（供多智能体流水线扩展） | `PluginCategory.AGENT` |
+| `plugins/tools/` | 自定义统一数据工具（自动同时暴露至 AI 助手 Function Calling、MCP Server 与 `/api/v1/tools/*`） | `app.tools.base.BaseDataTool` | `PluginCategory.TOOL` |
 
 ---
 

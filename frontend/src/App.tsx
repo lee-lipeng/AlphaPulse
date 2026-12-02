@@ -37,6 +37,9 @@ const TrendSidesPage = lazy(() =>
 const NationalEtfPage = lazy(() =>
   import("./pages/NationalEtfPage").then((m) => ({ default: m.NationalEtfPage }))
 );
+const OptionsDerivativesPage = lazy(() =>
+  import("./pages/OptionsDerivativesPage").then((m) => ({ default: m.OptionsDerivativesPage }))
+);
 const NewsCatalystPage = lazy(() =>
   import("./pages/NewsCatalystPage").then((m) => ({ default: m.NewsCatalystPage }))
 );
@@ -130,6 +133,7 @@ const router = createBrowserRouter([
       { path: "/review", element: <LazyBoundary><DailyReviewPage /></LazyBoundary> },
       { path: "/trend", element: <LazyBoundary><TrendSidesPage /></LazyBoundary> },
       { path: "/national-etf", element: <LazyBoundary><NationalEtfPage /></LazyBoundary> },
+      { path: "/options", element: <LazyBoundary><OptionsDerivativesPage /></LazyBoundary> },
       { path: "/news", element: <LazyBoundary><NewsCatalystPage /></LazyBoundary> },
       { path: "/screener", element: <LazyBoundary><ScreenerPage /></LazyBoundary> },
       { path: "/agents", element: <LazyBoundary><AgentsResearchPage /></LazyBoundary> },

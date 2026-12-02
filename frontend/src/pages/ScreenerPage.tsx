@@ -24,7 +24,9 @@ import {
   useTableSort,
 } from "../components/ui/primitives";
 import { api } from "../lib/api";
+import { StrategyBacktestPanel } from "../components/widgets/StrategyBacktestPanel";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../lib/format";
+import { useCopilotContext } from "../stores/copilotContext";
 import { toast } from "../stores/toast";
 import type {
   DslRule,
@@ -145,9 +147,34 @@ export function ScreenerPage() {
     }
   };
 
+  const setCopilotExtras = useCopilotContext((s) => s.setPageExtras);
+  const clearCopilotExtras = useCopilotContext((s) => s.clearPageExtras);
+
+  useEffect(() => {
+    if (!result) return;
+    setCopilotExtras("/screener", {
+      strategy_id: result.strategy_id,
+      strategy_name: result.strategy_name,
+      universe_scope: universeScope,
+      matched_count: result.matched_count,
+      scanned_count: result.scanned_count,
+      top_matches: (result.matches || []).slice(0, 15).map((m) => ({
+        symbol: m.symbol,
+        name: m.name,
+        price: m.price,
+        pct_chg: m.pct_chg,
+        score: m.score,
+        theme: m.theme,
+      })),
+    });
+  }, [result, universeScope, setCopilotExtras]);
+
   useEffect(() => {
     void executeScreen({ strategy_id: "builtin_right_ma_bull" });
-    return () => scanAbortRef.current?.abort();
+    return () => {
+      scanAbortRef.current?.abort();
+      clearCopilotExtras("/screener");
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -833,6 +860,15 @@ export function ScreenerPage() {
           </section>
         </div>
       </div>
+
+      {/* V4 组合级事件驱动回测实验室 */}
+      <StrategyBacktestPanel
+        strategyId={activeId}
+        customDsl={dsl}
+        strategyLabel={
+          catalog?.strategies.find((s) => s.strategy_id === activeId)?.name || activeId
+        }
+      />
     </div>
   );
 }

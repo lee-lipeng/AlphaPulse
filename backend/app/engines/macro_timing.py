@@ -770,6 +770,210 @@ class MacroTimingEngine:
             await self._cache.set("macro:erp_valuation_v2", out, ttl_seconds=1800.0)
             return out
 
+    # =========================================================================
+    # V4 跨市场「大盘五维顶底共振灯」（市场宽度 + 期权PCR/QVIX + 中金所机构 + 国家队ETF + 宏观ERP）
+    # =========================================================================
+    async def get_five_dim_cycle_resonance(
+        self,
+        *,
+        options_engine: Any | None = None,
+    ) -> dict[str, Any]:
+        """聚合五大本地量化维度输出 0~100 市场周期温度计（0=极度冰点黄金坑，50=中性，100=过热顶背离）。"""
+        cached = await self._cache.get("macro:five_dim_cycle_resonance")
+        if cached is not None:
+            return cached
+
+        # 1. 市场宽度（MA20 占比 + NH-NL 差）
+        breadth_hist = self._lake.get_market_breadth_history(limit=5)
+        b_latest = breadth_hist[-1] if breadth_hist else None
+        if b_latest:
+            ma20_pct = float(b_latest.get("pct_above_ma20") or 50.0)
+            nh_nl = int(b_latest.get("nh_nl_diff") or 0)
+            temp_breadth = max(0.0, min(100.0, ma20_pct * 0.85 + max(0.0, min(100.0, 50.0 + nh_nl * 0.25)) * 0.15))
+            b_detail = f"MA20宽度 {ma20_pct:.1f}% · 新高新低差 {nh_nl:+d} ({b_latest.get('trade_date')})"
+            b_signal = "冰点极值" if ma20_pct <= 20.0 else ("过热拥挤" if ma20_pct >= 78.0 else "正常区间")
+        else:
+            ma20_pct = 50.0
+            temp_breadth = 50.0
+            b_detail = "本地市场宽度序列尚未落湖，暂按中性 50 估测"
+            b_signal = "待同步"
+
+        # 2. 期权情绪与恐慌温度（9 大股票期权持仓 PCR + QVIX）
+        # PCR 越高（恐慌/卖沽护盘）→ 市场越冷（温度低）；PCR 越低（认购极度亢奋）→ 市场越热（温度高）
+        opt_date, opt_rows = self._lake.get_option_daily_stats_by_date()
+        if opt_rows:
+            c_oi = sum(float(r.get("call_oi") or 0.0) for r in opt_rows)
+            p_oi = sum(float(r.get("put_oi") or 0.0) for r in opt_rows)
+            oi_pcr = round(p_oi / c_oi * 100.0, 2) if c_oi > 0 else 75.0
+            qvix_vals = [float(r["qvix"]) for r in opt_rows if r.get("qvix")]
+            avg_qvix = round(sum(qvix_vals) / len(qvix_vals), 2) if qvix_vals else None
+            # oi_pcr 105% -> temp ~15; 75% -> 50; 48% -> ~85
+            pcr_temp = max(0.0, min(100.0, 50.0 + (75.0 - oi_pcr) * 1.25))
+            qvix_adj = -10.0 if (avg_qvix and avg_qvix >= 28.0) else (6.0 if (avg_qvix and avg_qvix <= 14.0) else 0.0)
+            temp_option = max(0.0, min(100.0, pcr_temp + qvix_adj))
+            opt_detail = (
+                f"9大股票期权持仓PCR {oi_pcr:.1f}%"
+                + (f" · 均QVIX {avg_qvix:.1f}" if avg_qvix is not None else "")
+                + f" ({opt_date})"
+            )
+            opt_signal = "恐慌冰点/卖沽护盘" if oi_pcr >= 95.0 else ("认购亢奋过热" if oi_pcr <= 55.0 else "情绪均衡")
+        else:
+            oi_pcr = 75.0
+            temp_option = 50.0
+            opt_detail = "期权统计尚未落湖（可前往 /options 同步）"
+            opt_signal = "待同步"
+
+        # 3. 中金所机构多空风向（IF + IM 前 20 机构近 3 日净多空变动）
+        if_hist = self._lake.get_cffex_net_history("IF", broker=None, limit=5)
+        im_hist = self._lake.get_cffex_net_history("IM", broker=None, limit=5)
+        if if_hist or im_hist:
+            net_3d = sum(float(x.get("net_chg") or 0.0) for x in if_hist[-3:]) + sum(
+                float(x.get("net_chg") or 0.0) for x in im_hist[-3:]
+            )
+            # 机构近3日大幅加空（net_3d < -5000）→ 过热/见顶风险升温（温度偏高警戒）；大幅减空加多（> +5000）→ 见底回暖（温度偏低机会）
+            temp_cffex = max(0.0, min(100.0, 50.0 - net_3d / 200.0))
+            cffex_detail = f"IF+IM 前20机构近3日净变动 {net_3d:+.0f} 手（正=加多/平空，负=加空对冲）"
+            cffex_signal = "机构回补做多" if net_3d >= 3000 else ("机构大举加空预警" if net_3d <= -3000 else "多空均衡")
+        else:
+            net_3d = 0.0
+            temp_cffex = 50.0
+            cffex_detail = "中金所机构持仓尚未落湖"
+            cffex_signal = "待同步"
+
+        # 4. 国家队宽基 ETF 资金流（近 5 日 510300/510050/510500/159915 合并净申购亿元）
+        etf_5d_flow_yi = 0.0
+        etf_has_data = False
+        for sym in ("510300.SH", "510050.SH", "510500.SH", "159915.SZ", "510310.SH"):
+            hist = self._lake.get_etf_share_history(sym, limit=5)
+            if hist:
+                etf_has_data = True
+                etf_5d_flow_yi += sum(float(x.get("net_flow_yuan") or 0.0) for x in hist) / 1e8
+        etf_5d_flow_yi = round(etf_5d_flow_yi, 2)
+        if etf_has_data:
+            # 国家队大额净申购（如 > +100亿）通常出现在左侧下跌托底期 → 温度偏低(左侧机会)；大幅净赎回 → 高位派发(温度偏高)
+            temp_etf = max(0.0, min(100.0, 50.0 - etf_5d_flow_yi * 0.28))
+            etf_detail = f"核心宽基ETF近5日合计净申赎 {etf_5d_flow_yi:+.1f} 亿元"
+            etf_signal = "疑似托底护盘" if etf_5d_flow_yi >= 80.0 else ("高位减仓兑现" if etf_5d_flow_yi <= -80.0 else "平稳申赎")
+        else:
+            temp_etf = 50.0
+            etf_detail = "宽基 ETF 官方份额尚未落湖"
+            etf_signal = "待同步"
+
+        # 5. 宏观股债性价比（ERP）与 IM 贴水率
+        erp_hist = self._lake.get_macro_pe_history(limit=250)
+        basis_fast: dict[str, Any] = {}
+        if self._router is not None:
+            try:
+                basis_fast = await self.get_futures_basis_fast()
+            except Exception:  # noqa: BLE001
+                basis_fast = {}
+        im_basis_row = next(
+            (r for r in (basis_fast.get("futures_basis") or []) if r.get("contract") == "IM0"),
+            None,
+        )
+        im_ann = float(im_basis_row["annualized_basis_pct"]) if im_basis_row else None
+        if erp_hist:
+            latest_erp = float(erp_hist[-1].get("erp_pct") or 5.0)
+            hist_erps = [float(x["erp_pct"]) for x in erp_hist if x.get("erp_pct") is not None]
+            erp_pctile = round(sum(1 for v in hist_erps if v <= latest_erp) / max(1, len(hist_erps)) * 100.0, 1)
+            # ERP 分位越高（股票越便宜）→ 温度越低（左侧高赔率）
+            temp_macro = max(0.0, min(100.0, 100.0 - erp_pctile))
+            macro_detail = (
+                f"股债ERP {latest_erp:.2f}% (分位 {erp_pctile:.0f}%)"
+                + (f" · IM年化基差 {im_ann:+.1f}%" if im_ann is not None else "")
+            )
+            macro_signal = "估值高赔率区间" if erp_pctile >= 75.0 else ("估值偏贵区" if erp_pctile <= 25.0 else "估值中性")
+        else:
+            temp_macro = 50.0
+            macro_detail = (
+                f"IM年化基差 {im_ann:+.1f}%（ERP 历史待同步）" if im_ann is not None else "宏观估值历史待同步"
+            )
+            macro_signal = "待同步"
+
+        # 综合加权周期温度（0=极度冰点黄金坑，50=中性震荡，100=极度过热顶背离）
+        temperature = round(
+            temp_breadth * 0.28
+            + temp_option * 0.24
+            + temp_cffex * 0.18
+            + temp_etf * 0.15
+            + temp_macro * 0.15,
+            1,
+        )
+
+        resonance_alerts: list[str] = []
+        if ma20_pct <= 22.0 and oi_pcr >= 90.0:
+            resonance_alerts.append("左侧冰点共振：市场宽度极低 + 期权持仓PCR高位恐慌，历史高胜率左侧布局窗口")
+        if etf_5d_flow_yi >= 80.0 and ma20_pct <= 35.0:
+            resonance_alerts.append("国家队宽基托底共振：宽基ETF近5日大额净申购叠加低宽度，下行空间受限")
+        if ma20_pct >= 75.0 and net_3d <= -3000:
+            resonance_alerts.append("右侧顶背离预警：市场宽度高位拥挤但中金所前20机构连续加空对冲，警惕指数回撤")
+        if oi_pcr <= 55.0 and ma20_pct >= 70.0:
+            resonance_alerts.append("期权认购亢奋预警：持仓PCR极低叠加普涨高潮，短线谨防获利盘集中兑现")
+
+        if temperature <= 25.0:
+            regime_code, regime_label, pos_advice = "golden_pit", "左侧黄金坑（极度冰点共振）", "建议 70%~85% 分批左侧定投宽基或核心超跌龙头"
+        elif temperature <= 40.0:
+            regime_code, regime_label, pos_advice = "accumulation", "偏低估蓄势区", "建议 55%~75% 逢分歧低吸主线中军与高赔率标的"
+        elif temperature <= 62.0:
+            regime_code, regime_label, pos_advice = "neutral", "中性结构震荡区", "建议 40%~60% 精选独立主线，严控追高"
+        elif temperature <= 78.0:
+            regime_code, regime_label, pos_advice = "crowded", "偏热拥挤区（注意止盈）", "建议 30%~45% 去弱留强，逐步兑现高位浮盈"
+        else:
+            regime_code, regime_label, pos_advice = "overheated_top", "右侧过热顶背离风险区", "建议 ≤25% 防御控仓，防范系统性退潮与踩踏"
+
+        payload = {
+            "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "temperature_score": temperature,
+            "regime_code": regime_code,
+            "regime_label": regime_label,
+            "position_advice": pos_advice,
+            "resonance_alerts": resonance_alerts,
+            "dimensions": [
+                {
+                    "id": "breadth",
+                    "name": "市场宽度",
+                    "weight_pct": 28,
+                    "temperature": round(temp_breadth, 1),
+                    "signal": b_signal,
+                    "detail": b_detail,
+                },
+                {
+                    "id": "options",
+                    "name": "期权情绪与QVIX",
+                    "weight_pct": 24,
+                    "temperature": round(temp_option, 1),
+                    "signal": opt_signal,
+                    "detail": opt_detail,
+                },
+                {
+                    "id": "cffex",
+                    "name": "中金所机构多空",
+                    "weight_pct": 18,
+                    "temperature": round(temp_cffex, 1),
+                    "signal": cffex_signal,
+                    "detail": cffex_detail,
+                },
+                {
+                    "id": "national_etf",
+                    "name": "国家队宽基资金",
+                    "weight_pct": 15,
+                    "temperature": round(temp_etf, 1),
+                    "signal": etf_signal,
+                    "detail": etf_detail,
+                },
+                {
+                    "id": "macro_erp",
+                    "name": "宏观ERP与基差",
+                    "weight_pct": 15,
+                    "temperature": round(temp_macro, 1),
+                    "signal": macro_signal,
+                    "detail": macro_detail,
+                },
+            ],
+        }
+        await self._cache.set("macro:five_dim_cycle_resonance", payload, ttl_seconds=90.0)
+        return payload
+
 
 def _to_f(val: Any) -> float:
     try:

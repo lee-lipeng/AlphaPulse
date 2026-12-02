@@ -51,6 +51,7 @@ class MultiAgentResearchService:
         screener: ScreenerEngine,
         db: DatabaseManager | None = None,
         router: DataRouter | None = None,
+        options_engine: Any | None = None,
     ) -> None:
         self._llm = llm_gateway
         self._short_term = short_term
@@ -60,6 +61,7 @@ class MultiAgentResearchService:
         self._screener = screener
         self._db = db
         self._router = router
+        self._options = options_engine
 
     # =========================================================================
     # 1. 多智能体 7 节点多空辩论研判流（SSE）
@@ -513,12 +515,33 @@ class MultiAgentResearchService:
     # 内部数据汇聚与确定性规则回退器
     # =========================================================================
     async def _build_grounded_dossier(self, symbol: str) -> dict[str, Any]:
-        lr_data, sent_data, anom_data, news_data, etf_data = await asyncio.gather(
+        async def _safe_options() -> dict[str, Any] | None:
+            if self._options is None:
+                return None
+            try:
+                raw = await asyncio.wait_for(
+                    self._options.get_stock_derivatives_fusion(symbol),
+                    timeout=3.5,
+                )
+                return {
+                    "mapping": raw.get("mapping"),
+                    "beta_linkage": raw.get("beta_linkage"),
+                    "fusion": raw.get("fusion"),
+                    "stock_margin_latest": (raw.get("stock_margin") or {}).get("latest"),
+                    "stock_org_lhb": (raw.get("stock_org_lhb") or {}).get("summary"),
+                    "anchor_option": raw.get("anchor_option"),
+                    "anchor_cffex_futures": (raw.get("anchor_cffex_futures") or {}).get("summary"),
+                }
+            except Exception:  # noqa: BLE001
+                return None
+
+        lr_data, sent_data, anom_data, news_data, etf_data, opt_fusion = await asyncio.gather(
             self._trend_sides.analyze_left_right(symbol),
             self._short_term.get_sentiment_and_ladder(),
             self._short_term.get_anomaly_and_capital_flow(),
             self._news.get_news_feed(symbol=symbol, limit=5),
             self._national_etf.get_overview(focus_symbol="510300.SH"),
+            _safe_options(),
         )
         # 若该股无直接匹配电报，补充按题材匹配或最新 3 条市场快讯
         news_items = news_data["items"]
@@ -540,6 +563,14 @@ class MultiAgentResearchService:
             "risk_radar": lr_data.get("risk_radar"),
             "order_book": lr_data.get("order_book"),
             "sentiment": sent_data["sentiment"],
+            "ladder_top": [
+                {
+                    "label": g.get("label"),
+                    "count": g.get("count"),
+                    "stocks": [f"{s.get('name')}({s.get('symbol')})" for s in (g.get("stocks") or [])[:5]],
+                }
+                for g in (sent_data.get("ladder") or [])[:4]
+            ],
             "liquidity": anom_data["liquidity_overview"],
             "stock_flow": stock_flow,
             "top_sectors": anom_data["sector_flows"][:4],
@@ -548,6 +579,7 @@ class MultiAgentResearchService:
                 "score": etf_data["intervention_monitor"]["overall_score"],
                 "level": etf_data["intervention_monitor"]["alert_level"],
             },
+            "options_fusion": opt_fusion,
             "news": [
                 {
                     "title": n["title"],
@@ -577,9 +609,15 @@ class MultiAgentResearchService:
                 "stock_flow": dossier["stock_flow"],
                 "etf_summary": dossier["etf_summary"],
                 "intervention": dossier["intervention"],
+                "options_fusion": dossier.get("options_fusion"),
             }
         if role_id == "sentiment_analyst":
-            return {**base, "sentiment": dossier["sentiment"], "top_sectors": dossier["top_sectors"]}
+            return {
+                **base,
+                "sentiment": dossier["sentiment"],
+                "ladder_top": dossier.get("ladder_top") or [],
+                "top_sectors": dossier["top_sectors"],
+            }
         return {**base, "news": dossier["news"]}
 
     async def _call_llm_with_fallback(

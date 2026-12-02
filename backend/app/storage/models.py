@@ -333,3 +333,25 @@ class AlertRule(Base):
     note: Mapped[str] = mapped_column(String(256), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class TradeExecution(Base):
+    """本地模拟分批买卖/加减仓/做T成交流水表（V4 净值曲线与 MAE/MFE 行为诊断底座）。"""
+
+    __tablename__ = "trade_executions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    side: Mapped[str] = mapped_column(String(16), index=True)  # buy / sell / t_buy / t_sell
+    price: Mapped[float] = mapped_column(Float, default=0.0)
+    shares: Mapped[int] = mapped_column(Integer, default=0)
+    fee_yuan: Mapped[float] = mapped_column(Float, default=0.0)
+    strategy_tag: Mapped[str] = mapped_column(String(64), default="常规交易")
+    market_stage: Mapped[str] = mapped_column(String(32), default="")
+    thesis: Mapped[str] = mapped_column(String(255), default="")
+    cost_basis_before: Mapped[float | None] = mapped_column(Float, nullable=True)
+    realized_pnl_yuan: Mapped[float | None] = mapped_column(Float, nullable=True)
+    realized_pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)

@@ -87,8 +87,10 @@ class TechnicalEngine:
         *,
         symbol: str = "",
         name: str = "",
+        benchmark_df: pl.DataFrame | None = None,
+        benchmark_symbol: str = "000300.SH",
     ) -> dict[str, Any]:
-        """对 K 线 DataFrame 执行全套指标、筹码火焰分布、背离检测、支撑阻力与特色形态诊断（IND-01~04）。"""
+        """对 K 线 DataFrame 执行全套指标、高阶结构形态（SuperTrend/VCP/TTM Squeeze/MFI/CMF/RS）、筹码与背离诊断。"""
         if df.is_empty():
             return {
                 "bars": [],
@@ -101,6 +103,9 @@ class TechnicalEngine:
                 "td_seq": [],
                 "unfilled_gaps": [],
                 "divergences": [],
+                "vcp_analysis": None,
+                "wyckoff_flags": [],
+                "rs_summary": None,
             }
 
         # 按交易日防御性去重并升序排列，防止上游重复日期导致图表组件断言异常
@@ -186,6 +191,12 @@ class TechnicalEngine:
         wr6 = self._calc_wr(highs, lows, closes, 6)
         dmi_pdi, dmi_mdi, dmi_adx = self._calc_dmi(highs, lows, closes, 14, 6)
 
+        # 8. V4 高阶实战指标：SuperTrend(10,3)、MFI(14)、CMF(20)、TTM Squeeze(20)
+        supertrend, supertrend_dir = self._calc_supertrend(highs, lows, closes, period=10, mult=3.0)
+        mfi14 = self._calc_mfi(highs, lows, closes, volumes, period=14)
+        cmf20 = self._calc_cmf(highs, lows, closes, volumes, period=20)
+        squeeze_on, squeeze_mom = self._calc_ttm_squeeze(highs, lows, closes, period=20)
+
         indicators: dict[str, list[float | None]] = {
             "ma5": _to_json_series(ma5, 3),
             "ma10": _to_json_series(ma10, 3),
@@ -198,6 +209,8 @@ class TechnicalEngine:
             "expma50": _to_json_series(expma50, 3),
             "bbi": _to_json_series(bbi, 3),
             "sar": _to_json_series(sar, 3),
+            "supertrend": _to_json_series(supertrend, 3),
+            "supertrend_dir": _to_json_series(supertrend_dir, 0),
             "mavol5": _to_json_series(mavol5, 2),
             "mavol10": _to_json_series(mavol10, 2),
             "boll_upper": _to_json_series(boll_upper, 3),
@@ -223,6 +236,10 @@ class TechnicalEngine:
             "atr14": _to_json_series(atr14, 4),
             "bias5": _to_json_series(bias5, 2),
             "bias20": _to_json_series(bias20, 2),
+            "mfi14": _to_json_series(mfi14, 2),
+            "cmf20": _to_json_series(cmf20, 4),
+            "squeeze_on": _to_json_series(squeeze_on, 0),
+            "squeeze_mom": _to_json_series(squeeze_mom, 4),
         }
 
         # 动态挂载外部注册的技术指标插件
@@ -268,6 +285,68 @@ class TechnicalEngine:
         chip_summary = self._estimate_chip_distribution(highs, lows, closes, volumes, turnovers)
         levels = self._detect_support_resistance(highs, lows, closes)
         signals = self._detect_signals(closes, volumes, ma5, ma10, ma20, ma60, dif, dea, rsi6)
+
+        # V4 结构形态与量价真伪：VCP 波动率收缩、威科夫量价异常、RS 相对强弱线
+        vcp_analysis = None if is_intraday else self._detect_vcp_pattern(highs, lows, closes, volumes)
+        wyckoff_flags = (
+            [] if is_intraday else self._detect_wyckoff_flags(dates, opens, highs, lows, closes, volumes)
+        )
+        rs_line_arr, rs_ma20_arr, rs_summary = (
+            (None, None, None)
+            if (is_intraday or benchmark_df is None or benchmark_df.is_empty())
+            else self._calc_rs_relative_strength(dates, closes, benchmark_df, benchmark_symbol)
+        )
+        if rs_line_arr is not None and rs_ma20_arr is not None:
+            indicators["rs_line"] = _to_json_series(rs_line_arr, 2)
+            indicators["rs_ma20"] = _to_json_series(rs_ma20_arr, 2)
+
+        # 追加高阶客观信号标签
+        if n >= 2:
+            if not np.isnan(supertrend_dir[-1]) and not np.isnan(supertrend_dir[-2]):
+                if supertrend_dir[-2] < 0 and supertrend_dir[-1] > 0:
+                    signals.append(
+                        {
+                            "type": "bullish",
+                            "label": "SuperTrend 翻多",
+                            "detail": f"动态止损轨转多头支撑 {supertrend[-1]:.2f}",
+                        }
+                    )
+                elif supertrend_dir[-2] > 0 and supertrend_dir[-1] < 0:
+                    signals.append(
+                        {
+                            "type": "bearish",
+                            "label": "跌破 SuperTrend 止损轨",
+                            "detail": f"趋势转空防回撤（轨位 {supertrend[-1]:.2f}）",
+                        }
+                    )
+            if not np.isnan(squeeze_on[-1]) and squeeze_on[-1] >= 1.0:
+                mom_hint = "动能向上蓄势" if (not np.isnan(squeeze_mom[-1]) and squeeze_mom[-1] > 0) else "等待方向选择"
+                signals.append({"type": "bullish", "label": "TTM Squeeze 波动挤压", "detail": mom_hint})
+        if vcp_analysis and vcp_analysis.get("detected"):
+            signals.append(
+                {
+                    "type": "bullish",
+                    "label": f"VCP 波动收缩 ({vcp_analysis['score']:.0f}分)",
+                    "detail": str(vcp_analysis.get("summary") or ""),
+                }
+            )
+        if rs_summary and rs_summary.get("rs_60d_new_high"):
+            signals.append(
+                {
+                    "type": "bullish",
+                    "label": "RS 相对强弱创 60 日新高",
+                    "detail": f"跑赢 {benchmark_symbol} 20日超额 {rs_summary['excess_20d_pct']:+.1f}%",
+                }
+            )
+        for wf in wyckoff_flags[-2:]:
+            signals.append(
+                {
+                    "type": "bullish" if wf["bias"] == "bullish" else "warning",
+                    "label": f"威科夫 · {wf['label']}",
+                    "detail": f"{wf['time']} {wf['detail']}",
+                }
+            )
+
         # 若最近 10 根内出现顶底背离，同步追加至客观技术信号栏
         recent_dates = set(dates[-10:]) if dates else set()
         for div in divergences:
@@ -291,6 +370,9 @@ class TechnicalEngine:
             "td_seq": td_seq,
             "unfilled_gaps": unfilled_gaps,
             "divergences": divergences,
+            "vcp_analysis": vcp_analysis,
+            "wyckoff_flags": wyckoff_flags,
+            "rs_summary": rs_summary,
         }
 
     @staticmethod
@@ -719,6 +801,22 @@ class TechnicalEngine:
         p95 = float(grid[int(min(bins - 1, np.searchsorted(cdf, 0.95)))])
         concentration_90 = ((p95 - p05) / (p95 + p05) * 100.0) if (p95 + p05) > 0 else 0.0
 
+        # V4 上方套牢盘阻力带（现价上方 +3% ~ +15% 区间套牢筹码占比与最大压力峰）
+        overhead_mask = (grid > curr_price * 1.03) & (grid <= curr_price * 1.15)
+        overhead_supply_pct = float(np.sum(prob[overhead_mask]) * 100.0) if np.any(overhead_mask) else 0.0
+        above_mask = grid > curr_price * 1.01
+        max_overhead_peak_price: float | None = None
+        if np.any(above_mask):
+            above_indices = np.where(above_mask)[0]
+            peak_idx = int(above_indices[int(np.argmax(prob[above_indices]))])
+            if prob[peak_idx] > 0.005:
+                max_overhead_peak_price = round(float(grid[peak_idx]), 3)
+        overhead_level = (
+            "重度套牢压制"
+            if overhead_supply_pct >= 30.0
+            else ("中度套牢阻力" if overhead_supply_pct >= 15.0 else "上方抛压较轻")
+        )
+
         return {
             "avg_cost": round(avg_cost, 3),
             "profit_ratio": round(profit_ratio, 2),
@@ -726,6 +824,9 @@ class TechnicalEngine:
             "peak_price": round(peak_price, 3),
             "cost_range_90": [round(p05, 3), round(p95, 3)],
             "current_price": round(curr_price, 3),
+            "overhead_supply_pct": round(overhead_supply_pct, 2),
+            "max_overhead_peak_price": max_overhead_peak_price,
+            "overhead_pressure_level": overhead_level,
             "bins_price": [round(float(p), 3) for p in grid],
             "bins_prob": [round(float(pr) * 100.0, 3) for pr in prob],
             "bins_profit": [bool(p <= curr_price) for p in grid],
@@ -796,3 +897,381 @@ class TechnicalEngine:
                 }
             )
         return signals
+
+    # =========================================================================
+    # V4 高阶实战技术指标：SuperTrend / MFI / CMF / TTM Squeeze / VCP / 威科夫 / RS
+    # =========================================================================
+    @classmethod
+    def _calc_supertrend(
+        cls,
+        highs: np.ndarray,
+        lows: np.ndarray,
+        closes: np.ndarray,
+        period: int = 10,
+        mult: float = 3.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """计算 SuperTrend 超级趋势动态止损轨及多空方向（1=多头支撑，-1=空头压制）。"""
+        n = len(closes)
+        st = np.full(n, np.nan, dtype=np.float64)
+        direction = np.full(n, np.nan, dtype=np.float64)
+        if n < period + 2:
+            return st, direction
+
+        atr = cls._calc_atr(highs, lows, closes, period)
+        hl2 = (highs + lows) * 0.5
+        basic_upper = hl2 + mult * atr
+        basic_lower = hl2 - mult * atr
+
+        final_upper = np.copy(basic_upper)
+        final_lower = np.copy(basic_lower)
+        start = period
+        direction[start] = 1.0 if closes[start] >= hl2[start] else -1.0
+        st[start] = final_lower[start] if direction[start] > 0 else final_upper[start]
+
+        for i in range(start + 1, n):
+            if np.isnan(atr[i]):
+                continue
+            prev_u = final_upper[i - 1]
+            prev_l = final_lower[i - 1]
+            final_upper[i] = (
+                basic_upper[i]
+                if (np.isnan(prev_u) or basic_upper[i] < prev_u or closes[i - 1] > prev_u)
+                else prev_u
+            )
+            final_lower[i] = (
+                basic_lower[i]
+                if (np.isnan(prev_l) or basic_lower[i] > prev_l or closes[i - 1] < prev_l)
+                else prev_l
+            )
+            prev_dir = direction[i - 1] if not np.isnan(direction[i - 1]) else 1.0
+            if prev_dir > 0:
+                if closes[i] < final_lower[i]:
+                    direction[i] = -1.0
+                    st[i] = final_upper[i]
+                else:
+                    direction[i] = 1.0
+                    st[i] = final_lower[i]
+            else:
+                if closes[i] > final_upper[i]:
+                    direction[i] = 1.0
+                    st[i] = final_lower[i]
+                else:
+                    direction[i] = -1.0
+                    st[i] = final_upper[i]
+        return st, direction
+
+    @staticmethod
+    def _calc_mfi(
+        highs: np.ndarray,
+        lows: np.ndarray,
+        closes: np.ndarray,
+        volumes: np.ndarray,
+        period: int = 14,
+    ) -> np.ndarray:
+        """计算 MFI(14) 资金流量指数（量价结合的 RSI，识别主力资金超买超卖与背离）。"""
+        n = len(closes)
+        mfi = np.full(n, np.nan, dtype=np.float64)
+        if n <= period:
+            return mfi
+        tp = (highs + lows + closes) / 3.0
+        rmf = tp * np.maximum(volumes, 0.0)
+        pos = np.zeros(n, dtype=np.float64)
+        neg = np.zeros(n, dtype=np.float64)
+        for i in range(1, n):
+            if tp[i] > tp[i - 1]:
+                pos[i] = rmf[i]
+            elif tp[i] < tp[i - 1]:
+                neg[i] = rmf[i]
+        for i in range(period, n):
+            p_sum = float(np.sum(pos[i - period + 1 : i + 1]))
+            n_sum = float(np.sum(neg[i - period + 1 : i + 1]))
+            if n_sum <= 1e-12:
+                mfi[i] = 100.0 if p_sum > 0 else 50.0
+            else:
+                ratio = p_sum / n_sum
+                mfi[i] = 100.0 - 100.0 / (1.0 + ratio)
+        return mfi
+
+    @staticmethod
+    def _calc_cmf(
+        highs: np.ndarray,
+        lows: np.ndarray,
+        closes: np.ndarray,
+        volumes: np.ndarray,
+        period: int = 20,
+    ) -> np.ndarray:
+        """计算 CMF(20) 蔡金资金流（-1 ~ +1，正值代表收盘重心持续偏上吸筹）。"""
+        n = len(closes)
+        cmf = np.full(n, np.nan, dtype=np.float64)
+        if n < period:
+            return cmf
+        hl = highs - lows
+        mfm = np.where(hl > 1e-9, ((closes - lows) - (highs - closes)) / hl, 0.0)
+        mfv = mfm * np.maximum(volumes, 0.0)
+        for i in range(period - 1, n):
+            v_sum = float(np.sum(volumes[i - period + 1 : i + 1]))
+            if v_sum > 1e-9:
+                cmf[i] = float(np.sum(mfv[i - period + 1 : i + 1])) / v_sum
+            else:
+                cmf[i] = 0.0
+        return cmf
+
+    @classmethod
+    def _calc_ttm_squeeze(
+        cls,
+        highs: np.ndarray,
+        lows: np.ndarray,
+        closes: np.ndarray,
+        period: int = 20,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """计算 TTM Squeeze：布林带(20,2)完全缩入肯特纳通道(20,1.5*ATR)内为挤压蓄势(1.0)。"""
+        n = len(closes)
+        sq_on = np.full(n, np.nan, dtype=np.float64)
+        sq_mom = np.full(n, np.nan, dtype=np.float64)
+        if n < period + 2:
+            return sq_on, sq_mom
+
+        ma = _rolling_mean(closes, period)
+        std = _rolling_std(closes, period)
+        atr = cls._calc_atr(highs, lows, closes, period)
+        bb_u = ma + 2.0 * std
+        bb_l = ma - 2.0 * std
+        kc_u = ma + 1.5 * atr
+        kc_l = ma - 1.5 * atr
+
+        valid = ~np.isnan(bb_u) & ~np.isnan(kc_u)
+        sq_on[valid] = np.where((bb_u[valid] < kc_u[valid]) & (bb_l[valid] > kc_l[valid]), 1.0, 0.0)
+
+        # 线性回归动量：close - avg(DonchianMid, SMA20) 的线性拟合末端值
+        x = np.arange(period, dtype=np.float64)
+        x_mean = float(np.mean(x))
+        x_var = float(np.sum((x - x_mean) ** 2))
+        delta_arr = np.full(n, np.nan, dtype=np.float64)
+        for i in range(period - 1, n):
+            hh = float(np.max(highs[i - period + 1 : i + 1]))
+            ll = float(np.min(lows[i - period + 1 : i + 1]))
+            mid_val = ((hh + ll) * 0.5 + ma[i]) * 0.5
+            delta_arr[i] = closes[i] - mid_val
+        for i in range(2 * period - 2, n):
+            y = delta_arr[i - period + 1 : i + 1]
+            if np.any(np.isnan(y)):
+                continue
+            y_mean = float(np.mean(y))
+            slope = float(np.sum((x - x_mean) * (y - y_mean))) / max(x_var, 1e-9)
+            sq_mom[i] = y_mean + slope * (period - 1 - x_mean)
+        return sq_on, sq_mom
+
+    @staticmethod
+    def _detect_vcp_pattern(
+        highs: np.ndarray,
+        lows: np.ndarray,
+        closes: np.ndarray,
+        volumes: np.ndarray,
+    ) -> dict[str, Any]:
+        """识别 Minervini VCP 波动率收缩形态（3 段振幅逐级收敛 + 末端成交量萎缩 + 紧贴枢纽位）。"""
+        n = len(closes)
+        if n < 50:
+            return {
+                "detected": False,
+                "score": 0.0,
+                "contractions": [],
+                "vol_dry_ratio": None,
+                "pivot_price": None,
+                "summary": "历史 K 线不足 50 根，暂不评估 VCP 形态",
+            }
+
+        # 切分近 55 个交易日为三段：T1[-55:-30], T2[-30:-12], T3[-12:]
+        segs = [
+            ("第一段收缩", highs[-55:-30], lows[-55:-30]),
+            ("第二段收缩", highs[-30:-12], lows[-30:-12]),
+            ("末端紧致区", highs[-12:], lows[-12:]),
+        ]
+        ranges: list[float] = []
+        contractions: list[dict[str, Any]] = []
+        for label, sh, sl in segs:
+            hi = float(np.max(sh))
+            lo = float(np.min(sl))
+            amp = round((hi - lo) / hi * 100.0, 2) if hi > 0 else 0.0
+            ranges.append(amp)
+            contractions.append({"stage": label, "amplitude_pct": amp, "high": round(hi, 3), "low": round(lo, 3)})
+
+        vol_ma50 = float(np.mean(volumes[-50:])) if float(np.mean(volumes[-50:])) > 0 else 1.0
+        vol_recent5 = float(np.mean(volumes[-5:]))
+        vol_dry_ratio = round(vol_recent5 / vol_ma50, 2)
+        pivot_price = round(float(np.max(highs[-20:])), 3)
+        curr = float(closes[-1])
+        dist_pivot = abs(pivot_price - curr) / pivot_price * 100.0 if pivot_price > 0 else 100.0
+        ma50 = float(np.mean(closes[-50:]))
+
+        score = 0.0
+        # 1. 振幅逐级收敛（T1 > T2 > T3）
+        if ranges[0] > ranges[1] > ranges[2]:
+            score += 40.0
+        elif ranges[0] > ranges[2] and ranges[2] <= 10.0:
+            score += 22.0
+        # 2. 末端波动紧致（<= 9%）
+        if ranges[2] <= 7.0:
+            score += 25.0
+        elif ranges[2] <= 11.0:
+            score += 15.0
+        # 3. 末端缩量窒息（近5日均量 <= 50日均量 0.78倍）
+        if vol_dry_ratio <= 0.65:
+            score += 20.0
+        elif vol_dry_ratio <= 0.85:
+            score += 12.0
+        # 4. 价格站在 MA50 上方且靠近枢纽突破位（距离 <= 6%）
+        if curr >= ma50 and dist_pivot <= 6.0:
+            score += 15.0
+        elif curr >= ma50:
+            score += 7.0
+
+        detected = score >= 65.0 and ranges[2] <= 12.0 and curr >= ma50 * 0.97
+        if detected:
+            summary = (
+                f"振幅由 {ranges[0]:.1f}%→{ranges[1]:.1f}%→{ranges[2]:.1f}% 逐级收敛，"
+                f"近5日均量缩至50日均量 {vol_dry_ratio:.2f}x，关注枢纽位 {pivot_price:.2f} 放量突破"
+            )
+        else:
+            summary = (
+                f"近三段振幅 {ranges[0]:.1f}% / {ranges[1]:.1f}% / {ranges[2]:.1f}%，"
+                f"末端量比 {vol_dry_ratio:.2f}x，尚未形成标准 VCP 紧致收敛"
+            )
+        return {
+            "detected": detected,
+            "score": round(score, 1),
+            "contractions": contractions,
+            "vol_dry_ratio": vol_dry_ratio,
+            "pivot_price": pivot_price,
+            "summary": summary,
+        }
+
+    @staticmethod
+    def _detect_wyckoff_flags(
+        dates: list[str],
+        opens: np.ndarray,
+        highs: np.ndarray,
+        lows: np.ndarray,
+        closes: np.ndarray,
+        volumes: np.ndarray,
+    ) -> list[dict[str, Any]]:
+        """检测近 15 日威科夫量价异常（放量滞涨/派发、恐慌放量止跌、缩量隐蔽吸筹）。"""
+        n = len(closes)
+        if n < 25:
+            return []
+        flags: list[dict[str, Any]] = []
+        start = max(20, n - 15)
+        for i in range(start, n):
+            vol_ma20 = float(np.mean(volumes[i - 20 : i]))
+            if vol_ma20 <= 0 or closes[i - 1] <= 0:
+                continue
+            v_ratio = float(volumes[i]) / vol_ma20
+            ret_pct = (closes[i] - closes[i - 1]) / closes[i - 1] * 100.0
+            body_pct = abs(closes[i] - opens[i]) / max(opens[i], 1e-6) * 100.0
+            upper_shadow = highs[i] - max(opens[i], closes[i])
+            lower_shadow = min(opens[i], closes[i]) - lows[i]
+            full_range = max(highs[i] - lows[i], 1e-6)
+            pos_20 = (
+                (closes[i] - float(np.min(lows[i - 20 : i + 1])))
+                / max(float(np.max(highs[i - 20 : i + 1]) - np.min(lows[i - 20 : i + 1])), 1e-6)
+            )
+
+            # 1. 高位放量滞涨 / 长上影派发（Effort without Result）
+            if pos_20 >= 0.72 and v_ratio >= 1.9 and (
+                (body_pct <= 1.6 and ret_pct < 2.5)
+                or (upper_shadow / full_range >= 0.48 and ret_pct < 3.0)
+            ):
+                flags.append(
+                    {
+                        "time": dates[i],
+                        "code": "effort_no_result",
+                        "bias": "warning",
+                        "label": "高位放量滞涨(派发嫌疑)",
+                        "detail": f"量比 {v_ratio:.2f}x 但收盘涨幅仅 {ret_pct:+.2f}%",
+                    }
+                )
+            # 2. 低位恐慌放量下影止跌（Selling Climax）
+            elif pos_20 <= 0.28 and v_ratio >= 1.8 and lower_shadow / full_range >= 0.45 and closes[i] >= opens[i] * 0.995:
+                flags.append(
+                    {
+                        "time": dates[i],
+                        "code": "selling_climax",
+                        "bias": "bullish",
+                        "label": "低位放量长下影承接",
+                        "detail": f"量比 {v_ratio:.2f}x 伴长下影线，疑似恐慌盘出清",
+                    }
+                )
+            # 3. 缩量阳线隐蔽吸筹（No Supply Test）
+            elif 0.25 <= pos_20 <= 0.75 and v_ratio <= 0.65 and ret_pct >= 1.2 and closes[i] > opens[i]:
+                flags.append(
+                    {
+                        "time": dates[i],
+                        "code": "no_supply_up",
+                        "bias": "bullish",
+                        "label": "无抛压缩量拉升",
+                        "detail": f"仅 {v_ratio:.2f}x 均量即上涨 {ret_pct:+.2f}%，筹码锁定良好",
+                    }
+                )
+        return flags[-6:]
+
+    @staticmethod
+    def _calc_rs_relative_strength(
+        dates: list[str],
+        closes: np.ndarray,
+        benchmark_df: pl.DataFrame,
+        benchmark_symbol: str,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, dict[str, Any] | None]:
+        """计算个股相对宽基基准指数的 RS 相对强弱线（基期=100）及 60 日 RS 新高信号。"""
+        b_map = {
+            str(r["trade_date"]): float(r["close"])
+            for r in benchmark_df.select(["trade_date", "close"]).to_dicts()
+            if r["close"] and float(r["close"]) > 0
+        }
+        n = len(closes)
+        rs_raw = np.full(n, np.nan, dtype=np.float64)
+        base_ratio: float | None = None
+        for i, d in enumerate(dates):
+            bc = b_map.get(d)
+            if bc and bc > 0 and closes[i] > 0:
+                ratio = float(closes[i]) / bc
+                if base_ratio is None:
+                    base_ratio = ratio
+                rs_raw[i] = ratio / base_ratio * 100.0
+
+        valid_idx = np.where(~np.isnan(rs_raw))[0]
+        if len(valid_idx) < 25:
+            return None, None, None
+
+        rs_ma20 = _rolling_mean(rs_raw, 20)
+        last_i = int(valid_idx[-1])
+        last_rs = float(rs_raw[last_i])
+
+        def _excess(win: int) -> float | None:
+            if len(valid_idx) <= win:
+                return None
+            prev_i = int(valid_idx[-1 - win])
+            prev_rs = float(rs_raw[prev_i])
+            return round((last_rs / prev_rs - 1.0) * 100.0, 2) if prev_rs > 0 else None
+
+        exc20 = _excess(20)
+        exc60 = _excess(60)
+        tail60 = rs_raw[valid_idx[-60:]]
+        rs_60_new_high = bool(len(tail60) >= 30 and last_rs >= float(np.nanmax(tail60)) * 0.998)
+        above_rs_ma20 = bool(not np.isnan(rs_ma20[last_i]) and last_rs >= float(rs_ma20[last_i]))
+        label = (
+            "RS 创 60 日新高（主升领跑）"
+            if rs_60_new_high
+            else ("强于大盘（RS站上20日均线）" if above_rs_ma20 else "弱于大盘（RS受压于20日均线）")
+        )
+        return (
+            rs_raw,
+            rs_ma20,
+            {
+                "benchmark_symbol": benchmark_symbol,
+                "latest_rs": round(last_rs, 2),
+                "excess_20d_pct": exc20 if exc20 is not None else 0.0,
+                "excess_60d_pct": exc60 if exc60 is not None else 0.0,
+                "rs_60d_new_high": rs_60_new_high,
+                "above_rs_ma20": above_rs_ma20,
+                "label": label,
+            },
+        )

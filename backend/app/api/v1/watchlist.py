@@ -12,9 +12,9 @@ from app.container import get_container
 from app.core.symbol import CORE_INDICES, normalize_symbol
 from app.engines.market_sync import MAINSTREAM_ETFS
 from app.engines.short_term import UNIVERSE_NAME_MAP
-from app.providers.router import AllProvidersFailedError
 from app.storage.db import to_pinyin_abbr
 from app.storage.models import Security, WatchlistItem
+from app.tools.facade import query_watchlist
 
 _ETF_NAME_MAP: dict[str, str] = {sym: name for sym, name, _ in MAINSTREAM_ETFS}
 
@@ -35,44 +35,7 @@ class WatchlistAddRequest(BaseModel):
 @router.get("")
 async def list_watchlist() -> dict[str, Any]:
     """获取全部自选股并自动聚合最新实时盘口快照。"""
-    c = get_container()
-    async with c.db.session() as sess:
-        rows = (
-            await sess.execute(
-                select(WatchlistItem).order_by(WatchlistItem.group_name, WatchlistItem.sort_order, WatchlistItem.id)
-            )
-        ).scalars().all()
-
-    symbols = list({r.symbol for r in rows})
-    quote_map: dict[str, dict[str, Any]] = {}
-    quote_source = "none"
-    if symbols:
-        try:
-            quotes, quote_source = await c.data_router.fetch_spot_quotes(symbols)
-            quote_map = {q.symbol: q.model_dump(mode="json") for q in quotes}
-        except AllProvidersFailedError:
-            quote_source = "unavailable"
-
-    items = []
-    for r in rows:
-        q = quote_map.get(r.symbol)
-        q_name = (q.get("name") or "").strip() if q else ""
-        if q_name.isdigit():
-            q_name = ""
-        resolved_name = q_name or (r.name if r.name and not r.name.isdigit() else "") or UNIVERSE_NAME_MAP.get(r.symbol) or CORE_INDICES.get(r.symbol) or r.symbol
-        items.append(
-            {
-                "id": r.id,
-                "symbol": r.symbol,
-                "name": resolved_name,
-                "group_name": r.group_name,
-                "note": r.note,
-                "alert_above": r.alert_above,
-                "alert_below": r.alert_below,
-                "quote": q,
-            }
-        )
-    return {"quote_source": quote_source, "items": items}
+    return await query_watchlist(get_container())
 
 
 @router.post("")

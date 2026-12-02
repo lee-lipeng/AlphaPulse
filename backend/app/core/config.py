@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "AlphaPulse"
-    app_version: str = "1.0.0"
+    app_version: str = "1.1.0"
     env: str = "development"
     debug: bool = False
     enable_docs: bool = True
@@ -73,6 +73,10 @@ class Settings(BaseSettings):
 
     # 国内行情源直连网络策略：默认不继承系统 HTTP_PROXY/HTTPS_PROXY，防止代理劫持国内财经/券商节点引发超时或 403
     http_trust_env: bool = False
+
+    # 可选：对外开放 MCP (/api/v1/mcp/rpc) 与 Open Tool Gateway (/api/v1/tools/*) 的访问密钥
+    # 留空时默认允许本机无感直连；配置后外部调用需携带 Authorization: Bearer <key> 或 X-API-Key: <key>
+    external_api_key: str | None = None
 
     @property
     def sqlite_url(self) -> str:

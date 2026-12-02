@@ -30,13 +30,23 @@ class NaturalLanguageScreenRequest(BaseModel):
     use_llm: bool = Field(default=True)
 
 
-class CopilotChatRequest(BaseModel):
-    """全局上下文感知 Copilot 流式问答请求。"""
+class CopilotHistoryItem(BaseModel):
+    """Copilot 多轮对话历史单条消息。"""
 
-    question: str = Field(..., min_length=1, max_length=1000)
+    role: Literal["user", "assistant"]
+    content: str = Field(..., max_length=6000)
+
+
+class CopilotChatRequest(BaseModel):
+    """全局上下文感知 + 全数据工具调用 Copilot 流式问答请求。"""
+
+    question: str = Field(..., min_length=1, max_length=2000)
     page_context: str = Field(default="市场全景", max_length=64)
-    focus_symbol: str = Field(default="", max_length=20)
+    focus_symbol: str = Field(default="", max_length=32)
     tier: Literal["default", "fast", "reasoning"] = Field(default="default")
+    history: list[CopilotHistoryItem] = Field(default_factory=list, max_length=24)
+    page_state: dict[str, Any] = Field(default_factory=dict, description="当前页面实时路由/筛选条件/视图状态")
+    enable_tools: bool = Field(default=True, description="是否启用全量真实数据 Function Calling 工具集")
 
 
 @router.post("/debate/stream")
@@ -82,20 +92,26 @@ async def parse_nl_screen(req: NaturalLanguageScreenRequest) -> dict[str, Any]:
 
 @router.post("/copilot/stream")
 async def stream_copilot(req: CopilotChatRequest) -> StreamingResponse:
-    """全局上下文感知 AI Copilot 副驾驶流式问答。"""
+    """全局上下文感知 AI Copilot 副驾驶流式问答（支持原生 Function Calling 工具调用轨迹与多轮上下文）。"""
     c = get_container()
 
     async def _event_stream() -> AsyncIterator[str]:
         try:
-            async for chunk in c.agent_service.stream_copilot_chat(
+            async for evt in c.copilot_service.stream_chat_events(
                 question=req.question,
                 page_context=req.page_context,
                 focus_symbol=req.focus_symbol,
                 tier=req.tier,
+                history=[h.model_dump() for h in req.history],
+                page_state=req.page_state,
+                enable_tools=req.enable_tools,
             ):
-                yield f"data: {json.dumps({'type': 'delta', 'content': chunk}, ensure_ascii=False)}\n\n"
-            yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps(evt, ensure_ascii=False, default=str)}\n\n"
         except Exception as exc:  # noqa: BLE001
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)}, ensure_ascii=False)}\n\n"
 
-    return StreamingResponse(_event_stream(), media_type="text/event-stream")
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

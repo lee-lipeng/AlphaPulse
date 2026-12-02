@@ -1,24 +1,48 @@
 /**
- * 全局上下文感知 AI 助手右侧停靠栏（非模态挤压布局）：
- * - 停靠在右侧工作区旁，不加全屏遮罩，支持边看盘、滚表格、切 K 线边连续提问；
- * - 左边缘支持拖拽调节宽度（360px–560px，自动持久化）；
- * - 会话保存于 sessionStorage，跨路由与刷新不丢失，上下文切换自动插入分隔标记；
- * - 多行自适应 textarea（Enter 发送 / Shift+Enter 换行），回答支持一键复制与重新生成。
+ * 全局上下文感知 + 全量数据工具调用 AI 助手右侧停靠栏（非模态挤压布局）：
+ * - 实时采集当前页面路由、焦点标的与 React Query 活跃视图参数，自动传给后端 Function Calling 引擎；
+ * - 支持多轮对话历史记忆、模型档位切换（主力 / 快速 / 推理）与实时工具调用轨迹折叠卡片；
+ * - 左边缘支持拖拽调节宽度（360px–560px，自动持久化）；会话保存于 sessionStorage。
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Copy, RefreshCw, RotateCcw, Send, Square, X } from "lucide-react";
+import { useLocation } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  AlertCircle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Database,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Square,
+  X,
+} from "lucide-react";
 import { streamCopilotChat } from "../../lib/api";
+import { collectLivePageState, useCopilotContext } from "../../stores/copilotContext";
 import {
   COPILOT_MAX_WIDTH,
   COPILOT_MIN_WIDTH,
   useSettings,
 } from "../../stores/settings";
 import { toast } from "../../stores/toast";
+import type { CopilotHistoryItem, CopilotToolTrace } from "../../types/market";
 import { MarkdownLite } from "../ui/MarkdownLite";
 
 type CopilotEntry =
-  | { kind: "message"; role: "user" | "assistant"; content: string; prompt?: string }
+  | {
+      kind: "message";
+      role: "user" | "assistant";
+      content: string;
+      prompt?: string;
+      toolTraces?: CopilotToolTrace[];
+      mode?: string;
+      model?: string;
+    }
   | { kind: "divider"; label: string };
 
 interface Props {
@@ -28,35 +52,75 @@ interface Props {
   focusSymbol?: string;
 }
 
-const SESSION_KEY = "alphapulse.copilot.entries";
+const SESSION_KEY = "alphapulse.copilot.entries.v2";
 
 const CONTEXT_PROMPTS: Record<string, string[]> = {
+  市场全景: [
+    "结合当前页面指数、涨跌分布中位数与黄白线剪刀差，研判今天盘面风格和仓位建议。",
+    "帮我体检一下我当前的模拟持仓与自选股，哪些标的触发了风险或止盈信号？",
+    "查一下今天最新的 S/A 级重要消息面催化与主力资金主线方向。",
+  ],
+  盘中实战策略: [
+    "结合当前盘中红绿灯总闸门和七大策略实时命中信号，现在有哪些高性价比机会？",
+    "看看冲板封单质量榜和防炸衰减雷达，哪些连板股封单稳固、哪些有炸板风险？",
+    "检查一下我持仓股今天的盘中做T信号与防守价位。",
+  ],
   集合竞价: [
-    "今天竞价弱转强标的中，哪几只具备高封单与题材共振特征？",
-    "当前竞价阶段核按钮效应明显吗？开盘前15分钟应重点规避什么？",
-    "结合隔夜映射与竞价试盘，预判今日早盘主线方向。",
+    "列出今天集合竞价真弱转强与爆量抢筹前排真实标的，结合题材给出早盘盯盘优先级。",
+    "今天竞价核按钮标的有哪些？结合隔夜外盘和盘前作战图判断开盘基调。",
+    "帮我分析当前页面竞价最强板块与龙头承接预期。",
+  ],
+  异动与资金: [
+    "结合今日两市预测成交额、板块共振和个股主力净流入前十，拆解今天真正的主线资金方向。",
+    "当前有哪些板块或个股出现了量价资金背离警示？需要规避什么风险？",
+    "查一下主力净流入前 3 名股票的技术形态与相关消息面催化。",
   ],
   连板与情绪: [
-    "当前情绪温度与最高连板高度是否匹配？是否存在高低切信号？",
-    "对比今日涨停池与炸板率，短线接力性价比如何？",
-    "当前阶段适合做龙头分歧低吸还是首板套利？",
+    "详细拆解今天的完整连板天梯各高度标的、分层晋级率与涨停/炸板/跌停池结构。",
+    "当前情绪温度与最高连板高度是否匹配？有哪些高标触发了监管异动红线？",
+    "结合今日龙虎榜焦点席位和主线题材生命周期，现在适合龙头接力还是低吸首板？",
+  ],
+  趋势与左右侧: [
+    "结合多指数趋势阶段、市场宽度与申万行业 RRG 强弱象限，当前占优风格与领先行业是什么？",
+    "结合当前焦点标的的左右侧评测、ATR 止损与盈亏比，分析左侧潜伏还是右侧突破更优。",
+    "查一下当前股债性价比 ERP 与 IF/IC/IM 期指基差贴水状态。",
+  ],
+  国家队与宽基: [
+    "拆解当前 18 大宽基 ETF 1D/5D/20D 份额净申购资金流向，大盘蓝筹与中小盘谁在获资金增配？",
+    "当前国家队三因子疑似护盘评分处于什么级别？最新报告期汇金/证金持仓有何变化？",
+    "结合当前焦点宽基 ETF 的份额曲线与大盘情绪，给出中期仓位配置思路。",
+  ],
+  消息与公告: [
+    "汇总当前三源快讯中最核心的 S/A 级催化事件，哪些题材利好最具持续性？",
+    "帮我结合最新消息面与今日连板涨停池，找出消息催化与资金共振最强的方向。",
+    "近期有哪些偏利空的宏观或行业消息需要防范？",
   ],
   个股分析: [
-    "结合当前焦点标的的技术形态与筹码结构，给出关键支撑位与证伪止损位。",
-    "当前标的偏左侧潜伏还是右侧突破？盈亏比是否划算？",
-    "近期量价配合是否存在主力诱多或背离风险？",
+    "深度分析当前焦点标的：整合 K 线技术指标、多周期共振、筹码、估值财报、公告排雷与最新消息给出全面研判。",
+    "结合当前标的交易作战卡与左右侧评分，给出具体介入区间、证伪止损位与目标盈亏比。",
+    "查看当前标的今日逐笔大单流向与五档盘口，主力是在吸筹还是派发？",
   ],
   策略选股工厂: [
-    "当前市场环境下，右侧动量突破策略与左侧超跌均值回归哪个胜率更高？",
-    "帮我设计一套兼顾量比放大、站稳20日线且回撤可控的选股条件思路。",
-    "选股命中标的集中分布在哪些行业？说明什么风格正在占优？",
+    "结合当前页面选股命中结果与大盘情绪周期，帮我从命中标的中进一步精选 3 只并说明逻辑。",
+    "用“站上20日线且均线多头排列、成交额大于20亿、放量”帮我跑一次选股并分析胜率。",
+    "对比当前市场环境下右侧趋势突破与左侧超跌回归哪类策略更占优？",
+  ],
+  多角色投研: [
+    "汇总近期已归档的多角色投研报告及发布后的真实收益回溯表现。",
+    "帮我查询一下当前系统健康、可用数据源状态与已注册的数据工具概览。",
+    "结合大盘情绪与主线资金，推荐今天最值得深度多空辩论的 2 只核心标的。",
+  ],
+  每日复盘: [
+    "结合当前复盘日期的大盘量能、情绪、连板梯队、龙虎榜与次日锚定观察池，做一份核心作战总结。",
+    "复盘一下昨日观察池今天的竞价兑现情况，以及我交易日志错题本里的主要扣分项。",
+    "结合今日复盘与最新隔夜/盘后消息面，梳理明天开盘最关键的 3 个锚定观察点。",
   ],
 };
 
 const DEFAULT_PROMPTS = [
-  "当前市场情绪处于什么阶段？今天建议把总仓位控制在多少？",
-  "结合当前页面和焦点标的，左右侧哪个交易视角更占优？",
-  "帮我总结今天盘面最值得警惕的风险信号与证伪条件。",
+  "分析当前页面展示的全部核心数据，提炼最关键的盘面结论与风险提示。",
+  "查一下今天完整的连板天梯、涨停炸板情绪与最新 S/A 级消息面催化。",
+  "帮我深度分析贵州茅台或宁德时代的实时走势、基本面排雷与交易计划。",
 ];
 
 function loadSessionEntries(): CopilotEntry[] {
@@ -70,12 +134,121 @@ function loadSessionEntries(): CopilotEntry[] {
   }
 }
 
+function ToolTraceList({ traces }: { traces: CopilotToolTrace[] }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!traces.length) return null;
+
+  const runningCount = traces.filter((t) => t.status === "running").length;
+  const okCount = traces.filter((t) => t.status === "done").length;
+  const errCount = traces.filter((t) => t.status === "error").length;
+
+  return (
+    <div className="mb-2 rounded-[3px] border border-line bg-panel/70 text-xs">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-raised/60"
+      >
+        <div className="flex min-w-0 items-center gap-1.5">
+          {runningCount > 0 ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+          ) : errCount > 0 && okCount === 0 ? (
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
+          ) : (
+            <Database className="h-3.5 w-3.5 shrink-0 text-ok" />
+          )}
+          <span className="truncate font-medium text-fg-strong">
+            {runningCount > 0
+              ? `正在实时调取 ${traces.length} 项数据工具…`
+              : `已调取 ${okCount} 项真实数据${errCount > 0 ? `（${errCount} 项失败）` : ""}`}
+          </span>
+        </div>
+        <span className="inline-flex shrink-0 items-center gap-1 text-2xs text-faint">
+          {expanded ? "收起" : "详情"}
+          {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+        </span>
+      </button>
+
+      {/* 未展开时展示紧凑的工具摘要条，确保用户一眼看到真实数据来源 */}
+      {!expanded && (
+        <div className="flex flex-wrap gap-1 border-t border-line/70 px-2.5 py-1.5">
+          {traces.map((tr) => (
+            <span
+              key={tr.call_id}
+              title={tr.summary || tr.error || tr.tool}
+              className={`inline-flex max-w-full items-center gap-1 rounded-[2px] border px-1.5 py-0.5 text-2xs ${
+                tr.status === "running"
+                  ? "border-accent/40 bg-accent/10 text-accent"
+                  : tr.status === "error"
+                    ? "border-danger/40 bg-danger/10 text-danger"
+                    : "border-line bg-canvas text-muted"
+              }`}
+            >
+              {tr.status === "running" ? (
+                <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
+              ) : tr.status === "error" ? (
+                <AlertCircle className="h-2.5 w-2.5 shrink-0" />
+              ) : (
+                <CheckCircle2 className="h-2.5 w-2.5 shrink-0 text-ok" />
+              )}
+              <span className="truncate">{tr.label}</span>
+              {tr.duration_ms != null && tr.status !== "running" && (
+                <span className="num text-faint">{tr.duration_ms}ms</span>
+              )}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {expanded && (
+        <div className="divide-y divide-line/70 border-t border-line/70">
+          {traces.map((tr) => {
+            const hasArgs = tr.arguments && Object.keys(tr.arguments).length > 0;
+            return (
+              <div key={tr.call_id} className="space-y-0.5 px-2.5 py-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    {tr.status === "running" ? (
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin text-accent" />
+                    ) : tr.status === "error" ? (
+                      <AlertCircle className="h-3 w-3 shrink-0 text-danger" />
+                    ) : (
+                      <CheckCircle2 className="h-3 w-3 shrink-0 text-ok" />
+                    )}
+                    <span className="font-medium text-fg-strong">{tr.label}</span>
+                    <span className="num truncate text-2xs text-faint">{tr.tool}</span>
+                  </div>
+                  {tr.duration_ms != null && tr.status !== "running" && (
+                    <span className="num shrink-0 text-2xs text-faint">{tr.duration_ms}ms</span>
+                  )}
+                </div>
+                {hasArgs && (
+                  <div className="num truncate text-2xs text-faint">
+                    参数：{JSON.stringify(tr.arguments)}
+                  </div>
+                )}
+                {tr.summary && <div className="text-2xs text-muted">{tr.summary}</div>}
+                {tr.error && <div className="text-2xs text-danger">{tr.error}</div>}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: Props) {
   const width = useSettings((s) => s.copilotWidth);
   const setWidth = useSettings((s) => s.setCopilotWidth);
+  const location = useLocation();
+  const queryClient = useQueryClient();
+  const copilotRoute = useCopilotContext((s) => s.route);
+  const copilotExtras = useCopilotContext((s) => s.extras);
 
   const [entries, setEntries] = useState<CopilotEntry[]>(loadSessionEntries);
   const [input, setInput] = useState("");
+  const [tier, setTier] = useState<"default" | "fast" | "reasoning">("default");
   const [streaming, setStreaming] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -142,38 +315,116 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
 
+    // 采集最近 10 条历史对话供后端多轮记忆
+    const history: CopilotHistoryItem[] = entries
+      .filter(
+        (e): e is Extract<CopilotEntry, { kind: "message" }> =>
+          e.kind === "message" && Boolean(e.content.trim())
+      )
+      .slice(-10)
+      .map((m) => ({ role: m.role, content: m.content }));
+
+    // 实时采集当前页面路由、焦点证券及活跃 React Query 视图参数
+    const liveCtx = collectLivePageState(
+      queryClient,
+      location.pathname,
+      pageContext,
+      focusSymbol,
+      { route: copilotRoute, extras: copilotExtras }
+    );
+
     setInput("");
     setStreaming(true);
     setEntries((prev) => [
       ...prev,
       { kind: "message", role: "user", content: q },
-      { kind: "message", role: "assistant", content: "", prompt: q },
+      { kind: "message", role: "assistant", content: "", prompt: q, toolTraces: [] },
     ]);
+
+    const updateLastAssistant = (
+      updater: (msg: Extract<CopilotEntry, { kind: "message" }>) => Extract<CopilotEntry, { kind: "message" }>
+    ) => {
+      setEntries((prev) => {
+        const next = [...prev];
+        const last = next[next.length - 1];
+        if (last && last.kind === "message" && last.role === "assistant") {
+          next[next.length - 1] = updater(last);
+        }
+        return next;
+      });
+    };
 
     try {
       await streamCopilotChat(
-        { question: q, page_context: pageContext, focus_symbol: focusSymbol },
         {
-          onDelta: (chunk) => {
-            setEntries((prev) => {
-              const next = [...prev];
-              const last = next[next.length - 1];
-              if (last && last.kind === "message" && last.role === "assistant") {
-                next[next.length - 1] = { ...last, content: last.content + chunk };
-              }
-              return next;
+          question: q,
+          page_context: pageContext,
+          focus_symbol: liveCtx.focusSymbol,
+          tier,
+          history,
+          page_state: liveCtx.pageState,
+          enable_tools: true,
+        },
+        {
+          onMeta: (meta) => {
+            updateLastAssistant((last) => ({
+              ...last,
+              model: meta.model,
+            }));
+          },
+          onToolStart: (ev) => {
+            updateLastAssistant((last) => ({
+              ...last,
+              toolTraces: [
+                ...(last.toolTraces || []),
+                {
+                  call_id: ev.call_id,
+                  tool: ev.tool,
+                  label: ev.label,
+                  arguments: ev.arguments,
+                  status: "running",
+                },
+              ],
+            }));
+          },
+          onToolResult: (ev) => {
+            updateLastAssistant((last) => {
+              const prevTraces = last.toolTraces || [];
+              const idx = prevTraces.findIndex((t) => t.call_id === ev.call_id);
+              const updatedTrace: CopilotToolTrace = {
+                call_id: ev.call_id,
+                tool: ev.tool,
+                label: ev.label,
+                arguments: idx >= 0 ? prevTraces[idx].arguments : undefined,
+                status: ev.ok ? "done" : "error",
+                duration_ms: ev.duration_ms,
+                summary: ev.summary,
+                error: ev.error,
+              };
+              const nextTraces =
+                idx >= 0
+                  ? [...prevTraces.slice(0, idx), updatedTrace, ...prevTraces.slice(idx + 1)]
+                  : [...prevTraces, updatedTrace];
+              return { ...last, toolTraces: nextTraces };
             });
           },
-          onDone: () => setStreaming(false),
+          onDelta: (chunk) => {
+            updateLastAssistant((last) => ({
+              ...last,
+              content: last.content + chunk,
+            }));
+          },
+          onDone: (info) => {
+            if (info?.mode) {
+              updateLastAssistant((last) => ({ ...last, mode: info.mode }));
+            }
+            setStreaming(false);
+          },
           onError: (msg) => {
-            setEntries((prev) => {
-              const next = [...prev];
-              const last = next[next.length - 1];
-              if (last && last.kind === "message" && last.role === "assistant") {
-                next[next.length - 1] = { ...last, content: `请求中断：${msg}` };
-              }
-              return next;
-            });
+            updateLastAssistant((last) => ({
+              ...last,
+              content: last.content ? `${last.content}\n\n> 请求中断：${msg}` : `请求中断：${msg}`,
+            }));
             setStreaming(false);
           },
         },
@@ -214,7 +465,6 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
       aria-label="AI 助手"
       style={{ width }}
       onKeyDown={(e) => {
-        // 仅当焦点位于 AI 助手内部时按 Esc 才收起停靠栏
         if (e.key === "Escape") {
           e.stopPropagation();
           onClose();
@@ -231,15 +481,27 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
         className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize transition-colors hover:bg-accent/40"
       />
 
-      <div className="flex h-11 shrink-0 items-center justify-between border-b border-line px-3.5">
-        <div className="flex min-w-0 items-center gap-2">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
+        <div className="flex min-w-0 items-center gap-1.5">
           <span className="shrink-0 text-base font-semibold text-fg-strong">AI 助手</span>
-          <span className="tag truncate text-2xs text-accent">
+          <span className="tag truncate text-2xs text-accent" title={`${pageContext}${focusSymbol ? ` · ${focusSymbol}` : ""}`}>
             {pageContext}
             {focusSymbol ? ` · ${focusSymbol}` : ""}
           </span>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5">
+          <select
+            aria-label="模型档位"
+            value={tier}
+            disabled={streaming}
+            onChange={(e) => setTier(e.target.value as "default" | "fast" | "reasoning")}
+            className="h-6 rounded-[3px] border border-line bg-canvas px-1.5 text-2xs text-muted outline-none focus:border-accent"
+            title="选择 AI 助手推理档位"
+          >
+            <option value="default">主力</option>
+            <option value="fast">快速</option>
+            <option value="reasoning">推理</option>
+          </select>
           {hasAnyMessage && (
             <button
               type="button"
@@ -267,10 +529,16 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
       <div ref={listRef} className="flex-1 space-y-3 overflow-y-auto p-3.5">
         {!hasAnyMessage ? (
           <div className="space-y-3 pt-1">
-            <p className="text-sm leading-relaxed text-muted">
-              已实时停靠并挂载工作台上下文（{pageContext}
-              {focusSymbol ? `，焦点证券 ${focusSymbol}` : ""}）。你可以一边操作左侧行情表或 K 线，一边在此连续提问：
-            </p>
+            <div className="rounded-[3px] border border-line bg-canvas p-2.5 text-xs leading-relaxed text-muted">
+              <div className="flex items-center gap-1.5 font-medium text-fg-strong">
+                <Database className="h-3.5 w-3.5 text-ok" />
+                <span>已接入全站真实数据工具（Function Calling）</span>
+              </div>
+              <p className="mt-1">
+                当前挂载页面「{pageContext}
+                {focusSymbol ? ` · ${focusSymbol}` : ""}」。可直接询问任意个股（支持中文名/代码）、完整连板天梯与涨跌停池、竞价异动、主力资金、国家队宽基、三源消息面或当前页面全量数据：
+              </p>
+            </div>
             <div className="space-y-1.5">
               {quickQuestions.map((q) => (
                 <button
@@ -301,6 +569,7 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
 
             const isLast = idx === entries.length - 1;
             const isStreamingHere = streaming && isLast && entry.role === "assistant";
+            const traces = entry.toolTraces || [];
 
             return (
               <div
@@ -315,33 +584,50 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
                   <div className="whitespace-pre-wrap">{entry.content}</div>
                 ) : (
                   <div>
-                    <MarkdownLite text={entry.content || "思考中…"} />
+                    {traces.length > 0 && <ToolTraceList traces={traces} />}
+                    <MarkdownLite
+                      text={
+                        entry.content ||
+                        (traces.some((t) => t.status === "running")
+                          ? "正在拉取真实数据并汇总分析…"
+                          : "思考中…")
+                      }
+                    />
                     {isStreamingHere && <span className="caret" />}
                     {!isStreamingHere && entry.content && (
-                      <div className="mt-2 flex items-center justify-end gap-2 border-t border-line pt-1.5 text-2xs text-faint opacity-75 transition-opacity group-hover:opacity-100">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            navigator.clipboard
-                              ?.writeText(entry.content)
-                              .then(() => toast.ok("回答已复制到剪贴板", { durationMs: 2000 }))
-                              .catch(() => toast.error("复制失败"));
-                          }}
-                          className="inline-flex items-center gap-1 hover:text-fg-strong"
-                        >
-                          <Copy className="h-3 w-3" />
-                          复制
-                        </button>
-                        {entry.prompt && !streaming && (
+                      <div className="mt-2 flex items-center justify-between gap-2 border-t border-line pt-1.5 text-2xs text-faint opacity-75 transition-opacity group-hover:opacity-100">
+                        <span className="num truncate">
+                          {entry.mode === "quant_fallback"
+                            ? "本地真实数据降级"
+                            : entry.mode === "prefetch_fallback"
+                              ? "智能预取分析"
+                              : entry.model || "Function Calling"}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => void sendQuestion(entry.prompt!)}
-                            className="inline-flex items-center gap-1 hover:text-accent"
+                            onClick={() => {
+                              navigator.clipboard
+                                ?.writeText(entry.content)
+                                .then(() => toast.ok("回答已复制到剪贴板", { durationMs: 2000 }))
+                                .catch(() => toast.error("复制失败"));
+                            }}
+                            className="inline-flex items-center gap-1 hover:text-fg-strong"
                           >
-                            <RefreshCw className="h-3 w-3" />
-                            重新生成
+                            <Copy className="h-3 w-3" />
+                            复制
                           </button>
-                        )}
+                          {entry.prompt && !streaming && (
+                            <button
+                              type="button"
+                              onClick={() => void sendQuestion(entry.prompt!)}
+                              className="inline-flex items-center gap-1 hover:text-accent"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              重新生成
+                            </button>
+                          )}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -370,7 +656,7 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
               void sendQuestion(input);
             }
           }}
-          placeholder="输入问题，Enter 发送 / Shift+Enter 换行…"
+          placeholder="可问任意个股、连板池、消息面或当前页面数据（Enter 发送）…"
           className="input flex-1"
         />
         {streaming ? (

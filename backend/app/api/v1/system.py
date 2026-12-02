@@ -151,3 +151,27 @@ async def trigger_security_sync() -> dict[str, Any]:
         return await c.market_sync.sync_security_directory()
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=503, detail=f"证券目录同步失败: {exc}") from exc
+
+
+@router.get("/lake-health")
+async def get_data_lake_health() -> dict[str, Any]:
+    """获取 DuckDB 本地数据湖 12 张核心表的行数、覆盖周期、成熟度比例与断档体检报告。"""
+    c = get_container()
+    return c.lake.get_health_dashboard()
+
+
+@router.post("/lake-hydrate")
+async def trigger_lake_hydrate(batch_size: int = 80) -> dict[str, Any]:
+    """手动一键触发一批活跃股日线历史水合补齐。"""
+    c = get_container()
+    safe_batch = max(10, min(int(batch_size), 200))
+    res = await c.market_sync.hydrate_lake_batch(batch_size=safe_batch)
+    return {"ok": True, "result": res, "health": c.lake.get_health_dashboard()}
+
+
+@router.post("/lake-sync-eod")
+async def trigger_lake_sync_eod() -> dict[str, Any]:
+    """手动一键执行当日全市场 EOD 快照与主力资金批量落湖。"""
+    c = get_container()
+    res = await c.universe_engine.persist_eod_snapshot_to_lake()
+    return {"ok": True, "result": res, "health": c.lake.get_health_dashboard()}

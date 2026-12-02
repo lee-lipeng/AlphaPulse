@@ -1,0 +1,705 @@
+"""统一数据工具注册表、AI Copilot Function Calling、升级版 MCP 协议与 Open REST 工具网关综合测试。"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.ai.copilot import CopilotAgentService
+from app.container import AppContainer
+from app.core.config import Settings
+from app.core.plugin_manager import PluginCategory, PluginDescriptor
+from app.main import create_app
+from app.mcp.server import AlphaPulseMcpServer
+from app.providers.base import DailyBar, QuoteSnapshot
+from app.tools.base import BaseDataTool, serialize_tool_payload_for_llm
+from app.tools.facade import resolve_symbol_or_name
+
+
+class _CustomDemoTool(BaseDataTool):
+    tool_name = "ext_demo_ping"
+    label = "自定义扩展测试工具"
+    category = "external"
+    description = "验证通过 PluginCategory.TOOL 热注册到 AI/MCP/REST 的扩展能力"
+    input_schema = {
+        "type": "object",
+        "properties": {"echo": {"type": "string", "default": "ok"}},
+    }
+    pages = ("overview",)
+    tags = ("demo",)
+
+    async def execute(self, container: Any, arguments: dict[str, Any]) -> dict[str, Any]:
+        return {"echo": str(arguments.get("echo") or "ok"), "app": container.settings.app_name}
+
+    def summarize(self, result: dict[str, Any]) -> str:
+        return f"回显 {result.get('echo')}"
+
+
+def _make_stub_bars(symbol: str, count: int = 90) -> list[DailyBar]:
+    base = date.today() - timedelta(days=count + 20)
+    price = 1500.0 if symbol == "600519.SH" else 25.0
+    out: list[DailyBar] = []
+    for i in range(count):
+        price = round(price * 1.003, 2)
+        out.append(
+            DailyBar(
+                symbol=symbol,
+                trade_date=base + timedelta(days=i),
+                open=round(price * 0.996, 2),
+                high=round(price * 1.012, 2),
+                low=round(price * 0.992, 2),
+                close=price,
+                volume=120_000.0,
+                amount=round(price * 120_000.0, 2),
+                pct_chg=0.3,
+                turnover_rate=1.5,
+            )
+        )
+    return out
+
+
+def _patch_container_offline_data(container: AppContainer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """将核心引擎的数据抓取方法替换为确定性离线桩，确保测试 <2s 内零外网稳定通过。"""
+
+    async def _fake_spot_quotes(symbols: list[str]) -> tuple[list[QuoteSnapshot], str]:
+        items: list[QuoteSnapshot] = []
+        for s in symbols:
+            name = "贵州茅台" if s == "600519.SH" else ("宁德时代" if s == "300750.SZ" else f"测试-{s}")
+            price = 1688.0 if s == "600519.SH" else 235.5
+            items.append(
+                QuoteSnapshot(
+                    symbol=s,
+                    name=name,
+                    price=price,
+                    prev_close=round(price / 1.025, 2),
+                    open=round(price * 0.99, 2),
+                    high=round(price * 1.01, 2),
+                    low=round(price * 0.985, 2),
+                    pct_chg=2.5,
+                    volume=250_000.0,
+                    amount=420_000_000.0,
+                    turnover_rate=1.85,
+                    pe_ttm=24.5,
+                    pb=6.8,
+                )
+            )
+        return items, "stub_live"
+
+    async def _fake_ensure_period_bars(
+        symbol: str,
+        period: str = "day",
+        limit: int = 240,
+        adjust: str = "qfq",
+        force_refresh: bool = False,
+    ) -> tuple[pl.DataFrame, str]:
+        bars = _make_stub_bars(symbol, count=min(limit, 90))
+        return pl.DataFrame([b.model_dump() for b in bars]), "stub_lake"
+
+    async def _fake_sentiment_and_ladder(exclude_st: bool = True) -> dict[str, Any]:
+        return {
+            "data_status": "live",
+            "session": "trading",
+            "source": "stub_live",
+            "exclude_st": exclude_st,
+            "lhb_trade_date": "2026-12-01",
+            "theme_lifecycles": [
+                {"theme": "AI算力", "limit_up_count": 12, "max_board": 5, "stage": "主升发酵"}
+            ],
+            "regulatory_watch": [
+                {"symbol": "002261.SZ", "name": "拓维信息", "boards": 5, "status": "临近异动"}
+            ],
+            "sentiment": {
+                "score": 68.5,
+                "stage": "发酵期",
+                "up_ratio": 64.2,
+                "limit_up_count": 62,
+                "limit_down_count": 4,
+                "broken_board_rate": 18.5,
+                "max_continuous_board": 5,
+                "position_advice": "60%-75% 顺势围绕主线操作",
+                "strategy_hint": "聚焦 AI算力 龙头与低位补涨",
+            },
+            "ladder": [
+                {
+                    "boards": 5,
+                    "label": "5连板",
+                    "count": 1,
+                    "promotion_rate": 50.0,
+                    "stocks": [
+                        {
+                            "symbol": "002261.SZ",
+                            "name": "拓维信息",
+                            "price": 32.5,
+                            "pct_chg": 10.02,
+                            "continuous_boards": 5,
+                            "theme": "AI算力",
+                            "seal_amount": 380_000_000.0,
+                            "first_seal_time": "09:32:10",
+                        }
+                    ],
+                },
+                {
+                    "boards": 3,
+                    "label": "3连板",
+                    "count": 2,
+                    "promotion_rate": 40.0,
+                    "stocks": [
+                        {
+                            "symbol": "300474.SZ",
+                            "name": "景嘉微",
+                            "price": 88.2,
+                            "pct_chg": 20.0,
+                            "continuous_boards": 3,
+                            "theme": "芯片国产替代",
+                        }
+                    ],
+                },
+            ],
+            "pools": {
+                "limit_up": [
+                    {
+                        "symbol": "002261.SZ",
+                        "name": "拓维信息",
+                        "price": 32.5,
+                        "pct_chg": 10.02,
+                        "continuous_boards": 5,
+                        "theme": "AI算力",
+                    },
+                    {
+                        "symbol": "300474.SZ",
+                        "name": "景嘉微",
+                        "price": 88.2,
+                        "pct_chg": 20.0,
+                        "continuous_boards": 3,
+                        "theme": "芯片国产替代",
+                    },
+                ],
+                "broken": [
+                    {
+                        "symbol": "000977.SZ",
+                        "name": "浪潮信息",
+                        "price": 51.0,
+                        "pct_chg": 5.4,
+                        "theme": "AI算力",
+                    }
+                ],
+                "limit_down": [
+                    {
+                        "symbol": "600001.SH",
+                        "name": "跌停样本",
+                        "price": 8.1,
+                        "pct_chg": -10.0,
+                        "theme": "传统制造",
+                    }
+                ],
+                "prev_limit_up": [],
+            },
+            "dragon_tiger": [
+                {"symbol": "002261.SZ", "name": "拓维信息", "net_buy": 125_000_000.0, "reason": "三日涨幅偏离"}
+            ],
+            "history": [{"date": "2026-12-01", "score": 68.5, "limit_up_count": 62}],
+        }
+
+    async def _fake_news_feed(**kwargs: Any) -> dict[str, Any]:
+        kw = str(kwargs.get("keyword") or "")
+        sym = str(kwargs.get("symbol") or "")
+        items = [
+            {
+                "id": 1,
+                "source": "财联社电报 · 金十数据 共振",
+                "title": "工信部发布新一代AI算力基础设施行动计划",
+                "content": "加大国产智算芯片与高速互联集群部署力度。",
+                "importance": "S",
+                "sentiment": "bullish",
+                "sentiment_score": 0.92,
+                "symbols": ["002261.SZ", "600519.SH"],
+                "themes": ["AI算力", "芯片国产替代"],
+                "published_at": "2026-12-01 10:15:00",
+            }
+        ]
+        if kw and kw not in items[0]["title"] and kw not in items[0]["content"]:
+            items = []
+        if sym and sym not in items[0]["symbols"]:
+            items = []
+        return {
+            "stats": {"total": len(items), "s_count": len(items), "bullish": len(items)},
+            "source_counts": {"财联社电报": len(items)},
+            "available_sources": ["ALL", "财联社电报", "金十数据", "同花顺扶摇"],
+            "items": items,
+            "updated_at": "2026-12-01 10:20:00",
+        }
+
+    async def _fake_risk_scan(symbol: str, spot: Any = None) -> dict[str, Any]:
+        return {
+            "symbol": symbol,
+            "name": "贵州茅台" if symbol == "600519.SH" else symbol,
+            "risk_level": "green",
+            "label": "绿灯常态安全",
+            "summary": "未见退市、立案或重大减持高危公告。",
+            "red_flags": [],
+            "yellow_flags": [],
+            "positive_catalysts": ["[2026-11-28] 公司实施股份回购进展公告"],
+            "valuation": {"pe_ttm": 24.5, "pb": 6.8, "total_mv_yi": 21200.0},
+            "announcements": [],
+            "data_status": "live",
+        }
+
+    async def _fake_left_right(symbol: str) -> dict[str, Any]:
+        return {
+            "symbol": symbol,
+            "name": "贵州茅台" if symbol == "600519.SH" else symbol,
+            "theme": "白酒消费",
+            "price": 1688.0,
+            "pct_chg": 2.5,
+            "verdict": "右侧多头占优",
+            "left_side": {"score": 62.0, "knife_risk_triggered": False},
+            "right_side": {"score": 78.5, "stop_loss_price": 1612.0, "target_price": 1820.0},
+            "metrics": {"ma20": 1640.0, "rsi14": 61.2},
+        }
+
+    monkeypatch.setattr(container.data_router, "fetch_spot_quotes", _fake_spot_quotes)
+    monkeypatch.setattr(container.market_sync, "ensure_period_bars", _fake_ensure_period_bars)
+    monkeypatch.setattr(container.short_term_engine, "get_sentiment_and_ladder", _fake_sentiment_and_ladder)
+    monkeypatch.setattr(container.news_engine, "get_news_feed", _fake_news_feed)
+    monkeypatch.setattr(container.risk_engine, "scan_stock_risk", _fake_risk_scan)
+    monkeypatch.setattr(container.trend_sides_engine, "analyze_left_right", _fake_left_right)
+
+
+@pytest.mark.asyncio
+async def test_tool_registry_plugin_extensibility_and_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证统一工具注册表、中文名称解析、连板完整四池、动态插件扩展与智能 JSON 压缩。"""
+    settings = Settings(
+        home_dir=tmp_path / "home",
+        data_dir=tmp_path / "data",
+        plugins_dir=tmp_path / "plugins",
+    )
+    container = AppContainer(settings=settings)
+    await container.startup()
+    _patch_container_offline_data(container, monkeypatch)
+    try:
+        # 1. 验证全部核心内置工具与 14 页面映射均已就位
+        builtin_names = {t.name for t in container.tool_registry.list_definitions()}
+        assert len(builtin_names) >= 22
+        assert {
+            "search_securities",
+            "get_spot_quote",
+            "get_market_overview",
+            "get_stock_kline_analysis",
+            "get_stock_intraday_detail",
+            "get_stock_fundamentals_and_risk",
+            "get_stock_trade_plan",
+            "analyze_left_right",
+            "get_sentiment_cycle",
+            "get_auction_radar",
+            "get_anomaly_and_capital",
+            "get_intraday_strategies",
+            "get_national_etf_flow",
+            "get_news_catalyst",
+            "run_strategy_screener",
+            "get_watchlist",
+            "get_portfolio_overview",
+            "get_daily_review",
+            "get_page_snapshot",
+            "query_fuyao_mcp",
+        }.issubset(builtin_names)
+        assert len(container.tool_registry.list_page_mappings()) == 15
+
+        # 2. 验证中文简称/拼音/代码统一解析
+        sym1, _ = await resolve_symbol_or_name(container, "贵州茅台")
+        sym2, _ = await resolve_symbol_or_name(container, "gzmt")
+        sym3, _ = await resolve_symbol_or_name(container, "600519")
+        sym4, _ = await resolve_symbol_or_name(container, "沪指")
+        assert sym1 == sym2 == sym3 == "600519.SH"
+        assert sym4 == "000001.SH"
+
+        # 3. 验证连板与情绪工具完整返回真实梯队、四池、龙虎榜及题材过滤
+        sent_res = await container.tool_registry.execute(
+            "get_sentiment_cycle", {"include_pools": True, "theme": "AI算力"}
+        )
+        assert sent_res.ok is True
+        assert sent_res.data is not None
+        assert sent_res.data["sentiment"]["max_continuous_board"] == 5
+        assert sent_res.data["ladder"][0]["stocks"][0]["name"] == "拓维信息"
+        assert len(sent_res.data["pools"]["limit_up"]) == 1
+        assert sent_res.data["pools"]["limit_up"][0]["symbol"] == "002261.SZ"
+        assert len(sent_res.data["dragon_tiger"]) == 1
+
+        # 4. 验证外部插件扩展点 PluginCategory.TOOL 热注册与动态启停
+        demo_tool = _CustomDemoTool()
+        container.plugin_manager.register(
+            PluginDescriptor(
+                plugin_id=demo_tool.tool_name,
+                name=demo_tool.label,
+                category=PluginCategory.TOOL,
+                builtin=False,
+                description=demo_tool.description,
+                instance=demo_tool,
+            )
+        )
+        assert container.tool_registry.get_definition("ext_demo_ping") is not None
+        assert any(t["name"] == "ext_demo_ping" for t in container.mcp_server.list_tools())
+        ext_out = await container.tool_registry.execute("ext_demo_ping", {"echo": "hello"})
+        assert ext_out.ok is True
+        assert ext_out.data == {"echo": "hello", "app": "AlphaPulse"}
+
+        # 禁用后立即从 AI / MCP / REST 隐藏
+        container.plugin_manager.set_enabled(PluginCategory.TOOL, "ext_demo_ping", False)
+        assert container.tool_registry.get_definition("ext_demo_ping") is None
+
+        # 5. 验证 Token 预算智能结构化压缩始终产出合法 JSON
+        huge_payload = {
+            "summary": {"count": 500},
+            "rows": [{"symbol": f"60{i:04d}.SH", "desc": "A" * 300} for i in range(200)],
+        }
+        compact_text, was_truncated = serialize_tool_payload_for_llm(huge_payload, max_chars=4000)
+        assert was_truncated is True
+        assert len(compact_text) <= 4000
+        parsed_back = json.loads(compact_text)
+        assert isinstance(parsed_back, dict)
+    finally:
+        await container.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_copilot_function_calling_and_dual_fallbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 Copilot 原生多轮并行 Function Calling、不支持 Tools 自动预取降级与离线真实数据降级。"""
+    settings = Settings(
+        home_dir=tmp_path / "home",
+        data_dir=tmp_path / "data",
+        plugins_dir=tmp_path / "plugins",
+    )
+    container = AppContainer(settings=settings)
+    await container.startup()
+    _patch_container_offline_data(container, monkeypatch)
+    try:
+        # --- A. 原生多轮并行 Function Calling ---
+        captured_messages: list[list[dict[str, Any]]] = []
+
+        class _NativeFcGateway:
+            async def stream_chat_round(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                tools: list[dict[str, Any]] | None = None,
+                tier: str = "default",
+                model_override: str | None = None,
+                temperature: float = 0.25,
+            ) -> AsyncIterator[dict[str, Any]]:
+                captured_messages.append(list(messages))
+                if len(captured_messages) == 1:
+                    assert tools is not None and len(tools) >= 22
+                    # 第一轮并发调用：连板情绪 + 贵州茅台 K线 + AI算力消息
+                    yield {
+                        "type": "round_end",
+                        "content": "",
+                        "model": "mock/fc-model",
+                        "tool_calls": [
+                            {
+                                "id": "tc_1",
+                                "type": "function",
+                                "function": {"name": "get_sentiment_cycle", "arguments": "{}"},
+                            },
+                            {
+                                "id": "tc_2",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_stock_kline_analysis",
+                                    "arguments": json.dumps({"symbol": "贵州茅台"}, ensure_ascii=False),
+                                },
+                            },
+                            {
+                                "id": "tc_3",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_news_catalyst",
+                                    "arguments": json.dumps({"keyword": "AI算力"}, ensure_ascii=False),
+                                },
+                            },
+                        ],
+                    }
+                else:
+                    # 验证第二轮确实收到了 3 条真实 tool 消息
+                    tool_msgs = [m for m in messages if m.get("role") == "tool"]
+                    assert len(tool_msgs) == 3
+                    joined = "\n".join(str(m.get("content")) for m in tool_msgs)
+                    assert "拓维信息" in joined
+                    assert "600519.SH" in joined
+                    assert "工信部发布新一代AI算力" in joined
+                    yield {"type": "text", "content": "今日情绪发酵期（68.5分），5连板龙头拓维信息；"}
+                    yield {"type": "text", "content": "贵州茅台(600519.SH)现价1688.0元。"}
+                    yield {"type": "round_end", "content": "done", "tool_calls": [], "model": "mock/fc-model"}
+
+        copilot_fc = CopilotAgentService(container, _NativeFcGateway(), container.tool_registry)  # type: ignore[arg-type]
+        events_fc: list[dict[str, Any]] = []
+        async for ev in copilot_fc.stream_chat_events(
+            question="结合今天连板数据、AI算力消息和贵州茅台帮我分析",
+            page_context="连板与情绪",
+            history=[{"role": "user", "content": "上一轮问候"}, {"role": "assistant", "content": "您好"}],
+            page_state={"page_id": "sentiment", "exclude_st": True},
+        ):
+            events_fc.append(ev)
+
+        assert events_fc[0]["type"] == "meta"
+        tool_starts = [e for e in events_fc if e["type"] == "tool_start"]
+        tool_results = [e for e in events_fc if e["type"] == "tool_result"]
+        assert len(tool_starts) == 3
+        assert len(tool_results) == 3
+        assert all(r["ok"] is True for r in tool_results)
+        # 验证历史对话被正确传入
+        assert any(m.get("content") == "上一轮问候" for m in captured_messages[0])
+        full_reply = "".join(e["content"] for e in events_fc if e["type"] == "delta")
+        assert "拓维信息" in full_reply and "600519.SH" in full_reply
+        assert events_fc[-1]["type"] == "done"
+        assert events_fc[-1]["mode"] == "function_call"
+        assert events_fc[-1]["tool_calls_count"] == 3
+
+        # --- B. 模型不支持 Function Calling 自动切换智能预取降级 ---
+        class _NoToolsGateway:
+            async def stream_chat_round(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                tools: list[dict[str, Any]] | None = None,
+                tier: str = "default",
+                model_override: str | None = None,
+                temperature: float = 0.25,
+            ) -> AsyncIterator[dict[str, Any]]:
+                if tools:
+                    raise RuntimeError("BadRequestError: reasoning models do not support tools")
+                last_user = str(messages[-1]["content"])
+                assert "拓维信息" in last_user
+                yield {"type": "text", "content": "已通过智能预取获取真实连板数据：拓维信息5连板。"}
+                yield {"type": "round_end", "content": "", "tool_calls": [], "model": "mock/r1"}
+
+        copilot_fb = CopilotAgentService(container, _NoToolsGateway(), container.tool_registry)  # type: ignore[arg-type]
+        events_fb: list[dict[str, Any]] = []
+        async for ev in copilot_fb.stream_chat_events(
+            question="今天连板龙头是谁？涨停情绪怎么样？",
+            page_context="连板与情绪",
+        ):
+            events_fb.append(ev)
+
+        assert any(e["type"] == "tool_result" and e["tool"] == "get_sentiment_cycle" and e["ok"] for e in events_fb)
+        assert events_fb[-1]["type"] == "done"
+        assert events_fb[-1]["mode"] == "prefetch_fallback"
+
+        # --- C. 完全离线降级依然拉取真实数据生成结构化速答 ---
+        class _OfflineGateway:
+            async def stream_chat_round(self, *args: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+                raise ConnectionError("network unreachable")
+                yield {}  # pragma: no cover
+
+        copilot_off = CopilotAgentService(container, _OfflineGateway(), container.tool_registry)  # type: ignore[arg-type]
+        events_off: list[dict[str, Any]] = []
+        async for ev in copilot_off.stream_chat_events(
+            question="查一下连板高度和贵州茅台最新价",
+            page_context="市场全景",
+        ):
+            events_off.append(ev)
+
+        off_text = "".join(e["content"] for e in events_off if e["type"] == "delta")
+        assert "拓维信息" in off_text
+        assert "贵州茅台" in off_text
+        assert events_off[-1]["mode"] == "quant_fallback"
+    finally:
+        await container.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mcp_protocol_resources_prompts_and_open_rest_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证升级版 MCP（Tools/Resources/Prompts/Notifications/Batch）及 Open REST Tool Gateway + API Key 鉴权。"""
+    settings = Settings(
+        home_dir=tmp_path / "home",
+        data_dir=tmp_path / "data",
+        plugins_dir=tmp_path / "plugins",
+        external_api_key="test-secret-key-999",
+    )
+    container = AppContainer(settings=settings)
+    await container.startup()
+    _patch_container_offline_data(container, monkeypatch)
+
+    monkeypatch.setattr("app.container._container", container)
+    monkeypatch.setattr("app.api.v1.mcp.get_container", lambda: container)
+    monkeypatch.setattr("app.api.v1.tools.get_container", lambda: container)
+    monkeypatch.setattr("app.api.v1.agents.get_container", lambda: container)
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    auth_headers = {"Authorization": "Bearer test-secret-key-999"}
+    try:
+        # 1. MCP Server 协议级验证
+        mcp = AlphaPulseMcpServer(container, registry=container.tool_registry)
+        init_r = await mcp.handle_jsonrpc(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+        )
+        assert init_r is not None
+        assert init_r["result"]["protocolVersion"] == "2025-03-26"
+        assert "resources" in init_r["result"]["capabilities"]
+        assert "prompts" in init_r["result"]["capabilities"]
+
+        # Notification 返回 None
+        notif_r = await mcp.handle_jsonrpc({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        assert notif_r is None
+
+        # Resources list + read
+        res_list = await mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
+        assert res_list is not None
+        uris = {r["uri"] for r in res_list["result"]["resources"]}
+        assert "alphapulse://market/sentiment" in uris
+        assert "alphapulse://market/news" in uris
+
+        res_read = await mcp.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": {"uri": "alphapulse://market/sentiment"},
+            }
+        )
+        assert res_read is not None
+        assert "拓维信息" in res_read["result"]["contents"][0]["text"]
+
+        # Prompts list + get
+        p_get = await mcp.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "prompts/get",
+                "params": {"name": "deep_stock_analysis", "arguments": {"symbol": "贵州茅台"}},
+            }
+        )
+        assert p_get is not None
+        assert "贵州茅台" in p_get["result"]["messages"][0]["content"]["text"]
+
+        # 2. HTTP Open REST Tool Gateway + API Key 鉴权验证
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            # 未带密钥应返回 401
+            r_unauth = await client.get("/api/v1/tools")
+            assert r_unauth.status_code == 401
+
+            r_rpc_unauth = await client.post(
+                "/api/v1/mcp/rpc", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            )
+            assert r_rpc_unauth.status_code == 401
+
+            # 携带 Bearer 密钥放行
+            r_tools = await client.get("/api/v1/tools", headers=auth_headers)
+            assert r_tools.status_code == 200
+            body_tools = r_tools.json()
+            assert body_tools["count"] >= 22
+
+            r_schema = await client.get("/api/v1/tools/openai-schema", headers=auth_headers)
+            assert r_schema.status_code == 200
+            assert r_schema.json()["tools"][0]["type"] == "function"
+
+            r_pages = await client.get("/api/v1/tools/pages", headers=auth_headers)
+            assert r_pages.status_code == 200
+            assert len(r_pages.json()["items"]) == 15
+
+            # 单工具调用（X-API-Key 同样生效）
+            r_invoke = await client.post(
+                "/api/v1/tools/get_sentiment_cycle/invoke",
+                json={"arguments": {"include_pools": True}},
+                headers={"X-API-Key": "test-secret-key-999"},
+            )
+            assert r_invoke.status_code == 200
+            inv = r_invoke.json()
+            assert inv["ok"] is True
+            assert inv["data"]["ladder"][0]["stocks"][0]["name"] == "拓维信息"
+
+            # 并发批量调用
+            r_batch = await client.post(
+                "/api/v1/tools/batch",
+                json={
+                    "calls": [
+                        {"tool": "get_spot_quote", "arguments": {"symbols": ["贵州茅台"]}},
+                        {"tool": "get_news_catalyst", "arguments": {"keyword": "AI算力"}},
+                        {"tool": "get_page_snapshot", "arguments": {"page": "连板与情绪"}},
+                    ]
+                },
+                headers=auth_headers,
+            )
+            assert r_batch.status_code == 200
+            batch_body = r_batch.json()
+            assert batch_body["total"] == 3
+            assert batch_body["ok_count"] == 3
+
+            # MCP HTTP 状态与通知帧 202
+            r_status = await client.get("/api/v1/mcp/status")
+            assert r_status.status_code == 200
+            st_body = r_status.json()
+            assert st_body["auth_required"] is True
+            assert "stdio_snippet" in st_body
+            assert len(st_body["resources"]) >= 10
+
+            r_notif = await client.post(
+                "/api/v1/mcp/rpc",
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+                headers=auth_headers,
+            )
+            assert r_notif.status_code == 202
+
+            # MCP Batch JSON-RPC
+            r_mcp_batch = await client.post(
+                "/api/v1/mcp/rpc",
+                json=[
+                    {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {"name": "get_spot_quote", "arguments": {"symbols": ["600519.SH"]}},
+                    },
+                ],
+                headers=auth_headers,
+            )
+            assert r_mcp_batch.status_code == 200
+            arr = r_mcp_batch.json()
+            assert len(arr) == 2
+            assert arr[1]["result"]["structuredContent"]["items"][0]["symbol"] == "600519.SH"
+
+            # 3. 端到端验证 /api/v1/agents/copilot/stream SSE 协议（使用离线网关降级仍产出真实工具事件与数据）
+            async def _offline_round(*args: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+                raise ConnectionError("offline sse test")
+                yield {}  # pragma: no cover
+
+            monkeypatch.setattr(container.llm_gateway, "stream_chat_round", _offline_round)
+            r_sse = await client.post(
+                "/api/v1/agents/copilot/stream",
+                json={
+                    "question": "帮我看一下今天连板天梯和贵州茅台",
+                    "page_context": "连板与情绪",
+                    "focus_symbol": "600519.SH",
+                    "page_state": {"page_id": "sentiment"},
+                },
+            )
+            assert r_sse.status_code == 200
+            sse_lines = [
+                json.loads(line[5:].strip())
+                for line in r_sse.text.splitlines()
+                if line.startswith("data:")
+            ]
+            sse_types = [ev["type"] for ev in sse_lines]
+            assert sse_types[0] == "meta"
+            assert "tool_start" in sse_types
+            assert "tool_result" in sse_types
+            assert "delta" in sse_types
+            assert sse_types[-1] == "done"
+            sse_text = "".join(ev.get("content", "") for ev in sse_lines if ev["type"] == "delta")
+            assert "拓维信息" in sse_text
+            assert "贵州茅台" in sse_text
+    finally:
+        await container.shutdown()

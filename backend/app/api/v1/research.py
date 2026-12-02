@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.container import get_container
+from app.tools.facade import enrich_portfolio_payload, query_enriched_portfolio
 
 router = APIRouter(prefix="/research", tags=["Phase3 深度投研与选股"])
 
@@ -25,6 +26,13 @@ async def get_trend_overview() -> dict[str, Any]:
 async def get_macro_timing_overview() -> dict[str, Any]:
     """获取隔夜全球跨市场映射、沪深300股债性价比(ERP)、IF/IH/IC/IM期指基差与股债跷跷板全景（OPT-07 & OPT-08）。"""
     return await get_container().macro_engine.get_macro_overview()
+
+
+@router.get("/cycle-resonance")
+async def get_market_cycle_resonance() -> dict[str, Any]:
+    """获取跨市场五维周期顶底共振温度计（情绪宽度/ETF期权PCR/中金所机构净单/国家队ETF/宏观ERP）。"""
+    c = get_container()
+    return await c.macro_engine.get_five_dim_cycle_resonance(options_engine=c.options_engine)
 
 
 @router.get("/left-right/{symbol}")
@@ -198,39 +206,13 @@ async def calculate_position_size(req: PositionSizerRequest) -> dict[str, Any]:
 
 async def _enrich_portfolio_payload(c: Any, pf: dict[str, Any]) -> dict[str, Any]:
     """统一为模拟持仓响应挂载 ADVICE-02 移动止盈教练与 ADVICE-04 隐性赛道集中度评估。"""
-    positions = pf.get("positions") or []
-    q_map: dict[str, Any] = {}
-    if positions:
-        try:
-            qs, _ = await c.data_router.fetch_spot_quotes([p["symbol"] for p in positions])
-            q_map = {q.symbol: q for q in qs}
-        except Exception:  # noqa: BLE001
-            q_map = {}
-    pf["exit_coach"] = await c.trade_advisor.evaluate_portfolio_exits(positions, q_map)
-    pf["concentration_report"] = await c.trade_advisor.evaluate_hidden_sector_concentration(
-        positions, float(pf.get("total_capital") or 0.0)
-    )
-    return pf
+    return await enrich_portfolio_payload(c, pf)
 
 
 @router.get("/portfolio")
 async def get_simulated_portfolio() -> dict[str, Any]:
     """获取本地模拟持仓账本、实时浮动盈亏、方向集中度与情绪周期仓位纪律体检（OPT-18）。"""
-    c = get_container()
-    sent_score: float | None = None
-    sent_stage = ""
-    try:
-        cached_sent = await c.cache.get("short_term:sentiment_ladder")
-        if cached_sent and isinstance(cached_sent, dict):
-            s = cached_sent.get("sentiment") or {}
-            sent_score = float(s.get("score")) if s.get("score") is not None else None
-            sent_stage = str(s.get("stage") or "")
-    except Exception:  # noqa: BLE001
-        pass
-    pf = await c.risk_engine.get_portfolio_overview(
-        sentiment_score=sent_score, sentiment_stage=sent_stage
-    )
-    return await _enrich_portfolio_payload(c, pf)
+    return await query_enriched_portfolio(get_container())
 
 
 @router.get("/portfolio/exit-coach")
@@ -288,5 +270,92 @@ async def update_portfolio_capital(req: PortfolioCapitalRequest) -> dict[str, An
         await c.risk_engine.set_total_capital(req.total_capital)
         pf = await c.risk_engine.get_portfolio_overview()
         return await _enrich_portfolio_payload(c, pf)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# =========================================================================
+# V4: 模拟买卖流水账本、账户净值曲线 vs 沪深300、MAE/MFE 行为诊断与组合级事件回测
+# =========================================================================
+class TradeExecutionCreateRequest(BaseModel):
+    """新增模拟交易买卖/做T流水请求体。"""
+
+    symbol: str = Field(..., min_length=4, max_length=16)
+    side: str = Field(..., pattern="^(buy|sell|t_buy|t_sell)$", description="buy/sell/t_buy/t_sell")
+    price: float = Field(..., gt=0)
+    shares: int = Field(..., gt=0)
+    trade_date: str | None = Field(default=None, description="YYYY-MM-DD，留空默认最近交易日")
+    name: str = Field(default="", max_length=64)
+    theme: str = Field(default="", max_length=64)
+    strategy_tag: str = Field(default="常规交易", max_length=64)
+    market_stage: str = Field(default="", max_length=32)
+    thesis: str = Field(default="", max_length=255)
+    stop_loss: float | None = Field(default=None, gt=0)
+    target_price: float | None = Field(default=None, gt=0)
+    sync_position: bool = Field(default=True, description="是否自动同步本地模拟持仓表")
+
+
+class StrategyBacktestRequest(BaseModel):
+    """组合级事件驱动回测实验室请求体（严格遵循 A 股 T+1/涨跌停/滑点佣金）。"""
+
+    strategy_id: str | None = Field(default="builtin_vcp_squeeze_breakout")
+    custom_dsl: dict[str, Any] | None = Field(default=None)
+    days: int = Field(default=180, ge=40, le=500)
+    max_positions: int = Field(default=5, ge=1, le=12)
+    stop_loss_pct: float = Field(default=-6.0, ge=-20.0, le=-1.0)
+    trailing_trigger_pct: float = Field(default=8.0, ge=2.0, le=50.0)
+    trailing_drawdown_pct: float = Field(default=5.0, ge=1.0, le=25.0)
+    max_hold_days: int = Field(default=10, ge=2, le=60)
+    use_market_gate: bool = Field(default=True, description="沪深300跌破MA20时是否禁止开新仓")
+    initial_capital: float = Field(default=500_000.0, ge=10_000.0)
+    universe_limit: int = Field(default=160, ge=30, le=300)
+    slippage_bps: float = Field(default=10.0, ge=0.0, le=100.0)
+
+
+@router.get("/portfolio/executions")
+async def list_trade_executions(
+    limit: int = Query(120, ge=1, le=500),
+    symbol: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """查询本地模拟交易买卖/做T流水记录。"""
+    items = await get_container().portfolio_analytics.list_executions(limit=limit, symbol=symbol)
+    return {"items": items, "count": len(items)}
+
+
+@router.post("/portfolio/executions")
+async def record_trade_execution(req: TradeExecutionCreateRequest) -> dict[str, Any]:
+    """录入一笔分批买入/卖出/做T流水，自动估算印花税与佣金并同步持仓表。"""
+    c = get_container()
+    try:
+        res = await c.portfolio_analytics.record_execution(**req.model_dump())
+        return {"recorded": True, "execution": res}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/portfolio/executions/{exec_id}")
+async def delete_trade_execution(exec_id: int) -> dict[str, Any]:
+    """删除指定模拟交易流水记录。"""
+    ok = await get_container().portfolio_analytics.delete_execution(exec_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="流水记录不存在")
+    return {"deleted": True, "id": exec_id}
+
+
+@router.get("/portfolio/analytics")
+async def get_portfolio_performance_analytics(
+    window_days: int = Query(180, ge=20, le=750, description="净值曲线回溯交易日窗口"),
+) -> dict[str, Any]:
+    """获取模拟账户净值曲线 vs 沪深300、逐笔 MAE/MFE 偏移、策略/情绪归因与个人行为毒瘤诊断。"""
+    return await get_container().portfolio_analytics.get_performance_analytics(
+        window_days=window_days
+    )
+
+
+@router.post("/backtest/run")
+async def run_strategy_portfolio_backtest(req: StrategyBacktestRequest) -> dict[str, Any]:
+    """运行组合级事件驱动 A 股历史回测（严格 T+1、一字涨跌停过滤、硬止损、移动止盈与大盘 MA20 闸门）。"""
+    try:
+        return await get_container().backtest_engine.run_backtest(**req.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

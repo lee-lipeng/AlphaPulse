@@ -407,12 +407,11 @@ class MarketUniverseEngine:
             circ_mvs[sym] = cmv_yuan
             names[sym] = q.name
 
-        # 午休/收盘后/重复拉取同一静态截面保护：若与同日尾帧价格、成交额与买一封单完全一致，不压入克隆死帧冲刷微结构变化率
+        # 午休/收盘后/跨日盘前重复拉取同一静态截面保护：若与尾帧价格、成交额与买一封单完全一致，不压入克隆死帧冲刷微结构变化率
         if self._ring_buffer:
             prev_f = self._ring_buffer[-1]
             if (
-                prev_f.trade_date == td_str
-                and prev_f.prices == prices
+                prev_f.prices == prices
                 and prev_f.amounts == amounts
                 and prev_f.bid1_vols == bid1_vols
             ):

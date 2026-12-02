@@ -10,6 +10,7 @@ import { useBlocker, useNavigate } from "react-router-dom";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Play, Plus, RefreshCw, Save, Send, Square, Trash2 } from "lucide-react";
 import { MarkdownLite } from "../components/ui/MarkdownLite";
+import { PortfolioAnalyticsPanel } from "../components/widgets/PortfolioAnalyticsPanel";
 import { PreMarketBattlePlanPanel } from "../components/widgets/PreMarketBattlePlanPanel";
 import {
   Button,
@@ -761,6 +762,9 @@ export function DailyReviewPage() {
             </table>
           </div>
         </section>
+
+        {/* V4 模拟买卖流水账本、账户净值曲线 vs 沪深300 与 MAE/MFE 行为诊断 */}
+        <PortfolioAnalyticsPanel />
       </DataState>
     </div>
   );

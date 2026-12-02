@@ -42,8 +42,18 @@ import type {
   UnfilledGapZone,
 } from "../../types/market";
 
-export type MainOverlayMode = "ma" | "boll" | "expma" | "bbi" | "sar" | "none";
-export type SubIndicatorMode = "macd" | "kdj" | "rsi" | "cci" | "obv" | "wr" | "dmi";
+export type MainOverlayMode = "ma" | "boll" | "expma" | "bbi" | "sar" | "supertrend" | "none";
+export type SubIndicatorMode =
+  | "macd"
+  | "kdj"
+  | "rsi"
+  | "cci"
+  | "obv"
+  | "wr"
+  | "dmi"
+  | "squeeze"
+  | "mfi"
+  | "rs";
 export type DrawingToolMode = "none" | "hline" | "ray" | "channel" | "fib" | "measure";
 
 interface DrawingPoint {
@@ -99,6 +109,9 @@ const SUB_TITLES: Record<SubIndicatorMode, string> = {
   obv: "OBV / MAOBV30",
   wr: "WR (10, 6)",
   dmi: "DMI (14, 6)",
+  squeeze: "TTM Squeeze (20)",
+  mfi: "MFI(14) / CMF(20)",
+  rs: "RS 相对强度 vs 基准",
 };
 
 const ALL_MA_KEYS = ["ma5", "ma10", "ma20", "ma30", "ma60", "ma120", "ma250"] as const;
@@ -733,6 +746,27 @@ export function CandlestickWorkspace({
           });
           sarLine.setData(buildLineData(chartTimes, safeIndicators.sar));
         }
+      } else if (overlay === "supertrend") {
+        const stVals = safeIndicators.supertrend;
+        const stDirs = safeIndicators.supertrend_dir;
+        if (stVals?.some((v) => v != null)) {
+          const bullArr = stVals.map((v, i) => (stDirs?.[i] === 1 ? v : null));
+          const bearArr = stVals.map((v, i) => (stDirs?.[i] === -1 ? v : null));
+          const bullLine = mainChart.addLineSeries({
+            color: tokens.up,
+            lineWidth: 2,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          });
+          bullLine.setData(buildLineData(chartTimes, bullArr));
+          const bearLine = mainChart.addLineSeries({
+            color: tokens.down,
+            lineWidth: 2,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          });
+          bearLine.setData(buildLineData(chartTimes, bearArr));
+        }
       }
     }
 
@@ -1062,6 +1096,103 @@ export function CandlestickWorkspace({
           chart: chartApi,
           series: s10,
           valueByTime: buildValidValueMap(chartTimes, safeIndicators.wr10),
+        };
+      }
+      if (mode === "squeeze") {
+        const sqMom = safeIndicators.squeeze_mom || [];
+        const sqOn = safeIndicators.squeeze_on || [];
+        const hist = chartApi.addHistogramSeries({
+          priceLineVisible: false,
+          lastValueVisible: false,
+        });
+        hist.setData(
+          allTimeline.map((time, i) => {
+            const v = sqMom[i];
+            if (v === null || v === undefined || Number.isNaN(v)) return { time };
+            const isSqueezed = sqOn[i] === 1;
+            const color = isSqueezed
+              ? tokens.warn
+              : v >= 0
+                ? tokens.up
+                : tokens.down;
+            return { time, value: v, color };
+          })
+        );
+        hist.createPriceLine({
+          price: 0,
+          color: tokens.lineStrong,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: false,
+          title: "0",
+        });
+        return {
+          chart: chartApi,
+          series: hist,
+          valueByTime: buildValidValueMap(chartTimes, safeIndicators.squeeze_mom),
+        };
+      }
+      if (mode === "mfi") {
+        const mfiSeries = chartApi.addLineSeries({
+          color: tokens.accent,
+          lineWidth: 2,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        });
+        mfiSeries.setData(buildLineData(allTimeline, safeIndicators.mfi14));
+        const cmfSeries = chartApi.addLineSeries({
+          color: palette.ma20,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          priceScaleId: "left",
+          priceLineVisible: false,
+          lastValueVisible: false,
+        });
+        cmfSeries.setData(buildLineData(allTimeline, safeIndicators.cmf20));
+        for (const lv of [20, 80]) {
+          mfiSeries.createPriceLine({
+            price: lv,
+            color: tokens.lineStrong,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: false,
+            title: String(lv),
+          });
+        }
+        return {
+          chart: chartApi,
+          series: mfiSeries,
+          valueByTime: buildValidValueMap(chartTimes, safeIndicators.mfi14),
+        };
+      }
+      if (mode === "rs") {
+        const rsSeries = chartApi.addLineSeries({
+          color: tokens.accent,
+          lineWidth: 2,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        });
+        rsSeries.setData(buildLineData(allTimeline, safeIndicators.rs_line));
+        const rsMa = chartApi.addLineSeries({
+          color: palette.ma20,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          priceLineVisible: false,
+          lastValueVisible: false,
+        });
+        rsMa.setData(buildLineData(allTimeline, safeIndicators.rs_ma20));
+        rsSeries.createPriceLine({
+          price: 100,
+          color: tokens.lineStrong,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dotted,
+          axisLabelVisible: false,
+          title: "100",
+        });
+        return {
+          chart: chartApi,
+          series: rsSeries,
+          valueByTime: buildValidValueMap(chartTimes, safeIndicators.rs_line),
         };
       }
       let leadDmi: ISeriesApi<"Line"> | null = null;
@@ -1425,6 +1556,44 @@ export function CandlestickWorkspace({
         </>
       );
     }
+    if (mode === "squeeze") {
+      const sq = indAt("squeeze_on");
+      const mom = indAt("squeeze_mom");
+      return (
+        <>
+          <span className={sq === 1 ? "font-semibold text-warn" : "text-muted"}>
+            状态:{sq === 1 ? "压缩蓄力(ON)" : "已释放"}
+          </span>
+          <span className={trendClass(mom)}>动能:{fmtInd(mom, 3)}</span>
+        </>
+      );
+    }
+    if (mode === "mfi") {
+      return (
+        <>
+          <span className="text-accent">MFI14:{fmtInd(indAt("mfi14"), 1)}</span>
+          <span style={{ color: livePalette.ma20 }}>CMF20:{fmtInd(indAt("cmf20"), 3)}</span>
+        </>
+      );
+    }
+    if (mode === "rs") {
+      const hasRs = safeIndicators.rs_line?.some((v) => v != null);
+      if (!hasRs) {
+        return (
+          <span className="text-faint">
+            {period !== "day"
+              ? "RS 相对强度仅适用于个股日K周期"
+              : "基准指数日线同步中或当前标的为指数"}
+          </span>
+        );
+      }
+      return (
+        <>
+          <span className="text-accent">RS:{fmtInd(indAt("rs_line"), 2)}</span>
+          <span style={{ color: livePalette.ma20 }}>RS_MA20:{fmtInd(indAt("rs_ma20"), 2)}</span>
+        </>
+      );
+    }
     return (
       <>
         <span className="up">PDI:{fmtInd(indAt("dmi_pdi"), 1)}</span>
@@ -1562,6 +1731,12 @@ export function CandlestickWorkspace({
           )}
           {period !== "1m" && overlay === "sar" && (
             <span className="text-accent">SAR:{fmtInd(indAt("sar"), precision)}</span>
+          )}
+          {period !== "1m" && overlay === "supertrend" && (
+            <span className={indAt("supertrend_dir") === 1 ? "up" : "down"}>
+              ST(10,3):{fmtInd(indAt("supertrend"), precision)}{" "}
+              {indAt("supertrend_dir") === 1 ? "(多头)" : indAt("supertrend_dir") === -1 ? "(空头)" : ""}
+            </span>
           )}
         </div>
       </div>

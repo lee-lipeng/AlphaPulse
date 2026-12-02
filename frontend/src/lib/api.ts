@@ -9,7 +9,9 @@ import type {
   ArchivedResearchReportItem,
   AuctionAnalysisResponse,
   AutomationStatusResponse,
+  CffexInstitutionsResponse,
   DailyReviewResponse,
+  DataLakeHealthResponse,
   DebateDossierMeta,
   FuyaoMcpProbeResponse,
   IntradayOverviewResponse,
@@ -23,6 +25,7 @@ import type {
   LLMProviderPreset,
   MacroOverviewResponse,
   MarketBreadthDistributionResponse,
+  MarketCycleResonanceResponse,
   McpStatusResponse,
   MultiPeriodResonanceResponse,
   NationalEtfOverviewResponse,
@@ -31,9 +34,14 @@ import type {
   NotifyChannelItem,
   NotifyChannelType,
   NotifyLogItem,
+  OptionChainResponse,
+  OptionsOverviewResponse,
+  PersonalBriefResponse,
   PluginItem,
+  PortfolioAnalyticsResponse,
   PositionSizeResult,
   PreMarketPlanResponse,
+  PreTradeChecklistResponse,
   ProviderHealthItem,
   QuoteSnapshot,
   ScreenerRunResponse,
@@ -41,11 +49,15 @@ import type {
   SecuritySearchItem,
   SentimentLadderResponse,
   SimulatedPortfolioResponse,
+  StockDerivativesFusionResponse,
   StockFundamentalsResponse,
   StockRiskRadar,
   StockTradePlanResponse,
+  StrategyBacktestResponse,
   StrategyDsl,
+  StructuralAlertRuleItem,
   SystemHealth,
+  TradeExecutionItem,
   TrendOverviewResponse,
   WatchlistEntry,
 } from "../types/market";
@@ -184,6 +196,28 @@ export const api = {
       { timeoutMs: 15_000, ...opts }
     ),
 
+  getPreTradeChecklist: (
+    symbol: string,
+    params?: {
+      entry_price?: number;
+      stop_loss?: number;
+      target_price?: number;
+      planned_amount?: number;
+    },
+    opts?: RequestOptions
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.entry_price != null && params.entry_price > 0) qs.set("entry_price", String(params.entry_price));
+    if (params?.stop_loss != null && params.stop_loss > 0) qs.set("stop_loss", String(params.stop_loss));
+    if (params?.target_price != null && params.target_price > 0) qs.set("target_price", String(params.target_price));
+    if (params?.planned_amount != null && params.planned_amount > 0) qs.set("planned_amount", String(params.planned_amount));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<PreTradeChecklistResponse>(
+      `/api/v1/market/pre-trade-check/${encodeURIComponent(symbol)}${suffix}`,
+      { timeoutMs: 20_000, ...opts }
+    );
+  },
+
   getBreadthDistribution: (refresh = false, opts?: RequestOptions, excludeSt = true) =>
     requestJson<MarketBreadthDistributionResponse>(
       `/api/v1/market/breadth-distribution?refresh=${refresh}&exclude_st=${excludeSt}`,
@@ -320,6 +354,21 @@ export const api = {
       timeoutMs: 90_000,
     }),
 
+  getLakeHealth: (opts?: RequestOptions) =>
+    requestJson<DataLakeHealthResponse>("/api/v1/system/lake-health", opts),
+
+  triggerLakeHydrate: (batchSize = 80) =>
+    requestJson<{ ok: boolean; result: Record<string, unknown>; health: DataLakeHealthResponse }>(
+      `/api/v1/system/lake-hydrate?batch_size=${batchSize}`,
+      { method: "POST", timeoutMs: 120_000 }
+    ),
+
+  triggerLakeSyncEod: () =>
+    requestJson<{ ok: boolean; result: Record<string, unknown>; health: DataLakeHealthResponse }>(
+      "/api/v1/system/lake-sync-eod",
+      { method: "POST", timeoutMs: 120_000 }
+    ),
+
   // === Phase 2: 集合竞价、盘中异动资金、连板情绪与每日复盘 ===
   getAuctionAnalysis: (opts?: RequestOptions) =>
     requestJson<AuctionAnalysisResponse>("/api/v1/short-term/auction", opts),
@@ -368,6 +417,12 @@ export const api = {
 
   getMacroOverview: (opts?: RequestOptions) =>
     requestJson<MacroOverviewResponse>("/api/v1/research/macro", opts),
+
+  getMarketCycleResonance: (opts?: RequestOptions) =>
+    requestJson<MarketCycleResonanceResponse>("/api/v1/research/cycle-resonance", {
+      timeoutMs: 25_000,
+      ...opts,
+    }),
 
   getLeftRightAnalysis: (symbol: string, opts?: RequestOptions) =>
     requestJson<LeftRightAnalysisResponse>(
@@ -482,6 +537,72 @@ export const api = {
       body: JSON.stringify({ total_capital }),
     }),
 
+  listTradeExecutions: (limit = 120, symbol?: string, opts?: RequestOptions) => {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (symbol) qs.set("symbol", symbol);
+    return requestJson<{ items: TradeExecutionItem[]; count: number }>(
+      `/api/v1/research/portfolio/executions?${qs.toString()}`,
+      opts
+    );
+  },
+
+  recordTradeExecution: (payload: {
+    symbol: string;
+    side: "buy" | "sell" | "t_buy" | "t_sell";
+    price: number;
+    shares: number;
+    trade_date?: string;
+    strategy_tag?: string;
+    market_stage?: string;
+    thesis?: string;
+    stop_loss?: number | null;
+    target_price?: number | null;
+    sync_position?: boolean;
+  }) =>
+    requestJson<{ recorded: boolean; execution: Record<string, unknown> }>(
+      "/api/v1/research/portfolio/executions",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteTradeExecution: (execId: number) =>
+    requestJson<{ deleted: boolean; id: number }>(
+      `/api/v1/research/portfolio/executions/${execId}`,
+      { method: "DELETE" }
+    ),
+
+  getPortfolioAnalytics: (windowDays = 180, opts?: RequestOptions) =>
+    requestJson<PortfolioAnalyticsResponse>(
+      `/api/v1/research/portfolio/analytics?window_days=${windowDays}`,
+      { timeoutMs: 25_000, ...opts }
+    ),
+
+  runStrategyBacktest: (
+    payload: {
+      strategy_id?: string | null;
+      custom_dsl?: StrategyDsl | null;
+      days?: number;
+      max_positions?: number;
+      stop_loss_pct?: number;
+      trailing_trigger_pct?: number;
+      trailing_drawdown_pct?: number;
+      max_hold_days?: number;
+      use_market_gate?: boolean;
+      initial_capital?: number;
+      universe_limit?: number;
+      slippage_bps?: number;
+    },
+    opts?: RequestOptions
+  ) =>
+    requestJson<StrategyBacktestResponse>("/api/v1/research/backtest/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 60_000,
+      ...opts,
+    }),
+
   saveCustomStrategy: (payload: {
     strategy_id?: string;
     name: string;
@@ -523,6 +644,38 @@ export const api = {
   probeFuyaoMcp: (opts?: RequestOptions) =>
     requestJson<FuyaoMcpProbeResponse>("/api/v1/mcp/fuyao/probe", opts),
 
+  listDataTools: (
+    params?: { category?: string; page?: string; tag?: string },
+    opts?: RequestOptions
+  ) => {
+    const qs = new URLSearchParams();
+    if (params?.category) qs.set("category", params.category);
+    if (params?.page) qs.set("page", params.page);
+    if (params?.tag) qs.set("tag", params.tag);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<{
+      count: number;
+      total_registered: number;
+      categories: Record<string, number>;
+      items: McpStatusResponse["tools"];
+    }>(`/api/v1/tools${suffix}`, opts);
+  },
+
+  invokeDataTool: (
+    toolName: string,
+    args: Record<string, unknown> = {},
+    opts?: RequestOptions
+  ) =>
+    requestJson<import("../types/market").DataToolInvokeResponse>(
+      `/api/v1/tools/${encodeURIComponent(toolName)}/invoke`,
+      {
+        method: "POST",
+        body: JSON.stringify({ arguments: args }),
+        timeoutMs: 45_000,
+        ...opts,
+      }
+    ),
+
   // === 定时自动推送与盘中价格预警调度 ===
   getAutomationStatus: (opts?: RequestOptions) =>
     requestJson<AutomationStatusResponse>("/api/v1/notify/automation", opts),
@@ -536,11 +689,43 @@ export const api = {
       }
     ),
 
-  triggerAutomationJob: (jobName: "auction_brief" | "intraday_alerts" | "daily_review") =>
+  triggerAutomationJob: (
+    jobName: "auction_brief" | "personal_brief" | "intraday_alerts" | "daily_review"
+  ) =>
     requestJson<Record<string, unknown>>(
       `/api/v1/notify/automation/trigger/${encodeURIComponent(jobName)}`,
       { method: "POST", timeoutMs: 60_000 }
     ),
+
+  listAlertRules: (opts?: RequestOptions) =>
+    requestJson<{ items: StructuralAlertRuleItem[]; count: number }>(
+      "/api/v1/notify/alert-rules",
+      opts
+    ),
+
+  upsertAlertRule: (payload: {
+    rule_type: string;
+    symbol?: string;
+    threshold: number;
+    enabled: boolean;
+    cooldown_minutes?: number;
+    note?: string;
+  }) =>
+    requestJson<{ saved: boolean; rule: StructuralAlertRuleItem }>("/api/v1/notify/alert-rules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAlertRule: (ruleId: number) =>
+    requestJson<{ deleted: boolean; id: number }>(`/api/v1/notify/alert-rules/${ruleId}`, {
+      method: "DELETE",
+    }),
+
+  previewPersonalBrief: (opts?: RequestOptions) =>
+    requestJson<PersonalBriefResponse>("/api/v1/notify/personal-brief", {
+      timeoutMs: 25_000,
+      ...opts,
+    }),
 
   // === v2.2 盘中红绿灯总闸门与七大实战策略台 ===
   getIntradayOverview: (strategyId?: string, excludeSt = true, opts?: RequestOptions) => {
@@ -588,6 +773,76 @@ export const api = {
       ...opts,
     });
   },
+
+  // === 每日股票期权、中金所机构多空单与个股衍生品联合分析 ===
+  getOptionsOverview: (
+    params: {
+      underlying?: string;
+      cffexVar?: string;
+      expiryMonth?: string;
+      windowDays?: number;
+      focusBroker?: string;
+    } = {},
+    opts?: RequestOptions
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.underlying) qs.set("underlying", params.underlying);
+    if (params.cffexVar) qs.set("cffex_var", params.cffexVar);
+    if (params.expiryMonth) qs.set("expiry_month", params.expiryMonth);
+    if (params.windowDays != null) qs.set("window_days", String(params.windowDays));
+    if (params.focusBroker) qs.set("focus_broker", params.focusBroker);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<OptionsOverviewResponse>(`/api/v1/options/overview${suffix}`, {
+      timeoutMs: 35_000,
+      ...opts,
+    });
+  },
+
+  getOptionChain: (underlying: string, expiryMonth?: string, opts?: RequestOptions) => {
+    const qs = expiryMonth ? `?expiry_month=${encodeURIComponent(expiryMonth)}` : "";
+    return requestJson<OptionChainResponse>(
+      `/api/v1/options/chain/${encodeURIComponent(underlying)}${qs}`,
+      { timeoutMs: 25_000, ...opts }
+    );
+  },
+
+  getCffexInstitutions: (
+    params: { product?: string; tradeDate?: string; windowDays?: number; focusBroker?: string } = {},
+    opts?: RequestOptions
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.product) qs.set("product", params.product);
+    if (params.tradeDate) qs.set("trade_date", params.tradeDate);
+    if (params.windowDays != null) qs.set("window_days", String(params.windowDays));
+    if (params.focusBroker) qs.set("focus_broker", params.focusBroker);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<CffexInstitutionsResponse>(`/api/v1/options/institutions${suffix}`, {
+      timeoutMs: 25_000,
+      ...opts,
+    });
+  },
+
+  getStockDerivativesFusion: (symbol: string, opts?: RequestOptions) =>
+    requestJson<StockDerivativesFusionResponse>(
+      `/api/v1/options/stock/${encodeURIComponent(symbol)}`,
+      { timeoutMs: 25_000, ...opts }
+    ),
+
+  syncOptionsData: (backfillDays = 10, products?: string[]) =>
+    requestJson<{
+      synced: boolean;
+      as_of: string;
+      backfill_days: number;
+      option_stats_rows: number;
+      cffex_position_rows: number;
+      option_lhb_rows: number;
+      latest_option_date: string | null;
+      latest_cffex_date: string | null;
+    }>("/api/v1/options/sync", {
+      method: "POST",
+      body: JSON.stringify({ backfill_days: backfillDays, products: products ?? null }),
+      timeoutMs: 60_000,
+    }),
 };
 
 /**
@@ -804,7 +1059,7 @@ export async function streamMultiAgentDebate(
 }
 
 /**
- * 消费 Phase 4 全局上下文 AI Copilot 副驾驶 SSE 流。
+ * 消费 Phase 4 全局上下文 + 全数据工具调用 AI Copilot 副驾驶 SSE 流。
  */
 export async function streamCopilotChat(
   params: {
@@ -812,10 +1067,36 @@ export async function streamCopilotChat(
     page_context: string;
     focus_symbol?: string;
     tier?: "default" | "fast" | "reasoning";
+    history?: Array<{ role: "user" | "assistant"; content: string }>;
+    page_state?: Record<string, unknown>;
+    enable_tools?: boolean;
   },
   handlers: {
+    onMeta?: (meta: {
+      model: string;
+      gateway_mode: string;
+      tool_mode: string;
+      available_tools: number;
+      page_id: string;
+      page_label: string;
+    }) => void;
+    onToolStart?: (ev: {
+      call_id: string;
+      tool: string;
+      label: string;
+      arguments?: Record<string, unknown>;
+    }) => void;
+    onToolResult?: (ev: {
+      call_id: string;
+      tool: string;
+      label: string;
+      ok: boolean;
+      duration_ms: number;
+      summary?: string;
+      error?: string;
+    }) => void;
     onDelta: (chunk: string) => void;
-    onDone?: () => void;
+    onDone?: (info?: { mode?: string; tool_calls_count?: number; used_tools?: string[] }) => void;
     onError: (msg: string) => void;
   },
   signal?: AbortSignal
@@ -847,13 +1128,45 @@ export async function streamCopilotChat(
       const jsonStr = trimmed.slice(5).trim();
       if (!jsonStr) continue;
       try {
-        const evt = JSON.parse(jsonStr) as { type: string; content?: string; message?: string };
-        if (evt.type === "delta" && evt.content) {
-          handlers.onDelta(evt.content);
-        } else if (evt.type === "error") {
-          handlers.onError(evt.message || "Copilot 响应中断");
-        } else if (evt.type === "done" && handlers.onDone) {
-          handlers.onDone();
+        const evt = JSON.parse(jsonStr) as Record<string, unknown>;
+        const t = String(evt.type || "");
+        if (t === "meta" && handlers.onMeta) {
+          handlers.onMeta({
+            model: String(evt.model || ""),
+            gateway_mode: String(evt.gateway_mode || ""),
+            tool_mode: String(evt.tool_mode || "function_call"),
+            available_tools: Number(evt.available_tools || 0),
+            page_id: String(evt.page_id || ""),
+            page_label: String(evt.page_label || ""),
+          });
+        } else if (t === "tool_start" && handlers.onToolStart) {
+          handlers.onToolStart({
+            call_id: String(evt.call_id || ""),
+            tool: String(evt.tool || ""),
+            label: String(evt.label || evt.tool || ""),
+            arguments: (evt.arguments as Record<string, unknown>) || {},
+          });
+        } else if (t === "tool_result" && handlers.onToolResult) {
+          handlers.onToolResult({
+            call_id: String(evt.call_id || ""),
+            tool: String(evt.tool || ""),
+            label: String(evt.label || evt.tool || ""),
+            ok: Boolean(evt.ok),
+            duration_ms: Number(evt.duration_ms || 0),
+            summary: evt.summary ? String(evt.summary) : undefined,
+            error: evt.error ? String(evt.error) : undefined,
+          });
+        } else if (t === "delta" && evt.content) {
+          handlers.onDelta(String(evt.content));
+        } else if (t === "error") {
+          handlers.onError(String(evt.message || "Copilot 响应中断"));
+        } else if (t === "done" && handlers.onDone) {
+          handlers.onDone({
+            mode: evt.mode ? String(evt.mode) : undefined,
+            tool_calls_count:
+              evt.tool_calls_count != null ? Number(evt.tool_calls_count) : undefined,
+            used_tools: Array.isArray(evt.used_tools) ? (evt.used_tools as string[]) : undefined,
+          });
         }
       } catch {
         // ignore

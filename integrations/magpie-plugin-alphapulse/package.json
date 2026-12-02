@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-alphapulse",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Magpie ecosystem agent plugin for AlphaPulse A-Share AI Workbench",
   "type": "module",
   "main": "./agent.js",

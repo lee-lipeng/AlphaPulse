@@ -1,11 +1,12 @@
 """微内核插件注册与外部热发现管理器。
 
-统一管理 AlphaPulse 五大扩展点：
+统一管理 AlphaPulse 六大扩展点：
 1. provider  —— 零付费数据源适配器插件
 2. indicator —— 技术指标计算插件
 3. strategy  —— 多策略选股插件
 4. notifier  —— 第三方社交推送渠道插件
 5. agent     —— AI 分析师智能体插件
+6. tool      —— 统一 AI / MCP / OpenAPI 数据工具插件
 
 外部用户只需在仓库根目录 `plugins/<category>/` 下放置 Python 模块，
 并在模块内实现 `register(manager)` 函数即可被系统自动发现与加载，无需改动内核代码。
@@ -30,6 +31,7 @@ class PluginCategory(StrEnum):
     STRATEGY = "strategies"
     NOTIFIER = "notifiers"
     AGENT = "agents"
+    TOOL = "tools"
 
 
 @dataclass(slots=True)

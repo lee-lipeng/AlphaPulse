@@ -14,6 +14,7 @@ import {
   Landmark,
   LayoutDashboard,
   Newspaper,
+  Scale,
   Settings,
   SlidersHorizontal,
   TrendingUp,
@@ -99,6 +100,14 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
           icon: Landmark,
           keywords: "etf 国家队 汇金 证金 宽基 份额 护盘",
           chordKey: "E",
+        },
+        {
+          id: "options",
+          to: "/options",
+          label: "期权与机构多空",
+          icon: Scale,
+          keywords: "options 期权 股票期权 多空单 机构 中金所 中信 pcr qvix 痛点 gamma 龙虎榜",
+          chordKey: "Q",
         },
         {
           id: "news",

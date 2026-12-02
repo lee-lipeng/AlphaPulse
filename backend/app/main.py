@@ -20,9 +20,11 @@ from app.api.v1 import (
     market,
     mcp,
     notify,
+    options,
     research,
     short_term,
     system,
+    tools,
     watchlist,
 )
 from app.api.ws import router as ws_router
@@ -90,8 +92,10 @@ def create_app() -> FastAPI:
     app.include_router(intraday.router, prefix=api_prefix)
     app.include_router(short_term.router, prefix=api_prefix)
     app.include_router(research.router, prefix=api_prefix)
+    app.include_router(options.router, prefix=api_prefix)
     app.include_router(agents.router, prefix=api_prefix)
     app.include_router(mcp.router, prefix=api_prefix)
+    app.include_router(tools.router, prefix=api_prefix)
     app.include_router(watchlist.router, prefix=api_prefix)
     app.include_router(ai.router, prefix=api_prefix)
     app.include_router(notify.router, prefix=api_prefix)

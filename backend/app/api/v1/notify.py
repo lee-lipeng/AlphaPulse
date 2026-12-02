@@ -213,9 +213,21 @@ class AutomationConfigPatch(BaseModel):
     """定时自动推送与预警规则配置更新。"""
 
     auction_brief_enabled: bool | None = None
+    personal_brief_enabled: bool | None = None
     intraday_alert_enabled: bool | None = None
     intervention_threshold: float | None = Field(default=None, ge=40.0, le=95.0)
     daily_review_enabled: bool | None = None
+
+
+class AlertRuleUpsertRequest(BaseModel):
+    """新增或更新复合结构/衍生品预警规则请求体。"""
+
+    rule_type: str = Field(..., min_length=2, max_length=64)
+    symbol: str = Field(default="*", max_length=24)
+    threshold: float = Field(default=0.0)
+    enabled: bool = True
+    cooldown_minutes: int = Field(default=30, ge=1, le=1440)
+    note: str = Field(default="", max_length=255)
 
 
 @router.get("/automation")
@@ -231,12 +243,46 @@ async def update_automation_config(req: AutomationConfigPatch) -> dict[str, Any]
     return {"saved": True, "config": cfg}
 
 
+@router.get("/alert-rules")
+async def list_alert_rules() -> dict[str, Any]:
+    """查询全部复合结构与衍生品预警规则（含 10 类全局内置规则与自定义标的规则）。"""
+    items = await get_container().automation_engine.list_alert_rules()
+    return {"items": items, "count": len(items)}
+
+
+@router.post("/alert-rules")
+async def upsert_alert_rule(req: AlertRuleUpsertRequest) -> dict[str, Any]:
+    """保存/修改/启停复合结构预警规则阈值与冷却期。"""
+    try:
+        item = await get_container().automation_engine.upsert_alert_rule(**req.model_dump())
+        return {"saved": True, "rule": item}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/alert-rules/{rule_id}")
+async def delete_alert_rule(rule_id: int) -> dict[str, Any]:
+    """删除自定义预警规则（内置全局规则自动转为禁用）。"""
+    ok = await get_container().automation_engine.delete_alert_rule(rule_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="预警规则不存在")
+    return {"deleted": True, "id": rule_id}
+
+
+@router.get("/personal-brief")
+async def preview_personal_brief() -> dict[str, Any]:
+    """实时预览个人专属自选+持仓战术作战简报（不触发外部推送）。"""
+    return await get_container().automation_engine.run_personal_brief(push=False, force=True)
+
+
 @router.post("/automation/trigger/{job_name}")
 async def trigger_automation_job(job_name: str) -> dict[str, Any]:
-    """手动立即演练执行指定自动推送/预警任务（auction_brief / intraday_alerts / daily_review）。"""
+    """手动立即演练执行指定自动推送/预警任务（auction_brief / personal_brief / intraday_alerts / daily_review）。"""
     eng = get_container().automation_engine
     if job_name == "auction_brief":
         return await eng.run_auction_brief(force=True)
+    if job_name == "personal_brief":
+        return await eng.run_personal_brief(push=True, force=True)
     if job_name == "intraday_alerts":
         return await eng.run_intraday_alerts(force=True)
     if job_name == "daily_review":

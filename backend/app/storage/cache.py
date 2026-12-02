@@ -173,6 +173,13 @@ class MemoryTTLCache:
     async def delete(self, key: str) -> None:
         self._store.pop(key, None)
 
+    async def invalidate_prefix(self, prefix: str) -> int:
+        """按前缀批量失效缓存键，返回移除数量。"""
+        matched = [k for k in self._store if k.startswith(prefix)]
+        for k in matched:
+            self._store.pop(k, None)
+        return len(matched)
+
     async def clear(self) -> None:
         self._store.clear()
         for t in list(self._bg_tasks):

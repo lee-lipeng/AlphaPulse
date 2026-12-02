@@ -16,6 +16,7 @@ export type RefreshPageKey =
   | "news"
   | "trend"
   | "national"
+  | "options"
   | "technical"
   | "review";
 
@@ -49,6 +50,7 @@ export function computeDefaultInterval(page: RefreshPageKey, session: string): n
       return 120_000;
     case "trend":
     case "national":
+    case "options":
       if (inContinuous) return 30_000;
       return false;
     case "technical":

@@ -430,8 +430,40 @@ async def test_national_etf_legacy_purge_official_nav_and_deep_analysis(
         assert anchor_300["max_shares_yi"] == pytest.approx(350.0, abs=0.1)
         assert 3.90 < anchor_300["est_cost_nav"] <= 4.10
         assert len(deep["intervention_events"]) >= 1
+        assert deep["intervention_events"][0]["lead_symbol"] in ("510300.SH", "159919.SZ")
         assert len(res["focus_index_series"]) == len(official_days)
         assert len(res["report_periods"]) == 2
         assert len(res["holdings_timeline"]) == 2
+
+        # 验证深历史缺失日 K 线时，收盘价与当日涨跌幅自动由连续官方单位净值回推（绝不串用当日现价）
+        hist_no_bars, _ = engine._sync_real_share_series(
+            sym="510050.SH",
+            df=pl.DataFrame(),
+            spot=QuoteSnapshot(
+                symbol="510050.SH",
+                name="华夏上证50ETF",
+                price=9.999,
+                prev_close=9.9,
+                open=9.9,
+                high=10.0,
+                low=9.8,
+                pct_chg=1.0,
+                volume=1e6,
+                amount=1e7,
+            ),
+            official_history=[
+                (date(2025, 1, 2), 100e8),
+                (date(2025, 1, 3), 110e8),
+            ],
+            nav_map={
+                date(2025, 1, 2): 2.5000,
+                date(2025, 1, 3): 2.6000,
+            },
+            window_days=500,
+        )
+        assert len(hist_no_bars) == 2
+        assert hist_no_bars[0]["close"] == pytest.approx(2.5, abs=1e-4)
+        assert hist_no_bars[1]["close"] == pytest.approx(2.6, abs=1e-4)
+        assert hist_no_bars[1]["pct_chg"] == pytest.approx(4.0, abs=0.05)
     finally:
         lake.close()

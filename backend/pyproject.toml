@@ -1,6 +1,6 @@
 [project]
 name = "alphapulse-backend"
-version = "1.0.0"
+version = "1.1.0"
 description = "AlphaPulse 全维度 A 股市场智能投研与交易决策工作台后端引擎"
 requires-python = ">=3.12,<3.13"
 dependencies = [

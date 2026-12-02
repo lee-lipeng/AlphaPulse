@@ -54,6 +54,7 @@ let lastEtfView = {
   windowDays: "250" as WindowOption,
   chartMode: "single" as ChartPerspective,
   viewMode: "items" as "items" | "index_agg",
+  rightSubTab: "events" as "events" | "factors",
   category: "ALL",
   reportPeriod: "LATEST",
 };
@@ -67,22 +68,48 @@ function EtfLongTimelineChart({
   series: fullSeries,
   title,
   mode,
+  resetKey,
 }: {
   series: EtfShareSeriesPoint[];
   title: string;
   mode: ChartPerspective;
+  resetKey: string;
 }) {
   const [startDate, setStartDate] = useState<string | null>(null);
   const [endDate, setEndDate] = useState<string | null>(null);
-  const lastIndex = fullSeries.length - 1;
-  const firstAfterEnd = endDate ? fullSeries.findIndex((point) => point.trade_date > endDate) : -1;
+
+  // 切换外部大周期窗口（近3月/近半年/近1年/近2年）时自动重置局部滑块范围，避免旧日期落出新窗口导致折叠为单日
+  useEffect(() => {
+    setStartDate(null);
+    setEndDate(null);
+  }, [resetKey]);
+
+  const lastIndex = Math.max(0, fullSeries.length - 1);
+  const oldestDate = fullSeries[0]?.trade_date ?? "";
+  const newestDate = fullSeries[lastIndex]?.trade_date ?? "";
+  const effectiveEnd = endDate && endDate >= oldestDate ? endDate : null;
+  const effectiveStart = startDate && startDate <= newestDate ? startDate : null;
+  const firstAfterEnd = effectiveEnd ? fullSeries.findIndex((point) => point.trade_date > effectiveEnd) : -1;
   const endIndex = firstAfterEnd === -1 ? lastIndex : Math.max(0, firstAfterEnd - 1);
-  const firstAtStart = startDate ? fullSeries.findIndex((point) => point.trade_date >= startDate) : 0;
+  const firstAtStart = effectiveStart ? fullSeries.findIndex((point) => point.trade_date >= effectiveStart) : 0;
   const startIndex = firstAtStart === -1 ? endIndex : Math.min(firstAtStart, endIndex);
-  const series = useMemo(
-    () => fullSeries.slice(startIndex, endIndex + 1),
-    [fullSeries, startIndex, endIndex]
-  );
+
+  // 针对当前选中子区间重新累积净申赎，保证拖动左右手柄后累计曲线与悬浮窗均严格对齐选定区间
+  const series = useMemo(() => {
+    const sliced = fullSeries.slice(startIndex, endIndex + 1);
+    let runningCum = 0;
+    return sliced.map((pt) => {
+      runningCum += pt.net_flow_yi;
+      return { ...pt, cum_net_flow_yi: Number(runningCum.toFixed(2)) };
+    });
+  }, [fullSeries, startIndex, endIndex]);
+
+  const rangeStats = useMemo(() => {
+    if (series.length === 0) return { netFlowYi: 0, shareDeltaYi: 0 };
+    const netFlowYi = series[series.length - 1].cum_net_flow_yi ?? 0;
+    const shareDeltaYi = series[series.length - 1].shares_yi - series[0].shares_yi;
+    return { netFlowYi, shareDeltaYi };
+  }, [series]);
   const domRef = useEChart(
     (t) => {
       if (series.length === 0) return null;
@@ -219,9 +246,29 @@ function EtfLongTimelineChart({
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="num text-xs text-muted">
-          {fullSeries[startIndex]?.trade_date} 至 {fullSeries[endIndex]?.trade_date}
-        </span>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span className="num text-muted">
+            {fullSeries[startIndex]?.trade_date} 至 {fullSeries[endIndex]?.trade_date}
+          </span>
+          {series.length >= 2 && (
+            <span className="num text-2xs text-faint">
+              区间净流{" "}
+              <b className={trendClass(rangeStats.netFlowYi)}>
+                {rangeStats.netFlowYi > 0 ? "+" : ""}
+                {rangeStats.netFlowYi.toFixed(1)}亿
+              </b>
+              {mode !== "all" && (
+                <>
+                  {" · 份额 "}
+                  <b className={trendClass(rangeStats.shareDeltaYi)}>
+                    {rangeStats.shareDeltaYi > 0 ? "+" : ""}
+                    {rangeStats.shareDeltaYi.toFixed(1)}亿份
+                  </b>
+                </>
+              )}
+            </span>
+          )}
+        </div>
         <Button
           size="sm"
           onClick={() => {
@@ -370,12 +417,12 @@ export function NationalEtfPage() {
   const [windowDays, setWindowDays] = useState(lastEtfView.windowDays);
   const [chartMode, setChartMode] = useState(lastEtfView.chartMode);
   const [viewMode, setViewMode] = useState(lastEtfView.viewMode);
-  const [rightSubTab, setRightSubTab] = useState<"events" | "factors">("events");
+  const [rightSubTab, setRightSubTab] = useState(lastEtfView.rightSubTab);
   const [category, setCategory] = useState(lastEtfView.category);
   const [reportPeriod, setReportPeriod] = useState(lastEtfView.reportPeriod);
   useEffect(() => {
-    lastEtfView = { focusSymbol, windowDays, chartMode, viewMode, category, reportPeriod };
-  }, [focusSymbol, windowDays, chartMode, viewMode, category, reportPeriod]);
+    lastEtfView = { focusSymbol, windowDays, chartMode, viewMode, rightSubTab, category, reportPeriod };
+  }, [focusSymbol, windowDays, chartMode, viewMode, rightSubTab, category, reportPeriod]);
   const queryClient = useQueryClient();
   const queryKey = ["national-etf", focusSymbol, windowDays] as const;
   const policy = useRefreshPolicy("national");
@@ -909,6 +956,7 @@ export function NationalEtfPage() {
                 series={activeSeries}
                 title={focusEtf?.index_name || focusSymbol}
                 mode={chartMode}
+                resetKey={windowDays}
               />
             ) : (
               <div className="grid h-[310px] place-items-center text-sm text-muted" role="status">
@@ -994,7 +1042,10 @@ export function NationalEtfPage() {
                           {a.name}{" "}
                           <span className="num text-2xs text-faint">{a.symbol.slice(0, 6)}</span>
                         </td>
-                        <td className="num whitespace-nowrap text-right text-fg">
+                        <td
+                          className="num whitespace-nowrap text-right text-fg"
+                          title={`谷底 ${a.min_shares_yi.toFixed(1)}亿(${a.min_date}) · 峰值 ${a.max_shares_yi.toFixed(1)}亿(${a.max_date}) · 低点以来净流 ${a.wave_net_flow_yi > 0 ? "+" : ""}${a.wave_net_flow_yi.toFixed(1)}亿`}
+                        >
                           {a.current_shares_yi.toFixed(1)}亿{" "}
                           <span className="text-2xs text-faint">
                             [{a.min_shares_yi.toFixed(0)}~{a.max_shares_yi.toFixed(0)}]
@@ -1122,7 +1173,18 @@ export function NationalEtfPage() {
                         </thead>
                         <tbody>
                           {deep.intervention_events.map((ev) => (
-                            <tr key={ev.trade_date}>
+                            <tr
+                              key={ev.trade_date}
+                              {...(ev.lead_symbol
+                                ? interactiveRowProps(() => showSingleEtf(ev.lead_symbol!))
+                                : {})}
+                              className={ev.lead_symbol ? "cursor-pointer" : undefined}
+                              title={
+                                ev.lead_symbol
+                                  ? `点击切换主图至当日主力标的 ${ev.lead_etf} (${ev.lead_symbol})`
+                                  : undefined
+                              }
+                            >
                               <td className="num whitespace-nowrap text-xs text-fg">
                                 {ev.trade_date}
                               </td>

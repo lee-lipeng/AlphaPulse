@@ -1,0 +1,92 @@
+"""A 股每日股票期权、中金所机构多空单与个股衍生品联合分析路由（/api/v1/options）。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from app.container import get_container
+
+router = APIRouter(prefix="/options", tags=["股票期权与机构多空"])
+
+
+class OptionsSyncRequest(BaseModel):
+    """手动触发期权与中金所机构多空数据落湖回补请求体。"""
+
+    backfill_days: int = Field(default=10, ge=1, le=30, description="回补近 N 个交易日")
+    products: list[str] | None = Field(
+        default=None,
+        description="可选：限定同步的中金所品种列表（默认全量 IF/IH/IC/IM/IO/MO/HO）",
+    )
+
+
+@router.get("/overview")
+async def get_options_overview(
+    underlying: str = Query(default="510300.SH", description="焦点 ETF 股票期权标的"),
+    cffex_var: str = Query(default="IF", description="焦点中金所品种 IF/IH/IC/IM/IO/MO/HO"),
+    expiry_month: str | None = Query(default=None, description="期权链到期月份，如 2026-12"),
+    window_days: int = Query(default=30, ge=5, le=120, description="历史趋势窗口天数"),
+    focus_broker: str = Query(default="中信期货", description="重点追踪的机构会员简称"),
+) -> dict[str, Any]:
+    """全市场 9 大股票期权每日统计、QVIX、期权链量化分析、中金所机构多空单与期权龙虎榜总览。"""
+    c = get_container()
+    return await c.options_engine.get_options_overview(
+        underlying=underlying,
+        cffex_var=cffex_var,
+        expiry_month=expiry_month,
+        window_days=window_days,
+        focus_broker=focus_broker,
+    )
+
+
+@router.get("/chain/{underlying}")
+async def get_option_chain(
+    underlying: str,
+    expiry_month: str | None = Query(default=None, description="期权到期月份，如 2026-12"),
+) -> dict[str, Any]:
+    """获取指定场内 ETF 股票期权的完整 T 型报价、Greeks、Max Pain、持仓墙与净 Gamma 敞口。"""
+    c = get_container()
+    return await c.options_engine.get_option_chain(
+        underlying=underlying,
+        expiry_month=expiry_month,
+    )
+
+
+@router.get("/institutions")
+async def get_cffex_institutions(
+    product: str = Query(default="IF", description="中金所品种代码 IF/IH/IC/IM/IO/MO/HO"),
+    trade_date: str | None = Query(default=None, description="指定交易日 YYYY-MM-DD（默认最新）"),
+    window_days: int = Query(default=30, ge=5, le=120),
+    focus_broker: str = Query(default="中信期货", description="单机构历史曲线焦点会员"),
+) -> dict[str, Any]:
+    """获取中金所每日机构会员多空单排行榜与前20机构/重点席位历史净持仓曲线。"""
+    c = get_container()
+    return await c.options_engine.get_institution_positions(
+        product=product,
+        trade_date=trade_date,
+        window_days=window_days,
+        focus_broker=focus_broker,
+    )
+
+
+@router.get("/stock/{symbol}")
+async def get_stock_derivatives_fusion(symbol: str) -> dict[str, Any]:
+    """单只 A 股个股的每日两融多空单、龙虎榜机构买卖与锚定股票期权/期指机构联合深度分析。"""
+    c = get_container()
+    try:
+        return await c.options_engine.get_stock_derivatives_fusion(symbol)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/sync")
+async def sync_daily_options_data(req: OptionsSyncRequest | None = None) -> dict[str, Any]:
+    """手动触发将每日 9 大股票期权统计、中金所 7 品种机构多空持仓与期权龙虎榜落入 DuckDB 数据湖。"""
+    c = get_container()
+    body = req or OptionsSyncRequest()
+    return await c.options_engine.sync_daily_options_to_lake(
+        backfill_days=body.backfill_days,
+        products=body.products,
+    )

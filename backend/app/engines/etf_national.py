@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import io
 import json
 import re
@@ -102,6 +103,10 @@ _EM_NAV_URL_TMPL = "https://fund.eastmoney.com/pingzhongdata/{code}.js"
 _EM_DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 _NAV_TREND_RE = re.compile(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", re.S)
 
+# 按协程隔离的请求上下文，避免并发请求互相覆盖窗口长度与强制刷新标志
+_CTX_WINDOW_DAYS: contextvars.ContextVar[int] = contextvars.ContextVar("etf_window_days", default=250)
+_CTX_FORCE_REFRESH: contextvars.ContextVar[bool] = contextvars.ContextVar("etf_force_refresh", default=False)
+
 
 def _classify_national_holder(holder_name: str) -> str | None:
     """根据股东全称精准匹配国家队及长线社保/养老金归属类别。"""
@@ -170,8 +175,6 @@ class NationalEtfEngine:
         self._sync_lock = asyncio.Lock()
         self._backfill_task: asyncio.Task[None] | None = None
         self._backfill_target_days: int = 0
-        self._requested_window_days: int = 250
-        self._force_refresh_flag: bool = False
         self._sse_empty_dates: set[date] = set()
         self._legacy_checked: bool = False
 
@@ -194,9 +197,31 @@ class NationalEtfEngine:
             focus_symbol = "510300.SH"
         eff_window = max(20, min(600, int(window_days or 250)))
 
-        # 一次性状态传参（保持 `_fetch_official_exchange_shares(syms)` 单参签名兼容单测 monkeypatch）
-        self._requested_window_days = eff_window
-        self._force_refresh_flag = bool(force_refresh)
+        # 协程隔离传参（保持 `_fetch_official_exchange_shares(syms)` 单参签名兼容单测 monkeypatch）
+        tok_win = _CTX_WINDOW_DAYS.set(eff_window)
+        tok_ref = _CTX_FORCE_REFRESH.set(bool(force_refresh))
+        try:
+            return await self._get_overview_impl(
+                syms=syms,
+                focus_symbol=focus_symbol,
+                holder_category=holder_category,
+                eff_window=eff_window,
+                report_period=report_period,
+                force_refresh=force_refresh,
+            )
+        finally:
+            _CTX_WINDOW_DAYS.reset(tok_win)
+            _CTX_FORCE_REFRESH.reset(tok_ref)
+
+    async def _get_overview_impl(
+        self,
+        syms: list[str],
+        focus_symbol: str,
+        holder_category: str,
+        eff_window: int,
+        report_period: str,
+        force_refresh: bool,
+    ) -> dict[str, Any]:
 
         if force_refresh:
             await self._cache.delete("etf:official_exchange_shares")
@@ -647,16 +672,19 @@ class NationalEtfEngine:
             if purged > 0:
                 logger.info(f"[ETF份额校准] 自动清理旧版未核验 legacy 份额记录 {purged} 条")
 
-        if self._force_refresh_flag:
+        force_refresh = _CTX_FORCE_REFRESH.get()
+        requested_window = _CTX_WINDOW_DAYS.get()
+
+        if force_refresh:
             self._lake.purge_legacy_etf_shares()
 
         cached = await self._cache.get("etf:official_exchange_shares")
-        if cached is not None and not self._force_refresh_flag:
+        if cached is not None and not force_refresh:
             return cached
 
         t1_day = trading_calendar.latest_completed_trading_day()
         # 至少需要 window_days + 5 天（保证窗口边界与 20 日净流无缺口）
-        needed_days = max(65, self._requested_window_days + 5)
+        needed_days = max(65, requested_window + 5)
         candidate_days = _recent_trading_days(t1_day, needed_days)
 
         sse_syms = [s for s in target_syms if s.endswith(".SH")]
@@ -668,7 +696,7 @@ class NationalEtfEngine:
             d for d in candidate_days if d not in sse_existing_dates and d not in self._sse_empty_dates
         ]
         # 强制刷新时额外重拉最近 5 个交易日以校准 T-1 晚间清算修正
-        if self._force_refresh_flag:
+        if force_refresh:
             for d in candidate_days[:5]:
                 if d not in missing_sse_dates:
                     missing_sse_dates.insert(0, d)
@@ -681,7 +709,7 @@ class NationalEtfEngine:
         sz_missing_syms: list[tuple[str, date, date]] = []
         for sym in szse_syms:
             hist = self._lake.get_etf_share_history(sym, limit=650, verified_only=True)
-            if not hist or self._force_refresh_flag:
+            if not hist or force_refresh:
                 # 首次拉取覆盖最多 370 天（约 1 年），更长区间交给后台回补
                 start_d = max(sz_oldest_needed, t1_day - timedelta(days=370))
                 sz_missing_syms.append((sym, start_d, t1_day))
@@ -929,42 +957,49 @@ class NationalEtfEngine:
 
         try:
             nav_history = await self._fetch_official_nav_history(syms)
-            candidate_days = _recent_trading_days(t1_day, target_days)
-            if not candidate_days:
-                return
+            cur_target = target_days
+            while True:
+                candidate_days = _recent_trading_days(t1_day, cur_target)
+                if not candidate_days:
+                    break
 
-            # 1) 深交所回补全部缺失区间
-            oldest_needed = candidate_days[-1]
-            sz_reqs: list[tuple[str, date, date]] = []
-            for sym in szse_syms:
-                hist = self._lake.get_etf_share_history(sym, limit=650, verified_only=True)
-                if not hist:
-                    sz_reqs.append((sym, oldest_needed, t1_day))
+                # 1) 深交所回补全部缺失区间
+                oldest_needed = candidate_days[-1]
+                sz_reqs: list[tuple[str, date, date]] = []
+                for sym in szse_syms:
+                    hist = self._lake.get_etf_share_history(sym, limit=650, verified_only=True)
+                    if not hist:
+                        sz_reqs.append((sym, oldest_needed, t1_day))
+                    else:
+                        min_have = min(date.fromisoformat(str(r["trade_date"])[:10]) for r in hist)
+                        if min_have > oldest_needed + timedelta(days=7):
+                            sz_reqs.append((sym, oldest_needed, min_have))
+                if sz_reqs:
+                    sz_fetched = await self._fetch_szse_ranges_batch(sz_reqs)
+                    await self._persist_backfill_batch(sz_fetched, nav_history)
+
+                # 2) 上交所按每批 25 个缺失日增量回补并立即持久化，前端轮询即可实时看到时间线延伸
+                existing_sse = self._get_common_verified_dates(sse_syms, limit=650)
+                missing_sse = [
+                    d for d in candidate_days if d not in existing_sse and d not in self._sse_empty_dates
+                ]
+                batch_size = 25
+                for idx in range(0, len(missing_sse), batch_size):
+                    batch_dates = missing_sse[idx : idx + batch_size]
+                    sse_fetched = await self._fetch_sse_dates_batch(sse_syms, batch_dates)
+                    if sse_fetched:
+                        await self._persist_backfill_batch(sse_fetched, nav_history)
+                    await asyncio.sleep(0.15)
+
+                await self._cache.delete("etf:official_exchange_shares")
+                logger.info(
+                    f"[ETF长周期回补完成] 目标 {cur_target} 个交易日（上交所补齐 {len(missing_sse)} 日，深交所补齐 {len(sz_reqs)} 段）"
+                )
+                # 若运行期间用户切换了更长周期（如 250 日 -> 500 日），自动无缝续补至更大目标
+                if self._backfill_target_days > cur_target:
+                    cur_target = self._backfill_target_days
                 else:
-                    min_have = min(date.fromisoformat(str(r["trade_date"])[:10]) for r in hist)
-                    if min_have > oldest_needed + timedelta(days=7):
-                        sz_reqs.append((sym, oldest_needed, min_have))
-            if sz_reqs:
-                sz_fetched = await self._fetch_szse_ranges_batch(sz_reqs)
-                await self._persist_backfill_batch(sz_fetched, nav_history)
-
-            # 2) 上交所按每批 25 个缺失日增量回补并立即持久化，前端轮询即可实时看到时间线延伸
-            existing_sse = self._get_common_verified_dates(sse_syms, limit=650)
-            missing_sse = [
-                d for d in candidate_days if d not in existing_sse and d not in self._sse_empty_dates
-            ]
-            batch_size = 25
-            for idx in range(0, len(missing_sse), batch_size):
-                batch_dates = missing_sse[idx : idx + batch_size]
-                sse_fetched = await self._fetch_sse_dates_batch(sse_syms, batch_dates)
-                if sse_fetched:
-                    await self._persist_backfill_batch(sse_fetched, nav_history)
-                await asyncio.sleep(0.15)
-
-            await self._cache.delete("etf:official_exchange_shares")
-            logger.info(
-                f"[ETF长周期回补完成] 目标 {target_days} 个交易日（上交所补齐 {len(missing_sse)} 日，深交所补齐 {len(sz_reqs)} 段）"
-            )
+                    break
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[ETF长周期回补异常] {exc}")
 
@@ -1107,26 +1142,40 @@ class NationalEtfEngine:
             b_info = bar_map.get(d_obj)
             e_info = existing_meta.get(d_obj)
 
+            official_nav = nav_map.get(d_obj, 0.0)
             px = (
                 b_info["close"]
                 if (b_info and b_info["close"] > 0)
                 else (
                     e_info["close"]
                     if (e_info and e_info["close"] > 0)
-                    else (spot.price if spot and spot.price > 0 else last_known_nav or 1.0)
+                    else (
+                        official_nav
+                        if official_nav > 0
+                        else (spot.price if spot and spot.price > 0 else last_known_nav or 1.0)
+                    )
                 )
             )
             amt = b_info["amount"] if b_info else (e_info["amount"] if e_info else 0.0)
-            pct = b_info["pct_chg"] if b_info else (e_info["pct_chg"] if e_info else 0.0)
 
-            # 净值优先级：官方单位净值(天天基金/同花顺) > 本地已存净值 > 不复权收盘价
-            official_nav = nav_map.get(d_obj, 0.0)
+            # 净值优先级：官方单位净值(天天基金/同花顺) > 本地已存净值 > 收盘价
             if official_nav > 0:
                 nav = official_nav
             elif e_info and e_info["nav"] > 0 and not b_info:
                 nav = e_info["nav"]
             else:
                 nav = px
+
+            # 深历史无日 K 线时，按连续两日官方单位净值推算当日真实涨跌幅，保证长周期事件归类准确
+            if b_info:
+                pct = b_info["pct_chg"]
+            elif e_info and e_info["pct_chg"] != 0.0:
+                pct = e_info["pct_chg"]
+            elif last_known_nav > 0 and nav > 0:
+                pct = round((nav - last_known_nav) / last_known_nav * 100.0, 2)
+            else:
+                pct = 0.0
+
             if nav > 0:
                 last_known_nav = nav
 
@@ -1411,6 +1460,7 @@ class NationalEtfEngine:
                         "total_count": 0,
                         "pct_sum": 0.0,
                         "top_sym": "",
+                        "top_symbol": "",
                         "top_flow_yi": 0.0,
                     },
                 )
@@ -1424,6 +1474,7 @@ class NationalEtfEngine:
                 if abs(nf_yi) > abs(b["top_flow_yi"]):
                     b["top_flow_yi"] = nf_yi
                     b["top_sym"] = meta["name"]
+                    b["top_symbol"] = sym
 
         # 2) 风格结构偏好拆解（5日 / 20日 / 60日）
         style_buckets = [
@@ -1555,6 +1606,7 @@ class NationalEtfEngine:
                     "total_core_count": info["total_count"],
                     "avg_etf_pct": round(avg_pct, 2),
                     "lead_etf": info["top_sym"],
+                    "lead_symbol": info["top_symbol"],
                     "lead_flow_yi": round(info["top_flow_yi"], 1),
                     "event_type": ev_type,
                 }
@@ -1667,7 +1719,7 @@ class NationalEtfEngine:
                 )
             ).scalars().all()
 
-        needs_resync = self._force_refresh_flag or not rows
+        needs_resync = _CTX_FORCE_REFRESH.get() or not rows
         if not needs_resync and rows:
             distinct_periods = {r.report_period for r in rows}
             has_legacy_desc = any(str(r.change_desc or "").startswith("变动股数:") for r in rows)

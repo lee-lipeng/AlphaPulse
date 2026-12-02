@@ -77,6 +77,36 @@ export interface ChipSummary {
   bins_price?: number[];
   bins_prob?: number[];
   bins_profit?: boolean[];
+  overhead_supply_pct?: number;
+  max_overhead_peak_price?: number | null;
+  overhead_pressure_level?: "low" | "medium" | "high" | string;
+}
+
+export interface VcpAnalysis {
+  detected: boolean;
+  score: number;
+  contractions: number[];
+  vol_dry_ratio: number;
+  pivot_price: number | null;
+  summary: string;
+}
+
+export interface WyckoffFlag {
+  time: string;
+  code: string;
+  bias: "bullish" | "bearish" | "warning" | string;
+  label: string;
+  detail: string;
+}
+
+export interface RsRelativeSummary {
+  benchmark_symbol: string;
+  latest_rs: number;
+  excess_20d_pct: number;
+  excess_60d_pct: number;
+  rs_60d_new_high: boolean;
+  above_rs_ma20: boolean;
+  label: string;
 }
 
 export interface UnfilledGapZone {
@@ -208,6 +238,9 @@ export interface KlineResponse {
   divergences?: TechnicalDivergence[];
   chip_summary: ChipSummary | null;
   levels: SupportResistanceLevels | null;
+  vcp_analysis?: VcpAnalysis | null;
+  wyckoff_flags?: WyckoffFlag[];
+  rs_summary?: RsRelativeSummary | null;
   signals: TechnicalSignal[];
 }
 
@@ -1093,6 +1126,7 @@ export interface NationalTeamInterventionEventItem {
   total_core_count: number;
   avg_etf_pct: number;
   lead_etf: string;
+  lead_symbol?: string;
   lead_flow_yi: number;
   event_type: string;
 }
@@ -1482,16 +1516,86 @@ export interface NaturalLanguageScreenResponse {
   parser_mode: "llm" | "rule_compiler";
 }
 
+export interface McpToolCatalogItem {
+  name: string;
+  label?: string;
+  category?: string;
+  description: string;
+  pages?: string[];
+  tags?: string[];
+  read_only?: boolean;
+  builtin?: boolean;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpResourceItem {
+  uri: string;
+  name: string;
+  description: string;
+  mimeType: string;
+}
+
+export interface McpResourceTemplateItem {
+  uriTemplate: string;
+  name: string;
+  description: string;
+  mimeType: string;
+}
+
+export interface McpPromptItem {
+  name: string;
+  description: string;
+  arguments: Array<{ name: string; description: string; required?: boolean }>;
+}
+
 export interface McpStatusResponse {
   server_name: string;
   protocol_version: string;
+  supported_protocol_versions?: string[];
   rpc_endpoint: string;
-  tools: Array<{
-    name: string;
+  tools_rest_endpoint?: string;
+  openai_schema_endpoint?: string;
+  auth_required?: boolean;
+  tools: McpToolCatalogItem[];
+  resources?: McpResourceItem[];
+  resource_templates?: McpResourceTemplateItem[];
+  prompts?: McpPromptItem[];
+  pages?: Array<{
+    page_id: string;
+    label: string;
+    route: string;
+    tools: string[];
     description: string;
-    inputSchema: Record<string, unknown>;
   }>;
   client_snippet: Record<string, unknown>;
+  stdio_snippet?: Record<string, unknown>;
+  rest_examples?: Record<string, unknown>;
+}
+
+export interface DataToolInvokeResponse {
+  tool: string;
+  label: string;
+  ok: boolean;
+  duration_ms: number;
+  summary: string;
+  data?: Record<string, unknown> | null;
+  error?: string | null;
+}
+
+export interface CopilotToolTrace {
+  call_id: string;
+  tool: string;
+  label: string;
+  arguments?: Record<string, unknown>;
+  status: "running" | "done" | "error";
+  duration_ms?: number;
+  summary?: string;
+  error?: string;
+}
+
+export interface CopilotHistoryItem {
+  role: "user" | "assistant";
+  content: string;
 }
 
 export interface FuyaoMcpProbeResponse {
@@ -1527,10 +1631,23 @@ export interface StockFundamentalsResponse {
   } | null;
 }
 
+export interface StructuralAlertRuleItem {
+  id: number;
+  symbol: string;
+  rule_type: string;
+  threshold: number;
+  enabled: boolean;
+  cooldown_minutes: number;
+  last_triggered_at: string | null;
+  note: string;
+}
+
 export interface AutomationStatusResponse {
   config: {
     auction_brief_enabled: boolean;
     auction_brief_time: string;
+    personal_brief_enabled?: boolean;
+    personal_brief_time?: string;
     intraday_alert_enabled: boolean;
     intervention_threshold: number;
     daily_review_enabled: boolean;
@@ -1546,6 +1663,7 @@ export interface AutomationStatusResponse {
     alert_above: number | null;
     alert_below: number | null;
   }>;
+  structural_alert_rules?: StructuralAlertRuleItem[];
 }
 
 // === v2.2 盘中红绿灯总闸门与七大实战策略矩阵 ===
@@ -1582,6 +1700,13 @@ export interface IntradayGateStatus {
     breadth_score: number;
     basis_score: number;
     volume_score: number;
+    derivatives_adj?: number;
+  };
+  derivatives_context?: {
+    option_oi_pcr: number | null;
+    option_net_gex_yi: number | null;
+    cffex_im_net_chg: number | null;
+    notes: string[];
   };
 }
 
@@ -1736,4 +1861,616 @@ export interface IntradaySignalHistoryResponse {
     t1_close_ret_pct: number | null;
     reasons: string[];
   }>;
+}
+
+// === 每日股票期权、中金所机构多空单与个股衍生品联合分析 ===
+export interface EtfOptionDailyStatItem {
+  underlying: string;
+  trade_date: string;
+  name: string;
+  exchange: string;
+  contract_count: number;
+  total_volume: number;
+  call_volume: number;
+  put_volume: number;
+  volume_pcr: number;
+  total_oi: number;
+  call_oi: number;
+  put_oi: number;
+  oi_pcr: number;
+  total_amount_wan: number;
+  style?: string;
+  cffex_futures?: string;
+  cffex_option?: string;
+  spot_price?: number | null;
+  spot_pct_chg?: number | null;
+  qvix?: number | null;
+  qvix_chg?: number | null;
+  qvix_percentile_1y?: number | null;
+}
+
+export interface OptionContractQuote {
+  code: string;
+  name: string;
+  side: "call" | "put";
+  strike: number;
+  is_adjusted: boolean;
+  price: number;
+  bid: number;
+  ask: number;
+  prev_close: number;
+  pct_chg: number;
+  volume: number;
+  amount: number;
+  oi: number;
+  delta: number | null;
+  gamma: number | null;
+  theta: number | null;
+  vega: number | null;
+  iv_pct: number | null;
+  expiry_date: string;
+  days_left: number | null;
+}
+
+export interface OptionTChainRow {
+  strike: number;
+  call: OptionContractQuote | null;
+  put: OptionContractQuote | null;
+  call_oi: number;
+  put_oi: number;
+  call_vol: number;
+  put_vol: number;
+  call_iv: number | null;
+  put_iv: number | null;
+  net_gex_wan: number;
+}
+
+export interface OptionWallItem {
+  strike: number;
+  oi: number;
+  volume: number;
+  distance_pct: number;
+}
+
+export interface OptionUnusualContract {
+  code: string;
+  name: string;
+  side: "call" | "put";
+  strike: number;
+  price: number;
+  pct_chg: number;
+  volume: number;
+  oi: number;
+  vol_oi_ratio: number;
+  iv_pct: number | null;
+  moneyness_pct: number;
+  tag: string;
+}
+
+export interface OptionChainResponse {
+  as_of: string;
+  data_status: string;
+  underlying: string;
+  name: string;
+  exchange: string;
+  style: string;
+  spot_price: number;
+  spot_pct_chg: number;
+  expiry_months: string[];
+  selected_expiry_month: string;
+  expiry_date: string;
+  days_left: number | null;
+  contract_count: number;
+  total_call_vol: number;
+  total_put_vol: number;
+  total_call_oi: number;
+  total_put_oi: number;
+  volume_pcr: number;
+  oi_pcr: number;
+  max_pain: {
+    max_pain_price: number | null;
+    distance_pct: number | null;
+    min_payout_yi: number | null;
+    payout_curve: Array<{ strike: number; payout_yi: number }>;
+  };
+  call_walls: OptionWallItem[];
+  put_walls: OptionWallItem[];
+  atm_iv_pct: number | null;
+  iv_skew_pct: number | null;
+  net_gex_yi: number;
+  gex_regime: string;
+  gex_note: string;
+  t_chain: OptionTChainRow[];
+  unusual_contracts: OptionUnusualContract[];
+}
+
+export interface CffexBrokerPositionItem {
+  product: string;
+  trade_date: string;
+  broker: string;
+  volume: number;
+  volume_chg: number;
+  long_oi: number;
+  long_chg: number;
+  short_oi: number;
+  short_chg: number;
+  net_oi: number;
+  net_chg: number;
+}
+
+export interface CffexNetHistoryPoint {
+  trade_date: string;
+  long_oi: number;
+  long_chg: number;
+  short_oi: number;
+  short_chg: number;
+  net_oi: number;
+  net_chg: number;
+  volume: number;
+  index_close?: number | null;
+}
+
+export interface CffexProductMeta {
+  product: string;
+  name: string;
+  kind: "futures" | "option";
+  index_symbol: string;
+  etf_symbol: string;
+  multiplier: number;
+  style: string;
+}
+
+export interface CffexInstitutionsSummary {
+  product: string;
+  broker_count: number;
+  top20_long_oi: number;
+  top20_short_oi: number;
+  top20_long_chg: number;
+  top20_short_chg: number;
+  top20_net_oi: number;
+  top20_net_chg: number;
+  long_short_ratio: number | null;
+  signal_label: string;
+  citic_net_oi: number | null;
+  citic_net_chg: number | null;
+  gtja_net_oi: number | null;
+  gtja_net_chg: number | null;
+}
+
+export interface CffexInstitutionsResponse {
+  as_of: string;
+  data_status: string;
+  product: string;
+  product_meta: CffexProductMeta;
+  trade_date: string | null;
+  summary: CffexInstitutionsSummary;
+  key_brokers: CffexBrokerPositionItem[];
+  brokers: CffexBrokerPositionItem[];
+  focus_broker: string;
+  top20_history: CffexNetHistoryPoint[];
+  focus_broker_history: CffexNetHistoryPoint[];
+  available_products: CffexProductMeta[];
+}
+
+export interface OptionLhbRow {
+  underlying: string;
+  trade_date: string;
+  trade_type: string;
+  broker: string;
+  rank: number;
+  qty: number;
+  qty_change: number;
+  net_qty: number;
+  ratio: number;
+}
+
+export interface OptionsOverviewResponse {
+  as_of: string;
+  data_status: string;
+  disclosure: string;
+  focus_underlying: string;
+  focus_cffex_var: string;
+  stats_trade_date: string | null;
+  market_summary: {
+    etf_option_count: number;
+    total_volume: number;
+    call_volume: number;
+    put_volume: number;
+    total_oi: number;
+    call_oi: number;
+    put_oi: number;
+    volume_pcr: number;
+    oi_pcr: number;
+    sentiment_tag: string;
+  };
+  etf_daily_stats: EtfOptionDailyStatItem[];
+  focus_pcr_history: EtfOptionDailyStatItem[];
+  focus_qvix_history: Array<{
+    trade_date: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+  }>;
+  option_chain: OptionChainResponse;
+  cffex_institutions: CffexInstitutionsResponse;
+  option_lhb: {
+    underlying: string;
+    underlying_name: string;
+    trade_date: string | null;
+    rows: OptionLhbRow[];
+  };
+  catalog: {
+    etf_options: Array<{
+      symbol: string;
+      code: string;
+      name: string;
+      exchange: string;
+      style: string;
+      cffex_futures: string;
+      cffex_option: string;
+    }>;
+    cffex_products: CffexProductMeta[];
+    key_institutions: string[];
+  };
+}
+
+export interface StockMarginDailyItem {
+  trade_date: string;
+  close: number | null;
+  pct_chg: number | null;
+  rz_balance_yi: number;
+  rz_buy_wan: number;
+  rz_repay_wan: number;
+  rz_net_buy_wan: number;
+  rz_net_buy_3d_wan: number;
+  rz_net_buy_5d_wan: number;
+  rz_net_buy_10d_wan: number;
+  rz_balance_ratio_pct: number;
+  rq_balance_wan: number;
+  rq_remain_shares: number;
+  rq_sell_shares: number;
+  rq_repay_shares: number;
+  rq_net_sell_shares: number;
+  rq_net_sell_5d_shares: number;
+  rz_rq_diff_yi: number;
+}
+
+export interface StockOrgLhbRecord {
+  trade_date: string;
+  close: number | null;
+  pct_chg: number | null;
+  buy_count: number;
+  sell_count: number;
+  buy_amt_wan: number;
+  sell_amt_wan: number;
+  net_buy_wan: number;
+  net_ratio_pct: number;
+  reason: string;
+}
+
+export interface StockCapitalProfile {
+  profile_code: string;
+  label: string;
+  tone: "ok" | "warn" | "danger" | "muted" | string;
+  risk_warning: string;
+  evidences: string[];
+}
+
+export interface StockDerivativesFusionResponse {
+  as_of: string;
+  symbol: string;
+  name: string;
+  board: string;
+  price: number;
+  pct_chg: number;
+  circ_mv_yi: number | null;
+  disclosure: string;
+  mapping: {
+    match_mode: string;
+    match_reason: string;
+    anchor_etf: string;
+    anchor_etf_name: string;
+    anchor_index: string;
+    cffex_futures: string;
+    cffex_option: string;
+    style: string;
+  };
+  beta_linkage: {
+    beta_20d: number | null;
+    corr_20d: number | null;
+    beta_60d: number | null;
+    corr_60d: number | null;
+    sample_days_60d: number;
+  };
+  fusion: {
+    score: number;
+    regime: string;
+    stance: "bullish" | "mild_bull" | "neutral" | "mild_bear" | "bearish";
+    bull_factors: string[];
+    bear_factors: string[];
+    divergence_alerts: string[];
+  };
+  capital_profile?: StockCapitalProfile | null;
+  stock_margin: {
+    is_margin_eligible: boolean;
+    latest: StockMarginDailyItem | null;
+    history: StockMarginDailyItem[];
+  };
+  stock_org_lhb: {
+    summary: {
+      appearances: number;
+      total_buy_yi: number;
+      total_sell_yi: number;
+      total_net_buy_yi: number;
+      latest_date: string | null;
+    };
+    records: StockOrgLhbRecord[];
+  };
+  anchor_option: {
+    underlying: string;
+    name: string;
+    spot_price: number | null;
+    spot_pct_chg: number | null;
+    selected_expiry_month: string | null;
+    days_left: number | null;
+    volume_pcr: number | null;
+    oi_pcr: number | null;
+    total_oi: number | null;
+    atm_iv_pct: number | null;
+    iv_skew_pct: number | null;
+    qvix: number | null;
+    max_pain: number | null;
+    max_pain_distance_pct: number | null;
+    call_walls: OptionWallItem[];
+    put_walls: OptionWallItem[];
+    net_gex_yi: number | null;
+    gex_regime: string | null;
+  };
+  anchor_cffex_futures: {
+    product: string;
+    trade_date: string | null;
+    summary: CffexInstitutionsSummary | null;
+    key_brokers: CffexBrokerPositionItem[];
+  };
+  anchor_cffex_option: {
+    product: string;
+    trade_date: string | null;
+    summary: CffexInstitutionsSummary | null;
+    key_brokers: CffexBrokerPositionItem[];
+  };
+}
+
+// === V4 散户交易策略工作台增强类型（五维共振灯 / 买前体检 / 净值MAE-MFE / 组合回测 / 数据湖体检 / 专属简报） ===
+
+export interface MarketCycleDimension {
+  id: string;
+  name: string;
+  weight_pct: number;
+  temperature: number;
+  signal: string;
+  detail: string;
+}
+
+export interface MarketCycleResonanceResponse {
+  as_of: string;
+  temperature_score: number;
+  regime_code: "golden_pit" | "accumulation" | "neutral" | "crowded" | "overheated_top" | string;
+  regime_label: string;
+  position_advice: string;
+  resonance_alerts: string[];
+  dimensions: MarketCycleDimension[];
+}
+
+export interface PreTradeCheckItem {
+  id: string;
+  title: string;
+  status: "pass" | "warn" | "block";
+  summary: string;
+}
+
+export interface PreTradeChecklistResponse {
+  as_of: string;
+  symbol: string;
+  name: string;
+  entry_price: number;
+  stop_loss: number;
+  target_price: number;
+  risk_reward_ratio: number;
+  overhead_supply_pct: number;
+  supertrend_price: number | null;
+  supertrend_dir: number | null;
+  readiness_score: number;
+  block_count: number;
+  warn_count: number;
+  pass_count: number;
+  verdict: string;
+  verdict_tone: "ok" | "accent" | "warn" | "danger" | string;
+  checks: PreTradeCheckItem[];
+}
+
+export interface TradeExecutionItem {
+  id: number;
+  trade_date: string;
+  symbol: string;
+  name: string;
+  side: "buy" | "sell" | "t_buy" | "t_sell";
+  price: number;
+  shares: number;
+  amount_yuan: number;
+  fee_yuan: number;
+  strategy_tag: string;
+  market_stage: string;
+  thesis: string;
+  cost_basis_before: number | null;
+  realized_pnl_yuan: number | null;
+  realized_pnl_pct: number | null;
+}
+
+export interface PortfolioEquityPoint {
+  trade_date: string;
+  equity: number;
+  return_pct: number;
+  benchmark_return_pct: number | null;
+  drawdown_pct: number;
+}
+
+export interface ClosedTradeDiagnostic {
+  symbol: string;
+  name: string;
+  open_date: string;
+  close_date: string;
+  entry_price: number;
+  exit_price: number;
+  shares: number;
+  pnl_yuan: number;
+  pnl_pct: number;
+  mae_pct: number;
+  mfe_pct: number;
+  post5_rebound_pct: number | null;
+  strategy_tag: string;
+  market_stage: string;
+}
+
+export interface PortfolioAttributionRow {
+  label: string;
+  trades: number;
+  win_rate_pct: number;
+  avg_pnl_pct: number;
+  total_pnl_yuan: number;
+}
+
+export interface PortfolioAnalyticsResponse {
+  as_of: string;
+  initial_capital: number;
+  has_executions: boolean;
+  summary: {
+    execution_count: number;
+    closed_trades: number;
+    win_rate_pct: number;
+    profit_loss_ratio: number | null;
+    avg_win_pct: number;
+    avg_loss_pct: number;
+    total_realized_pnl_yuan: number;
+    total_return_pct: number;
+    max_drawdown_pct: number;
+    sharpe_ratio: number | null;
+    avg_mae_pct: number;
+    avg_mfe_pct: number;
+  };
+  equity_curve: PortfolioEquityPoint[];
+  closed_trade_diagnostics: ClosedTradeDiagnostic[];
+  strategy_attribution: PortfolioAttributionRow[];
+  stage_attribution: PortfolioAttributionRow[];
+  behavior_diagnostics: string[];
+}
+
+export interface StrategyBacktestTrade {
+  symbol: string;
+  entry_date: string;
+  exit_date: string;
+  entry_price: number;
+  exit_price: number;
+  shares: number;
+  hold_days: number;
+  pnl_yuan: number;
+  pnl_pct: number;
+  exit_reason: string;
+  entry_regime: string;
+}
+
+export interface StrategyBacktestResponse {
+  as_of: string;
+  strategy_id?: string;
+  strategy_name: string;
+  status: "ok" | "insufficient_data" | string;
+  message?: string;
+  params?: {
+    days: number;
+    universe_tested: number;
+    max_positions: number;
+    stop_loss_pct: number;
+    trailing_trigger_pct: number;
+    trailing_drawdown_pct: number;
+    max_hold_days: number;
+    use_market_gate: boolean;
+    initial_capital: number;
+  };
+  summary: {
+    total_return_pct: number;
+    benchmark_return_pct: number | null;
+    excess_return_pct: number;
+    annualized_return_pct: number;
+    max_drawdown_pct: number;
+    sharpe_ratio: number | null;
+    calmar_ratio: number | null;
+    total_trades: number;
+    win_rate_pct: number;
+    profit_loss_ratio: number | null;
+    avg_win_pct: number;
+    avg_loss_pct: number;
+    final_equity: number;
+  } | null;
+  equity_curve: PortfolioEquityPoint[];
+  regime_breakdown: Array<{
+    regime: string;
+    trades: number;
+    win_rate_pct: number;
+    avg_pnl_pct: number;
+  }>;
+  trades: StrategyBacktestTrade[];
+}
+
+export interface DataLakeTableHealth {
+  table: string;
+  label: string;
+  row_count: number;
+  entity_count: number;
+  earliest_date: string | null;
+  latest_date: string | null;
+  status: "healthy" | "empty" | string;
+}
+
+export interface DataLakeHealthResponse {
+  db_path: string;
+  total_symbols: number;
+  mature_symbols_120d: number;
+  mature_ratio_pct: number;
+  tables: DataLakeTableHealth[];
+  gaps: string[];
+}
+
+export interface PersonalBriefResponse {
+  job: string;
+  as_of: string;
+  market_tone: {
+    temperature_score: number | null;
+    regime_label: string;
+    position_advice: string;
+    resonance_alerts: string[];
+  };
+  holdings_brief: Array<{
+    symbol: string;
+    name: string;
+    price: number;
+    pct_chg: number;
+    avg_cost: number;
+    pnl_pct: number;
+    stop_loss: number | null;
+    target_price: number | null;
+    supertrend: number | null;
+    action: string;
+  }>;
+  watchlist_brief: Array<{
+    symbol: string;
+    name: string;
+    price: number;
+    pct_chg: number;
+    high_20d: number | null;
+    supertrend: number | null;
+    hint: string;
+  }>;
+  risk_warnings: string[];
+  markdown_body: string;
+  pushed: boolean;
 }

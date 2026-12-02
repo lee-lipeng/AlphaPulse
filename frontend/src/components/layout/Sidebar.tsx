@@ -43,7 +43,7 @@ export function Sidebar({ collapsed, onToggle, navGroups, health }: Props) {
             <span className="truncate text-base font-semibold tracking-tight text-fg-strong">
               AlphaPulse
             </span>
-            <span className="num text-2xs text-faint">v3.0</span>
+            <span className="num text-2xs text-faint">v{health?.version ?? "1.1.0"}</span>
           </div>
         )}
         <button

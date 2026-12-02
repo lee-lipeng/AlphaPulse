@@ -30,6 +30,8 @@ import {
   type SubIndicatorMode,
 } from "../components/charts/CandlestickWorkspace";
 import { ChipProfileChart } from "../components/charts/ChipProfileChart";
+import { PreTradeChecklistCard } from "../components/widgets/PreTradeChecklistCard";
+import { StockDerivativesPanel } from "../components/widgets/StockDerivativesPanel";
 import {
   Button,
   DataState,
@@ -618,6 +620,7 @@ export function TechnicalPage() {
                 onChange={setOverlay}
                 options={[
                   { value: "ma", label: "均线" },
+                  { value: "supertrend", label: "超级趋势" },
                   { value: "boll", label: "布林" },
                   { value: "expma", label: "EXPMA" },
                   { value: "bbi", label: "BBI" },
@@ -635,6 +638,9 @@ export function TechnicalPage() {
                 { value: "macd", label: "MACD" },
                 { value: "kdj", label: "KDJ" },
                 { value: "rsi", label: "RSI" },
+                { value: "squeeze", label: "Squeeze" },
+                { value: "mfi", label: "MFI" },
+                { value: "rs", label: "RS" },
                 { value: "cci", label: "CCI" },
                 { value: "obv", label: "OBV" },
                 { value: "wr", label: "WR" },
@@ -1303,6 +1309,64 @@ export function TechnicalPage() {
                       {atr14 !== null ? atr14.toFixed(2) : "—"}
                     </span>
                   </Kv>
+                  {data.chip_summary?.overhead_supply_pct != null && (
+                    <Kv label="上方套牢盘(+3~15%)">
+                      <span
+                        className={`num font-medium ${
+                          data.chip_summary.overhead_supply_pct >= 35
+                            ? "text-danger"
+                            : data.chip_summary.overhead_supply_pct >= 20
+                              ? "text-warn"
+                              : "text-ok"
+                        }`}
+                      >
+                        {data.chip_summary.overhead_supply_pct.toFixed(1)}%
+                        {data.chip_summary.max_overhead_peak_price
+                          ? ` (峰 ${formatPrice(data.chip_summary.max_overhead_peak_price, priceDigits)})`
+                          : ""}
+                      </span>
+                    </Kv>
+                  )}
+                  {data.rs_summary && (
+                    <Kv label={`RS 相对强度(${data.rs_summary.benchmark_symbol.slice(0, 6)})`}>
+                      <span className={`num font-medium ${data.rs_summary.rs_60d_new_high ? "text-ok" : data.rs_summary.above_rs_ma20 ? "text-accent" : "text-muted"}`}>
+                        20日超额 {data.rs_summary.excess_20d_pct >= 0 ? "+" : ""}
+                        {data.rs_summary.excess_20d_pct.toFixed(1)}%
+                        {data.rs_summary.rs_60d_new_high ? " · 60日RS新高" : ""}
+                      </span>
+                    </Kv>
+                  )}
+                  {data.vcp_analysis && (
+                    <Kv label="VCP 波动收缩">
+                      <span className={`num font-medium ${data.vcp_analysis.detected ? "text-ok" : "text-muted"}`}>
+                        {data.vcp_analysis.score.toFixed(0)}分
+                        {data.vcp_analysis.detected ? " · 形态成型" : ""}
+                      </span>
+                    </Kv>
+                  )}
+                  <Kv label="威科夫量价(近15日)">
+                    {data.wyckoff_flags && data.wyckoff_flags.length > 0 ? (
+                      <div className="flex flex-wrap justify-end gap-1">
+                        {data.wyckoff_flags.slice(-2).map((wf, idx) => (
+                          <span
+                            key={`${wf.time}-${idx}`}
+                            title={wf.detail}
+                            className={`rounded px-1.5 py-0.5 text-2xs ${
+                              wf.bias === "bullish"
+                                ? "bg-ok/15 text-ok"
+                                : wf.bias === "bearish"
+                                  ? "bg-danger/15 text-danger"
+                                  : "bg-warn/15 text-warn"
+                            }`}
+                          >
+                            {wf.label}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <span className="text-muted">量价常态</span>
+                    )}
+                  </Kv>
                 </div>
               </div>
 
@@ -1337,6 +1401,20 @@ export function TechnicalPage() {
               </div>
             </div>
           )}
+
+          {/* 买前 6 项反冲动风控体检 */}
+          {data && (
+            <PreTradeChecklistCard
+              symbol={currentSymbol}
+              entryPrice={Number(sizerEntry) > 0 ? Number(sizerEntry) : undefined}
+              stopLoss={Number(sizerStop) > 0 ? Number(sizerStop) : undefined}
+              targetPrice={Number(sizerTarget) > 0 ? Number(sizerTarget) : undefined}
+              plannedAmount={sizerResult?.position_value}
+            />
+          )}
+
+          {/* 个股每日机构多空与期权衍生品联动 */}
+          {data && <StockDerivativesPanel symbol={currentSymbol} />}
 
           {/* 巨潮正式公告排雷 + 以损定仓测算器双栏 */}
           {data && (

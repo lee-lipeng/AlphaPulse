@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { RefreshCw, RotateCcw, Save } from "lucide-react";
+import { AlertTriangle, Database, RefreshCw, RotateCcw, Save } from "lucide-react";
 import {
   Button,
   Field,
@@ -76,6 +76,37 @@ export function SettingsPage() {
     queryKey: ["system-plugins"],
     queryFn: ({ signal }) => api.getPlugins({ signal }),
   });
+
+  const lakeHealthQuery = useQuery({
+    queryKey: ["system-lake-health"],
+    queryFn: ({ signal }) => api.getLakeHealth({ signal }),
+    staleTime: 30_000,
+  });
+
+  const lakeHealth = lakeHealthQuery.data;
+
+  const handleLakeAction = async (kind: "hydrate" | "eod" | "options") => {
+    setBusyAction(`lake-${kind}`);
+    try {
+      if (kind === "hydrate") {
+        await api.triggerLakeHydrate(80);
+        toast.ok("已触发一批 80 只活跃股历史日线水合补齐");
+      } else if (kind === "eod") {
+        await api.triggerLakeSyncEod();
+        toast.ok("全市场当日 EOD 快照与主力资金落湖完成");
+      } else {
+        const res = await api.syncOptionsData(15);
+        toast.ok(
+          `15日衍生品回补完成：期权 ${res.option_stats_rows} 条 · 中金所 ${res.cffex_position_rows} 条`
+        );
+      }
+      await Promise.all([lakeHealthQuery.refetch(), healthQuery.refetch()]);
+    } catch (err) {
+      toast.error((err as Error).message || "数据湖同步任务失败");
+    } finally {
+      setBusyAction("");
+    }
+  };
 
   const toMagpieModelValue = (rawId: string) =>
     rawId.startsWith("openai/") ? rawId : `openai/${rawId}`;
@@ -789,6 +820,120 @@ export function SettingsPage() {
             </div>
           ))}
         </div>
+      </Panel>
+
+      {/* 5. V4 本地 DuckDB 数据湖 12 表健康体检与一键补齐 */}
+      <Panel
+        title={
+          <span className="inline-flex items-center gap-1.5">
+            <Database className="h-3.5 w-3.5 text-accent" />
+            本地 DuckDB 数据湖健康体检与一键补齐
+          </span>
+        }
+        meta={
+          lakeHealth
+            ? `成熟日线池(≥120日) ${lakeHealth.mature_symbols_120d} / ${lakeHealth.total_symbols} 只 (${lakeHealth.mature_ratio_pct.toFixed(1)}%)`
+            : "检查中..."
+        }
+        actions={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              loading={busyAction === "lake-eod"}
+              onClick={() => void handleLakeAction("eod")}
+            >
+              全市场 EOD 落湖
+            </Button>
+            <Button
+              size="sm"
+              loading={busyAction === "lake-hydrate"}
+              onClick={() => void handleLakeAction("hydrate")}
+            >
+              日线水合补齐(+80只)
+            </Button>
+            <Button
+              size="sm"
+              loading={busyAction === "lake-options"}
+              onClick={() => void handleLakeAction("options")}
+            >
+              期权/中金所回补15日
+            </Button>
+          </div>
+        }
+      >
+        {lakeHealth ? (
+          <div className="space-y-3 p-3.5 text-xs">
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-2xs text-muted">
+                <span>120 日成熟历史日线覆盖度（支撑选股回测与组合实验）</span>
+                <span className="num font-semibold text-fg-strong">
+                  {lakeHealth.mature_symbols_120d} / {lakeHealth.total_symbols} ({lakeHealth.mature_ratio_pct.toFixed(1)}%)
+                </span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-canvas">
+                <div
+                  className="h-full rounded-full bg-accent transition-all"
+                  style={{ width: `${Math.max(2, Math.min(100, lakeHealth.mature_ratio_pct))}%` }}
+                />
+              </div>
+            </div>
+
+            {lakeHealth.gaps.length > 0 && (
+              <div className="space-y-1">
+                {lakeHealth.gaps.map((g, i) => (
+                  <div
+                    key={i}
+                    className="flex items-center gap-1.5 rounded-[3px] border border-warn/40 bg-warn/10 px-2.5 py-1 text-2xs text-fg"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" />
+                    <span>{g}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="overflow-x-auto">
+              <table className="dt w-full text-2xs">
+                <thead>
+                  <tr>
+                    <th>数据表</th>
+                    <th>说明</th>
+                    <th className="text-right">记录行数</th>
+                    <th className="text-right">标的数量</th>
+                    <th className="text-right">覆盖周期</th>
+                    <th className="text-right">状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {lakeHealth.tables.map((tb) => (
+                    <tr key={tb.table}>
+                      <td className="num font-medium text-fg-strong">{tb.table}</td>
+                      <td className="text-muted">{tb.label}</td>
+                      <td className="num text-right">{tb.row_count.toLocaleString("zh-CN")}</td>
+                      <td className="num text-right">{tb.entity_count.toLocaleString("zh-CN")}</td>
+                      <td className="num text-right text-faint">
+                        {tb.earliest_date && tb.latest_date
+                          ? `${tb.earliest_date} ~ ${tb.latest_date}`
+                          : "—"}
+                      </td>
+                      <td className="text-right">
+                        <span
+                          className={
+                            tb.status === "healthy" ? "font-medium text-ok" : "text-warn"
+                          }
+                        >
+                          {tb.status === "healthy" ? "正常" : "待同步"}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ) : (
+          <div className="p-4 text-xs text-faint">正在扫描 DuckDB 数据湖 12 张核心表...</div>
+        )}
       </Panel>
     </div>
   );

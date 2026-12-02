@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Literal
 
@@ -170,7 +171,25 @@ async def stream_stock_diagnosis(req: StockDiagnosisRequest) -> StreamingRespons
     except AllProvidersFailedError:
         pass
 
-    # 装配严格防幻觉的确定性事实数据包
+    # 并发轻量补全基本面、公告排雷、左右侧评分与个股关联消息（不阻塞主链，超时自动优雅跳过）
+    async def _safe(coro: Any, timeout: float = 2.5) -> Any:
+        try:
+            return await asyncio.wait_for(coro, timeout=timeout)
+        except Exception:  # noqa: BLE001
+            return None
+
+    from app.tools.facade import query_stock_fundamentals
+
+    fund_data, risk_data, lr_data, news_data, cached_sent, opt_fusion = await asyncio.gather(
+        _safe(query_stock_fundamentals(c, norm.standard), 2.5),
+        _safe(c.risk_engine.scan_stock_risk(norm.standard), 2.2) if not norm.is_index else asyncio.sleep(0, result=None),
+        _safe(c.trend_sides_engine.analyze_left_right(norm.standard), 3.0),
+        _safe(c.news_engine.get_news_feed(symbol=norm.standard, limit=5, local_only=True), 1.5),
+        _safe(c.cache.get("short_term:sentiment_ladder"), 1.0),
+        _safe(c.options_engine.get_stock_derivatives_fusion(norm.standard), 2.8),
+    )
+
+    # 装配严格防幻觉的全维度确定性事实数据包
     grounded_context = {
         "symbol": norm.standard,
         "name": quote_info["name"] if quote_info else norm.standard,
@@ -185,6 +204,56 @@ async def stream_stock_diagnosis(req: StockDiagnosisRequest) -> StreamingRespons
         "chip_summary": analysis["chip_summary"],
         "support_resistance": analysis["levels"],
         "detected_signals": analysis["signals"],
+        "fundamentals": fund_data,
+        "risk_radar": (
+            {
+                "risk_level": risk_data.get("risk_level"),
+                "label": risk_data.get("label"),
+                "summary": risk_data.get("summary"),
+                "red_flags": risk_data.get("red_flags"),
+                "yellow_flags": risk_data.get("yellow_flags"),
+                "positive_catalysts": risk_data.get("positive_catalysts"),
+            }
+            if isinstance(risk_data, dict)
+            else None
+        ),
+        "left_right_verdict": (
+            {
+                "verdict": lr_data.get("verdict"),
+                "left_score": (lr_data.get("left_side") or {}).get("score"),
+                "right_score": (lr_data.get("right_side") or {}).get("score"),
+                "knife_risk": (lr_data.get("left_side") or {}).get("knife_risk_triggered"),
+                "stop_loss": (lr_data.get("right_side") or {}).get("stop_loss_price"),
+                "target": (lr_data.get("right_side") or {}).get("target_price"),
+            }
+            if isinstance(lr_data, dict)
+            else None
+        ),
+        "options_and_institutional": (
+            {
+                "mapping": opt_fusion.get("mapping"),
+                "beta_linkage": opt_fusion.get("beta_linkage"),
+                "fusion": opt_fusion.get("fusion"),
+                "stock_margin_latest": (opt_fusion.get("stock_margin") or {}).get("latest"),
+                "stock_org_lhb": (opt_fusion.get("stock_org_lhb") or {}).get("summary"),
+                "anchor_option": opt_fusion.get("anchor_option"),
+                "anchor_cffex_futures": (opt_fusion.get("anchor_cffex_futures") or {}).get("summary"),
+            }
+            if isinstance(opt_fusion, dict)
+            else None
+        ),
+        "recent_news": [
+            {
+                "title": n.get("title"),
+                "importance": n.get("importance"),
+                "sentiment": n.get("sentiment"),
+                "published_at": n.get("published_at"),
+            }
+            for n in ((news_data or {}).get("items") or [])[:5]
+        ],
+        "market_sentiment": (
+            (cached_sent or {}).get("sentiment") if isinstance(cached_sent, dict) else None
+        ),
     }
 
     async def _event_stream():

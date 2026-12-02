@@ -36,9 +36,25 @@ import { validateSymbolCode } from "../lib/validation";
 import { toast } from "../stores/toast";
 import type {
   AgentReportEvent,
+  DataToolInvokeResponse,
   DebateDossierMeta,
   FuyaoMcpProbeResponse,
 } from "../types/market";
+
+const TOOL_CATEGORY_LABELS: Record<string, string> = {
+  ALL: "全部",
+  market: "市场全景",
+  stock: "个股深度",
+  short_term: "连板短线",
+  intraday: "盘中策略",
+  research: "宏观与宽基",
+  news: "消息催化",
+  screener: "策略选股",
+  portfolio: "自选持仓",
+  review: "复盘研报",
+  system: "系统治理",
+  external: "外部扩展",
+};
 
 const PRESET_TARGETS = [
   { symbol: "688981.SH", name: "中芯国际" },
@@ -75,6 +91,11 @@ export function AgentsResearchPage() {
 
   const [fuyaoProbe, setFuyaoProbe] = useState<FuyaoMcpProbeResponse | null>(null);
   const [probingFuyao, setProbingFuyao] = useState(false);
+  const [toolCatFilter, setToolCatFilter] = useState("ALL");
+  const [toolKeyword, setToolKeyword] = useState("");
+  const [integrationTab, setIntegrationTab] = useState<"http" | "stdio" | "rest">("http");
+  const [testingTool, setTestingTool] = useState<string>("");
+  const [toolTestResult, setToolTestResult] = useState<DataToolInvokeResponse | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -185,10 +206,42 @@ export function AgentsResearchPage() {
 
   const handleCopySnippet = () => {
     if (!mcpQuery.data) return;
+    const payload =
+      integrationTab === "stdio"
+        ? mcpQuery.data.stdio_snippet || mcpQuery.data.client_snippet
+        : integrationTab === "rest"
+          ? mcpQuery.data.rest_examples || mcpQuery.data.client_snippet
+          : mcpQuery.data.client_snippet;
     navigator.clipboard
-      ?.writeText(JSON.stringify(mcpQuery.data.client_snippet, null, 2))
-      .then(() => toast.ok("MCP 客户端接入配置 JSON 已复制到剪贴板"))
+      ?.writeText(JSON.stringify(payload, null, 2))
+      .then(() => toast.ok("外部接入配置 JSON 已复制到剪贴板"))
       .catch(() => toast.error("复制失败"));
+  };
+
+  const handleQuickTestTool = async (toolName: string, inputSchema: Record<string, unknown>) => {
+    setTestingTool(toolName);
+    setToolTestResult(null);
+    try {
+      const reqFields = Array.isArray(inputSchema.required)
+        ? (inputSchema.required as string[])
+        : [];
+      const args: Record<string, unknown> = {};
+      if (reqFields.includes("symbols")) args.symbols = [symbol || "688981.SH"];
+      else if (reqFields.includes("symbol")) args.symbol = symbol || "688981.SH";
+      else if (reqFields.includes("query")) args.query = "茅台";
+      else if (reqFields.includes("page")) args.page = "sentiment";
+      if (reqFields.includes("entry_price")) args.entry_price = 100;
+      if (reqFields.includes("stop_loss_price")) args.stop_loss_price = 93;
+
+      const res = await api.invokeDataTool(toolName, args);
+      setToolTestResult(res);
+      if (res.ok) toast.ok(`${res.label} 试调成功 (${res.duration_ms}ms)`);
+      else toast.warn(res.error || "工具返回异常");
+    } catch (err) {
+      toast.error((err as Error).message || "工具试调失败");
+    } finally {
+      setTestingTool("");
+    }
   };
 
   const analysts = [
@@ -528,17 +581,17 @@ export function AgentsResearchPage() {
         </Panel>
       )}
 
-      {/* 双向 MCP 协议生态面板 */}
+      {/* 统一数据工具、双向 MCP 协议与外部项目开放接口中心 */}
       <Panel
         collapsible
         panelId="mcp-ecosystem"
-        title="双向 MCP 协议集成中心"
-        meta="供 Claude Desktop / Cursor / Magpie 直接调用本地量化工具 + 对接同花顺扶摇 MCP"
+        title="统一数据工具 · 双向 MCP 协议与开放接口中心"
+        meta={`AI 助手 Function Calling / MCP Server (HTTP+stdio) / Open REST Gateway 共享 ${mcpStatus?.tools?.length || 0} 项全站数据工具`}
         actions={
           <div className="flex items-center gap-2">
             <Button size="sm" onClick={handleCopySnippet}>
               <Copy className="h-3 w-3" />
-              复制 MCP 接入配置
+              复制当前接入配置
             </Button>
             <Button size="sm" loading={probingFuyao} onClick={() => void handleProbeFuyao()}>
               {!probingFuyao && <RefreshCw className="h-3 w-3" />}
@@ -548,32 +601,187 @@ export function AgentsResearchPage() {
         }
       >
         <div className="grid grid-cols-1 gap-4 p-4 xl:grid-cols-12">
-          <div className="space-y-2 xl:col-span-7">
-            <div className="text-sm font-medium text-fg-strong">
-              AlphaPulse 对外 MCP 工具清单{" "}
-              <span className="num text-xs font-normal text-faint">
-                ({mcpStatus?.rpc_endpoint || "http://127.0.0.1:18000/api/v1/mcp/rpc"})
-              </span>
+          <div className="space-y-2.5 xl:col-span-7">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-medium text-fg-strong">
+                AlphaPulse 统一数据工具目录{" "}
+                <span className="num text-xs font-normal text-faint">
+                  ({mcpStatus?.tools?.length || 0} 项 · 支持 plugins/tools 热扩展)
+                </span>
+              </div>
+              <Input
+                value={toolKeyword}
+                onChange={(e) => setToolKeyword(e.target.value)}
+                placeholder="筛选工具名或功能关键词…"
+                className="h-7 w-48 text-xs"
+              />
             </div>
-            <div className="divide-y divide-line rounded-[3px] border border-line bg-canvas">
-              {(mcpStatus?.tools || []).map((t) => (
-                <div key={t.name} className="px-3 py-2">
-                  <div className="num text-sm font-semibold text-accent">{t.name}</div>
-                  <div className="mt-0.5 text-xs text-muted">{t.description}</div>
+
+            <div className="flex flex-wrap gap-1">
+              {Object.entries(TOOL_CATEGORY_LABELS).map(([catKey, catLabel]) => {
+                const count =
+                  catKey === "ALL"
+                    ? mcpStatus?.tools?.length || 0
+                    : (mcpStatus?.tools || []).filter((t) => (t.category || "market") === catKey)
+                        .length;
+                if (catKey !== "ALL" && count === 0) return null;
+                const active = toolCatFilter === catKey;
+                return (
+                  <button
+                    key={catKey}
+                    type="button"
+                    onClick={() => setToolCatFilter(catKey)}
+                    className={`rounded-[2px] border px-2 py-0.5 text-2xs transition-colors ${
+                      active
+                        ? "border-accent bg-accent/15 text-accent"
+                        : "border-line bg-canvas text-muted hover:text-fg-strong"
+                    }`}
+                  >
+                    {catLabel} <span className="num opacity-75">{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="max-h-[420px] divide-y divide-line overflow-y-auto rounded-[3px] border border-line bg-canvas">
+              {(mcpStatus?.tools || [])
+                .filter((t) => {
+                  if (toolCatFilter !== "ALL" && (t.category || "market") !== toolCatFilter) {
+                    return false;
+                  }
+                  const kw = toolKeyword.trim().toLowerCase();
+                  if (!kw) return true;
+                  return `${t.name} ${t.label || ""} ${t.description} ${(t.tags || []).join(" ")}`
+                    .toLowerCase()
+                    .includes(kw);
+                })
+                .map((t) => (
+                  <div key={t.name} className="flex items-start justify-between gap-2 px-3 py-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-sm font-medium text-fg-strong">
+                          {t.label || t.name}
+                        </span>
+                        <span className="num text-xs text-accent">{t.name}</span>
+                        <span className="tag text-2xs text-muted">
+                          {TOOL_CATEGORY_LABELS[t.category || "market"] || t.category}
+                        </span>
+                        {t.builtin === false && (
+                          <span className="tag border-accent/50 text-2xs text-accent">外部插件</span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 text-xs text-muted">{t.description}</div>
+                    </div>
+                    <Button
+                      size="sm"
+                      loading={testingTool === t.name}
+                      disabled={Boolean(testingTool && testingTool !== t.name)}
+                      onClick={() => void handleQuickTestTool(t.name, t.inputSchema)}
+                      className="shrink-0"
+                    >
+                      试调
+                    </Button>
+                  </div>
+                ))}
+            </div>
+
+            {toolTestResult && (
+              <div className="rounded-[3px] border border-line bg-canvas p-3 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-medium text-fg-strong">
+                      试调结果 · {toolTestResult.label}
+                    </span>
+                    <span
+                      className={`tag text-2xs ${
+                        toolTestResult.ok
+                          ? "border-[var(--color-ok)] text-ok"
+                          : "border-[var(--color-danger)] text-danger"
+                      }`}
+                    >
+                      {toolTestResult.ok ? `成功 ${toolTestResult.duration_ms}ms` : "失败"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setToolTestResult(null)}
+                    className="text-2xs text-faint hover:text-fg-strong"
+                  >
+                    收起
+                  </button>
                 </div>
-              ))}
-            </div>
+                <p className="mt-1 text-muted">{toolTestResult.summary || toolTestResult.error}</p>
+                <pre className="num mt-2 max-h-56 overflow-auto rounded-[2px] border border-line bg-panel p-2 text-2xs text-muted">
+                  {JSON.stringify(toolTestResult.data ?? toolTestResult.error, null, 2)}
+                </pre>
+              </div>
+            )}
           </div>
 
           <div className="space-y-3 xl:col-span-5">
-            <div>
-              <div className="text-sm font-medium text-fg-strong">
-                外部客户端接入配置（JSON-RPC 2.0 Streamable HTTP）
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-sm font-medium text-fg-strong">
+                  外部项目 / AI 客户端接入方式
+                </div>
+                <Segmented<"http" | "stdio" | "rest">
+                  size="sm"
+                  value={integrationTab}
+                  onChange={setIntegrationTab}
+                  options={[
+                    { value: "http", label: "MCP HTTP" },
+                    { value: "stdio", label: "MCP Stdio" },
+                    { value: "rest", label: "Open REST" },
+                  ]}
+                />
               </div>
-              <pre className="num mt-1.5 overflow-x-auto rounded-[3px] border border-line bg-canvas p-3 text-xs text-muted">
-                {mcpStatus ? JSON.stringify(mcpStatus.client_snippet, null, 2) : "加载中…"}
+              <pre className="num overflow-x-auto rounded-[3px] border border-line bg-canvas p-3 text-xs text-muted">
+                {mcpStatus
+                  ? JSON.stringify(
+                      integrationTab === "stdio"
+                        ? mcpStatus.stdio_snippet || mcpStatus.client_snippet
+                        : integrationTab === "rest"
+                          ? mcpStatus.rest_examples || {}
+                          : mcpStatus.client_snippet,
+                      null,
+                      2
+                    )
+                  : "加载中…"}
               </pre>
+              {mcpStatus?.tools_rest_endpoint && (
+                <div className="num rounded-[3px] border border-line bg-canvas px-2.5 py-2 text-2xs text-muted">
+                  <div>MCP JSON-RPC：{mcpStatus.rpc_endpoint}</div>
+                  <div>Open REST 工具网关：{mcpStatus.tools_rest_endpoint}</div>
+                  <div>OpenAI Schema 导出：{mcpStatus.openai_schema_endpoint}</div>
+                </div>
+              )}
             </div>
+
+            {(mcpStatus?.resources?.length || 0) > 0 && (
+              <div className="rounded-[3px] border border-line bg-canvas p-3 text-xs">
+                <div className="font-medium text-fg-strong">
+                  MCP 只读数据资源 URI（{mcpStatus?.resources?.length || 0} 项 +{" "}
+                  {mcpStatus?.resource_templates?.length || 0} 模板）
+                </div>
+                <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto">
+                  {(mcpStatus?.resources || []).map((r) => (
+                    <div key={r.uri} className="flex items-center justify-between gap-2 text-2xs">
+                      <span className="num truncate text-accent">{r.uri}</span>
+                      <span className="truncate text-muted">{r.name}</span>
+                    </div>
+                  ))}
+                  {(mcpStatus?.resource_templates || []).map((rt) => (
+                    <div
+                      key={rt.uriTemplate}
+                      className="flex items-center justify-between gap-2 text-2xs"
+                    >
+                      <span className="num truncate text-ok">{rt.uriTemplate}</span>
+                      <span className="truncate text-muted">{rt.name}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {fuyaoProbe && (
               <div className="rounded-[3px] border border-line bg-canvas p-3 text-xs">

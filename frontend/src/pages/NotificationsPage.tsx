@@ -7,7 +7,8 @@
 
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Play, Send, Trash2 } from "lucide-react";
+import { Eye, Play, Send, ShieldAlert, Trash2 } from "lucide-react";
+import { MarkdownLite } from "../components/ui/MarkdownLite";
 import {
   Button,
   ConfirmPopover,
@@ -73,21 +74,40 @@ export function NotificationsPage() {
     queryFn: ({ signal }) => api.getAutomationStatus({ signal }),
   });
 
+  const rulesQuery = useQuery({
+    queryKey: ["notify-alert-rules"],
+    queryFn: ({ signal }) => api.listAlertRules({ signal }),
+  });
+
+  const [showBriefPreview, setShowBriefPreview] = useState(false);
+  const briefQuery = useQuery({
+    queryKey: ["notify-personal-brief"],
+    queryFn: ({ signal }) => api.previewPersonalBrief({ signal }),
+    enabled: showBriefPreview,
+    staleTime: 30_000,
+  });
+
   const types = typesQuery.data?.items || [];
   const channels = channelsQuery.data?.items || [];
   const logs = logsQuery.data?.items || [];
   const automation = autoQuery.data ?? null;
+  const alertRules = rulesQuery.data?.items || [];
 
   const refreshNotifyData = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["notify-channels"] }),
       queryClient.invalidateQueries({ queryKey: ["notify-logs"] }),
       queryClient.invalidateQueries({ queryKey: ["notify-automation"] }),
+      queryClient.invalidateQueries({ queryKey: ["notify-alert-rules"] }),
     ]);
   };
 
   const handleToggleAutomation = async (
-    key: "auction_brief_enabled" | "intraday_alert_enabled" | "daily_review_enabled",
+    key:
+      | "auction_brief_enabled"
+      | "personal_brief_enabled"
+      | "intraday_alert_enabled"
+      | "daily_review_enabled",
     nextVal: boolean
   ) => {
     try {
@@ -100,7 +120,7 @@ export function NotificationsPage() {
   };
 
   const handleTriggerJob = async (
-    job: "auction_brief" | "intraday_alerts" | "daily_review",
+    job: "auction_brief" | "personal_brief" | "intraday_alerts" | "daily_review",
     label: string
   ) => {
     setTriggeringJob(job);
@@ -112,6 +132,28 @@ export function NotificationsPage() {
       toast.error((err as Error).message || "触发演练失败");
     } finally {
       setTriggeringJob("");
+    }
+  };
+
+  const handleToggleRule = async (rule: {
+    rule_type: string;
+    symbol: string;
+    threshold: number;
+    enabled: boolean;
+    cooldown_minutes: number;
+    note: string;
+  }) => {
+    try {
+      await api.upsertAlertRule({
+        ...rule,
+        enabled: !rule.enabled,
+      });
+      await rulesQuery.refetch();
+      toast.ok(`规则「${rule.rule_type}」已${!rule.enabled ? "启用" : "停用"}`, {
+        durationMs: 1800,
+      });
+    } catch (err) {
+      toast.error((err as Error).message || "更新预警规则失败");
     }
   };
 
@@ -256,7 +298,55 @@ export function NotificationsPage() {
             </span>
           }
         >
-          <div className="grid grid-cols-1 gap-px bg-line md:grid-cols-3">
+          <div className="grid grid-cols-1 gap-px bg-line md:grid-cols-2 xl:grid-cols-4">
+            <div className="flex flex-col justify-between gap-2 bg-panel p-3.5">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="text-base font-semibold text-fg-strong">
+                    08:45 个人专属作战简报
+                  </div>
+                  <div className="mt-0.5 text-xs text-faint">
+                    汇总本人持仓止损/SuperTrend 锚点、自选临界位与五维周期温度
+                  </div>
+                </div>
+                <Switch
+                  ariaLabel="08:45 个人专属作战简报开关"
+                  on={automation.config.personal_brief_enabled ?? true}
+                  onChange={() => {
+                    void handleToggleAutomation(
+                      "personal_brief_enabled",
+                      !(automation.config.personal_brief_enabled ?? true)
+                    );
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-1.5 border-t border-line pt-2 text-xs">
+                <span className="num text-faint">
+                  最近：{automation.last_runs.personal_brief || "待触发"}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setShowBriefPreview((v) => !v);
+                      if (showBriefPreview) void briefQuery.refetch();
+                    }}
+                  >
+                    <Eye className="h-2.5 w-2.5" />
+                    预览
+                  </Button>
+                  <Button
+                    size="sm"
+                    loading={triggeringJob === "personal_brief"}
+                    onClick={() => void handleTriggerJob("personal_brief", "个人专属作战简报")}
+                  >
+                    {triggeringJob !== "personal_brief" && <Play className="h-2.5 w-2.5" />}
+                    推送
+                  </Button>
+                </div>
+              </div>
+            </div>
+
             <div className="flex flex-col justify-between gap-2 bg-panel p-3.5">
               <div className="flex items-start justify-between gap-2">
                 <div>
@@ -648,6 +738,71 @@ export function NotificationsPage() {
           </Panel>
         </div>
       </div>
+
+      {/* V4 个人专属战术简报实时预览 */}
+      {showBriefPreview && (
+        <Panel
+          title="个人专属自选+持仓战术作战简报（实时预览）"
+          meta={briefQuery.data ? `截至 ${briefQuery.data.as_of}` : "加载中..."}
+          actions={
+            <Button size="sm" onClick={() => void briefQuery.refetch()} loading={briefQuery.isFetching}>
+              刷新简报
+            </Button>
+          }
+        >
+          <div className="p-3.5 text-xs">
+            {briefQuery.data ? (
+              <MarkdownLite text={briefQuery.data.markdown_body} />
+            ) : (
+              <div className="text-faint">正在聚合持仓、自选、SuperTrend 与五维周期温度...</div>
+            )}
+          </div>
+        </Panel>
+      )}
+
+      {/* V4 复合结构与衍生品极端预警规则中心 */}
+      <Panel
+        title={
+          <span className="inline-flex items-center gap-1.5">
+            <ShieldAlert className="h-3.5 w-3.5 text-accent" />
+            复合结构与衍生品极端预警规则中心（10 类全自动守护）
+          </span>
+        }
+        meta={`共 ${alertRules.length} 条规则 · 每 60 秒盘中巡检`}
+      >
+        <div className="overflow-x-auto">
+          <table className="dt w-full text-xs">
+            <thead>
+              <tr>
+                <th>规则类型</th>
+                <th>作用范围</th>
+                <th className="text-right">触发阈值</th>
+                <th className="text-right">冷却(分)</th>
+                <th>规则说明</th>
+                <th className="text-right">开关</th>
+              </tr>
+            </thead>
+            <tbody>
+              {alertRules.map((r) => (
+                <tr key={r.id}>
+                  <td className="num font-medium text-fg-strong">{r.rule_type}</td>
+                  <td className="num text-muted">{r.symbol === "*" ? "全监控池" : r.symbol}</td>
+                  <td className="num text-right text-accent">{r.threshold}</td>
+                  <td className="num text-right text-faint">{r.cooldown_minutes}m</td>
+                  <td className="text-muted">{r.note}</td>
+                  <td className="text-right">
+                    <Switch
+                      on={r.enabled}
+                      onChange={() => void handleToggleRule(r)}
+                      ariaLabel={`切换规则 ${r.rule_type}`}
+                    />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Panel>
     </div>
   );
 }

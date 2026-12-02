@@ -18,10 +18,10 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.core.calendar import CN_TZ, trading_calendar
-from app.core.symbol import calc_limit_prices
+from app.core.symbol import calc_limit_prices, normalize_symbol
 from app.engines.etf_national import NationalEtfEngine
 from app.engines.short_term import ShortTermEngine
 from app.engines.technical import TechnicalEngine
@@ -35,7 +35,9 @@ from app.storage.models import AlertRule, PortfolioPosition, SystemSetting, Watc
 if TYPE_CHECKING:
     from app.engines.intraday_strategy import IntradayStrategyEngine
     from app.engines.macro_timing import MacroTimingEngine
+    from app.engines.options_derivatives import OptionsDerivativesEngine
     from app.engines.risk_radar import RiskRadarEngine
+    from app.engines.trade_advisor import TradeAdvisorEngine
     from app.engines.universe import MarketUniverseEngine
 
 _SETTING_KEY = "automation_push_config"
@@ -70,11 +72,56 @@ BUILTIN_STRUCTURAL_RULES: list[dict[str, Any]] = [
         "cooldown_minutes": 30,
         "note": "全市场实时炸板率 >= 40% 或 IM 期指年化贴水日内急扩",
     },
+    # V4 新增六大复合结构与衍生品极端预警规则
+    {
+        "symbol": "*",
+        "rule_type": "breakout_20d",
+        "threshold": 1.5,
+        "cooldown_minutes": 60,
+        "note": "自选/持仓股放量突破近 20 日新高（量比 >= 1.5x）",
+    },
+    {
+        "symbol": "*",
+        "rule_type": "supertrend_break",
+        "threshold": 0.0,
+        "cooldown_minutes": 60,
+        "note": "持仓/自选股跌破 SuperTrend(10,3) 动态趋势生命线",
+    },
+    {
+        "symbol": "*",
+        "rule_type": "margin_surge",
+        "threshold": 5000.0,
+        "cooldown_minutes": 180,
+        "note": "自选/持仓股最新单日融资净买入骤增 >= 5000 万元",
+    },
+    {
+        "symbol": "*",
+        "rule_type": "option_pcr_extreme",
+        "threshold": 95.0,
+        "cooldown_minutes": 90,
+        "note": "ETF 期权持仓 PCR 触及极端区（>= 95% 恐慌或 <= 55% 过热）",
+    },
+    {
+        "symbol": "*",
+        "rule_type": "qvix_spike",
+        "threshold": 10.0,
+        "cooldown_minutes": 90,
+        "note": "510300 期权隐含波动率指数 QVIX 单日飙升 >= 10%",
+    },
+    {
+        "symbol": "*",
+        "rule_type": "cffex_short_surge",
+        "threshold": 3000.0,
+        "cooldown_minutes": 120,
+        "note": "中金所 IF/IM 前20机构单日净空单暴增 >= 3000 手",
+    },
 ]
 
 DEFAULT_AUTOMATION_CONFIG: dict[str, Any] = {
     "auction_brief_enabled": True,
     "auction_brief_time": "09:26",
+    "personal_brief_enabled": True,
+    "personal_brief_time": "08:45",
     "intraday_alert_enabled": True,
     "intervention_threshold": 70.0,
     "daily_review_enabled": True,
@@ -97,6 +144,8 @@ class AutomationAlertEngine:
         macro_engine: MacroTimingEngine | None = None,
         universe_engine: MarketUniverseEngine | None = None,
         intraday_engine: IntradayStrategyEngine | None = None,
+        options_engine: OptionsDerivativesEngine | None = None,
+        trade_advisor: TradeAdvisorEngine | None = None,
     ) -> None:
         self._router = router
         self._db = db
@@ -108,6 +157,8 @@ class AutomationAlertEngine:
         self._macro = macro_engine
         self._universe = universe_engine
         self._intraday = intraday_engine
+        self._options = options_engine
+        self._trade_advisor = trade_advisor
         self._last_runs: dict[str, str] = {}
         # OPT-26：追踪持仓股连续有效跌破 VWAP -1.5% 的起始时刻（>= 10 分钟才触发）
         self._below_vwap_since: dict[str, datetime] = {}
@@ -274,6 +325,95 @@ class AutomationAlertEngine:
                 if r.symbol == "*"
             ],
         }
+
+    async def list_alert_rules(self) -> list[dict[str, Any]]:
+        """返回全部复合结构预警规则（含全局内置规则与用户按标的定制规则）。"""
+        rules = await self._ensure_builtin_alert_rules()
+        return [
+            {
+                "id": r.id,
+                "symbol": r.symbol,
+                "rule_type": r.rule_type,
+                "threshold": float(r.threshold or 0.0),
+                "enabled": bool(r.enabled),
+                "cooldown_minutes": int(r.cooldown_minutes or 30),
+                "last_triggered_at": (
+                    r.last_triggered_at.isoformat() if r.last_triggered_at else None
+                ),
+                "note": r.note or "",
+            }
+            for r in rules
+        ]
+
+    async def upsert_alert_rule(
+        self,
+        *,
+        rule_type: str,
+        symbol: str = "*",
+        threshold: float = 0.0,
+        enabled: bool = True,
+        cooldown_minutes: int = 30,
+        note: str = "",
+    ) -> dict[str, Any]:
+        """新增或更新一条复合结构预警规则（支持修改阈值、启停开关与冷却时间）。"""
+        await self._ensure_builtin_alert_rules()
+        clean_sym = "*" if symbol.strip() in ("", "*", "MARKET") else normalize_symbol(symbol)
+        if symbol.strip().upper() == "MARKET":
+            clean_sym = "MARKET"
+        now_dt = datetime.now(UTC)
+        async with self._db.session() as sess:
+            row = await sess.scalar(
+                select(AlertRule).where(
+                    AlertRule.symbol == clean_sym,
+                    AlertRule.rule_type == rule_type.strip(),
+                )
+            )
+            if row is None:
+                row = AlertRule(
+                    symbol=clean_sym,
+                    rule_type=rule_type.strip(),
+                    threshold=float(threshold),
+                    enabled=bool(enabled),
+                    cooldown_minutes=max(1, int(cooldown_minutes)),
+                    note=note.strip(),
+                    created_at=now_dt,
+                    updated_at=now_dt,
+                )
+                sess.add(row)
+                await sess.flush()
+            else:
+                row.threshold = float(threshold)
+                row.enabled = bool(enabled)
+                row.cooldown_minutes = max(1, int(cooldown_minutes))
+                if note.strip():
+                    row.note = note.strip()
+                row.updated_at = now_dt
+                await sess.flush()
+            return {
+                "id": row.id,
+                "symbol": row.symbol,
+                "rule_type": row.rule_type,
+                "threshold": float(row.threshold or 0.0),
+                "enabled": bool(row.enabled),
+                "cooldown_minutes": int(row.cooldown_minutes or 30),
+                "last_triggered_at": (
+                    row.last_triggered_at.isoformat() if row.last_triggered_at else None
+                ),
+                "note": row.note or "",
+            }
+
+    async def delete_alert_rule(self, rule_id: int) -> bool:
+        """删除用户自定义的预警规则（保护内置全局 '*' 规则不被误删，只允许禁用）。"""
+        async with self._db.session() as sess:
+            row = await sess.scalar(select(AlertRule).where(AlertRule.id == rule_id))
+            if row is None:
+                return False
+            if row.symbol == "*" and any(b["rule_type"] == row.rule_type for b in BUILTIN_STRUCTURAL_RULES):
+                row.enabled = False
+                row.updated_at = datetime.now(UTC)
+                return True
+            await sess.execute(delete(AlertRule).where(AlertRule.id == rule_id))
+            return True
 
     async def run_auction_brief(self, force: bool = False) -> dict[str, Any]:
         """09:26 早盘集合竞价异动与弱转强简报推送。"""
@@ -694,8 +834,438 @@ class AutomationAlertEngine:
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"盘中系统性风控巡检跳过: {exc}")
 
+        # 读取全局规则阈值字典，允许用户自定义触发阈值
+        all_rules = await self._ensure_builtin_alert_rules()
+        global_thresh = {r.rule_type: float(r.threshold or 0.0) for r in all_rules if r.symbol == "*"}
+
+        # 7. V4 复合结构预警：20 日放量突破 + SuperTrend(10,3) 趋势跌破 + 单日融资骤增
+        monitor_syms = list(held_syms | watched_syms)
+        if monitor_syms and lake_ref is not None:
+            try:
+                ext_bars = lake_ref.get_daily_bars_batch(monitor_syms, limit_per_symbol=40)
+            except Exception:  # noqa: BLE001
+                ext_bars = {}
+
+            vol_ratio_thr = max(1.0, global_thresh.get("breakout_20d", 1.5))
+            for sym in monitor_syms:
+                q = quote_map.get(sym)
+                df_b = ext_bars.get(sym)
+                if q is None or q.price <= 0 or df_b is None or df_b.is_empty() or len(df_b) < 22:
+                    continue
+                h_arr = np.asarray([float(x) for x in df_b["high"].to_list()], dtype=np.float64)
+                l_arr = np.asarray([float(x) for x in df_b["low"].to_list()], dtype=np.float64)
+                c_arr = np.asarray([float(x) for x in df_b["close"].to_list()], dtype=np.float64)
+                v_arr = np.asarray([float(x) for x in df_b["volume"].to_list()], dtype=np.float64)
+                nm = q.name or sym
+                role_txt = "持仓" if sym in held_syms else "自选"
+
+                # 7a. breakout_20d：现价站上前 20 日最高价且量比达标
+                prev_h20 = float(np.max(h_arr[-21:-1])) if len(h_arr) >= 21 else float(np.max(h_arr[:-1]))
+                avg_v5 = float(np.mean(v_arr[-6:-1])) if len(v_arr) >= 6 else float(np.mean(v_arr))
+                live_vr = float(q.volume_ratio or 0.0)
+                if live_vr <= 0 and avg_v5 > 0 and q.volume > 0:
+                    live_vr = q.volume / avg_v5
+                if prev_h20 > 0 and q.price > prev_h20 * 1.002 and live_vr >= vol_ratio_thr:
+                    if await self._check_and_mark_rule_cooldown(
+                        symbol=sym,
+                        rule_type="breakout_20d",
+                        cooldown_minutes=60,
+                        threshold=vol_ratio_thr,
+                        note=f"放量突破20日新高 ¥{prev_h20:.2f}",
+                        now_utc=dt_utc,
+                    ):
+                        payload = NotificationPayload(
+                            topic="structure.breakout_20d",
+                            priority=NotifyPriority.P1,
+                            title=f"放量突破20日新高：{nm} ({sym})",
+                            summary=f"【{role_txt}】现价 ¥{q.price:.2f}（{q.pct_chg:+.2f}%）突破前20日高点 ¥{prev_h20:.2f}，量比 {live_vr:.2f}x。",
+                            metrics=[
+                                MetricItem(label="最新价", value=f"¥{q.price:.2f}", trend="up"),
+                                MetricItem(label="20日高点", value=f"¥{prev_h20:.2f}", trend="neutral"),
+                                MetricItem(label="实时量比", value=f"{live_vr:.2f}x", trend="up"),
+                            ],
+                            markdown_body=f"- **形态触发**：{nm}（{sym}）放量上穿 20 日箱体压力 ¥{prev_h20:.2f}，可结合买前风控体检评估右击质量。",
+                            tags=["结构突破", "20日新高", role_txt],
+                            action_url=f"{self._web_base}/technical/{sym}",
+                            action_label="打开个股作战台",
+                        )
+                        res = await self._notifier.dispatch(payload)
+                        triggered.append({"type": "breakout_20d", "symbol": sym, "price": q.price, "results": res})
+
+                # 7b. supertrend_break：昨日处于 SuperTrend 多头且现价跌破 SuperTrend(10,3) 生命线
+                try:
+                    st_line, st_dir = TechnicalEngine._calc_supertrend(h_arr, l_arr, c_arr, period=10, multiplier=3.0)
+                    last_st = st_line[-1]
+                    prev_dir = st_dir[-2] if len(st_dir) >= 2 else st_dir[-1]
+                    if (
+                        last_st is not None
+                        and not np.isnan(last_st)
+                        and prev_dir == 1
+                        and q.price < float(last_st) * 0.998
+                    ):
+                        if await self._check_and_mark_rule_cooldown(
+                            symbol=sym,
+                            rule_type="supertrend_break",
+                            cooldown_minutes=60,
+                            threshold=float(last_st),
+                            note=f"跌破 SuperTrend(10,3) 趋势线 ¥{float(last_st):.2f}",
+                            now_utc=dt_utc,
+                        ):
+                            payload = NotificationPayload(
+                                topic="structure.supertrend_break",
+                                priority=NotifyPriority.P0 if sym in held_syms else NotifyPriority.P1,
+                                title=f"趋势破位预警：{nm} ({sym}) 跌破 SuperTrend",
+                                summary=f"【{role_txt}】现价 ¥{q.price:.2f} 已有效跌破 SuperTrend(10,3) 趋势生命线 ¥{float(last_st):.2f}，上升趋势结构遭破坏。",
+                                metrics=[
+                                    MetricItem(label="最新价", value=f"¥{q.price:.2f}", trend="down"),
+                                    MetricItem(label="SuperTrend 线", value=f"¥{float(last_st):.2f}", trend="warn"),
+                                    MetricItem(label="涨跌幅", value=f"{q.pct_chg:+.2f}%", trend="down"),
+                                ],
+                                markdown_body=f"- **趋势防守**：{nm}（{sym}）跌破动态 ATR 趋势下轨 ¥{float(last_st):.2f}，建议持仓严格对照止损/减仓纪律执行。",
+                                tags=["趋势破位", "SuperTrend", role_txt],
+                                action_url=f"{self._web_base}/technical/{sym}",
+                                action_label="查看个股 SuperTrend",
+                            )
+                            res = await self._notifier.dispatch(payload)
+                            triggered.append(
+                                {
+                                    "type": "supertrend_break",
+                                    "symbol": sym,
+                                    "supertrend": round(float(last_st), 3),
+                                    "results": res,
+                                }
+                            )
+                except Exception:  # noqa: BLE001
+                    pass
+
+        # 7c. margin_surge：监控池融资单日净买入骤增（最多抽检前 8 只避免外网压力）
+        if self._options is not None and monitor_syms:
+            margin_thr = max(500.0, global_thresh.get("margin_surge", 5000.0))
+            for sym in monitor_syms[:8]:
+                try:
+                    m_info = await self._options.fetch_stock_margin_history(sym, limit=3)
+                    latest_m = m_info.get("latest") if isinstance(m_info, dict) else None
+                    if latest_m is None:
+                        continue
+                    rz_net = float(latest_m.get("rz_net_buy_wan") or 0.0)
+                    if rz_net >= margin_thr and await self._check_and_mark_rule_cooldown(
+                        symbol=sym,
+                        rule_type="margin_surge",
+                        cooldown_minutes=180,
+                        threshold=margin_thr,
+                        note=f"单日融资净买入 +{rz_net:.0f} 万元",
+                        now_utc=dt_utc,
+                    ):
+                        q = quote_map.get(sym)
+                        nm = (q.name if q else "") or sym
+                        payload = NotificationPayload(
+                            topic="capital.margin_surge",
+                            priority=NotifyPriority.P1,
+                            title=f"杠杆异动：{nm} ({sym}) 融资净买 +{rz_net:.0f} 万",
+                            summary=f"最新融资净买入 +{rz_net:.0f} 万元（超过阈值 {margin_thr:.0f} 万），杠杆资金显著加仓，请结合主力净流辨别真加速还是散户接盘。",
+                            metrics=[
+                                MetricItem(label="融资净买入", value=f"+{rz_net:.0f}万", trend="warn"),
+                                MetricItem(label="触发阈值", value=f"{margin_thr:.0f}万", trend="neutral"),
+                            ],
+                            markdown_body=f"- **两融杠杆监控**：{nm}（{sym}）最新交易日（{latest_m.get('trade_date', '')}）融资净买入 +{rz_net:.0f} 万元。",
+                            tags=["融资骤增", "两融杠杆"],
+                            action_url=f"{self._web_base}/technical/{sym}",
+                            action_label="查看四维资金画像",
+                        )
+                        res = await self._notifier.dispatch(payload)
+                        triggered.append({"type": "margin_surge", "symbol": sym, "rz_net_buy_wan": rz_net, "results": res})
+                except Exception:  # noqa: BLE001
+                    continue
+
+        # 8. V4 衍生品极端预警：option_pcr_extreme / qvix_spike / cffex_short_surge
+        if self._options is not None:
+            try:
+                pulse = await self._options.get_intraday_derivatives_pulse()
+                oi_pcr = pulse.get("oi_pcr")
+                pcr_hi = max(70.0, global_thresh.get("option_pcr_extreme", 95.0))
+                if oi_pcr is not None and (float(oi_pcr) >= pcr_hi or float(oi_pcr) <= 55.0):
+                    if await self._check_and_mark_rule_cooldown(
+                        symbol="MARKET",
+                        rule_type="option_pcr_extreme",
+                        cooldown_minutes=90,
+                        threshold=float(oi_pcr),
+                        note=f"期权持仓 PCR 触及极值 {float(oi_pcr):.1f}%",
+                        now_utc=dt_utc,
+                    ):
+                        is_panic = float(oi_pcr) >= pcr_hi
+                        payload = NotificationPayload(
+                            topic="derivatives.option_pcr_extreme",
+                            priority=NotifyPriority.P1,
+                            title=f"期权情绪极值：持仓 PCR = {float(oi_pcr):.1f}%（{'极度恐慌/左侧窗口' if is_panic else '极度亢奋/防冲高回落'}）",
+                            summary=f"全市场 ETF 期权加权持仓 PCR 达 {float(oi_pcr):.1f}%，已触及极端阈值（>={pcr_hi:.0f}% 或 <=55%）。",
+                            metrics=[
+                                MetricItem(label="加权持仓 PCR", value=f"{float(oi_pcr):.1f}%", trend="down" if is_panic else "warn"),
+                                MetricItem(label="净 Gamma(GEX)", value=f"{pulse.get('net_gex_yi', '—')}亿", trend="neutral"),
+                            ],
+                            markdown_body="- **期权情绪含义**：高 PCR 反映认沽对冲极度拥挤（往往临近恐慌出清）；低 PCR 反映认购极度亢奋（严防追高回落）。",
+                            tags=["期权极值", "PCR"],
+                            action_url=f"{self._web_base}/options",
+                            action_label="打开期权与机构多空",
+                        )
+                        res = await self._notifier.dispatch(payload)
+                        triggered.append({"type": "option_pcr_extreme", "oi_pcr": oi_pcr, "results": res})
+
+                qvix_chg = pulse.get("qvix_chg_pct")
+                qvix_thr = max(3.0, global_thresh.get("qvix_spike", 10.0))
+                if qvix_chg is not None and float(qvix_chg) >= qvix_thr:
+                    if await self._check_and_mark_rule_cooldown(
+                        symbol="MARKET",
+                        rule_type="qvix_spike",
+                        cooldown_minutes=90,
+                        threshold=qvix_thr,
+                        note=f"QVIX 恐慌指数飙升 +{float(qvix_chg):.1f}%",
+                        now_utc=dt_utc,
+                    ):
+                        payload = NotificationPayload(
+                            topic="derivatives.qvix_spike",
+                            priority=NotifyPriority.P1,
+                            title=f"波动率飙升预警：510300 QVIX 单日暴涨 +{float(qvix_chg):.1f}%",
+                            summary=f"510300 期权隐含波动率 QVIX 最新 {pulse.get('qvix_value', '—')}（日变化 +{float(qvix_chg):.1f}%），市场尾部风险定价陡升。",
+                            metrics=[
+                                MetricItem(label="QVIX 最新", value=f"{pulse.get('qvix_value', '—')}", trend="warn"),
+                                MetricItem(label="单日涨幅", value=f"+{float(qvix_chg):.1f}%", trend="down"),
+                            ],
+                            markdown_body="- **风控提示**：波动率急剧扩张时，日内剧烈宽幅洗盘概率大增，请勿盲目加杠杆追高。",
+                            tags=["波动率预警", "QVIX"],
+                            action_url=f"{self._web_base}/options",
+                            action_label="查看 QVIX 波动率",
+                        )
+                        res = await self._notifier.dispatch(payload)
+                        triggered.append({"type": "qvix_spike", "qvix_chg_pct": qvix_chg, "results": res})
+
+                im_chg = pulse.get("cffex_im_net_chg")
+                if_chg = pulse.get("cffex_if_net_chg")
+                worst_chg = min(
+                    [float(x) for x in (im_chg, if_chg) if x is not None],
+                    default=0.0,
+                )
+                cffex_thr = max(500.0, global_thresh.get("cffex_short_surge", 3000.0))
+                if worst_chg <= -cffex_thr:
+                    if await self._check_and_mark_rule_cooldown(
+                        symbol="MARKET",
+                        rule_type="cffex_short_surge",
+                        cooldown_minutes=120,
+                        threshold=cffex_thr,
+                        note=f"中金所前20机构净单骤变 {worst_chg:+.0f} 手",
+                        now_utc=dt_utc,
+                    ):
+                        prod = "IM(中证1000)" if (im_chg is not None and float(im_chg) == worst_chg) else "IF(沪深300)"
+                        payload = NotificationPayload(
+                            topic="derivatives.cffex_short_surge",
+                            priority=NotifyPriority.P1,
+                            title=f"中金所机构大幅加空：{prod} 前20席位单日 {worst_chg:+.0f} 手",
+                            summary=f"中金所 {prod} 前 20 机构席位单日净多空变动 {worst_chg:+.0f} 手（超阈值 {cffex_thr:.0f} 手），机构对冲压制增强。",
+                            metrics=[
+                                MetricItem(label="触发品种", value=prod, trend="warn"),
+                                MetricItem(label="净单变动", value=f"{worst_chg:+.0f}手", trend="down"),
+                            ],
+                            markdown_body="- **对冲信号**：机构在股指期货端密集增加空头对冲头寸，请防范次日指数冲高回落与中小盘抽血。",
+                            tags=["中金所机构", "净空骤增"],
+                            action_url=f"{self._web_base}/options",
+                            action_label="查看中金所机构多空",
+                        )
+                        res = await self._notifier.dispatch(payload)
+                        triggered.append({"type": "cffex_short_surge", "net_chg": worst_chg, "results": res})
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"衍生品极端预警巡检跳过: {exc}")
+
         self._last_runs["intraday_alerts"] = dt_cn.strftime("%Y-%m-%d %H:%M:%S")
         return {"job": "intraday_alerts", "triggered_count": len(triggered), "triggered": triggered}
+
+    async def run_personal_brief(self, push: bool = True, force: bool = True) -> dict[str, Any]:
+        """生成（并可选推送）个人专属自选+持仓盘前/盘后战术作战简报。"""
+        cfg = await self.get_config()
+        if not force and (not cfg.get("personal_brief_enabled", True) or not trading_calendar.is_trading_day()):
+            return {"skipped": True, "reason": "未开启或非交易日"}
+
+        dt_cn = datetime.now(CN_TZ)
+        async with self._db.session() as sess:
+            pf_rows = (await sess.execute(select(PortfolioPosition).order_by(PortfolioPosition.id.asc()))).scalars().all()
+            wl_rows = (await sess.execute(select(WatchlistItem).order_by(WatchlistItem.id.asc()))).scalars().all()
+
+        held = [p for p in pf_rows if p.shares > 0]
+        watched = [w for w in wl_rows if w.symbol not in {p.symbol for p in held}]
+        all_syms = [p.symbol for p in held] + [w.symbol for w in watched]
+
+        quote_map: dict[str, Any] = {}
+        if all_syms:
+            if self._universe is not None:
+                quote_map.update(self._universe.get_latest_quotes_map())
+            missing = [s for s in all_syms if s not in quote_map]
+            if missing:
+                try:
+                    fetched, _ = await self._router.fetch_spot_quotes(missing[:30])
+                    for q in fetched:
+                        quote_map[q.symbol] = q
+                except Exception:  # noqa: BLE001
+                    pass
+
+        # 市场五维共振温度
+        resonance: dict[str, Any] = {}
+        if self._macro is not None:
+            try:
+                resonance = await self._macro.get_five_dim_cycle_resonance(options_engine=self._options)
+            except Exception:  # noqa: BLE001
+                resonance = {}
+
+        # 读取日线计算 SuperTrend 与 20 日高低位
+        lake_ref = getattr(self._short_term, "_lake", None)
+        bars_map: dict[str, Any] = {}
+        if all_syms and lake_ref is not None:
+            try:
+                bars_map = lake_ref.get_daily_bars_batch(all_syms[:30], limit_per_symbol=35)
+            except Exception:  # noqa: BLE001
+                bars_map = {}
+
+        def _struct_levels(sym: str, fallback_px: float) -> dict[str, Any]:
+            df_b = bars_map.get(sym)
+            if df_b is None or df_b.is_empty() or len(df_b) < 12:
+                return {"supertrend": None, "supertrend_dir": None, "high_20d": None, "low_20d": None}
+            h = np.asarray([float(x) for x in df_b["high"].to_list()], dtype=np.float64)
+            lo = np.asarray([float(x) for x in df_b["low"].to_list()], dtype=np.float64)
+            c = np.asarray([float(x) for x in df_b["close"].to_list()], dtype=np.float64)
+            st_line, st_dir = TechnicalEngine._calc_supertrend(h, lo, c, 10, 3.0)
+            st_val = round(float(st_line[-1]), 3) if not np.isnan(st_line[-1]) else None
+            return {
+                "supertrend": st_val,
+                "supertrend_dir": int(st_dir[-1]),
+                "high_20d": round(float(np.max(h[-20:])), 3),
+                "low_20d": round(float(np.min(lo[-20:])), 3),
+            }
+
+        # 1. 持仓诊断摘要
+        holdings_brief: list[dict[str, Any]] = []
+        risk_warnings: list[str] = []
+        for p in held:
+            q = quote_map.get(p.symbol)
+            px = float(q.price) if q and q.price > 0 else float(p.avg_cost)
+            pct = float(q.pct_chg) if q else 0.0
+            pnl_pct = round((px - p.avg_cost) / p.avg_cost * 100.0, 2) if p.avg_cost > 0 else 0.0
+            lv = _struct_levels(p.symbol, px)
+            action = "持有观察"
+            if p.stop_loss and px <= p.stop_loss:
+                action = "触发硬止损红线"
+                risk_warnings.append(f"持仓 {p.name or p.symbol} 现价 ¥{px:.2f} 已跌破止损线 ¥{p.stop_loss:.2f}")
+            elif lv["supertrend"] and lv["supertrend_dir"] == -1:
+                action = "SuperTrend 空头防守"
+                risk_warnings.append(f"持仓 {p.name or p.symbol} 位于 SuperTrend(¥{lv['supertrend']:.2f}) 下方")
+            elif p.target_price and px >= p.target_price:
+                action = "已达目标位·分批止盈"
+            holdings_brief.append(
+                {
+                    "symbol": p.symbol,
+                    "name": p.name or (q.name if q else p.symbol),
+                    "price": round(px, 3),
+                    "pct_chg": round(pct, 2),
+                    "avg_cost": round(float(p.avg_cost), 3),
+                    "pnl_pct": pnl_pct,
+                    "stop_loss": p.stop_loss,
+                    "target_price": p.target_price,
+                    "supertrend": lv["supertrend"],
+                    "action": action,
+                }
+            )
+
+        # 2. 自选关注摘要（最多 10 只）
+        watchlist_brief: list[dict[str, Any]] = []
+        for w in watched[:10]:
+            q = quote_map.get(w.symbol)
+            px = float(q.price) if q and q.price > 0 else 0.0
+            pct = float(q.pct_chg) if q else 0.0
+            lv = _struct_levels(w.symbol, px)
+            hint = "区间震荡"
+            if lv["high_20d"] and px > 0 and px >= lv["high_20d"] * 0.985:
+                hint = f"逼近/突破20日高点(¥{lv['high_20d']:.2f})"
+            elif lv["supertrend"] and lv["supertrend_dir"] == 1:
+                hint = f"多头趋势(支撑 ¥{lv['supertrend']:.2f})"
+            elif lv["supertrend"] and lv["supertrend_dir"] == -1:
+                hint = f"空头压制(阻力 ¥{lv['supertrend']:.2f})"
+            watchlist_brief.append(
+                {
+                    "symbol": w.symbol,
+                    "name": w.name or (q.name if q else w.symbol),
+                    "price": round(px, 3),
+                    "pct_chg": round(pct, 2),
+                    "high_20d": lv["high_20d"],
+                    "supertrend": lv["supertrend"],
+                    "hint": hint,
+                }
+            )
+
+        temp_score = resonance.get("temperature_score")
+        regime_label = resonance.get("regime_label") or "震荡轮动期"
+        pos_advice = resonance.get("position_advice") or "按计划控制仓位"
+
+        md_lines = [
+            f"### 个人专属战术简报（{dt_cn.strftime('%Y-%m-%d %H:%M')}）",
+            f"- **大盘五维周期温度**：{temp_score if temp_score is not None else '—'} / 100（{regime_label}）· 仓位纪律：{pos_advice}",
+        ]
+        if risk_warnings:
+            md_lines.append("- **优先风控警示**：")
+            for rw in risk_warnings[:5]:
+                md_lines.append(f"  - ⚠️ {rw}")
+        if holdings_brief:
+            md_lines.append(f"- **模拟持仓跟踪（{len(holdings_brief)} 只）**：")
+            for h_item in holdings_brief[:8]:
+                md_lines.append(
+                    f"  - **{h_item['name']}**（{h_item['symbol']}）：现价 ¥{h_item['price']:.2f}，"
+                    f"浮盈 {h_item['pnl_pct']:+.2f}%，SuperTrend ¥{h_item['supertrend'] or '—'} → **{h_item['action']}**"
+                )
+        else:
+            md_lines.append("- **模拟持仓跟踪**：当前空仓（可在「每日复盘」或「市场全景」录入持仓）。")
+        if watchlist_brief:
+            md_lines.append(f"- **核心自选锚点（{len(watchlist_brief)} 只）**：")
+            for w_item in watchlist_brief[:6]:
+                md_lines.append(
+                    f"  - {w_item['name']}（{w_item['symbol']}）：¥{w_item['price']:.2f}（{w_item['pct_chg']:+.2f}%）· {w_item['hint']}"
+                )
+
+        markdown_body = "\n".join(md_lines)
+        push_results: list[dict[str, Any]] = []
+        if push:
+            payload = NotificationPayload(
+                topic="personal.tactical_brief",
+                priority=NotifyPriority.P1,
+                title=f"个人专属战术简报 · 周期温度 {temp_score if temp_score is not None else '—'} ({regime_label})",
+                summary=f"持仓 {len(holdings_brief)} 只、自选 {len(watchlist_brief)} 只、风控警示 {len(risk_warnings)} 条；仓位纪律：{pos_advice}",
+                metrics=[
+                    MetricItem(
+                        label="五维周期温度",
+                        value=f"{temp_score if temp_score is not None else '—'} / 100",
+                        trend="up" if (temp_score or 50) <= 35 else ("down" if (temp_score or 50) >= 75 else "neutral"),
+                    ),
+                    MetricItem(label="持仓 / 自选", value=f"{len(holdings_brief)} / {len(watchlist_brief)}", trend="neutral"),
+                    MetricItem(label="风控警示", value=f"{len(risk_warnings)} 条", trend="warn" if risk_warnings else "up"),
+                ],
+                markdown_body=markdown_body,
+                tags=["专属简报", regime_label],
+                action_url=f"{self._web_base}/review",
+                action_label="打开每日复盘与持仓诊断",
+            )
+            push_results = await self._notifier.dispatch(payload)
+            self._last_runs["personal_brief"] = dt_cn.strftime("%Y-%m-%d %H:%M:%S")
+
+        return {
+            "job": "personal_brief",
+            "as_of": dt_cn.strftime("%Y-%m-%d %H:%M:%S"),
+            "market_tone": {
+                "temperature_score": temp_score,
+                "regime_label": regime_label,
+                "position_advice": pos_advice,
+                "resonance_alerts": resonance.get("resonance_alerts") or [],
+            },
+            "holdings_brief": holdings_brief,
+            "watchlist_brief": watchlist_brief,
+            "risk_warnings": risk_warnings,
+            "markdown_body": markdown_body,
+            "pushed": push,
+            "results": push_results,
+        }
 
     async def run_auction_tick_capture(self, phase: str) -> dict[str, Any]:
         """后台三时点自动定格全市场集合竞价快照（09:19:50 / 09:20:08 / 09:25:05, FIX-01）。"""
