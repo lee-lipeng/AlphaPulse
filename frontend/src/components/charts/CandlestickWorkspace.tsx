@@ -18,6 +18,7 @@ import {
   type Time,
 } from "lightweight-charts";
 import {
+  Anchor,
   GitCommitHorizontal,
   Loader2,
   Minus,
@@ -38,12 +39,13 @@ import type {
   KlineBar,
   KlineNewsEvent,
   KlinePeriod,
+  PluginIndicatorMeta,
   TechnicalDivergence,
   UnfilledGapZone,
 } from "../../types/market";
 
 export type MainOverlayMode = "ma" | "boll" | "expma" | "bbi" | "sar" | "supertrend" | "none";
-export type SubIndicatorMode =
+export type BuiltinSubIndicatorMode =
   | "macd"
   | "kdj"
   | "rsi"
@@ -54,7 +56,8 @@ export type SubIndicatorMode =
   | "squeeze"
   | "mfi"
   | "rs";
-export type DrawingToolMode = "none" | "hline" | "ray" | "channel" | "fib" | "measure";
+export type SubIndicatorMode = BuiltinSubIndicatorMode | `plugin:${string}`;
+export type DrawingToolMode = "none" | "hline" | "ray" | "channel" | "fib" | "measure" | "avwap";
 
 interface DrawingPoint {
   time: Time;
@@ -73,6 +76,7 @@ interface Props {
   symbol?: string;
   bars: KlineBar[];
   indicators: Record<string, Array<number | null>>;
+  pluginIndicators?: PluginIndicatorMeta[];
   period?: KlinePeriod;
   overlay: MainOverlayMode;
   subChart: SubIndicatorMode;
@@ -101,7 +105,7 @@ const PERIOD_LABELS: Record<KlinePeriod, string> = {
   month: "月K",
 };
 
-const SUB_TITLES: Record<SubIndicatorMode, string> = {
+const SUB_TITLES: Record<BuiltinSubIndicatorMode, string> = {
   macd: "MACD (12, 26, 9)",
   kdj: "KDJ (9, 3, 3)",
   rsi: "RSI (6, 12, 24)",
@@ -113,6 +117,11 @@ const SUB_TITLES: Record<SubIndicatorMode, string> = {
   mfi: "MFI(14) / CMF(20)",
   rs: "RS 相对强度 vs 基准",
 };
+
+function shortPluginSeriesLabel(pluginId: string, fullKey: string): string {
+  const prefix = `ext_${pluginId}_`;
+  return fullKey.startsWith(prefix) ? fullKey.slice(prefix.length).toUpperCase() : fullKey;
+}
 
 const ALL_MA_KEYS = ["ma5", "ma10", "ma20", "ma30", "ma60", "ma120", "ma250"] as const;
 type MaKey = (typeof ALL_MA_KEYS)[number];
@@ -209,6 +218,7 @@ export function CandlestickWorkspace({
   symbol = "",
   bars,
   indicators,
+  pluginIndicators = [],
   period = "day",
   overlay,
   subChart,
@@ -250,6 +260,15 @@ export function CandlestickWorkspace({
     ma120: false,
     ma250: false,
   });
+  const [enabledPluginOverlays, setEnabledPluginOverlays] = useState<Record<string, boolean>>({});
+  const overlayPlugins = useMemo(
+    () => pluginIndicators.filter((p) => p.overlay && p.series_keys.length > 0),
+    [pluginIndicators]
+  );
+  const pluginById = useMemo(
+    () => new Map(pluginIndicators.map((p) => [p.plugin_id, p])),
+    [pluginIndicators]
+  );
 
   // 窗格 1 高度支持鼠标拖拽调节
   const [mainHeight, setMainHeight] = useState<number>(() =>
@@ -768,6 +787,51 @@ export function CandlestickWorkspace({
           bearLine.setData(buildLineData(chartTimes, bearArr));
         }
       }
+
+      // 渲染已勾选的外部技术指标插件主图叠加序列（plugins/indicators/ overlay=True）
+      const extPalette = [
+        tokens.accent,
+        palette.seriesSecondary,
+        palette.ma20,
+        palette.seriesTertiary,
+      ];
+      let extColorIdx = 0;
+      for (const plg of overlayPlugins) {
+        if (!enabledPluginOverlays[plg.plugin_id]) continue;
+        for (const sKey of plg.series_keys) {
+          const rawArr = safeIndicators[sKey];
+          if (!rawArr || !rawArr.some((v) => v !== null && v !== undefined && !Number.isNaN(v))) {
+            continue;
+          }
+          // 对缠论结构插件（笔/中枢ZG/中枢ZD）施加语义化视觉分层，其余插件循环多色调色板
+          const isChanBi = sKey === "ext_chan_bi";
+          const isChanZg = sKey === "ext_chan_hub_zg";
+          const isChanZd = sKey === "ext_chan_hub_zd";
+          const lineColor = isChanBi
+            ? tokens.accent
+            : isChanZg
+              ? tokens.up
+              : isChanZd
+                ? tokens.down
+                : extPalette[extColorIdx % extPalette.length];
+          const lineStyle = isChanBi
+            ? LineStyle.Solid
+            : isChanZg || isChanZd
+              ? LineStyle.Dashed
+              : extColorIdx % 2 === 1
+                ? LineStyle.Dashed
+                : LineStyle.Solid;
+          const line = mainChart.addLineSeries({
+            color: lineColor,
+            lineWidth: isChanBi ? 2 : isChanZg || isChanZd ? 1 : 2,
+            lineStyle,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          });
+          line.setData(buildLineData(chartTimes, rawArr));
+          extColorIdx += 1;
+        }
+      }
     }
 
     // IND-05：在主图渲染所有持久化画线
@@ -781,6 +845,33 @@ export function CandlestickWorkspace({
           axisLabelVisible: true,
           title: `水平 ${formatPrice(d.p1.price, precision)}`,
         });
+      } else if (d.kind === "avwap") {
+        // Anchored VWAP：从用户点击锚定 K 线起向后累计 (典型价 × 成交量) / 累计成交量
+        const startIdx = Math.max(0, Math.min(safeBars.length - 1, d.p1.barIdx));
+        let cumPv = 0;
+        let cumVol = 0;
+        const avwapData: Array<{ time: Time; value: number }> = [];
+        for (let k = startIdx; k < safeBars.length; k++) {
+          const b = safeBars[k];
+          const tp = (b.high + b.low + b.close) / 3;
+          const v = Math.max(b.volume || 0, 1e-6);
+          cumPv += tp * v;
+          cumVol += v;
+          if (cumVol > 0) {
+            avwapData.push({ time: chartTimes[k], value: Number((cumPv / cumVol).toFixed(precision)) });
+          }
+        }
+        if (avwapData.length > 0) {
+          const avwapSeries = mainChart.addLineSeries({
+            color: palette.seriesSecondary,
+            lineWidth: 2,
+            lineStyle: LineStyle.Solid,
+            priceLineVisible: false,
+            lastValueVisible: true,
+            title: `AVWAP(${String(safeBars[startIdx]?.time || "").slice(5, 10)})`,
+          });
+          avwapSeries.setData(avwapData);
+        }
       } else if (d.kind === "fib" && d.p2) {
         const hi = Math.max(d.p1.price, d.p2.price);
         const lo = Math.min(d.p1.price, d.p2.price);
@@ -1195,6 +1286,65 @@ export function CandlestickWorkspace({
           valueByTime: buildValidValueMap(chartTimes, safeIndicators.rs_line),
         };
       }
+      if (mode.startsWith("plugin:")) {
+        const pid = mode.slice("plugin:".length);
+        const plg = pluginById.get(pid);
+        const extColors = [
+          tokens.accent,
+          palette.ma20,
+          palette.seriesSecondary,
+          palette.ma5,
+        ];
+        let leadSeries: ISeriesApi<"Line"> | null = null;
+        let leadKey = "";
+        let hasPos = false;
+        let hasNeg = false;
+        for (const [idx, sKey] of (plg?.series_keys || []).entries()) {
+          const arr = safeIndicators[sKey];
+          if (!arr) continue;
+          for (const v of arr) {
+            if (v != null && !Number.isNaN(v)) {
+              if (v > 0) hasPos = true;
+              if (v < 0) hasNeg = true;
+            }
+          }
+          const line = chartApi.addLineSeries({
+            color: extColors[idx % extColors.length],
+            lineWidth: idx === 0 ? 2 : 1,
+            lineStyle: idx > 0 ? LineStyle.Dashed : LineStyle.Solid,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          });
+          line.setData(buildLineData(allTimeline, arr));
+          if (!leadSeries) {
+            leadSeries = line;
+            leadKey = sKey;
+          }
+        }
+        if (leadSeries && hasPos && hasNeg) {
+          leadSeries.createPriceLine({
+            price: 0,
+            color: tokens.lineStrong,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: false,
+            title: "0",
+          });
+        }
+        if (!leadSeries) {
+          leadSeries = chartApi.addLineSeries({
+            color: tokens.accent,
+            lineWidth: 1,
+            priceLineVisible: false,
+            lastValueVisible: false,
+          });
+        }
+        return {
+          chart: chartApi,
+          series: leadSeries,
+          valueByTime: leadKey ? buildValidValueMap(chartTimes, safeIndicators[leadKey]) : new Map(),
+        };
+      }
       let leadDmi: ISeriesApi<"Line"> | null = null;
       for (const [k, col, w] of [
         ["dmi_pdi", tokens.up, 1],
@@ -1388,8 +1538,12 @@ export function CandlestickWorkspace({
       if (idx === undefined || px === null || !Number.isFinite(px)) return;
 
       const pt: DrawingPoint = { time: param.time, barIdx: idx, price: Number(px.toFixed(precision)) };
-      if (tool === "hline") {
-        setDrawings((prev) => [...prev, { id: `${Date.now()}`, kind: "hline", p1: pt }]);
+      if (tool === "hline" || tool === "avwap") {
+        setDrawings((prev) => [...prev, { id: `${Date.now()}`, kind: tool, p1: pt }]);
+        if (tool === "avwap") {
+          const dtStr = String(safeBars[idx]?.time || "").slice(0, 10);
+          setMeasureNote(`已锚定 Anchored VWAP（起点 ${dtStr} · ${formatPrice(pt.price, precision)}）`);
+        }
         setDrawTool("none");
         return;
       }
@@ -1463,6 +1617,9 @@ export function CandlestickWorkspace({
     divergences,
     drawings,
     mainHeight,
+    overlayPlugins,
+    enabledPluginOverlays,
+    pluginById,
   ]);
 
   const startResizeMain = (e: React.MouseEvent) => {
@@ -1591,6 +1748,25 @@ export function CandlestickWorkspace({
         <>
           <span className="text-accent">RS:{fmtInd(indAt("rs_line"), 2)}</span>
           <span style={{ color: livePalette.ma20 }}>RS_MA20:{fmtInd(indAt("rs_ma20"), 2)}</span>
+        </>
+      );
+    }
+    if (mode.startsWith("plugin:")) {
+      const pid = mode.slice("plugin:".length);
+      const plg = pluginById.get(pid);
+      if (!plg || plg.series_keys.length === 0) {
+        return <span className="text-faint">插件指标暂无数据</span>;
+      }
+      return (
+        <>
+          {plg.series_keys.map((sKey, idx) => (
+            <span
+              key={sKey}
+              className={idx === 0 ? "text-accent" : "text-muted"}
+            >
+              {shortPluginSeriesLabel(plg.plugin_id, sKey)}:{fmtInd(indAt(sKey), 3)}
+            </span>
+          ))}
         </>
       );
     }
@@ -1738,6 +1914,16 @@ export function CandlestickWorkspace({
               {indAt("supertrend_dir") === 1 ? "(多头)" : indAt("supertrend_dir") === -1 ? "(空头)" : ""}
             </span>
           )}
+          {period !== "1m" &&
+            overlayPlugins
+              .filter((p) => enabledPluginOverlays[p.plugin_id])
+              .flatMap((p) =>
+                p.series_keys.map((sKey) => (
+                  <span key={sKey} className="text-accent">
+                    {shortPluginSeriesLabel(p.plugin_id, sKey)}:{fmtInd(indAt(sKey), precision)}
+                  </span>
+                ))
+              )}
         </div>
       </div>
 
@@ -1760,6 +1946,33 @@ export function CandlestickWorkspace({
                   {k.replace("ma", "")}
                 </button>
               ))}
+            </div>
+          )}
+          {period !== "1m" && overlayPlugins.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1 border-r border-line pr-1.5">
+              {overlayPlugins.map((plg) => {
+                const active = Boolean(enabledPluginOverlays[plg.plugin_id]);
+                return (
+                  <button
+                    key={plg.plugin_id}
+                    type="button"
+                    onClick={() =>
+                      setEnabledPluginOverlays((prev) => ({
+                        ...prev,
+                        [plg.plugin_id]: !prev[plg.plugin_id],
+                      }))
+                    }
+                    className={`rounded-[3px] border px-1.5 py-0.5 transition-colors ${
+                      active
+                        ? "border-accent bg-accent-deep font-medium text-accent"
+                        : "border-line bg-canvas text-muted hover:border-line-strong hover:text-fg"
+                    }`}
+                    title={`叠加技术指标插件：${plg.name}`}
+                  >
+                    +{plg.name}
+                  </button>
+                );
+              })}
             </div>
           )}
           {period !== "1m" && (
@@ -1813,6 +2026,7 @@ export function CandlestickWorkspace({
           {(
             [
               ["hline", "水平线", Minus],
+              ["avwap", "锚定VWAP", Anchor],
               ["ray", "趋势线", TrendingUp],
               ["channel", "通道", SlidersHorizontal],
               ["fib", "黄金分割", GitCommitHorizontal],
@@ -2073,7 +2287,11 @@ export function CandlestickWorkspace({
         {/* 窗格 3：主副图指标 */}
         <div className="panel-head border-t border-line py-1">
           <div className="flex items-center gap-2">
-            <span className="panel-meta">{SUB_TITLES[subChart]}</span>
+            <span className="panel-meta">
+              {subChart.startsWith("plugin:")
+                ? `插件 · ${pluginById.get(subChart.slice("plugin:".length))?.name || subChart}`
+                : SUB_TITLES[subChart as BuiltinSubIndicatorMode]}
+            </span>
             {divergences
               .filter((d) => d.indicator === subChart)
               .slice(-1)
@@ -2098,7 +2316,12 @@ export function CandlestickWorkspace({
         {subChart2 !== "none" && (
           <>
             <div className="panel-head border-t border-line py-1">
-              <span className="panel-meta">副图2 · {SUB_TITLES[subChart2]}</span>
+              <span className="panel-meta">
+                副图2 ·{" "}
+                {subChart2.startsWith("plugin:")
+                  ? `插件 · ${pluginById.get(subChart2.slice("plugin:".length))?.name || subChart2}`
+                  : SUB_TITLES[subChart2 as BuiltinSubIndicatorMode]}
+              </span>
               <div className="num flex items-center gap-3 text-2xs">
                 {renderSubReadout(subChart2)}
               </div>

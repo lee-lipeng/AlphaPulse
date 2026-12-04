@@ -14,10 +14,12 @@ import {
   Bell,
   Bot,
   Calculator,
+  Columns2,
   Compass,
   ExternalLink,
   Flame,
   Layers,
+  PlayCircle,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -30,6 +32,7 @@ import {
   type SubIndicatorMode,
 } from "../components/charts/CandlestickWorkspace";
 import { ChipProfileChart } from "../components/charts/ChipProfileChart";
+import { BarReplayTrainer } from "../components/widgets/BarReplayTrainer";
 import { PreTradeChecklistCard } from "../components/widgets/PreTradeChecklistCard";
 import { StockDerivativesPanel } from "../components/widgets/StockDerivativesPanel";
 import {
@@ -70,6 +73,9 @@ export function TechnicalPage() {
   const [subChart, setSubChart] = useState<SubIndicatorMode>("macd");
   const [subChart2, setSubChart2] = useState<SubIndicatorMode | "none">("none");
   const [showChipFlame, setShowChipFlame] = useState(true);
+  const [splitView, setSplitView] = useState(false);
+  const [secondaryPeriod, setSecondaryPeriod] = useState<KlinePeriod>("60m");
+  const [replayOpen, setReplayOpen] = useState(false);
   const [tapeTab, setTapeTab] = useState<"orderbook" | "ticks">("orderbook");
 
   const [alertAbove, setAlertAbove] = useState("");
@@ -90,6 +96,14 @@ export function TechnicalPage() {
     queryFn: ({ signal }) => api.getKline(symbol, adjust, 240, false, period, { signal }),
     placeholderData: keepPreviousData,
     staleTime: 20_000,
+  });
+
+  const secondaryKlineQuery = useQuery({
+    queryKey: ["kline", symbol, secondaryPeriod, adjust],
+    queryFn: ({ signal }) => api.getKline(symbol, adjust, 180, false, secondaryPeriod, { signal }),
+    enabled: splitView && secondaryPeriod !== period,
+    placeholderData: keepPreviousData,
+    staleTime: 25_000,
   });
 
   const fundQuery = useQuery({
@@ -632,7 +646,14 @@ export function TechnicalPage() {
             <Segmented<SubIndicatorMode>
               size="sm"
               ariaLabel="副图指标"
-              value={subChart}
+              value={
+                subChart.startsWith("plugin:") &&
+                !(data?.plugin_indicators || []).some(
+                  (p) => !p.overlay && `plugin:${p.plugin_id}` === subChart
+                )
+                  ? "macd"
+                  : subChart
+              }
               onChange={setSubChart}
               options={[
                 { value: "macd", label: "MACD" },
@@ -645,6 +666,12 @@ export function TechnicalPage() {
                 { value: "obv", label: "OBV" },
                 { value: "wr", label: "WR" },
                 { value: "dmi", label: "DMI" },
+                ...(data?.plugin_indicators || [])
+                  .filter((p) => !p.overlay)
+                  .map((p) => ({
+                    value: `plugin:${p.plugin_id}` as SubIndicatorMode,
+                    label: p.name,
+                  })),
               ]}
             />
             <button
@@ -663,7 +690,7 @@ export function TechnicalPage() {
             >
               {subChart2 !== "none" ? `副图2:${subChart2.toUpperCase()}` : "+双副图"}
             </button>
-            {period === "day" && (
+            {period !== "1m" && (
               <button
                 type="button"
                 onClick={() => setShowChipFlame((v) => !v)}
@@ -672,11 +699,62 @@ export function TechnicalPage() {
                     ? "border-accent bg-accent-deep text-accent"
                     : "border-line bg-canvas text-muted hover:border-line-strong hover:text-fg"
                 }`}
-                title="展开或收起右侧筹码分布火焰图 (CYQ)"
+                title="展开或收起右侧筹码火焰图 (CYQ) 与量价分布 (VPVR)"
               >
                 <Layers className="h-3 w-3" />
-                筹码峰
+                筹码/VPVR
               </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setSplitView((prev) => {
+                  const next = !prev;
+                  if (next && secondaryPeriod === period) {
+                    setSecondaryPeriod(period === "day" ? "60m" : "day");
+                  }
+                  return next;
+                });
+              }}
+              className={`inline-flex items-center gap-1 rounded-[3px] border px-2 py-0.5 text-2xs transition-colors ${
+                splitView
+                  ? "border-accent bg-accent-deep text-accent"
+                  : "border-line bg-canvas text-muted hover:border-line-strong hover:text-fg"
+              }`}
+              title="开启或关闭双周期并排联屏（如 日K + 60m / 日K + 分时）"
+            >
+              <Columns2 className="h-3 w-3" />
+              双周期联屏
+            </button>
+            {period === "day" && (
+              <button
+                type="button"
+                onClick={() => setReplayOpen((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-[3px] border px-2 py-0.5 text-2xs transition-colors ${
+                  replayOpen
+                    ? "border-accent bg-accent-deep text-accent"
+                    : "border-line bg-canvas text-muted hover:border-line-strong hover:text-fg"
+                }`}
+                title="开启历史 K 线 Bar Replay 盲测盘感训练器（A股 T+1 仿真，不污染模拟账本）"
+              >
+                <PlayCircle className="h-3 w-3" />
+                盲测训练
+              </button>
+            )}
+            {splitView && (
+              <Segmented<KlinePeriod>
+                size="sm"
+                ariaLabel="副屏联屏周期"
+                value={secondaryPeriod}
+                onChange={setSecondaryPeriod}
+                options={[
+                  { value: "1m", label: "副:分时" },
+                  { value: "15m", label: "副:15m" },
+                  { value: "60m", label: "副:60m" },
+                  { value: "day", label: "副:日K" },
+                  { value: "week", label: "副:周K" },
+                ]}
+              />
             )}
           </div>
 
@@ -794,12 +872,23 @@ export function TechnicalPage() {
             }
           >
             {data && (
+              <div className="space-y-3">
+                {replayOpen && period === "day" && (
+                  <BarReplayTrainer
+                    symbol={currentSymbol}
+                    name={q?.name || data.name}
+                    bars={data.bars}
+                    precision={priceDigits}
+                    onClose={() => setReplayOpen(false)}
+                  />
+                )}
               <div className="flex flex-col gap-3 @[820px]/main:flex-row @[820px]/main:items-start">
                 <div className="min-w-0 flex-1">
                   <CandlestickWorkspace
                     symbol={currentSymbol}
                     bars={data.bars}
                     indicators={data.indicators}
+                    pluginIndicators={data.plugin_indicators || []}
                     period={period}
                     overlay={overlay}
                     subChart={subChart}
@@ -949,15 +1038,55 @@ export function TechnicalPage() {
                     </div>
                   </aside>
                 )}
-                {period === "day" && showChipFlame && (
+                {period !== "1m" && showChipFlame && !splitView && (
                   <aside className="panel w-full shrink-0 overflow-hidden @[820px]/main:w-[196px]">
                     <div className="panel-head py-1.5">
-                      <span className="panel-title text-xs">筹码火焰峰</span>
-                      <span className="panel-meta">CYQ</span>
+                      <span className="panel-title text-xs">筹码 / VPVR</span>
+                      <span className="panel-meta">{period === "day" ? "CYQ·VPVR" : "VPVR"}</span>
                     </div>
-                    <ChipProfileChart chip={data.chip_summary} precision={priceDigits} height={370} />
+                    <ChipProfileChart
+                      chip={period === "day" ? data.chip_summary : null}
+                      bars={data.bars}
+                      precision={priceDigits}
+                      height={370}
+                    />
                   </aside>
                 )}
+                {splitView && (
+                  <div className="min-w-0 flex-1">
+                    {secondaryPeriod === period ? (
+                      <div className="panel flex h-[540px] items-center justify-center text-xs text-faint">
+                        请选择与主周期不同的副屏周期以开启联屏对照
+                      </div>
+                    ) : secondaryKlineQuery.data ? (
+                      <CandlestickWorkspace
+                        symbol={currentSymbol}
+                        bars={secondaryKlineQuery.data.bars}
+                        indicators={secondaryKlineQuery.data.indicators}
+                        pluginIndicators={secondaryKlineQuery.data.plugin_indicators || []}
+                        period={secondaryPeriod}
+                        overlay={overlay}
+                        subChart={subChart}
+                        subChart2="none"
+                        precision={priceDigits}
+                        prevClose={q?.prev_close || secondaryKlineQuery.data.quote?.prev_close}
+                        upLimit={secondaryKlineQuery.data.up_limit}
+                        downLimit={secondaryKlineQuery.data.down_limit}
+                        volFlags={secondaryKlineQuery.data.vol_flags || []}
+                        candleTags={secondaryKlineQuery.data.candle_tags || []}
+                        tdSeq={secondaryKlineQuery.data.td_seq || []}
+                        unfilledGaps={secondaryKlineQuery.data.unfilled_gaps || []}
+                        divergences={secondaryKlineQuery.data.divergences || []}
+                        refreshing={secondaryKlineQuery.isFetching}
+                      />
+                    ) : (
+                      <div className="panel flex h-[540px] items-center justify-center text-xs text-faint">
+                        正在加载副屏 ({secondaryPeriod}) K 线与技术指标…
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
               </div>
             )}
           </DataState>
