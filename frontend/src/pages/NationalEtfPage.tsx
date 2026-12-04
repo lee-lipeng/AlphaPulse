@@ -10,6 +10,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BarChart3, Compass, RefreshCw } from "lucide-react";
+import { MultiAssetToolboxPanel } from "../components/widgets/MultiAssetToolboxPanel";
 import {
   AutoRefreshControl,
   Button,
@@ -414,6 +415,7 @@ function HoldingsTimelineChart({
 export function NationalEtfPage() {
   const navigate = useNavigate();
   const [focusSymbol, setFocusSymbol] = useState(lastEtfView.focusSymbol);
+  const [pageSection, setPageSection] = useState<"national" | "toolbox">("national");
   const [windowDays, setWindowDays] = useState(lastEtfView.windowDays);
   const [chartMode, setChartMode] = useState(lastEtfView.chartMode);
   const [viewMode, setViewMode] = useState(lastEtfView.viewMode);
@@ -584,27 +586,44 @@ export function NationalEtfPage() {
             : "上交所/深交所官方日度份额、国家队行为周期推演与多季度持仓穿透"
         }
       >
-        <div className="flex items-center gap-2">
-          <Button
+        <div className="flex flex-wrap items-center gap-2">
+          <Segmented
             size="sm"
-            onClick={() => calibration.mutate(queryKey)}
-            disabled={isRefreshing}
-            title="向沪深交易所与数据中心重新校准最新份额、净值与季报持仓"
-          >
-            <RefreshCw className={`h-3 w-3 ${calibration.isPending ? "animate-spin" : ""}`} />
-            校准数据
-          </Button>
-          <AutoRefreshControl
-            page="national"
-            updatedAt={etfQuery.dataUpdatedAt}
-            isFetching={isRefreshing}
-            onRefresh={() => {
-              if (!calibration.isPending) void etfQuery.refetch();
-            }}
+            ariaLabel="国家队与多资产工具箱切换"
+            value={pageSection}
+            onChange={setPageSection}
+            options={[
+              { value: "national", label: "国家队与18宽基" },
+              { value: "toolbox", label: "全天候ETF轮动与可转债" },
+            ]}
           />
+          {pageSection === "national" && (
+            <>
+              <Button
+                size="sm"
+                onClick={() => calibration.mutate(queryKey)}
+                disabled={isRefreshing}
+                title="向沪深交易所与数据中心重新校准最新份额、净值与季报持仓"
+              >
+                <RefreshCw className={`h-3 w-3 ${calibration.isPending ? "animate-spin" : ""}`} />
+                校准数据
+              </Button>
+              <AutoRefreshControl
+                page="national"
+                updatedAt={etfQuery.dataUpdatedAt}
+                isFetching={isRefreshing}
+                onRefresh={() => {
+                  if (!calibration.isPending) void etfQuery.refetch();
+                }}
+              />
+            </>
+          )}
         </div>
       </PageHeader>
 
+      {pageSection === "toolbox" ? (
+        <MultiAssetToolboxPanel />
+      ) : (
       <DataState
         loading={etfQuery.isLoading && !data}
         error={!data ? etfQuery.error : null}
@@ -1462,6 +1481,7 @@ export function NationalEtfPage() {
           </div>
         </Panel>
       </DataState>
+      )}
     </div>
   );
 }
