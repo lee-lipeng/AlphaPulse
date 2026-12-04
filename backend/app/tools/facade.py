@@ -10,12 +10,21 @@ from __future__ import annotations
 
 import asyncio
 import re
+from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
+import httpx
 from sqlalchemy import or_, select
 
-from app.core.calendar import trading_calendar
-from app.core.symbol import CORE_INDICES, calc_limit_prices, normalize_symbol, normalize_theme_name
+from app.core.calendar import CN_TZ, trading_calendar
+from app.core.http import shared_http_pool
+from app.core.symbol import (
+    CORE_INDICES,
+    NormalizedSymbol,
+    calc_limit_prices,
+    normalize_symbol,
+    normalize_theme_name,
+)
 from app.engines.market_sync import MAINSTREAM_ETFS
 from app.providers.router import AllProvidersFailedError
 from app.storage.models import Security, SecurityConcept, WatchlistItem
@@ -673,8 +682,131 @@ async def query_multi_period_resonance(container: AppContainer, symbol: str) -> 
     return payload
 
 
+def recent_quarterly_report_periods(
+    ref_date: date | None = None, count: int = 5
+) -> list[str]:
+    """按当前日期动态生成最近 N 个候选财报季（格式 YYYY-Q），避免硬编码年份过期。"""
+    d = ref_date or datetime.now(CN_TZ).date()
+    year = d.year
+    quarter = min(4, max(1, (d.month - 1) // 3 + 1))
+    out: list[str] = []
+    for _ in range(max(1, int(count))):
+        out.append(f"{year}-{quarter}")
+        quarter -= 1
+        if quarter < 1:
+            quarter = 4
+            year -= 1
+    return out
+
+
+def _safe_round_float(val: Any, digits: int = 2) -> float | None:
+    if val is None or val == "" or val == "--":
+        return None
+    try:
+        f = float(val)
+        if f != f:  # NaN
+            return None
+        return round(f, digits)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_eastmoney_zyzb_financials(row: dict[str, Any]) -> dict[str, Any]:
+    """解析东方财富公开 F10 主要财务指标（ZYZBAjaxNew / RPT_F10_FINANCE_MAINFINADATA）为统一结构。"""
+    period_raw = (
+        row.get("REPORT_DATE_NAME")
+        or row.get("REPORT_DATE")
+        or row.get("REPORTDATE")
+        or ""
+    )
+    period_str = str(period_raw).strip()[:16]
+    fin = {
+        "report_period": period_str,
+        "roe": _safe_round_float(
+            row.get("ROEJQ") if row.get("ROEJQ") is not None else row.get("ROE_DILUTED"), 2
+        ),
+        "gross_margin": _safe_round_float(row.get("XSMLL"), 2),
+        "net_margin": _safe_round_float(row.get("XSJLL"), 2),
+        "revenue_yoy": _safe_round_float(
+            row.get("TOTALOPERATEREVETZ")
+            if row.get("TOTALOPERATEREVETZ") is not None
+            else row.get("YYSRTBZZ"),
+            2,
+        ),
+        "net_profit_yoy": _safe_round_float(
+            row.get("PARENTNETPROFITTZ")
+            if row.get("PARENTNETPROFITTZ") is not None
+            else row.get("GSJLRTBZZ"),
+            2,
+        ),
+        "deduct_net_profit_yoy": _safe_round_float(row.get("KCFJCXSYJLRTZ"), 2),
+        "debt_to_asset": _safe_round_float(row.get("ZCFZL"), 2),
+        "eps": _safe_round_float(row.get("EPSJB"), 3),
+        "operating_cf_per_share": _safe_round_float(row.get("MGJYXJJE"), 3),
+    }
+    if any(v is not None for k, v in fin.items() if k != "report_period"):
+        return fin
+    return {}
+
+
+async def _fetch_eastmoney_f10_financials(norm: NormalizedSymbol) -> dict[str, Any]:
+    """零 API Key 免密拉取东方财富 F10 最新季度核心财务指标（支持双公开接口兜底）。"""
+    em_code = f"{norm.exchange.value}{norm.code}"
+    client = shared_http_pool.get_client()
+    headers = {"Referer": "https://emweb.securities.eastmoney.com/"}
+
+    # 通道 1：东财 F10 主要指标 JSON 接口
+    try:
+        resp = await client.get(
+            "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/ZYZBAjaxNew",
+            params={"type": "0", "code": em_code},
+            headers=headers,
+            timeout=httpx.Timeout(4.0, connect=1.8),
+        )
+        if resp.status_code == 200:
+            payload = resp.json()
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(rows, list) and rows:
+                parsed = parse_eastmoney_zyzb_financials(rows[0])
+                if parsed:
+                    return parsed
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 通道 2：东财数据中心 RPT_F10_FINANCE_MAINFINADATA 公开备源
+    try:
+        resp2 = await client.get(
+            "https://datacenter-web.eastmoney.com/api/data/v1/get",
+            params={
+                "reportName": "RPT_F10_FINANCE_MAINFINADATA",
+                "columns": (
+                    "REPORT_DATE_NAME,REPORT_DATE,ROEJQ,XSMLL,XSJLL,"
+                    "TOTALOPERATEREVETZ,PARENTNETPROFITTZ,KCFJCXSYJLRTZ,ZCFZL,EPSJB,MGJYXJJE"
+                ),
+                "filter": f'(SECUCODE="{norm.standard}")',
+                "pageNumber": "1",
+                "pageSize": "1",
+                "sortTypes": "-1",
+                "sortColumns": "REPORT_DATE",
+            },
+            headers=headers,
+            timeout=httpx.Timeout(4.0, connect=1.8),
+        )
+        if resp2.status_code == 200:
+            payload2 = resp2.json()
+            rows2 = ((payload2.get("result") or {}).get("data")) if isinstance(payload2, dict) else None
+            if isinstance(rows2, list) and rows2:
+                parsed2 = parse_eastmoney_zyzb_financials(rows2[0])
+                if parsed2:
+                    return parsed2
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {}
+
+
 async def query_stock_fundamentals(container: AppContainer, symbol: str) -> dict[str, Any]:
-    """获取个股实时估值（PE/PB/PS/PCF）与最新财报核心指标（优先同花顺扶摇官方估值与财报接口）。"""
+    """获取个股实时估值（PE/PB/PS/PCF）与最新财报核心指标（扶摇可选优先 + 东财 F10 免密兜底）。"""
     resolved_sym, _ = await resolve_symbol_or_name(container, symbol)
     upper_sym = resolved_sym.strip().upper()
     is_index = upper_sym in CORE_INDICES or upper_sym.startswith("399")
@@ -685,13 +817,22 @@ async def query_stock_fundamentals(container: AppContainer, symbol: str) -> dict
             "symbol": norm.standard,
             "is_equity": False,
             "source": "none",
+            "financials_source": "none",
             "valuation": None,
             "financials": None,
         }
 
+    cache_key = f"fundamentals:v2:{norm.standard}"
+    cache_obj = getattr(container, "cache", None)
+    if cache_obj is not None:
+        cached = await cache_obj.get(cache_key)
+        if cached is not None:
+            return cached
+
     valuation: dict[str, Any] = {}
     financials: dict[str, Any] = {}
     source = "spot_fallback"
+    financials_source = "unavailable"
 
     fuyao = getattr(container, "fuyao_mcp", None)
     if fuyao is not None and fuyao.is_configured:
@@ -706,17 +847,17 @@ async def query_stock_fundamentals(container: AppContainer, symbol: str) -> dict
             if v_items:
                 v0 = v_items[0]
                 valuation = {
-                    "pe_ttm": round(float(v0["pe_ttm"]), 2) if v0.get("pe_ttm") is not None else None,
-                    "pe_mrq": round(float(v0["pe_mrq"]), 2) if v0.get("pe_mrq") is not None else None,
-                    "pb_mrq": round(float(v0["pb_mrq"]), 2) if v0.get("pb_mrq") is not None else None,
-                    "ps_ttm": round(float(v0["ps_ttm"]), 2) if v0.get("ps_ttm") is not None else None,
-                    "pcf_ttm": round(float(v0["pcf_ttm"]), 2) if v0.get("pcf_ttm") is not None else None,
+                    "pe_ttm": _safe_round_float(v0.get("pe_ttm"), 2),
+                    "pe_mrq": _safe_round_float(v0.get("pe_mrq"), 2),
+                    "pb_mrq": _safe_round_float(v0.get("pb_mrq"), 2),
+                    "ps_ttm": _safe_round_float(v0.get("ps_ttm"), 2),
+                    "pcf_ttm": _safe_round_float(v0.get("pcf_ttm"), 2),
                 }
                 source = "fuyao_official"
         except Exception:  # noqa: BLE001
             pass
 
-        for rep in ("2026-3", "2026-2", "2025-4", "2025-3"):
+        for rep in recent_quarterly_report_periods(count=5):
             try:
                 f_res = await fuyao.call_tool(
                     "a-share",
@@ -730,42 +871,95 @@ async def query_stock_fundamentals(container: AppContainer, symbol: str) -> dict
                     f0 = f_items[0] if isinstance(f_items, list) else f_items
                     financials = {
                         "report_period": rep,
-                        "roe": f0.get("roe") or f0.get("roe_diluted") or f0.get("weighted_roe"),
-                        "gross_margin": f0.get("gross_profit_margin") or f0.get("gross_margin"),
-                        "net_margin": f0.get("net_profit_margin") or f0.get("net_margin"),
-                        "revenue_yoy": f0.get("revenue_yoy") or f0.get("operating_revenue_yoy"),
-                        "net_profit_yoy": f0.get("net_profit_yoy") or f0.get("net_income_yoy"),
-                        "debt_to_asset": f0.get("debt_to_asset_ratio")
-                        or f0.get("asset_liability_ratio"),
+                        "roe": _safe_round_float(
+                            f0.get("roe") or f0.get("roe_diluted") or f0.get("weighted_roe"), 2
+                        ),
+                        "gross_margin": _safe_round_float(
+                            f0.get("gross_profit_margin") or f0.get("gross_margin"), 2
+                        ),
+                        "net_margin": _safe_round_float(
+                            f0.get("net_profit_margin") or f0.get("net_margin"), 2
+                        ),
+                        "revenue_yoy": _safe_round_float(
+                            f0.get("revenue_yoy") or f0.get("operating_revenue_yoy"), 2
+                        ),
+                        "net_profit_yoy": _safe_round_float(
+                            f0.get("net_profit_yoy") or f0.get("net_income_yoy"), 2
+                        ),
+                        "debt_to_asset": _safe_round_float(
+                            f0.get("debt_to_asset_ratio") or f0.get("asset_liability_ratio"), 2
+                        ),
                     }
                     if any(v is not None for k, v in financials.items() if k != "report_period"):
+                        financials_source = "fuyao_official"
                         break
                     financials = {}
             except Exception:  # noqa: BLE001
                 continue
+
+    # 免密零配置兜底：优先从东财公开 F10 获取最新季度财报指标
+    if not financials:
+        em_fin = await _fetch_eastmoney_f10_financials(norm)
+        if em_fin:
+            financials = em_fin
+            financials_source = "eastmoney_f10"
 
     if not valuation:
         try:
             quotes, q_src = await container.data_router.fetch_spot_quotes([norm.standard])
             if quotes:
                 q0 = quotes[0]
+                tot_mv = (
+                    round(q0.total_mv / 1e8, 2)
+                    if (q0.total_mv and q0.total_mv > 1e6)
+                    else _safe_round_float(q0.total_mv, 2)
+                )
+                circ_mv = (
+                    round(q0.circ_mv / 1e8, 2)
+                    if (q0.circ_mv and q0.circ_mv > 1e6)
+                    else _safe_round_float(q0.circ_mv, 2)
+                )
                 valuation = {
-                    "pe_ttm": q0.pe_ttm,
-                    "pb_mrq": q0.pb,
-                    "total_mv_yi": q0.total_mv,
-                    "circ_mv_yi": q0.circ_mv,
+                    "pe_ttm": _safe_round_float(q0.pe_ttm, 2),
+                    "pb_mrq": _safe_round_float(q0.pb, 2),
+                    "total_mv_yi": tot_mv,
+                    "circ_mv_yi": circ_mv,
                 }
                 source = q_src
         except Exception:  # noqa: BLE001
             pass
 
-    return {
+    # 若实时行情仍缺 PE/PB，从 DuckDB 最新估值横截面补齐
+    lake = getattr(container, "lake", None)
+    if lake is not None and (not valuation or valuation.get("pe_ttm") is None):
+        try:
+            val_map = lake.get_latest_valuations([norm.standard])
+            if norm.standard in val_map:
+                lv = val_map[norm.standard]
+                valuation.setdefault("pe_ttm", _safe_round_float(lv.get("pe_ttm"), 2))
+                if valuation.get("pe_ttm") is None:
+                    valuation["pe_ttm"] = _safe_round_float(lv.get("pe_ttm"), 2)
+                if valuation.get("pb_mrq") is None:
+                    valuation["pb_mrq"] = _safe_round_float(lv.get("pb"), 2)
+                if valuation.get("total_mv_yi") is None and lv.get("total_mv"):
+                    raw_mv = float(lv["total_mv"])
+                    valuation["total_mv_yi"] = round(raw_mv / 1e8, 2) if raw_mv > 1e6 else round(raw_mv, 2)
+                if source == "spot_fallback":
+                    source = "duckdb_valuation"
+        except Exception:  # noqa: BLE001
+            pass
+
+    result = {
         "symbol": norm.standard,
         "is_equity": True,
         "source": source,
+        "financials_source": financials_source,
         "valuation": valuation or None,
         "financials": financials or None,
     }
+    if cache_obj is not None:
+        await cache_obj.set(cache_key, result, ttl_seconds=21600.0 if financials else 300.0)
+    return result
 
 
 async def query_watchlist(container: AppContainer, group_name: str = "") -> dict[str, Any]:
@@ -830,6 +1024,11 @@ async def enrich_portfolio_payload(container: AppContainer, pf: dict[str, Any]) 
     pf["exit_coach"] = await container.trade_advisor.evaluate_portfolio_exits(positions, q_map)
     pf["concentration_report"] = await container.trade_advisor.evaluate_hidden_sector_concentration(
         positions, float(pf.get("total_capital") or 0.0)
+    )
+    pf["quant_risk"] = await container.trade_advisor.evaluate_portfolio_quant_risk(
+        positions,
+        float(pf.get("total_capital") or 0.0),
+        regime_cap_pct=float(pf.get("regime_cap_pct") or 70.0),
     )
     return pf
 

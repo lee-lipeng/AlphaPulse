@@ -16,15 +16,17 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, Literal
 
 from loguru import logger
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 
+from app.ai.base_agent import BaseAnalystAgent
 from app.ai.gateway import LLMGatewayService
 from app.core.calendar import CN_TZ
+from app.core.plugin_manager import PluginCategory, PluginManager
 from app.core.symbol import normalize_symbol
 from app.engines.etf_national import NationalEtfEngine
 from app.engines.news_catalyst import NewsCatalystEngine
@@ -33,9 +35,69 @@ from app.engines.short_term import ShortTermEngine
 from app.engines.trend_sides import TrendAndSidesEngine
 from app.providers.router import DataRouter
 from app.storage.db import DatabaseManager
+from app.storage.lake import MarketDataLake
 from app.storage.models import AiResearchReport
 
 DISCLAIMER = "以上分析均基于公开实时与历史量化数据推演，仅供投研参考，不构成任何投资建议。"
+
+_VERDICT_TAG_RE = re.compile(r"<!--\s*VERDICT:\s*(\{.*?\})\s*-->", re.DOTALL)
+
+
+def classify_verdict_stance(verdict_text: str) -> Literal["bullish", "avoid", "neutral"]:
+    """将综合定性文本归类为看多 / 高危回避 / 中性观望，用于 T+N 胜率与躲跌率校准统计。"""
+    t = (verdict_text or "").strip()
+    if any(k in t for k in ("回避", "禁接", "高危", "破位", "空头", "偏空", "看空", "清仓", "冻结", "飞刀", "警惕")):
+        return "avoid"
+    if any(k in t for k in ("看多", "偏多", "低吸", "主升", "强势", "右侧", "进攻", "重点关注", "潜伏", "机会", "多头")):
+        return "bullish"
+    return "neutral"
+
+
+def extract_structured_verdict(
+    chief_text: str, fallback_verdict: str
+) -> tuple[str, dict[str, Any]]:
+    """从首席策略官终审报告中解析结构化定性（优先机器标签，其次 ### 综合定性正文）并返回清洗后正文。"""
+    raw = chief_text or ""
+    parsed: dict[str, Any] = {}
+    m = _VERDICT_TAG_RE.search(raw)
+    if m:
+        try:
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict):
+                parsed = obj
+        except json.JSONDecodeError:
+            parsed = {}
+        clean_md = _VERDICT_TAG_RE.sub("", raw).strip()
+    else:
+        clean_md = raw.strip()
+
+    verdict_str = str(parsed.get("verdict") or "").strip()
+    if not verdict_str:
+        # 兜底从 ### 综合定性 段落提取【...】定性标签
+        sec_m = re.search(r"###\s*综合定性([\s\S]{0,220})", clean_md)
+        if sec_m:
+            bracket_m = re.search(r"【([^】]{2,28})】", sec_m.group(1))
+            if bracket_m:
+                verdict_str = bracket_m.group(1).strip()
+    if not verdict_str:
+        verdict_str = str(fallback_verdict or "中性观察").strip()
+
+    stance_raw = str(parsed.get("stance") or "").strip().lower()
+    if stance_raw not in ("bullish", "avoid", "neutral"):
+        stance_raw = classify_verdict_stance(verdict_str)
+
+    conf_val: int | None = None
+    if parsed.get("confidence") is not None:
+        try:
+            conf_val = max(0, min(100, int(round(float(parsed["confidence"])))))
+        except (TypeError, ValueError):
+            conf_val = None
+
+    return clean_md, {
+        "verdict": verdict_str[:64],
+        "stance": stance_raw,
+        "confidence": conf_val,
+    }
 
 
 class MultiAgentResearchService:
@@ -52,6 +114,10 @@ class MultiAgentResearchService:
         db: DatabaseManager | None = None,
         router: DataRouter | None = None,
         options_engine: Any | None = None,
+        plugin_manager: PluginManager | None = None,
+        lake: MarketDataLake | None = None,
+        fundamentals_fetcher: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
+        memory_service: Any | None = None,
     ) -> None:
         self._llm = llm_gateway
         self._short_term = short_term
@@ -62,6 +128,10 @@ class MultiAgentResearchService:
         self._db = db
         self._router = router
         self._options = options_engine
+        self._plugins = plugin_manager
+        self._lake = lake
+        self._fundamentals_fetcher = fundamentals_fetcher
+        self._memory = memory_service
 
     # =========================================================================
     # 1. 多智能体 7 节点多空辩论研判流（SSE）
@@ -83,6 +153,14 @@ class MultiAgentResearchService:
         }
 
         dossier = await self._build_grounded_dossier(symbol)
+
+        # 发现并挂载已启用的自定义 AI 分析师插件（PluginCategory.AGENT）
+        ext_agents: list[BaseAnalystAgent] = []
+        if self._plugins is not None:
+            for desc in self._plugins.list_by_category(PluginCategory.AGENT, enabled_only=True):
+                if isinstance(desc.instance, BaseAnalystAgent):
+                    ext_agents.append(desc.instance)
+
         yield {
             "type": "dossier",
             "symbol": symbol,
@@ -93,9 +171,13 @@ class MultiAgentResearchService:
             "right_score": dossier["left_right"]["right_side"]["score"],
             "sentiment_stage": dossier["sentiment"]["stage"],
             "sentiment_score": dossier["sentiment"]["score"],
+            "total_nodes": 7 + len(ext_agents),
+            "plugin_agents": [
+                {"role_id": a.agent_id, "role_name": a.name} for a in ext_agents
+            ],
         }
 
-        # 定义 4 位领域专家角色
+        # 定义 4 位内置领域专家角色
         specialists = [
             ("technical_analyst", "技术与左右侧分析师", "评估均线趋势、左右侧评分、防飞刀风险与 ATR 关键支撑压力"),
             ("capital_analyst", "资金与流动性分析师", "评估核心池主力流向、宽基 ETF 资金态度与市场整体量能"),
@@ -103,15 +185,22 @@ class MultiAgentResearchService:
             ("news_analyst", "消息面与催化剂分析师", "评估近期关联电报、题材催化级别（S/A/B/C）与舆情多空倾向"),
         ]
 
-        yield {"type": "stage", "stage": "analysts", "message": "四位领域分析师正在并发拆解确定性数据..."}
+        analyst_total = len(specialists) + len(ext_agents)
+        yield {
+            "type": "stage",
+            "stage": "analysts",
+            "message": f"{analyst_total} 位领域分析师（含 {len(ext_agents)} 位插件专家）正在并发拆解确定性数据...",
+        }
 
         analyst_reports: dict[str, str] = {}
         engine_mode = "llm" if use_llm else "quant"
 
-        async def _run_one(role_id: str, role_name: str, mandate: str) -> tuple[str, str, str, str]:
+        async def _run_one(
+            role_id: str, role_name: str, mandate: str
+        ) -> tuple[str, str, str, str, bool]:
             fallback_text = self._deterministic_specialist_report(role_id, dossier)
             if not use_llm:
-                return role_id, role_name, fallback_text, "quant"
+                return role_id, role_name, fallback_text, "quant", False
             text, used_mode = await self._call_llm_with_fallback(
                 system_prompt=(
                     f"你是 AlphaPulse 投研团队的【{role_name}】，职责：{mandate}。\n"
@@ -121,11 +210,38 @@ class MultiAgentResearchService:
                 fallback=fallback_text,
                 tier="fast" if tier == "default" else tier,
             )
-            return role_id, role_name, text, used_mode
+            return role_id, role_name, text, used_mode, False
 
-        tasks = [_run_one(rid, rname, m) for rid, rname, m in specialists]
+        async def _run_plugin_agent(
+            agent: BaseAnalystAgent,
+        ) -> tuple[str, str, str, str, bool]:
+            try:
+                fallback_text = agent.deterministic_report(dossier)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"AI 分析师插件确定性回退异常 [{agent.agent_id}]: {exc}")
+                fallback_text = f"- 插件 [{agent.name}] 执行异常：{exc}"
+            if not use_llm:
+                return agent.agent_id, agent.name, fallback_text, "quant", True
+            try:
+                sliced = agent.slice_dossier(dossier)
+                sys_p = agent.build_system_prompt(dossier)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"AI 分析师插件切片异常 [{agent.agent_id}]: {exc}")
+                return agent.agent_id, agent.name, fallback_text, "quant_fallback", True
+            text, used_mode = await self._call_llm_with_fallback(
+                system_prompt=sys_p,
+                user_content=json.dumps(sliced, ensure_ascii=False),
+                fallback=fallback_text,
+                tier="fast" if tier == "default" else tier,
+            )
+            return agent.agent_id, agent.name, text, used_mode, True
+
+        tasks = [
+            *[_run_one(rid, rname, m) for rid, rname, m in specialists],
+            *[_run_plugin_agent(ag) for ag in ext_agents],
+        ]
         for coro in asyncio.as_completed(tasks):
-            role_id, role_name, content, used_mode = await coro
+            role_id, role_name, content, used_mode, is_plugin = await coro
             if used_mode != "llm":
                 engine_mode = "quant_fallback" if use_llm else "quant"
             analyst_reports[role_id] = content
@@ -135,6 +251,7 @@ class MultiAgentResearchService:
                 "role_id": role_id,
                 "role_name": role_name,
                 "mode": used_mode,
+                "plugin": is_plugin,
                 "content": content,
             }
 
@@ -147,7 +264,9 @@ class MultiAgentResearchService:
             "price": dossier["price"],
             "pct_chg": dossier["pct_chg"],
             "verdict": dossier["left_right"]["verdict"],
+            "fundamentals": dossier.get("fundamentals"),
             "risk_radar": dossier.get("risk_radar"),
+            "reflective_memory": dossier.get("reflective_memory"),
             "analyst_reports": analyst_reports,
         }
         bull_fallback = self._deterministic_debate_report("bull", dossier)
@@ -198,11 +317,13 @@ class MultiAgentResearchService:
 
         chief_fallback = self._deterministic_chief_verdict(dossier)
         if use_llm:
-            chief_text, chief_mode = await self._call_llm_with_fallback(
+            chief_text_raw, chief_mode = await self._call_llm_with_fallback(
                 system_prompt=(
                     "你是 AlphaPulse 【首席策略风控官】。\n"
-                    "请综合四位分析师报告与多空双方的核心辩论，给出客观、可执行的 Markdown 终审研判：\n"
-                    "必须包含：### 综合定性、### 左右侧策略适配、### 关键价位与风控底线（止损/支撑/目标）、### 逻辑证伪条件。\n"
+                    "请综合所有分析师报告（含扩展插件专家）与多空双方的核心辩论，给出客观、可执行的 Markdown 终审研判：\n"
+                    "第一行必须输出隐藏结构化结论标签（供事后 T+N 胜率校准），格式严格为：\n"
+                    '<!-- VERDICT: {"verdict": "简短定性(8字内如右侧强势主升/回踩低吸观察/中性震荡观望/高危破位回避)", "stance": "bullish|neutral|avoid", "confidence": 0到100整数} -->\n'
+                    "随后必须包含：### 综合定性、### 左右侧策略适配、### 关键价位与风控底线（止损/支撑/目标）、### 逻辑证伪条件。\n"
                     f"严禁编造未出现的数值，结尾必须附带：{DISCLAIMER}"
                 ),
                 user_content=json.dumps(
@@ -210,6 +331,9 @@ class MultiAgentResearchService:
                         "symbol": dossier["symbol"],
                         "name": dossier["name"],
                         "price": dossier["price"],
+                        "fundamentals": dossier.get("fundamentals"),
+                        "risk_radar": dossier.get("risk_radar"),
+                        "reflective_memory": dossier.get("reflective_memory"),
                         "left_right_summary": {
                             "verdict": dossier["left_right"]["verdict"],
                             "left_score": dossier["left_right"]["left_side"]["score"],
@@ -229,7 +353,12 @@ class MultiAgentResearchService:
                 tier="reasoning" if tier == "reasoning" else tier,
             )
         else:
-            chief_text, chief_mode = chief_fallback, "quant"
+            chief_text_raw, chief_mode = chief_fallback, "quant"
+
+        chief_text, parsed_verdict = extract_structured_verdict(
+            chief_text_raw,
+            fallback_verdict=str(dossier["left_right"]["verdict"]),
+        )
 
         yield {
             "type": "agent_report",
@@ -240,22 +369,38 @@ class MultiAgentResearchService:
             "content": chief_text,
         }
         final_mode = engine_mode if chief_mode != "llm" else "llm"
-        report_id = await self._archive_research_report(dossier, chief_text, final_mode)
+        report_id = await self._archive_research_report(
+            dossier, chief_text, final_mode, parsed_verdict=parsed_verdict
+        )
         yield {
             "type": "done",
             "engine_mode": final_mode,
             "report_id": report_id,
+            "verdict": parsed_verdict["verdict"],
+            "stance": parsed_verdict["stance"],
+            "confidence": parsed_verdict["confidence"],
             "disclaimer": DISCLAIMER,
         }
 
     async def _archive_research_report(
-        self, dossier: dict[str, Any], report_md: str, engine_mode: str
+        self,
+        dossier: dict[str, Any],
+        report_md: str,
+        engine_mode: str,
+        *,
+        parsed_verdict: dict[str, Any] | None = None,
     ) -> int | None:
-        """将完成的多智能体辩论研报归档至本地 SQLite，支撑 T+N 胜率闭环回溯（OPT-22）。"""
+        """将完成的多智能体辩论研报归档至本地 SQLite，持久化结构化裁决以支撑 T+N 胜率闭环回溯（OPT-22）。"""
         if self._db is None:
             return None
         try:
             today_str = datetime.now(CN_TZ).strftime("%Y-%m-%d")
+            quant_verdict = str(dossier["left_right"]["verdict"])[:64]
+            final_verdict = str((parsed_verdict or {}).get("verdict") or quant_verdict)[:64]
+            stance = str(
+                (parsed_verdict or {}).get("stance") or classify_verdict_stance(final_verdict)
+            )
+            confidence = (parsed_verdict or {}).get("confidence")
             summary_dossier = {
                 "price": dossier["price"],
                 "pct_chg": dossier["pct_chg"],
@@ -263,6 +408,9 @@ class MultiAgentResearchService:
                 "right_score": dossier["left_right"]["right_side"]["score"],
                 "sentiment_stage": dossier["sentiment"]["stage"],
                 "risk_level": (dossier.get("risk_radar") or {}).get("risk_level", "green"),
+                "quant_verdict": quant_verdict,
+                "stance": stance,
+                "confidence": confidence,
             }
             async with self._db.session() as sess:
                 # DATA-FIX-09：同标的/交易日/引擎 60 秒内幂等 Upsert，避免重复归档
@@ -285,7 +433,7 @@ class MultiAgentResearchService:
                     )
                     if (now_utc - prev_utc).total_seconds() <= 60.0:
                         recent_row.base_price = float(dossier["price"] or 0.0)
-                        recent_row.verdict = str(dossier["left_right"]["verdict"])[:64]
+                        recent_row.verdict = final_verdict
                         recent_row.dossier_json = json.dumps(summary_dossier, ensure_ascii=False)
                         recent_row.report_md = report_md[:6000]
                         recent_row.created_at = now_utc
@@ -297,7 +445,7 @@ class MultiAgentResearchService:
                     name=str(dossier["name"])[:64],
                     trade_date=today_str,
                     base_price=float(dossier["price"] or 0.0),
-                    verdict=str(dossier["left_right"]["verdict"])[:64],
+                    verdict=final_verdict,
                     engine_mode=engine_mode,
                     dossier_json=json.dumps(summary_dossier, ensure_ascii=False),
                     report_md=report_md[:6000],
@@ -310,10 +458,197 @@ class MultiAgentResearchService:
             logger.debug(f"归档 AI 研报记录跳过: {exc}")
             return None
 
+    async def backfill_research_report_returns(self, limit: int = 200) -> dict[str, int]:
+        """利用 DuckDB 前复权日线自动回填已归档 AI 研报的 T+3 / T+5 / T+10 真实涨跌幅（除权对齐）。"""
+        if self._db is None or self._lake is None:
+            return {"checked": 0, "updated": 0}
+
+        async with self._db.session() as sess:
+            pending = (
+                await sess.execute(
+                    select(AiResearchReport)
+                    .where(
+                        or_(
+                            AiResearchReport.ret_t3.is_(None),
+                            AiResearchReport.ret_t5.is_(None),
+                            AiResearchReport.ret_t10.is_(None),
+                        )
+                    )
+                    .order_by(desc(AiResearchReport.id))
+                    .limit(max(1, min(int(limit), 500)))
+                )
+            ).scalars().all()
+            if not pending:
+                return {"checked": 0, "updated": 0}
+
+            symbols = sorted({r.symbol for r in pending})
+            earliest = min(str(r.trade_date)[:10] for r in pending if r.trade_date)
+            series_map = await asyncio.to_thread(
+                self._lake.get_qfq_closes_from_date, symbols, earliest
+            )
+
+            updated = 0
+            for r in pending:
+                series = series_map.get(r.symbol)
+                if not series:
+                    continue
+                td = str(r.trade_date)[:10]
+                # 优先使用同日前复权收盘作为基价，消除分红送转导致的跨期误差；否则退回 base_price
+                same_day_px = next((px for d, px in series if d == td), None)
+                ref_px = same_day_px if (same_day_px and same_day_px > 0) else float(r.base_price or 0.0)
+                if ref_px <= 0:
+                    continue
+                after_closes = [px for d, px in series if d > td]
+                changed = False
+                if r.ret_t3 is None and len(after_closes) >= 3:
+                    r.ret_t3 = round((after_closes[2] / ref_px - 1.0) * 100.0, 2)
+                    changed = True
+                if r.ret_t5 is None and len(after_closes) >= 5:
+                    r.ret_t5 = round((after_closes[4] / ref_px - 1.0) * 100.0, 2)
+                    changed = True
+                if r.ret_t10 is None and len(after_closes) >= 10:
+                    r.ret_t10 = round((after_closes[9] / ref_px - 1.0) * 100.0, 2)
+                    changed = True
+                if changed:
+                    updated += 1
+
+        return {"checked": len(pending), "updated": updated}
+
+    async def get_research_calibration_stats(self, limit: int = 200) -> dict[str, Any]:
+        """汇总已归档 AI 研报的 T+3 / T+5 / T+10 胜率、躲跌率及大模型 vs 量化引擎对比校准面板。"""
+        if self._db is None:
+            return {
+                "total_reports": 0,
+                "evaluated_t3": 0,
+                "evaluated_t5": 0,
+                "evaluated_t10": 0,
+                "bullish_hit_rate_t3": None,
+                "bullish_hit_rate_t5": None,
+                "bullish_hit_rate_t10": None,
+                "bullish_avg_ret_t5": None,
+                "avoid_dodge_rate_t5": None,
+                "by_engine": [],
+            }
+
+        async with self._db.session() as sess:
+            rows = (
+                await sess.execute(
+                    select(AiResearchReport)
+                    .order_by(desc(AiResearchReport.id))
+                    .limit(max(1, min(int(limit), 500)))
+                )
+            ).scalars().all()
+
+        if not rows:
+            return {
+                "total_reports": 0,
+                "evaluated_t3": 0,
+                "evaluated_t5": 0,
+                "evaluated_t10": 0,
+                "bullish_hit_rate_t3": None,
+                "bullish_hit_rate_t5": None,
+                "bullish_hit_rate_t10": None,
+                "bullish_avg_ret_t5": None,
+                "avoid_dodge_rate_t5": None,
+                "by_engine": [],
+            }
+
+        def _row_stance(r: AiResearchReport) -> str:
+            try:
+                dj = json.loads(r.dossier_json or "{}")
+                if isinstance(dj, dict) and dj.get("stance") in ("bullish", "avoid", "neutral"):
+                    return str(dj["stance"])
+            except json.JSONDecodeError:
+                pass
+            return classify_verdict_stance(r.verdict)
+
+        def _hit_rate(vals: list[float], positive: bool = True) -> float | None:
+            if not vals:
+                return None
+            hits = sum(1 for v in vals if (v > 0 if positive else v <= 0))
+            return round(hits / len(vals) * 100.0, 1)
+
+        bull_t3: list[float] = []
+        bull_t5: list[float] = []
+        bull_t10: list[float] = []
+        avoid_t5: list[float] = []
+        eval_t3 = 0
+        eval_t5 = 0
+        eval_t10 = 0
+        engine_buckets: dict[str, dict[str, Any]] = {}
+
+        for r in rows:
+            stance = _row_stance(r)
+            eng_key = "llm" if r.engine_mode == "llm" else "quant"
+            bucket = engine_buckets.setdefault(
+                eng_key,
+                {
+                    "engine": eng_key,
+                    "label": "大模型辩论" if eng_key == "llm" else "确定性量化",
+                    "count": 0,
+                    "evaluated_t5": 0,
+                    "bull_t5": [],
+                    "all_t5": [],
+                },
+            )
+            bucket["count"] += 1
+
+            if r.ret_t3 is not None:
+                eval_t3 += 1
+                if stance == "bullish":
+                    bull_t3.append(float(r.ret_t3))
+            if r.ret_t5 is not None:
+                eval_t5 += 1
+                bucket["evaluated_t5"] += 1
+                bucket["all_t5"].append(float(r.ret_t5))
+                if stance == "bullish":
+                    bull_t5.append(float(r.ret_t5))
+                    bucket["bull_t5"].append(float(r.ret_t5))
+                elif stance == "avoid":
+                    avoid_t5.append(float(r.ret_t5))
+            if r.ret_t10 is not None:
+                eval_t10 += 1
+                if stance == "bullish":
+                    bull_t10.append(float(r.ret_t10))
+
+        by_engine = [
+            {
+                "engine": b["engine"],
+                "label": b["label"],
+                "count": b["count"],
+                "evaluated_t5": b["evaluated_t5"],
+                "bullish_hit_rate_t5": _hit_rate(b["bull_t5"], positive=True),
+                "avg_ret_t5": (
+                    round(sum(b["all_t5"]) / len(b["all_t5"]), 2) if b["all_t5"] else None
+                ),
+            }
+            for b in engine_buckets.values()
+        ]
+
+        return {
+            "total_reports": len(rows),
+            "evaluated_t3": eval_t3,
+            "evaluated_t5": eval_t5,
+            "evaluated_t10": eval_t10,
+            "bullish_hit_rate_t3": _hit_rate(bull_t3, positive=True),
+            "bullish_hit_rate_t5": _hit_rate(bull_t5, positive=True),
+            "bullish_hit_rate_t10": _hit_rate(bull_t10, positive=True),
+            "bullish_avg_ret_t5": (
+                round(sum(bull_t5) / len(bull_t5), 2) if bull_t5 else None
+            ),
+            "avoid_dodge_rate_t5": _hit_rate(avoid_t5, positive=False),
+            "by_engine": by_engine,
+        }
+
     async def list_research_reports(self, symbol: str = "", limit: int = 20) -> list[dict[str, Any]]:
-        """查询已归档的 AI 辩论研报，并结合实时现价动态计算研报发布后真实涨跌表现（OPT-22）。"""
+        """查询已归档的 AI 辩论研报，惰性触发 T+3/5/10 DuckDB 回填并结合现价计算研报后表现（OPT-22）。"""
         if self._db is None:
             return []
+        try:
+            await self.backfill_research_report_returns(limit=max(limit, 40))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"惰性回填 AI 研报 T+N 收益跳过: {exc}")
+
         std_sym = ""
         if symbol.strip():
             try:
@@ -364,6 +699,17 @@ class MultiAgentResearchService:
                 if (cur_px and r.base_price > 0)
                 else None
             )
+            stance = classify_verdict_stance(r.verdict)
+            confidence: int | None = None
+            try:
+                dj = json.loads(r.dossier_json or "{}")
+                if isinstance(dj, dict):
+                    if dj.get("stance") in ("bullish", "avoid", "neutral"):
+                        stance = str(dj["stance"])
+                    if dj.get("confidence") is not None:
+                        confidence = int(dj["confidence"])
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
             out.append(
                 {
                     "id": r.id,
@@ -373,7 +719,12 @@ class MultiAgentResearchService:
                     "base_price": r.base_price,
                     "current_price": cur_px,
                     "ret_since_report_pct": ret_since,
+                    "ret_t3": r.ret_t3,
+                    "ret_t5": r.ret_t5,
+                    "ret_t10": r.ret_t10,
                     "verdict": r.verdict,
+                    "stance": stance,
+                    "confidence": confidence,
                     "engine_mode": r.engine_mode,
                     "report_md": r.report_md,
                     "created_at": r_dt.strftime("%Y-%m-%d %H:%M:%S") if r_dt else r.trade_date,
@@ -535,13 +886,22 @@ class MultiAgentResearchService:
             except Exception:  # noqa: BLE001
                 return None
 
-        lr_data, sent_data, anom_data, news_data, etf_data, opt_fusion = await asyncio.gather(
+        async def _safe_fundamentals() -> dict[str, Any] | None:
+            if self._fundamentals_fetcher is None:
+                return None
+            try:
+                return await asyncio.wait_for(self._fundamentals_fetcher(symbol), timeout=3.0)
+            except Exception:  # noqa: BLE001
+                return None
+
+        lr_data, sent_data, anom_data, news_data, etf_data, opt_fusion, fund_data = await asyncio.gather(
             self._trend_sides.analyze_left_right(symbol),
             self._short_term.get_sentiment_and_ladder(),
             self._short_term.get_anomaly_and_capital_flow(),
             self._news.get_news_feed(symbol=symbol, limit=5),
             self._national_etf.get_overview(focus_symbol="510300.SH"),
             _safe_options(),
+            _safe_fundamentals(),
         )
         # 若该股无直接匹配电报，补充按题材匹配或最新 3 条市场快讯
         news_items = news_data["items"]
@@ -553,6 +913,18 @@ class MultiAgentResearchService:
             (x for x in (anom_data["stock_inflow_top"] + anom_data["stock_outflow_top"]) if x["symbol"] == symbol),
             None,
         )
+        reflective_mem: dict[str, Any] | None = None
+        if self._memory is not None:
+            try:
+                reflective_mem = await self._memory.recall_context(
+                    symbol=symbol,
+                    theme=str(lr_data.get("theme") or ""),
+                    market_stage=str((sent_data.get("sentiment") or {}).get("stage") or ""),
+                    max_lessons=4,
+                )
+            except Exception:  # noqa: BLE001
+                reflective_mem = None
+
         return {
             "symbol": lr_data["symbol"],
             "name": lr_data["name"],
@@ -560,7 +932,9 @@ class MultiAgentResearchService:
             "price": lr_data["price"],
             "pct_chg": lr_data["pct_chg"],
             "left_right": lr_data,
+            "fundamentals": fund_data,
             "risk_radar": lr_data.get("risk_radar"),
+            "reflective_memory": reflective_mem,
             "order_book": lr_data.get("order_book"),
             "sentiment": sent_data["sentiment"],
             "ladder_top": [
@@ -703,8 +1077,12 @@ class MultiAgentResearchService:
             if rr
             else ""
         )
+        rm = d.get("reflective_memory") or {}
+        mem_warn = str(rm.get("risk_bias_warning") or "").strip()
+        mem_line = f"- **历史反思记忆警示**：{mem_warn}\n" if mem_warn else ""
         return (
             f"{risk_line}"
+            f"{mem_line}"
             f"- **回撤与乖离风险**：当前 BIAS20={m['bias20']:+.2f}%、RSI={m['rsi14']}、60日最大回撤 {m['drawdown_60d']:.2f}%，需防范脉冲冲高回落或量能不济导致的假突破。\n"
             f"- **大盘情绪约束**：市场当前情绪处于【{d['sentiment']['stage']}】（{d['sentiment']['score']} 分），若市场整体缩量或炸板率抬升，个股独立走强难度加大。\n"
             f"- **核心证伪条件**：一旦放量跌破 {lr['right_side']['stop_loss_price']} 或跌穿 60 日关键支撑 {lr['left_side']['key_support']}，多头假设即告失效。"

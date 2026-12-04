@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import importlib.util
+import sys
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -125,10 +126,13 @@ class PluginManager:
                     continue
                 try:
                     module_name = f"alphapulse_ext_{cat.value}_{py_file.stem}"
+                    # 清理同名历史模块缓存以支持热重载读取最新代码
+                    sys.modules.pop(module_name, None)
                     spec = importlib.util.spec_from_file_location(module_name, py_file)
                     if spec is None or spec.loader is None:
                         continue
                     module = importlib.util.module_from_spec(spec)
+                    sys.modules[module_name] = module
                     spec.loader.exec_module(module)
                     register_fn = getattr(module, "register", None) or getattr(
                         module, "register_plugin", None
@@ -141,6 +145,30 @@ class PluginManager:
                 except Exception as exc:  # noqa: BLE001
                     logger.error(f"加载外部插件失败 [{py_file}]: {exc}")
         return loaded
+
+    def reload_external_plugins(self, plugins_root: Path) -> dict[str, int]:
+        """热重载外部插件目录：保留用户启停状态，移除已删除外部插件并加载新增/更新模块。"""
+        saved_enabled: dict[tuple[PluginCategory, str], bool] = {}
+        removed = 0
+        for cat in PluginCategory:
+            cat_map = self._registry[cat]
+            ext_ids = [pid for pid, desc in cat_map.items() if not desc.builtin]
+            for pid in ext_ids:
+                saved_enabled[(cat, pid)] = cat_map[pid].enabled
+                del cat_map[pid]
+                removed += 1
+
+        loaded = self.discover_external_plugins(plugins_root)
+        for (cat, pid), was_enabled in saved_enabled.items():
+            desc = self.get(cat, pid)
+            if desc is not None and not desc.builtin:
+                desc.enabled = was_enabled
+
+        return {
+            "loaded": loaded,
+            "removed": removed,
+            "total": len(self.list_all()),
+        }
 
 
 plugin_manager = PluginManager()

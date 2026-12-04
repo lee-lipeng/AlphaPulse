@@ -206,25 +206,43 @@ async def get_json_with_host_failover(
 
 
 class SharedHttpClientPool:
-    """供各业务引擎复用的全局 HTTP 连接池单例（惰性初始化、支持安全关闭与重入）。"""
+    """供各业务引擎复用的全局 HTTP 连接池单例（事件循环感知、支持安全关闭与重入）。"""
 
     def __init__(self) -> None:
         self._client: httpx.AsyncClient | None = None
+        self._loop_id: int | None = None
 
     def get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
+        cur_loop_id: int | None = None
+        try:
+            cur_loop_id = id(asyncio.get_running_loop())
+        except RuntimeError:
+            cur_loop_id = None
+
+        if (
+            self._client is None
+            or self._client.is_closed
+            or (cur_loop_id is not None and self._loop_id is not None and self._loop_id != cur_loop_id)
+        ):
             self._client = create_direct_async_client(
                 timeout_sec=6.0,
                 connect_timeout_sec=2.0,
                 max_connections=80,
                 max_keepalive_connections=40,
             )
+            self._loop_id = cur_loop_id
         return self._client
 
     async def close(self) -> None:
-        if self._client is not None and not self._client.is_closed:
-            await self._client.aclose()
+        client = self._client
         self._client = None
+        self._loop_id = None
+        if client is not None and not client.is_closed:
+            try:
+                await client.aclose()
+            except RuntimeError:
+                # 跨事件循环（如单测切换独立 loop）时旧连接已随原 loop 释放，安全忽略
+                pass
 
 
 shared_http_pool = SharedHttpClientPool()

@@ -73,9 +73,20 @@ async def list_archived_reports(
     symbol: str = Query("", description="按证券代码过滤（可选）"),
     limit: int = Query(20, ge=1, le=60),
 ) -> dict[str, Any]:
-    """获取已归档的 AI 多空辩论研报及发布后真实收益回溯记录（OPT-22）。"""
-    items = await get_container().agent_service.list_research_reports(symbol=symbol, limit=limit)
-    return {"items": items}
+    """获取已归档的 AI 多空辩论研报、T+3/5/10 真实收益回填记录与引擎胜率校准面板（OPT-22）。"""
+    svc = get_container().agent_service
+    items = await svc.list_research_reports(symbol=symbol, limit=limit)
+    calibration = await svc.get_research_calibration_stats(limit=200)
+    return {"items": items, "calibration": calibration}
+
+
+@router.post("/reports/backfill")
+async def trigger_reports_backfill() -> dict[str, Any]:
+    """手动触发历史 AI 辩论研报 T+3/T+5/T+10 真实收益回填并返回最新校准统计。"""
+    svc = get_container().agent_service
+    res = await svc.backfill_research_report_returns(limit=300)
+    calibration = await svc.get_research_calibration_stats(limit=200)
+    return {"ok": True, **res, "calibration": calibration}
 
 
 @router.post("/nl-screen")

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from loguru import logger
@@ -19,6 +20,7 @@ from app.ai.agents import MultiAgentResearchService
 from app.ai.copilot import CopilotAgentService
 from app.ai.gateway import LLMGatewayService
 from app.ai.llm_config import LLMConfigManager
+from app.ai.memory import ReflectiveMemoryService
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.config import Settings, get_settings
 from app.core.crypto import SecretCipher
@@ -129,6 +131,7 @@ class AppContainer:
             risk_engine=self.risk_engine,
             options_engine=self.options_engine,
         )
+        self.memory_service = ReflectiveMemoryService(self.db)
         self.trade_advisor = TradeAdvisorEngine(
             db=self.db,
             lake=self.lake,
@@ -140,6 +143,7 @@ class AppContainer:
             short_term_engine=self.short_term_engine,
             intraday_engine=self.intraday_strategy_engine,
             options_engine=self.options_engine,
+            memory_service=self.memory_service,
         )
         self.trend_sides_engine = TrendAndSidesEngine(
             self.data_router,
@@ -184,6 +188,11 @@ class AppContainer:
             self.lake,
             self.screener_engine,
         )
+        async def _fetch_fundamentals_for_agent(sym: str) -> dict[str, Any]:
+            from app.tools.facade import query_stock_fundamentals
+
+            return await query_stock_fundamentals(self, sym)
+
         self.agent_service = MultiAgentResearchService(
             self.llm_gateway,
             self.short_term_engine,
@@ -194,6 +203,10 @@ class AppContainer:
             db=self.db,
             router=self.data_router,
             options_engine=self.options_engine,
+            plugin_manager=self.plugin_manager,
+            lake=self.lake,
+            fundamentals_fetcher=_fetch_fundamentals_for_agent,
+            memory_service=self.memory_service,
         )
         self.automation_engine = AutomationAlertEngine(
             self.data_router,
@@ -416,6 +429,25 @@ class AppContainer:
             hour=15,
             minute=12,
             id="daily_eod_full_market_lake_sync",
+            replace_existing=True,
+        )
+
+        async def _daily_ai_report_tn_backfill() -> None:
+            if not trading_calendar.is_trading_day():
+                return
+            try:
+                res = await self.agent_service.backfill_research_report_returns(limit=200)
+                if res.get("updated", 0) > 0:
+                    logger.info(f"盘后 AI 研报 T+3/5/10 胜率回填完成: {res}")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"盘后 AI 研报 T+N 回填失败: {exc}")
+
+        self.scheduler.add_job(
+            _daily_ai_report_tn_backfill,
+            trigger="cron",
+            hour=15,
+            minute=20,
+            id="daily_ai_report_tn_backfill",
             replace_existing=True,
         )
         async def _daily_concepts_sync() -> None:

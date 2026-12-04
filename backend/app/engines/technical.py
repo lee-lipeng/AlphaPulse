@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import polars as pl
+from loguru import logger
 
 from app.core.plugin_manager import PluginCategory, PluginManager
 from app.core.symbol import CORE_INDICES, calc_limit_prices
@@ -106,6 +107,7 @@ class TechnicalEngine:
                 "vcp_analysis": None,
                 "wyckoff_flags": [],
                 "rs_summary": None,
+                "plugin_indicators": [],
             }
 
         # 按交易日防御性去重并升序排列，防止上游重复日期导致图表组件断言异常
@@ -242,15 +244,32 @@ class TechnicalEngine:
             "squeeze_mom": _to_json_series(squeeze_mom, 4),
         }
 
-        # 动态挂载外部注册的技术指标插件
+        # 动态挂载外部注册的技术指标插件，并输出前端渲染所需元信息（主图叠加/副图序列）
+        plugin_indicators: list[dict[str, Any]] = []
         if self._plugin_mgr is not None:
             for desc in self._plugin_mgr.list_by_category(
                 PluginCategory.INDICATOR, enabled_only=True
             ):
                 if isinstance(desc.instance, BaseIndicator):
-                    custom_out = desc.instance.compute(df)
+                    try:
+                        custom_out = desc.instance.compute(df)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"执行技术指标插件失败 [{desc.plugin_id}]: {exc}")
+                        continue
+                    series_keys: list[str] = []
                     for key, series in custom_out.items():
-                        indicators[f"ext_{desc.plugin_id}_{key}"] = series
+                        full_key = f"ext_{desc.plugin_id}_{key}"
+                        indicators[full_key] = series
+                        series_keys.append(full_key)
+                    if series_keys:
+                        plugin_indicators.append(
+                            {
+                                "plugin_id": desc.plugin_id,
+                                "name": desc.instance.name or desc.name,
+                                "overlay": bool(getattr(desc.instance, "overlay", False)),
+                                "series_keys": series_keys,
+                            }
+                        )
 
         # 若为 1m 分时数据且包含真实累计均价线 VWAP，注入 indicators 供前端主图叠加（OPT-13）
         if "vwap" in df.columns:
@@ -373,6 +392,7 @@ class TechnicalEngine:
             "vcp_analysis": vcp_analysis,
             "wyckoff_flags": wyckoff_flags,
             "rs_summary": rs_summary,
+            "plugin_indicators": plugin_indicators,
         }
 
     @staticmethod
