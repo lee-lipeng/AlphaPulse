@@ -14,7 +14,7 @@ AlphaPulse 内置热插拔插件发现机制：**无需修改内核代码**，�
 | `plugins/indicators/` | 自定义技术分析指标（输出至个股 K 线与选股） | `app.engines.technical.BaseIndicator` | `PluginCategory.INDICATOR` |
 | `plugins/strategies/` | 自定义量化选股策略（出现在「多策略选股」列表） | `app.strategies.base.BaseStrategy` | `PluginCategory.STRATEGY` |
 | `plugins/notifiers/` | 自定义社交软件 / Webhook / 通知推送渠道 | `app.notifiers.base.BaseNotifier` | `PluginCategory.NOTIFIER` |
-| `plugins/agents/` | 自定义 AI 投研分析师角色 | 自定义角色对象（供多智能体流水线扩展） | `PluginCategory.AGENT` |
+| `plugins/agents/` | 自定义 AI 投研分析师角色（并发介入多空对抗辩论） | `app.ai.base_agent.BaseAnalystAgent` | `PluginCategory.AGENT` |
 | `plugins/tools/` | 自定义统一数据工具（自动同时暴露至 AI 助手 Function Calling、MCP Server 与 `/api/v1/tools/*`） | `app.tools.base.BaseDataTool` | `PluginCategory.TOOL` |
 
 ---
@@ -157,6 +157,20 @@ def register(manager: PluginManager) -> None:
 
 ## 调试与生效验证
 
-1. 将插件文件放入对应子目录（确保不以 `_` 开头），重启 AlphaPulse 后端；
-2. 后端启动日志中出现 `已动态加载 N 个外部扩展插件` 即表示加载成功；
-3. 打开 **「系统设置 → 插件中心」** 可查看插件版本、描述，并可随时在线切换启停状态。
+1. 将插件文件放入对应子目录（确保不以 `_` 开头），在 Web 端 **「系统设置 → 插件中心」** 点击 **「热重载插件」**（或调用 `POST /api/v1/system/plugins/reload`），无需重启后端即可立即生效；
+2. 内置官方示范插件已开箱启用，可直接在插件中心启停：
+   - `plugins/indicators/kama_indicator.py`（KAMA 自适应均线，主图叠加）
+   - `plugins/indicators/rsrs_timing.py`（RSRS 阻力支撑相对强度，副图指标）
+   - `plugins/indicators/chan_structure.py`（缠论笔与中枢上下轨 ZG/ZD，主图叠加）
+   - `plugins/agents/fundamental_auditor.py`（财报质量与排雷审计官，接入多角色辩论）
+   - `plugins/strategies/shrink_pullback_low_risk.py`（强势回踩低阻波段，支持选股与组合回测）
+   - `plugins/tools/alt_alpha_factors.py`（A 股另类预期差因子：股东户数筹码沉淀 / 机构调研 / PEAD 业绩预告）
+   - `plugins/tools/reflective_memory_tool.py`（历史交易反思记忆与错题召回工具）
+   - `plugins/tools/etf_rotation_plugin.py`（全天候 17 只多资产 ETF 动量轮动、RSRS 择时与跨境溢价风险雷达）
+   - `plugins/tools/convertible_bond_radar.py`（可转债双低排行、强赎红灯预警、下修博弈与高弹性 T+0 联动雷达）
+   - `plugins/tools/factor_ic_lab.py`（本地 DuckDB 单因子 RankIC / IC_IR / 分组多空有效性实验室）
+   - `plugins/notifiers/telegram_notifier.py`（Telegram Bot API 推送渠道）
+   - `plugins/notifiers/discord_notifier.py`（Discord Webhook 富卡片 Embed 推送渠道）
+   - `plugins/notifiers/bark_notifier.py`（iOS Bark 极速弹窗推送渠道）
+3. `plugins/agents/` 模板请参见 [plugins/agents/_example_agent.py](agents/_example_agent.py)；`plugins/tools/` 模板请参见 [plugins/tools/_example_tool.py](tools/_example_tool.py)。
+4. 后端启动日志中出现 `已动态加载 N 个外部扩展插件` 即表示加载成功，打开 **「系统设置 → 插件中心」** 可随时查看版本、热重载或切换启停状态。

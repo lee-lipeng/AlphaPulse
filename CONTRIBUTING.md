@@ -47,7 +47,7 @@
 ```bash
 # 1. 后端代码规范检查（Ruff）
 cd backend
-uv run ruff check app tests
+uv run ruff check app tests ../plugins
 
 # 2. 后端自动化测试套件（Pytest）
 uv run pytest -q
@@ -62,11 +62,12 @@ npm run build
 
 ## 4. 插件扩展贡献
 
-AlphaPulse 支持五大外部热插拔扩展点（无需修改内核代码），位于仓库根目录 `plugins/`：
+AlphaPulse 支持六大外部热插拔扩展点（无需修改内核代码），位于仓库根目录 `plugins/`：
 - `plugins/providers/`：自定义零付费行情/公告数据源
-- `plugins/indicators/`：自定义技术指标计算公式
-- `plugins/strategies/`：自定义量化选股策略
+- `plugins/indicators/`：自定义技术指标计算公式（自动支持 K 线主图叠加与副图切换）
+- `plugins/strategies/`：自定义量化选股与组合回测策略
 - `plugins/notifiers/`：自定义通知推送通道
 - `plugins/agents/`：自定义多智能体分析师角色
+- `plugins/tools/`：自定义统一数据工具（自动同时暴露至 AI 副驾驶、MCP Server 与 REST 工具网关）
 
 具体插件协议与示例代码请参见 [plugins/README.md](plugins/README.md)。
