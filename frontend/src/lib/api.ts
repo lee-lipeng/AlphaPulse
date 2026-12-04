@@ -27,6 +27,8 @@ import type {
   MarketBreadthDistributionResponse,
   MarketCycleResonanceResponse,
   McpStatusResponse,
+  MultiFactorScoreResponse,
+  MultiFactorWeightItem,
   MultiPeriodResonanceResponse,
   NationalEtfOverviewResponse,
   NaturalLanguageScreenResponse,
@@ -44,6 +46,7 @@ import type {
   PreTradeChecklistResponse,
   ProviderHealthItem,
   QuoteSnapshot,
+  ResearchCalibrationStats,
   ScreenerRunResponse,
   ScreenerStrategiesResponse,
   SecuritySearchItem,
@@ -53,13 +56,17 @@ import type {
   StockFundamentalsResponse,
   StockRiskRadar,
   StockTradePlanResponse,
+  BacktestHeatmapResponse,
+  BacktestWalkForwardResponse,
   StrategyBacktestResponse,
   StrategyDsl,
   StructuralAlertRuleItem,
   SystemHealth,
+  TradeExecutionImportResponse,
   TradeExecutionItem,
   TrendOverviewResponse,
   WatchlistEntry,
+  WatchlistImportResponse,
 } from "../types/market";
 
 export interface RequestOptions {
@@ -271,6 +278,22 @@ export const api = {
       ...opts,
     }),
 
+  importWatchlistBatch: (payload: {
+    raw_text?: string;
+    content_base64?: string;
+    group_name?: string;
+  }) =>
+    requestJson<WatchlistImportResponse>("/api/v1/watchlist/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getWatchlistExportUrl: (fmt: "ebk" | "ths" | "csv" = "ebk", groupName?: string) => {
+    const qs = new URLSearchParams({ fmt });
+    if (groupName && groupName !== "ALL") qs.set("group_name", groupName);
+    return `/api/v1/watchlist/export?${qs.toString()}`;
+  },
+
   // === AI 网关（LiteLLM + Magpie） ===
   getLLMConfig: (opts?: RequestOptions) =>
     requestJson<{ config: LLMConfigPublic; presets: LLMProviderPreset[] }>(
@@ -348,6 +371,15 @@ export const api = {
       `/api/v1/system/plugins/${encodeURIComponent(category)}/${encodeURIComponent(pluginId)}`,
       { method: "PATCH", body: JSON.stringify({ enabled }) }
     ),
+  reloadPlugins: () =>
+    requestJson<{
+      reloaded: boolean;
+      loaded: number;
+      removed: number;
+      total: number;
+      plugins_dir: string;
+      items: PluginItem[];
+    }>("/api/v1/system/plugins/reload", { method: "POST" }),
   syncSecurities: () =>
     requestJson<{ synced: number; source: string }>("/api/v1/system/sync/securities", {
       method: "POST",
@@ -368,6 +400,30 @@ export const api = {
       "/api/v1/system/lake-sync-eod",
       { method: "POST", timeoutMs: 120_000 }
     ),
+
+  exportEncryptedBackup: (passphrase: string) =>
+    requestJson<{ filename: string; counts: Record<string, number>; content: string }>(
+      "/api/v1/system/backup/export",
+      {
+        method: "POST",
+        body: JSON.stringify({ passphrase }),
+      }
+    ),
+
+  restoreEncryptedBackup: (payload: {
+    raw_text: string;
+    passphrase: string;
+    mode: "merge" | "replace";
+  }) =>
+    requestJson<{
+      restored: boolean;
+      mode: string;
+      counts: Record<string, number>;
+      total_records_added: number;
+    }>("/api/v1/system/backup/restore", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   // === Phase 2: 集合竞价、盘中异动资金、连板情绪与每日复盘 ===
   getAuctionAnalysis: (opts?: RequestOptions) =>
@@ -494,6 +550,27 @@ export const api = {
       ...opts,
     }),
 
+  runMultiFactorScreen: (
+    payload: {
+      preset_name?: string;
+      factors: MultiFactorWeightItem[];
+      standardize?: "rank" | "zscore";
+      industry_neutral?: boolean;
+      universe_scope?: "core" | "watchlist" | "lake";
+      exclude_st?: boolean;
+      exclude_bse?: boolean;
+      min_amount_yi?: number;
+      top_n?: number;
+    },
+    opts?: RequestOptions
+  ) =>
+    requestJson<MultiFactorScoreResponse>("/api/v1/research/screener/multifactor", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 90_000,
+      ...opts,
+    }),
+
   calculatePositionSize: (payload: {
     capital: number;
     risk_pct: number;
@@ -573,6 +650,20 @@ export const api = {
       { method: "DELETE" }
     ),
 
+  importTradeExecutionsCsv: (payload: {
+    raw_text?: string;
+    content_base64?: string;
+    default_strategy_tag?: string;
+    sync_position?: boolean;
+    deduplicate?: boolean;
+  }) =>
+    requestJson<TradeExecutionImportResponse>("/api/v1/research/portfolio/executions/import", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getTradeExecutionsExportUrl: () => "/api/v1/research/portfolio/executions/export",
+
   getPortfolioAnalytics: (windowDays = 180, opts?: RequestOptions) =>
     requestJson<PortfolioAnalyticsResponse>(
       `/api/v1/research/portfolio/analytics?window_days=${windowDays}`,
@@ -590,6 +681,7 @@ export const api = {
       trailing_drawdown_pct?: number;
       max_hold_days?: number;
       use_market_gate?: boolean;
+      exit_indicator_rule?: "none" | "close_below_ma20" | "close_below_ma10" | "rsi_overbought_80";
       initial_capital?: number;
       universe_limit?: number;
       slippage_bps?: number;
@@ -597,6 +689,49 @@ export const api = {
     opts?: RequestOptions
   ) =>
     requestJson<StrategyBacktestResponse>("/api/v1/research/backtest/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 60_000,
+      ...opts,
+    }),
+
+  runBacktestHeatmap: (
+    payload: {
+      strategy_id?: string | null;
+      custom_dsl?: StrategyDsl | null;
+      days?: number;
+      max_positions?: number;
+      trailing_trigger_pct?: number;
+      trailing_drawdown_pct?: number;
+      use_market_gate?: boolean;
+      exit_indicator_rule?: "none" | "close_below_ma20" | "close_below_ma10" | "rsi_overbought_80";
+      stop_loss_values?: number[];
+      hold_days_values?: number[];
+    },
+    opts?: RequestOptions
+  ) =>
+    requestJson<BacktestHeatmapResponse>("/api/v1/research/backtest/heatmap", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      timeoutMs: 60_000,
+      ...opts,
+    }),
+
+  runBacktestWalkForward: (
+    payload: {
+      strategy_id?: string | null;
+      custom_dsl?: StrategyDsl | null;
+      days?: number;
+      folds?: number;
+      max_positions?: number;
+      trailing_trigger_pct?: number;
+      trailing_drawdown_pct?: number;
+      use_market_gate?: boolean;
+      exit_indicator_rule?: "none" | "close_below_ma20" | "close_below_ma10" | "rsi_overbought_80";
+    },
+    opts?: RequestOptions
+  ) =>
+    requestJson<BacktestWalkForwardResponse>("/api/v1/research/backtest/walk-forward", {
       method: "POST",
       body: JSON.stringify(payload),
       timeoutMs: 60_000,
@@ -633,10 +768,20 @@ export const api = {
     }),
 
   getArchivedReports: (symbol = "", limit = 20, opts?: RequestOptions) =>
-    requestJson<{ items: ArchivedResearchReportItem[] }>(
+    requestJson<{
+      items: ArchivedResearchReportItem[];
+      calibration?: ResearchCalibrationStats;
+    }>(
       `/api/v1/agents/reports?symbol=${encodeURIComponent(symbol)}&limit=${limit}`,
       opts
     ),
+  backfillResearchReports: () =>
+    requestJson<{
+      ok: boolean;
+      checked: number;
+      updated: number;
+      calibration?: ResearchCalibrationStats;
+    }>("/api/v1/agents/reports/backfill", { method: "POST" }),
 
   getMcpStatus: (opts?: RequestOptions) =>
     requestJson<McpStatusResponse>("/api/v1/mcp/status", opts),

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app.container import get_container
@@ -114,6 +115,28 @@ class CustomStrategyRequest(BaseModel):
     dsl: dict[str, Any]
 
 
+class MultiFactorWeightItem(BaseModel):
+    """单因子权重与方向配置。"""
+
+    field: str = Field(..., description="因子字段名（见 DSL_FIELD_CATALOG）")
+    weight: float = Field(..., gt=0, le=100, description="相对权重")
+    direction: str = Field(default="desc", pattern="^(asc|desc)$", description="desc=越大越好, asc=越小越好")
+
+
+class MultiFactorScoreRequest(BaseModel):
+    """横截面多因子加权复合打分选股请求体（P1-3）。"""
+
+    preset_name: str = Field(default="自定义多因子打分", max_length=64)
+    factors: list[MultiFactorWeightItem] = Field(..., min_length=1, max_length=12)
+    standardize: str = Field(default="rank", pattern="^(rank|zscore)$")
+    industry_neutral: bool = Field(default=False, description="是否按行业/题材内标准化消除板块扎堆")
+    universe_scope: str = Field(default="core", pattern="^(core|watchlist|lake)$")
+    exclude_st: bool = Field(default=True)
+    exclude_bse: bool = Field(default=False)
+    min_amount_yi: float = Field(default=1.0, ge=0.0, le=500.0)
+    top_n: int = Field(default=30, ge=5, le=120)
+
+
 class PositionSizerRequest(BaseModel):
     """「以损定仓」动态头寸测算请求体（OPT-19）。"""
 
@@ -161,6 +184,25 @@ async def run_screener(req: ScreenRunRequest) -> dict[str, Any]:
             universe_scope=req.universe_scope,
             exclude_st=req.exclude_st,
             exclude_bse=req.exclude_bse,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/screener/multifactor")
+async def run_multifactor_screener(req: MultiFactorScoreRequest) -> dict[str, Any]:
+    """执行横截面多因子复合打分选股（支持 Rank 百分位 / Z-Score 标准化与行业中性化，P1-3）。"""
+    try:
+        return await get_container().screener_engine.run_multifactor_score(
+            factors=[f.model_dump() for f in req.factors],
+            standardize="zscore" if req.standardize == "zscore" else "rank",
+            industry_neutral=req.industry_neutral,
+            universe_scope=req.universe_scope,
+            exclude_st=req.exclude_st,
+            exclude_bse=req.exclude_bse,
+            min_amount_yi=req.min_amount_yi,
+            top_n=req.top_n,
+            preset_name=req.preset_name,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -295,6 +337,16 @@ class TradeExecutionCreateRequest(BaseModel):
     sync_position: bool = Field(default=True, description="是否自动同步本地模拟持仓表")
 
 
+class TradeExecutionImportRequest(BaseModel):
+    """券商成交明细 CSV/TSV 批量导入请求体（支持纯文本或 Base64 防 GBK 乱码）。"""
+
+    raw_text: str | None = Field(default=None, description="CSV/TSV 原始文本")
+    content_base64: str | None = Field(default=None, description="原始文件 Base64 内容（自动识别 UTF-8/GB18030）")
+    default_strategy_tag: str = Field(default="券商导入", max_length=64)
+    sync_position: bool = Field(default=False, description="导入历史流水时默认不覆盖当前模拟持仓")
+    deduplicate: bool = Field(default=True, description="是否按日期/代码/方向/价格/股数自动去重")
+
+
 class StrategyBacktestRequest(BaseModel):
     """组合级事件驱动回测实验室请求体（严格遵循 A 股 T+1/涨跌停/滑点佣金）。"""
 
@@ -307,8 +359,54 @@ class StrategyBacktestRequest(BaseModel):
     trailing_drawdown_pct: float = Field(default=5.0, ge=1.0, le=25.0)
     max_hold_days: int = Field(default=10, ge=2, le=60)
     use_market_gate: bool = Field(default=True, description="沪深300跌破MA20时是否禁止开新仓")
+    exit_indicator_rule: str = Field(
+        default="none",
+        pattern="^(none|close_below_ma20|close_below_ma10|rsi_overbought_80)$",
+        description="可选技术指标离场触发器",
+    )
     initial_capital: float = Field(default=500_000.0, ge=10_000.0)
     universe_limit: int = Field(default=160, ge=30, le=300)
+    slippage_bps: float = Field(default=10.0, ge=0.0, le=100.0)
+
+
+class BacktestHeatmapRequest(BaseModel):
+    """二维参数敏感性热力图请求体（止损阈值 × 持有周期）。"""
+
+    strategy_id: str | None = Field(default="builtin_vcp_squeeze_breakout")
+    custom_dsl: dict[str, Any] | None = Field(default=None)
+    days: int = Field(default=180, ge=40, le=500)
+    max_positions: int = Field(default=5, ge=1, le=12)
+    trailing_trigger_pct: float = Field(default=8.0, ge=2.0, le=50.0)
+    trailing_drawdown_pct: float = Field(default=5.0, ge=1.0, le=25.0)
+    use_market_gate: bool = Field(default=True)
+    exit_indicator_rule: str = Field(
+        default="none",
+        pattern="^(none|close_below_ma20|close_below_ma10|rsi_overbought_80)$",
+    )
+    stop_loss_values: list[float] | None = Field(default=None)
+    hold_days_values: list[int] | None = Field(default=None)
+    initial_capital: float = Field(default=500_000.0, ge=10_000.0)
+    universe_limit: int = Field(default=140, ge=30, le=260)
+    slippage_bps: float = Field(default=10.0, ge=0.0, le=100.0)
+
+
+class BacktestWalkForwardRequest(BaseModel):
+    """Walk-Forward 样本外滚动防过拟合检验请求体。"""
+
+    strategy_id: str | None = Field(default="builtin_vcp_squeeze_breakout")
+    custom_dsl: dict[str, Any] | None = Field(default=None)
+    days: int = Field(default=240, ge=60, le=500)
+    folds: int = Field(default=3, ge=2, le=5)
+    max_positions: int = Field(default=5, ge=1, le=12)
+    trailing_trigger_pct: float = Field(default=8.0, ge=2.0, le=50.0)
+    trailing_drawdown_pct: float = Field(default=5.0, ge=1.0, le=25.0)
+    use_market_gate: bool = Field(default=True)
+    exit_indicator_rule: str = Field(
+        default="none",
+        pattern="^(none|close_below_ma20|close_below_ma10|rsi_overbought_80)$",
+    )
+    initial_capital: float = Field(default=500_000.0, ge=10_000.0)
+    universe_limit: int = Field(default=140, ge=30, le=260)
     slippage_bps: float = Field(default=10.0, ge=0.0, le=100.0)
 
 
@@ -333,6 +431,31 @@ async def record_trade_execution(req: TradeExecutionCreateRequest) -> dict[str, 
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/portfolio/executions/import")
+async def import_trade_executions_csv(req: TradeExecutionImportRequest) -> dict[str, Any]:
+    """批量解析券商（同花顺/东方财富/华泰/雪球/通用）成交明细 CSV/TSV 并幂等导入账本。"""
+    if not (req.raw_text and req.raw_text.strip()) and not req.content_base64:
+        raise HTTPException(status_code=400, detail="请提供 raw_text 或 content_base64 文件内容")
+    return await get_container().portfolio_analytics.import_executions_from_csv(
+        raw_text=req.raw_text,
+        content_base64=req.content_base64,
+        default_strategy_tag=req.default_strategy_tag,
+        sync_position=req.sync_position,
+        deduplicate=req.deduplicate,
+    )
+
+
+@router.get("/portfolio/executions/export")
+async def export_trade_executions_csv() -> PlainTextResponse:
+    """一键导出本地模拟成交流水为 UTF-8-BOM CSV 文件。"""
+    csv_text = await get_container().portfolio_analytics.export_executions_csv()
+    return PlainTextResponse(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="alphapulse_executions.csv"'},
+    )
+
+
 @router.delete("/portfolio/executions/{exec_id}")
 async def delete_trade_execution(exec_id: int) -> dict[str, Any]:
     """删除指定模拟交易流水记录。"""
@@ -354,8 +477,26 @@ async def get_portfolio_performance_analytics(
 
 @router.post("/backtest/run")
 async def run_strategy_portfolio_backtest(req: StrategyBacktestRequest) -> dict[str, Any]:
-    """运行组合级事件驱动 A 股历史回测（严格 T+1、一字涨跌停过滤、硬止损、移动止盈与大盘 MA20 闸门）。"""
+    """运行组合级事件驱动 A 股历史回测（严格 T+1、一字涨跌停过滤、硬止损、移动止盈、指标离场与大盘 MA20 闸门）。"""
     try:
         return await get_container().backtest_engine.run_backtest(**req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/backtest/heatmap")
+async def run_strategy_parameter_heatmap(req: BacktestHeatmapRequest) -> dict[str, Any]:
+    """运行二维参数敏感性热力图（硬止损 × 最长持有天数），鉴别参数高原与过拟合孤岛。"""
+    try:
+        return await get_container().backtest_engine.run_parameter_heatmap(**req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/backtest/walk-forward")
+async def run_strategy_walk_forward(req: BacktestWalkForwardRequest) -> dict[str, Any]:
+    """运行多折滚动 Walk-Forward 样本内寻优与样本外盲测，量化评估策略过拟合衰减。"""
+    try:
+        return await get_container().backtest_engine.run_walk_forward_validation(**req.model_dump())
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

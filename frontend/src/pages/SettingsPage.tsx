@@ -6,9 +6,9 @@
  * 4. 已注册插件启停治理。
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Database, RefreshCw, RotateCcw, Save } from "lucide-react";
+import { AlertTriangle, Database, Download, Lock, RefreshCw, RotateCcw, Save, Upload } from "lucide-react";
 import {
   Button,
   Field,
@@ -22,6 +22,7 @@ import {
   Switch,
 } from "../components/ui/primitives";
 import { api } from "../lib/api";
+import { downloadTextFile } from "../lib/exportDoc";
 import {
   QUOTE_MODE_OPTIONS,
   THEME_CATALOG,
@@ -61,6 +62,10 @@ export function SettingsPage() {
   const [hydratedLlm, setHydratedLlm] = useState(false);
 
   const [busyAction, setBusyAction] = useState<string>("");
+  const [backupPass, setBackupPass] = useState("");
+  const [restorePass, setRestorePass] = useState("");
+  const [restoreMode, setRestoreMode] = useState<"merge" | "replace">("merge");
+  const backupFileRef = useRef<HTMLInputElement | null>(null);
 
   const healthQuery = useQuery({
     queryKey: ["system-health"],
@@ -269,8 +274,22 @@ export function SettingsPage() {
   const providers = healthQuery.data?.providers || [];
   const llmCfg = llmQuery.data?.config ?? null;
   const presets = llmQuery.data?.presets || [];
+  const [reloadingPlugins, setReloadingPlugins] = useState(false);
   const plugins = pluginsQuery.data?.items || [];
   const pluginsDir = pluginsQuery.data?.plugins_dir || "";
+
+  const handleReloadPlugins = async () => {
+    setReloadingPlugins(true);
+    try {
+      const res = await api.reloadPlugins();
+      await pluginsQuery.refetch();
+      toast.ok(`插件热重载完成：加载 ${res.loaded} 个外部插件（共 ${res.total} 项）`);
+    } catch (err) {
+      toast.error((err as Error).message || "插件热重载失败");
+    } finally {
+      setReloadingPlugins(false);
+    }
+  };
   const overrideCount = Object.keys(refreshOverrides).length;
 
   return (
@@ -783,7 +802,20 @@ export function SettingsPage() {
       <Panel
         title="已注册插件"
         meta={`${plugins.length} 项`}
-        actions={<span className="num panel-meta truncate">外部目录：{pluginsDir}</span>}
+        actions={
+          <div className="flex items-center gap-2">
+            <span className="num panel-meta hidden truncate sm:inline">外部目录：{pluginsDir}</span>
+            <Button
+              size="sm"
+              loading={reloadingPlugins}
+              onClick={() => void handleReloadPlugins()}
+              title="重新扫描 plugins/ 目录热重载外部插件，无需重启服务"
+            >
+              {!reloadingPlugins && <RefreshCw className="h-3 w-3" />}
+              热重载插件
+            </Button>
+          </div>
+        }
       >
         <div className="grid grid-cols-1 gap-px bg-line @[560px]/main:grid-cols-2 @[980px]/main:grid-cols-4">
           {plugins.map((plg) => (
@@ -934,6 +966,129 @@ export function SettingsPage() {
         ) : (
           <div className="p-4 text-xs text-faint">正在扫描 DuckDB 数据湖 12 张核心表...</div>
         )}
+      </Panel>
+
+      {/* 本地隐私数据端到端加密备份与一键还原 */}
+      <Panel
+        title={
+          <span className="inline-flex items-center gap-1.5">
+            <Lock className="h-3.5 w-3.5 text-accent" />
+            本地隐私数据加密备份与还原（PBKDF2 + AES-256-GCM）
+          </span>
+        }
+        meta="涵盖自选股、模拟持仓、买卖流水、交易错题本、复盘手记、自定义策略与预警规则（绝不导出任何 API Key 密钥）"
+      >
+        <div className="grid grid-cols-1 gap-4 p-3.5 text-xs md:grid-cols-2">
+          <div className="space-y-2.5 rounded-[3px] border border-line bg-canvas p-3">
+            <div className="font-medium text-fg-strong">导出加密备份包 (.apbak)</div>
+            <p className="text-2xs leading-relaxed text-muted">
+              设置不少于 6 位的加密口令，系统将在本地完成 AES-256-GCM 认证加密并下载 `.apbak` 文件，适合跨电脑迁移或云盘防泄露存档。
+            </p>
+            <div className="flex items-center gap-2">
+              <SecretInput
+                value={backupPass}
+                onChange={(e) => setBackupPass(e.target.value)}
+                placeholder="设置加密备份口令（至少 6 位）"
+                className="flex-1"
+              />
+              <Button
+                size="sm"
+                variant="primary"
+                loading={busyAction === "backup-export"}
+                onClick={async () => {
+                  if (backupPass.trim().length < 6) {
+                    toast.error("请输入至少 6 位加密口令");
+                    return;
+                  }
+                  setBusyAction("backup-export");
+                  try {
+                    const res = await api.exportEncryptedBackup(backupPass);
+                    downloadTextFile(res.content, res.filename, "application/json;charset=utf-8");
+                    const total = Object.values(res.counts).reduce((a, b) => a + b, 0);
+                    toast.ok(`已导出加密备份 ${res.filename}（共 ${total} 条私有记录）`);
+                    setBackupPass("");
+                  } catch (err) {
+                    toast.error((err as Error).message || "导出加密备份失败");
+                  } finally {
+                    setBusyAction("");
+                  }
+                }}
+              >
+                <Download className="h-3.5 w-3.5" />
+                加密导出
+              </Button>
+            </div>
+          </div>
+
+          <div className="space-y-2.5 rounded-[3px] border border-line bg-canvas p-3">
+            <div className="font-medium text-fg-strong">从 .apbak 文件解密还原</div>
+            <p className="text-2xs leading-relaxed text-muted">
+              选择此前导出的 `.apbak` 文件并输入对应口令，支持「幂等合并（推荐，不覆盖现有记录）」或「清空覆盖还原」。
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <SecretInput
+                value={restorePass}
+                onChange={(e) => setRestorePass(e.target.value)}
+                placeholder="输入解密口令"
+                className="min-w-[140px] flex-1"
+              />
+              <Select
+                controlSize="sm"
+                value={restoreMode}
+                onChange={(e) => setRestoreMode(e.target.value as "merge" | "replace")}
+              >
+                <option value="merge">幂等合并（推荐）</option>
+                <option value="replace">覆盖重建</option>
+              </Select>
+              <input
+                ref={backupFileRef}
+                type="file"
+                accept=".apbak,.json"
+                className="hidden"
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file) return;
+                  if (restorePass.trim().length < 6) {
+                    toast.error("请先输入至少 6 位解密口令再选择备份文件");
+                    return;
+                  }
+                  setBusyAction("backup-restore");
+                  try {
+                    const text = await file.text();
+                    const res = await api.restoreEncryptedBackup({
+                      raw_text: text,
+                      passphrase: restorePass,
+                      mode: restoreMode,
+                    });
+                    toast.ok(`加密备份还原成功（${res.mode} 模式，新增恢复 ${res.total_records_added} 条记录）`);
+                    setRestorePass("");
+                    void queryClient.invalidateQueries();
+                  } catch (err) {
+                    toast.error((err as Error).message || "解密或还原失败");
+                  } finally {
+                    setBusyAction("");
+                  }
+                }}
+              />
+              <Button
+                size="sm"
+                variant="primary"
+                loading={busyAction === "backup-restore"}
+                onClick={() => {
+                  if (restorePass.trim().length < 6) {
+                    toast.error("请先输入至少 6 位解密口令");
+                    return;
+                  }
+                  backupFileRef.current?.click();
+                }}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                选择 .apbak 还原
+              </Button>
+            </div>
+          </div>
+        </div>
       </Panel>
     </div>
   );

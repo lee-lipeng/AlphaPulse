@@ -11,14 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import math
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime
 from typing import Any
 
 from app.core.calendar import CN_TZ
-from app.core.symbol import MarketBoard, normalize_symbol
+from app.core.plugin_manager import PluginCategory
+from app.core.symbol import MarketBoard, calc_limit_prices, normalize_symbol
 from app.engines.screener import BUILTIN_STRATEGIES, ScreenerEngine
 from app.storage.lake import MarketDataLake
+from app.strategies.base import BaseStrategy
 
 
 class PortfolioBacktestEngine:
@@ -27,6 +30,595 @@ class PortfolioBacktestEngine:
     def __init__(self, lake: MarketDataLake, screener: ScreenerEngine) -> None:
         self._lake = lake
         self._screener = screener
+
+    async def _prepare_context(
+        self,
+        *,
+        strategy_id: str | None = "builtin_right_ma_bull",
+        custom_dsl: dict[str, Any] | None = None,
+        days: int = 180,
+        universe_limit: int = 180,
+    ) -> dict[str, Any]:
+        """加载历史日线/估值/资金流并一次性预计算每日策略候选池，供单次回测、热力图与 Walk-Forward 共享。"""
+        dsl: dict[str, Any] | None = custom_dsl
+        plugin_strategy: BaseStrategy | None = None
+        strategy_source = "custom_dsl" if custom_dsl is not None else "builtin"
+        strategy_name = "自定义条件组合"
+        if dsl is None and strategy_id:
+            builtin = next(
+                (s for s in BUILTIN_STRATEGIES if s["strategy_id"] == strategy_id), None
+            )
+            if builtin:
+                dsl = builtin["dsl"]
+                strategy_name = builtin["name"]
+                strategy_source = "builtin"
+            else:
+                plugins_mgr = getattr(self._screener, "_plugins", None)
+                if plugins_mgr is not None:
+                    for desc in plugins_mgr.list_by_category(
+                        PluginCategory.STRATEGY, enabled_only=True
+                    ):
+                        inst = desc.instance
+                        if isinstance(inst, BaseStrategy) and (
+                            inst.strategy_id == strategy_id or desc.plugin_id == strategy_id
+                        ):
+                            plugin_strategy = inst
+                            strategy_name = inst.name or desc.name
+                            strategy_source = "plugin"
+                            break
+                if plugin_strategy is None:
+                    listed = await self._screener.list_strategies()
+                    found = next(
+                        (s for s in listed.get("strategies", []) if s["strategy_id"] == strategy_id),
+                        None,
+                    )
+                    if found and found.get("dsl"):
+                        dsl = found["dsl"]
+                        strategy_name = found["name"]
+                        strategy_source = str(found.get("source") or "custom")
+        if dsl is None and plugin_strategy is None:
+            raise ValueError(f"未找到可用策略 DSL 或策略插件: {strategy_id}")
+
+        sim_days = max(40, min(int(days), 500))
+        mature_syms = await asyncio.to_thread(
+            self._lake.list_mature_symbols, 90, max(universe_limit * 2, 300)
+        )
+        if not mature_syms:
+            mature_syms = await asyncio.to_thread(self._lake.list_covered_symbols)
+        selected_syms = [
+            s for s in mature_syms if not s.startswith(("8", "4", "92"))
+        ][: max(30, min(int(universe_limit), 300))]
+
+        if not selected_syms:
+            return {
+                "ok": False,
+                "strategy_id": strategy_id or "custom_dsl",
+                "strategy_name": strategy_name,
+                "strategy_source": strategy_source,
+                "message": "本地 DuckDB 日线成熟池为空，请先同步历史日线后再运行组合回测。",
+            }
+
+        bars_map, bench_df, val_hist_map, flow_hist_map = await asyncio.gather(
+            asyncio.to_thread(
+                self._lake.get_daily_bars_batch,
+                selected_syms,
+                limit_per_symbol=sim_days + 130,
+            ),
+            asyncio.to_thread(
+                self._lake.get_daily_bars,
+                "000300.SH",
+                limit=sim_days + 130,
+                is_index=True,
+            ),
+            asyncio.to_thread(self._lake.get_valuations_history_batch, selected_syms),
+            asyncio.to_thread(self._lake.get_capital_flows_history_batch, selected_syms),
+        )
+
+        def _build_panel() -> dict[str, Any]:
+            bench_dates: list[str] = []
+            bench_closes: list[float] = []
+            if not bench_df.is_empty():
+                for r in bench_df.select(["trade_date", "close"]).to_dicts():
+                    bench_dates.append(str(r["trade_date"]))
+                    bench_closes.append(float(r["close"]))
+
+            bench_close_map = dict(zip(bench_dates, bench_closes, strict=False))
+            bench_ret20_map: dict[str, float] = {}
+            bench_regime_map: dict[str, str] = {}
+            bench_gate_allow: dict[str, bool] = {}
+            for i, td in enumerate(bench_dates):
+                if i < 20:
+                    bench_regime_map[td] = "震荡"
+                    bench_gate_allow[td] = True
+                    continue
+                ma20 = sum(bench_closes[i - 19 : i + 1]) / 20.0
+                ret20 = (
+                    (bench_closes[i] / bench_closes[i - 20] - 1.0) * 100.0
+                    if bench_closes[i - 20] > 0
+                    else 0.0
+                )
+                bench_ret20_map[td] = ret20
+                bench_gate_allow[td] = bench_closes[i] >= ma20 * 0.995
+                if bench_closes[i] >= ma20 and ret20 >= 2.5:
+                    bench_regime_map[td] = "强势上行"
+                elif bench_closes[i] < ma20 and ret20 <= -2.5:
+                    bench_regime_map[td] = "弱势回调"
+                else:
+                    bench_regime_map[td] = "震荡结构"
+
+            val_dates_map: dict[str, list[str]] = {
+                sym: [entry[0] for entry in entries] for sym, entries in val_hist_map.items()
+            }
+            flow_dates_map: dict[str, list[str]] = {
+                sym: [entry[0] for entry in entries] for sym, entries in flow_hist_map.items()
+            }
+
+            stock_series: dict[str, dict[str, Any]] = {}
+            all_dates_set: set[str] = set()
+            for sym, df in bars_map.items():
+                if df.is_empty() or len(df) < 80:
+                    continue
+                dates = [str(d) for d in df["trade_date"].to_list()]
+                stock_series[sym] = {
+                    "dates": dates,
+                    "date_idx": {d: i for i, d in enumerate(dates)},
+                    "opens": [float(x) for x in df["open"].to_list()],
+                    "highs": [float(x) for x in df["high"].to_list()],
+                    "lows": [float(x) for x in df["low"].to_list()],
+                    "closes": [float(x) for x in df["close"].to_list()],
+                    "vols": [float(x) for x in df["volume"].to_list()],
+                    "amounts": [float(x) for x in df["amount"].to_list()],
+                    "turns": (
+                        [float(x) if x is not None else 0.0 for x in df["turnover_rate"].to_list()]
+                        if "turnover_rate" in df.columns
+                        else [0.0] * len(dates)
+                    ),
+                }
+                all_dates_set.update(dates)
+
+            timeline = sorted(all_dates_set)[-sim_days:]
+            if len(timeline) < 15:
+                return {
+                    "ok": False,
+                    "strategy_id": strategy_id or "custom_dsl",
+                    "strategy_name": strategy_name,
+                    "strategy_source": strategy_source,
+                    "message": "可用历史交易日不足 15 天，请补充日线后再试。",
+                }
+
+            def _lookup_val(sym: str, td: str) -> dict[str, Any] | None:
+                v_dates = val_dates_map.get(sym)
+                if not v_dates:
+                    return None
+                pos = bisect_right(v_dates, td) - 1
+                return val_hist_map[sym][pos][1] if pos >= 0 else None
+
+            def _lookup_flow(sym: str, td: str) -> tuple[float, float] | None:
+                f_dates = flow_dates_map.get(sym)
+                if not f_dates:
+                    return None
+                pos = bisect_right(f_dates, td) - 1
+                if pos < 0:
+                    return None
+                entries = flow_hist_map[sym]
+                window = entries[max(0, pos - 4) : pos + 1]
+                return round(sum(x[1] for x in window) / 1e4, 2), round(entries[pos][2], 2)
+
+            # 预计算每日横截面 RPS20 / RPS60 与策略命中候选列表（与退出参数无关，热力图/WF 可 100% 复用）
+            rps20_by_date: dict[str, dict[str, float]] = {}
+            rps60_by_date: dict[str, dict[str, float]] = {}
+            for td in timeline:
+                r20_pairs: list[tuple[str, float]] = []
+                r60_pairs: list[tuple[str, float]] = []
+                for sym, sd in stock_series.items():
+                    idx = sd["date_idx"].get(td)
+                    if idx is None or idx < 20:
+                        continue
+                    c_now = sd["closes"][idx]
+                    c_20 = sd["closes"][idx - 20]
+                    if c_20 > 0:
+                        r20_pairs.append((sym, (c_now / c_20 - 1.0) * 100.0))
+                    if idx >= 60 and sd["closes"][idx - 60] > 0:
+                        r60_pairs.append((sym, (c_now / sd["closes"][idx - 60] - 1.0) * 100.0))
+                    elif c_20 > 0:
+                        r60_pairs.append((sym, (c_now / c_20 - 1.0) * 100.0))
+
+                for pairs, target_map in ((r20_pairs, rps20_by_date), (r60_pairs, rps60_by_date)):
+                    n_p = len(pairs)
+                    if n_p == 0:
+                        continue
+                    pairs.sort(key=lambda x: x[1])
+                    target_map[td] = {
+                        sym: (round(rk / (n_p - 1) * 99.0 + 1.0, 1) if n_p > 1 else 50.0)
+                        for rk, (sym, _) in enumerate(pairs)
+                    }
+
+            daily_candidates: dict[str, list[tuple[str, float]]] = {}
+            for td in timeline:
+                cands: list[tuple[str, float]] = []
+                day_rps20 = rps20_by_date.get(td) or {}
+                day_rps60 = rps60_by_date.get(td) or {}
+                day_bench_ret20 = bench_ret20_map.get(td)
+                for sym, sd in stock_series.items():
+                    idx = sd["date_idx"].get(td)
+                    if idx is None or idx < 60:
+                        continue
+                    val_info = _lookup_val(sym, td)
+                    if val_info and val_info.get("is_st"):
+                        continue
+                    snap = ScreenerEngine._fast_historical_snapshot(
+                        sym,
+                        sym,
+                        "",
+                        sd["opens"],
+                        sd["closes"],
+                        sd["highs"],
+                        sd["lows"],
+                        sd["vols"],
+                        sd["amounts"],
+                        sd["turns"],
+                        idx,
+                    )
+                    if sym in day_rps20:
+                        snap["rps20"] = day_rps20[sym]
+                    if sym in day_rps60:
+                        snap["rps60"] = day_rps60[sym]
+                    if day_bench_ret20 is not None:
+                        snap["rs_excess_20d"] = round(float(snap["ret_20d"]) - day_bench_ret20, 2)
+                    if val_info is not None:
+                        snap["pe_ttm"] = val_info.get("pe_ttm")
+                        snap["pb"] = val_info.get("pb")
+                        snap["total_mv_yi"] = val_info.get("total_mv_yi")
+                    flow_info = _lookup_flow(sym, td)
+                    if flow_info is not None:
+                        snap["main_net_5d_wan"] = flow_info[0]
+                        snap["main_net_ratio"] = flow_info[1]
+
+                    if plugin_strategy is not None:
+                        ok, sc, _ = plugin_strategy.evaluate(snap)
+                    else:
+                        assert dsl is not None
+                        ok, sc, _ = self._screener.evaluate_dsl(snap, dsl)
+                    if ok:
+                        cands.append((sym, float(sc)))
+                cands.sort(key=lambda x: x[1], reverse=True)
+                daily_candidates[td] = cands[:30]
+
+            return {
+                "ok": True,
+                "strategy_id": strategy_id or "custom_dsl",
+                "strategy_name": strategy_name,
+                "strategy_source": strategy_source,
+                "sim_days": sim_days,
+                "timeline": timeline,
+                "stock_series": stock_series,
+                "bench_close_map": bench_close_map,
+                "bench_regime_map": bench_regime_map,
+                "bench_gate_allow": bench_gate_allow,
+                "val_hist_map": val_hist_map,
+                "val_dates_map": val_dates_map,
+                "flow_hist_map": flow_hist_map,
+                "daily_candidates": daily_candidates,
+            }
+
+        return await asyncio.to_thread(_build_panel)
+
+    @staticmethod
+    def _check_indicator_exit(
+        sd: dict[str, Any], idx: int, exit_rule: str
+    ) -> str | None:
+        """检查可选技术指标离场触发器（收盘确认，无未来函数）。"""
+        if not exit_rule or exit_rule == "none":
+            return None
+        closes = sd["closes"]
+        cl = closes[idx]
+        if exit_rule == "close_below_ma20" and idx >= 20:
+            ma20 = sum(closes[idx - 19 : idx + 1]) / 20.0
+            if cl < ma20:
+                return "跌破 MA20 趋势离场"
+        elif exit_rule == "close_below_ma10" and idx >= 10:
+            ma10 = sum(closes[idx - 9 : idx + 1]) / 10.0
+            if cl < ma10:
+                return "跌破 MA10 短线离场"
+        elif exit_rule == "rsi_overbought_80" and idx >= 15:
+            gains = 0.0
+            losses = 0.0
+            for k in range(idx - 13, idx + 1):
+                diff = closes[k] - closes[k - 1]
+                if diff >= 0:
+                    gains += diff
+                else:
+                    losses += -diff
+            rsi14 = 100.0 if losses <= 1e-12 else 100.0 - 100.0 / (1.0 + gains / losses)
+            if rsi14 >= 80.0:
+                return "RSI14 超买(≥80) 止盈"
+        return None
+
+    def _simulate_slice(
+        self,
+        ctx: dict[str, Any],
+        timeline: list[str],
+        *,
+        max_positions: int = 5,
+        stop_loss_pct: float = -6.0,
+        trailing_trigger_pct: float = 8.0,
+        trailing_drawdown_pct: float = 5.0,
+        max_hold_days: int = 10,
+        use_market_gate: bool = True,
+        exit_indicator_rule: str = "none",
+        initial_capital: float = 500_000.0,
+        slippage_bps: float = 10.0,
+    ) -> dict[str, Any]:
+        """基于预计算面板对任意时间切片执行高速事件驱动撮合。"""
+        max_pos = max(1, min(int(max_positions), 12))
+        cap_init = max(10_000.0, float(initial_capital))
+        stop_pct = min(-1.0, float(stop_loss_pct))
+        trail_trig = max(2.0, float(trailing_trigger_pct))
+        trail_dd = max(1.0, float(trailing_drawdown_pct))
+        hold_cap = max(2, min(int(max_hold_days), 60))
+        slip = max(0.0, float(slippage_bps)) / 10_000.0
+
+        stock_series: dict[str, dict[str, Any]] = ctx["stock_series"]
+        bench_close_map: dict[str, float] = ctx["bench_close_map"]
+        bench_regime_map: dict[str, str] = ctx["bench_regime_map"]
+        bench_gate_allow: dict[str, bool] = ctx["bench_gate_allow"]
+        val_hist_map: dict[str, Any] = ctx["val_hist_map"]
+        val_dates_map: dict[str, list[str]] = ctx["val_dates_map"]
+        flow_hist_map: dict[str, Any] = ctx["flow_hist_map"]
+        daily_candidates: dict[str, list[tuple[str, float]]] = ctx["daily_candidates"]
+
+        def _lookup_val_as_of(sym: str, td: str) -> dict[str, Any] | None:
+            v_dates = val_dates_map.get(sym)
+            if not v_dates:
+                return None
+            pos = bisect_right(v_dates, td) - 1
+            return val_hist_map[sym][pos][1] if pos >= 0 else None
+
+        cash = cap_init
+        positions: dict[str, dict[str, Any]] = {}
+        pending_buys: list[tuple[str, float]] = []
+        trades: list[dict[str, Any]] = []
+        equity_curve: list[dict[str, Any]] = []
+        peak_eq = cap_init
+        max_dd = 0.0
+        bench_base: float | None = None
+
+        for td in timeline:
+            regime_today = bench_regime_map.get(td, "震荡结构")
+            gate_ok = bench_gate_allow.get(td, True) if use_market_gate else True
+
+            if pending_buys and gate_ok and len(positions) < max_pos:
+                slots = max_pos - len(positions)
+                cur_equity = cash + sum(
+                    p["shares"] * stock_series[s]["closes"][stock_series[s]["date_idx"].get(td, -1)]
+                    for s, p in positions.items()
+                    if s in stock_series
+                )
+                per_slot_budget = cur_equity / max_pos
+                for sym, _score in pending_buys:
+                    if slots <= 0:
+                        break
+                    if sym in positions or sym not in stock_series:
+                        continue
+                    sd = stock_series[sym]
+                    idx = sd["date_idx"].get(td)
+                    if idx is None or idx < 1:
+                        continue
+                    open_px = sd["opens"][idx]
+                    prev_c = sd["closes"][idx - 1]
+                    if open_px <= 0 or prev_c <= 0:
+                        continue
+                    val_info = _lookup_val_as_of(sym, td)
+                    is_st_flag = bool(val_info.get("is_st")) if val_info else False
+                    st_name = "ST" if is_st_flag else ""
+                    up_lim, _ = calc_limit_prices(prev_c, sym, st_name)
+                    if open_px >= up_lim * 0.997 and sd["lows"][idx] >= up_lim * 0.995:
+                        continue
+                    buy_px = open_px * (1.0 + slip)
+                    budget = min(cash * 0.98, per_slot_budget)
+                    lots = int(budget / (buy_px * 100.0))
+                    if lots < 1:
+                        continue
+                    qty = lots * 100
+                    amt = buy_px * qty
+                    fee = max(5.0, amt * 0.00025)
+                    if cash < amt + fee:
+                        continue
+                    cash -= amt + fee
+                    positions[sym] = {
+                        "shares": qty,
+                        "entry_px": (amt + fee) / qty,
+                        "entry_date": td,
+                        "hold_days": 0,
+                        "peak_px": max(buy_px, sd["highs"][idx]),
+                        "entry_regime": regime_today,
+                        "is_st": is_st_flag,
+                    }
+                    slots -= 1
+            pending_buys = []
+
+            to_close: list[tuple[str, float, str]] = []
+            for sym, pos in positions.items():
+                sd = stock_series.get(sym)
+                if not sd:
+                    continue
+                idx = sd["date_idx"].get(td)
+                if idx is None:
+                    continue
+                pos["hold_days"] += 1
+                hi, lo, cl = sd["highs"][idx], sd["lows"][idx], sd["closes"][idx]
+                pos["peak_px"] = max(pos["peak_px"], hi)
+                if pos["hold_days"] <= 1:
+                    continue
+                prev_c = sd["closes"][idx - 1] if idx > 0 else cl
+                st_name = "ST" if pos.get("is_st") else ""
+                _, down_lim = calc_limit_prices(prev_c, sym, st_name)
+                if cl <= down_lim * 1.003 and hi <= down_lim * 1.005:
+                    continue
+
+                entry_px = pos["entry_px"]
+                stop_px = entry_px * (1.0 + stop_pct / 100.0)
+                peak_ret = (pos["peak_px"] / entry_px - 1.0) * 100.0
+                trail_px = pos["peak_px"] * (1.0 - trail_dd / 100.0)
+
+                if lo <= stop_px:
+                    to_close.append((sym, min(sd["opens"][idx], stop_px), "硬止损离场"))
+                elif peak_ret >= trail_trig and lo <= trail_px:
+                    to_close.append((sym, min(sd["opens"][idx], trail_px), "移动追踪止盈"))
+                else:
+                    ind_reason = self._check_indicator_exit(sd, idx, exit_indicator_rule)
+                    if ind_reason:
+                        to_close.append((sym, cl, ind_reason))
+                    elif pos["hold_days"] >= hold_cap:
+                        to_close.append((sym, cl, f"满 {hold_cap} 日周期轮换"))
+
+            for sym, raw_exit_px, reason in to_close:
+                pos = positions.pop(sym)
+                exit_px = max(0.01, raw_exit_px * (1.0 - slip))
+                amt = exit_px * pos["shares"]
+                is_etf = normalize_symbol(sym).board == MarketBoard.ETF
+                fee = max(5.0, amt * 0.00025) + (0.0 if is_etf else amt * 0.0005)
+                cash += amt - fee
+                pnl_yuan = round((amt - fee) - pos["entry_px"] * pos["shares"], 2)
+                pnl_pct = round((exit_px / pos["entry_px"] - 1.0) * 100.0, 2)
+                trades.append(
+                    {
+                        "symbol": sym,
+                        "entry_date": pos["entry_date"],
+                        "exit_date": td,
+                        "entry_price": round(pos["entry_px"], 3),
+                        "exit_price": round(exit_px, 3),
+                        "shares": pos["shares"],
+                        "hold_days": pos["hold_days"],
+                        "pnl_yuan": pnl_yuan,
+                        "pnl_pct": pnl_pct,
+                        "exit_reason": reason,
+                        "entry_regime": pos["entry_regime"],
+                    }
+                )
+
+            if gate_ok and len(positions) < max_pos:
+                pending_buys = [
+                    (sym, sc)
+                    for sym, sc in (daily_candidates.get(td) or [])
+                    if sym not in positions
+                ][: max_pos * 2]
+
+            mv = 0.0
+            for sym, pos in positions.items():
+                sd = stock_series[sym]
+                idx = sd["date_idx"].get(td)
+                px = sd["closes"][idx] if idx is not None else pos["entry_px"]
+                mv += pos["shares"] * px
+            eq = cash + mv
+            if eq > peak_eq:
+                peak_eq = eq
+            dd = (eq - peak_eq) / max(peak_eq, 1.0) * 100.0
+            if dd < max_dd:
+                max_dd = dd
+
+            bc = bench_close_map.get(td)
+            if bc and bc > 0 and bench_base is None:
+                bench_base = bc
+            b_ret = round((bc / bench_base - 1.0) * 100.0, 2) if (bc and bench_base) else None
+
+            equity_curve.append(
+                {
+                    "trade_date": td,
+                    "equity": round(eq, 2),
+                    "return_pct": round((eq / cap_init - 1.0) * 100.0, 2),
+                    "drawdown_pct": round(dd, 2),
+                    "benchmark_return_pct": b_ret,
+                    "positions_count": len(positions),
+                }
+            )
+
+        total_ret = equity_curve[-1]["return_pct"] if equity_curve else 0.0
+        bench_ret = next(
+            (p["benchmark_return_pct"] for p in reversed(equity_curve) if p["benchmark_return_pct"] is not None),
+            0.0,
+        )
+        n_days = max(1, len(equity_curve))
+        ann_ret = (
+            round(((1.0 + total_ret / 100.0) ** (252.0 / n_days) - 1.0) * 100.0, 2)
+            if total_ret > -99.0
+            else -99.0
+        )
+        wins = [t for t in trades if t["pnl_yuan"] > 0]
+        losses = [t for t in trades if t["pnl_yuan"] <= 0]
+        win_rate = round(len(wins) / len(trades) * 100.0, 1) if trades else 0.0
+        avg_w = sum(t["pnl_pct"] for t in wins) / len(wins) if wins else 0.0
+        avg_l = abs(sum(t["pnl_pct"] for t in losses) / len(losses)) if losses else 0.0
+        pl_ratio = round(avg_w / avg_l, 2) if avg_l > 1e-6 else (round(avg_w, 2) if avg_w > 0 else None)
+
+        daily_rets = [
+            (equity_curve[i]["equity"] / equity_curve[i - 1]["equity"] - 1.0)
+            for i in range(1, len(equity_curve))
+            if equity_curve[i - 1]["equity"] > 0
+        ]
+        sharpe: float | None = None
+        if len(daily_rets) >= 10:
+            mr = sum(daily_rets) / len(daily_rets)
+            vr = sum((r - mr) ** 2 for r in daily_rets) / len(daily_rets)
+            sd_r = math.sqrt(vr)
+            if sd_r > 1e-9:
+                sharpe = round((mr - 0.02 / 252.0) / sd_r * math.sqrt(252.0), 2)
+        calmar = round(ann_ret / abs(max_dd), 2) if max_dd < -0.1 else None
+
+        reg_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for t in trades:
+            reg_buckets[str(t["entry_regime"])].append(t)
+        regime_breakdown = [
+            {
+                "regime": k,
+                "trades": len(arr),
+                "win_rate_pct": round(sum(1 for x in arr if x["pnl_yuan"] > 0) / len(arr) * 100.0, 1),
+                "avg_pnl_pct": round(sum(x["pnl_pct"] for x in arr) / len(arr), 2),
+            }
+            for k, arr in reg_buckets.items()
+        ]
+
+        return {
+            "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "strategy_id": ctx["strategy_id"],
+            "strategy_name": ctx["strategy_name"],
+            "strategy_source": ctx["strategy_source"],
+            "status": "ok",
+            "params": {
+                "days": len(timeline),
+                "universe_tested": len(stock_series),
+                "valuation_covered_symbols": sum(1 for s in stock_series if s in val_hist_map),
+                "capital_flow_covered_symbols": sum(1 for s in stock_series if s in flow_hist_map),
+                "cross_sectional_rps": True,
+                "board_aware_limits": True,
+                "max_positions": max_pos,
+                "stop_loss_pct": stop_pct,
+                "trailing_trigger_pct": trail_trig,
+                "trailing_drawdown_pct": trail_dd,
+                "max_hold_days": hold_cap,
+                "use_market_gate": use_market_gate,
+                "exit_indicator_rule": exit_indicator_rule,
+                "initial_capital": cap_init,
+            },
+            "summary": {
+                "total_return_pct": total_ret,
+                "benchmark_return_pct": bench_ret,
+                "excess_return_pct": round(total_ret - (bench_ret or 0.0), 2),
+                "annualized_return_pct": ann_ret,
+                "max_drawdown_pct": round(max_dd, 2),
+                "sharpe_ratio": sharpe,
+                "calmar_ratio": calmar,
+                "total_trades": len(trades),
+                "win_rate_pct": win_rate,
+                "profit_loss_ratio": pl_ratio,
+                "avg_win_pct": round(avg_w, 2),
+                "avg_loss_pct": round(avg_l, 2),
+                "final_equity": equity_curve[-1]["equity"] if equity_curve else cap_init,
+            },
+            "equity_curve": equity_curve,
+            "regime_breakdown": regime_breakdown,
+            "trades": list(reversed(trades[-60:])),
+        }
 
     async def run_backtest(
         self,
@@ -40,396 +632,341 @@ class PortfolioBacktestEngine:
         trailing_drawdown_pct: float = 5.0,
         max_hold_days: int = 10,
         use_market_gate: bool = True,
+        exit_indicator_rule: str = "none",
         initial_capital: float = 500_000.0,
         universe_limit: int = 180,
         slippage_bps: float = 10.0,
     ) -> dict[str, Any]:
         """运行完整组合级历史回测并返回净值曲线、风控指标、分状态胜率与逐笔成交明细。"""
-        # 1. 解析策略 DSL
-        dsl: dict[str, Any] | None = custom_dsl
-        strategy_name = "自定义条件组合"
-        if dsl is None and strategy_id:
-            builtin = next(
-                (s for s in BUILTIN_STRATEGIES if s["strategy_id"] == strategy_id), None
-            )
-            if builtin:
-                dsl = builtin["dsl"]
-                strategy_name = builtin["name"]
-            else:
-                listed = await self._screener.list_strategies()
-                found = next(
-                    (s for s in listed.get("strategies", []) if s["strategy_id"] == strategy_id),
-                    None,
-                )
-                if found and found.get("dsl"):
-                    dsl = found["dsl"]
-                    strategy_name = found["name"]
-        if dsl is None:
-            raise ValueError(f"未找到可用策略 DSL: {strategy_id}")
-
-        sim_days = max(40, min(int(days), 500))
-        max_pos = max(1, min(int(max_positions), 12))
-        cap_init = max(10_000.0, float(initial_capital))
-        stop_pct = min(-1.0, float(stop_loss_pct))
-        trail_trig = max(2.0, float(trailing_trigger_pct))
-        trail_dd = max(1.0, float(trailing_drawdown_pct))
-        hold_cap = max(2, min(int(max_hold_days), 60))
-        slip = max(0.0, float(slippage_bps)) / 10_000.0
-
-        # 2. 选取成熟历史日线池（按板块均匀抽样，避免样本偏差且 2 秒内跑完）
-        mature_syms = await asyncio.to_thread(
-            self._lake.list_mature_symbols, 90, max(universe_limit * 2, 300)
+        ctx = await self._prepare_context(
+            strategy_id=strategy_id,
+            custom_dsl=custom_dsl,
+            days=days,
+            universe_limit=universe_limit,
         )
-        if not mature_syms:
-            mature_syms = await asyncio.to_thread(self._lake.list_covered_symbols)
-        selected_syms = [
-            s for s in mature_syms if not s.startswith(("8", "4", "92"))
-        ][: max(30, min(int(universe_limit), 300))]
-
-        if not selected_syms:
+        if not ctx.get("ok"):
             return {
                 "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-                "strategy_name": strategy_name,
+                "strategy_name": ctx["strategy_name"],
                 "status": "insufficient_data",
-                "message": "本地 DuckDB 日线成熟池为空，请先同步历史日线后再运行组合回测。",
+                "message": ctx["message"],
                 "summary": None,
                 "equity_curve": [],
                 "regime_breakdown": [],
                 "trades": [],
             }
-
-        bars_map, bench_df = await asyncio.gather(
-            asyncio.to_thread(
-                self._lake.get_daily_bars_batch,
-                selected_syms,
-                limit_per_symbol=sim_days + 130,
-            ),
-            asyncio.to_thread(
-                self._lake.get_daily_bars,
-                "000300.SH",
-                limit=sim_days + 130,
-                is_index=True,
-            ),
+        return await asyncio.to_thread(
+            self._simulate_slice,
+            ctx,
+            ctx["timeline"],
+            max_positions=max_positions,
+            stop_loss_pct=stop_loss_pct,
+            trailing_trigger_pct=trailing_trigger_pct,
+            trailing_drawdown_pct=trailing_drawdown_pct,
+            max_hold_days=max_hold_days,
+            use_market_gate=use_market_gate,
+            exit_indicator_rule=exit_indicator_rule,
+            initial_capital=initial_capital,
+            slippage_bps=slippage_bps,
         )
 
-        # 3. 预构建每日矩阵索引与沪深 300 行情状态（强势 / 震荡 / 弱势）
-        bench_dates: list[str] = []
-        bench_closes: list[float] = []
-        if not bench_df.is_empty():
-            for r in bench_df.select(["trade_date", "close"]).to_dicts():
-                bench_dates.append(str(r["trade_date"]))
-                bench_closes.append(float(r["close"]))
-
-        bench_close_map = dict(zip(bench_dates, bench_closes, strict=False))
-        bench_regime_map: dict[str, str] = {}
-        bench_gate_allow: dict[str, bool] = {}
-        for i, td in enumerate(bench_dates):
-            if i < 20:
-                bench_regime_map[td] = "震荡"
-                bench_gate_allow[td] = True
-                continue
-            ma20 = sum(bench_closes[i - 19 : i + 1]) / 20.0
-            ret20 = (bench_closes[i] / bench_closes[i - 20] - 1.0) * 100.0 if bench_closes[i - 20] > 0 else 0.0
-            bench_gate_allow[td] = bench_closes[i] >= ma20 * 0.995
-            if bench_closes[i] >= ma20 and ret20 >= 2.5:
-                bench_regime_map[td] = "强势上行"
-            elif bench_closes[i] < ma20 and ret20 <= -2.5:
-                bench_regime_map[td] = "弱势回调"
-            else:
-                bench_regime_map[td] = "震荡结构"
-
-        # 预处理每个标的的序列数组与日期->下标映射
-        stock_series: dict[str, dict[str, Any]] = {}
-        all_dates_set: set[str] = set()
-        for sym, df in bars_map.items():
-            if df.is_empty() or len(df) < 80:
-                continue
-            dates = [str(d) for d in df["trade_date"].to_list()]
-            stock_series[sym] = {
-                "dates": dates,
-                "date_idx": {d: i for i, d in enumerate(dates)},
-                "opens": [float(x) for x in df["open"].to_list()],
-                "highs": [float(x) for x in df["high"].to_list()],
-                "lows": [float(x) for x in df["low"].to_list()],
-                "closes": [float(x) for x in df["close"].to_list()],
-                "vols": [float(x) for x in df["volume"].to_list()],
-                "amounts": [float(x) for x in df["amount"].to_list()],
-                "turns": (
-                    [float(x) if x is not None else 0.0 for x in df["turnover_rate"].to_list()]
-                    if "turnover_rate" in df.columns
-                    else [0.0] * len(dates)
-                ),
-            }
-            all_dates_set.update(dates)
-
-        timeline = sorted(all_dates_set)[-sim_days:]
-        if len(timeline) < 15:
+    async def run_parameter_heatmap(
+        self,
+        *,
+        strategy_id: str | None = "builtin_right_ma_bull",
+        custom_dsl: dict[str, Any] | None = None,
+        days: int = 180,
+        max_positions: int = 5,
+        trailing_trigger_pct: float = 8.0,
+        trailing_drawdown_pct: float = 5.0,
+        use_market_gate: bool = True,
+        exit_indicator_rule: str = "none",
+        stop_loss_values: list[float] | None = None,
+        hold_days_values: list[int] | None = None,
+        initial_capital: float = 500_000.0,
+        universe_limit: int = 160,
+        slippage_bps: float = 10.0,
+    ) -> dict[str, Any]:
+        """二维参数敏感性热力图（止损阈值 × 持有周期）：检验稳健参数高原 vs 过拟合孤岛。"""
+        ctx = await self._prepare_context(
+            strategy_id=strategy_id,
+            custom_dsl=custom_dsl,
+            days=days,
+            universe_limit=universe_limit,
+        )
+        if not ctx.get("ok"):
             return {
                 "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-                "strategy_name": strategy_name,
+                "strategy_name": ctx["strategy_name"],
                 "status": "insufficient_data",
-                "message": "可用历史交易日不足 15 天，请补充日线后再试。",
-                "summary": None,
-                "equity_curve": [],
-                "regime_breakdown": [],
-                "trades": [],
+                "message": ctx["message"],
+                "stop_loss_values": [],
+                "hold_days_values": [],
+                "cells": [],
             }
 
-        # 4. 逐日事件驱动撮合引擎（纯 CPU 放线程池执行）
-        def _simulate() -> dict[str, Any]:
-            cash = cap_init
-            # sym -> {shares, entry_px, entry_date, hold_days, peak_px, entry_regime}
-            positions: dict[str, dict[str, Any]] = {}
-            pending_buys: list[tuple[str, float]] = []  # (sym, score)
-            trades: list[dict[str, Any]] = []
-            equity_curve: list[dict[str, Any]] = []
-            peak_eq = cap_init
-            max_dd = 0.0
-            bench_base: float | None = None
+        sl_grid = sorted({round(min(-1.0, float(x)), 1) for x in (stop_loss_values or [-4.0, -6.0, -8.0, -10.0])}, reverse=True)[:6]
+        hd_grid = sorted({max(2, min(60, int(x))) for x in (hold_days_values or [5, 10, 15, 20])})[:6]
 
-            for td in timeline:
-                regime_today = bench_regime_map.get(td, "震荡结构")
-                gate_ok = bench_gate_allow.get(td, True) if use_market_gate else True
-
-                # A. 开盘执行昨日生成的买入计划（T+1 开盘买入，过滤一字涨停买不进）
-                if pending_buys and gate_ok and len(positions) < max_pos:
-                    slots = max_pos - len(positions)
-                    cur_equity = cash + sum(
-                        p["shares"] * stock_series[s]["closes"][stock_series[s]["date_idx"].get(td, -1)]
-                        for s, p in positions.items()
-                        if s in stock_series
+        def _sweep() -> dict[str, Any]:
+            cells: list[dict[str, Any]] = []
+            for sl in sl_grid:
+                for hd in hd_grid:
+                    res = self._simulate_slice(
+                        ctx,
+                        ctx["timeline"],
+                        max_positions=max_positions,
+                        stop_loss_pct=sl,
+                        trailing_trigger_pct=trailing_trigger_pct,
+                        trailing_drawdown_pct=trailing_drawdown_pct,
+                        max_hold_days=hd,
+                        use_market_gate=use_market_gate,
+                        exit_indicator_rule=exit_indicator_rule,
+                        initial_capital=initial_capital,
+                        slippage_bps=slippage_bps,
                     )
-                    per_slot_budget = cur_equity / max_pos
-                    for sym, _score in pending_buys:
-                        if slots <= 0:
-                            break
-                        if sym in positions or sym not in stock_series:
-                            continue
-                        sd = stock_series[sym]
-                        idx = sd["date_idx"].get(td)
-                        if idx is None or idx < 1:
-                            continue
-                        open_px = sd["opens"][idx]
-                        prev_c = sd["closes"][idx - 1]
-                        if open_px <= 0 or prev_c <= 0:
-                            continue
-                        # 一字涨停过滤（开盘即接近涨停且全天无回落）
-                        if open_px >= prev_c * 1.095 and sd["lows"][idx] >= open_px * 0.998:
-                            continue
-                        buy_px = open_px * (1.0 + slip)
-                        budget = min(cash * 0.98, per_slot_budget)
-                        lots = int(budget / (buy_px * 100.0))
-                        if lots < 1:
-                            continue
-                        qty = lots * 100
-                        amt = buy_px * qty
-                        fee = max(5.0, amt * 0.00025)
-                        if cash < amt + fee:
-                            continue
-                        cash -= amt + fee
-                        positions[sym] = {
-                            "shares": qty,
-                            "entry_px": (amt + fee) / qty,
-                            "entry_date": td,
-                            "hold_days": 0,
-                            "peak_px": max(buy_px, sd["highs"][idx]),
-                            "entry_regime": regime_today,
-                        }
-                        slots -= 1
-                pending_buys = []
-
-                # B. 盘中/收盘检查持仓退出（严格 T+1：hold_days >= 1 才可卖出）
-                to_close: list[tuple[str, float, str]] = []
-                for sym, pos in positions.items():
-                    sd = stock_series.get(sym)
-                    if not sd:
-                        continue
-                    idx = sd["date_idx"].get(td)
-                    if idx is None:
-                        continue
-                    pos["hold_days"] += 1
-                    hi, lo, cl = sd["highs"][idx], sd["lows"][idx], sd["closes"][idx]
-                    pos["peak_px"] = max(pos["peak_px"], hi)
-                    if pos["hold_days"] <= 1:
-                        # 当日新买入遵循 A 股 T+1 不可当日卖出
-                        continue
-                    # 一字跌停无法成交
-                    prev_c = sd["closes"][idx - 1] if idx > 0 else cl
-                    if cl <= prev_c * 0.905 and hi <= prev_c * 0.91:
-                        continue
-
-                    entry_px = pos["entry_px"]
-                    stop_px = entry_px * (1.0 + stop_pct / 100.0)
-                    peak_ret = (pos["peak_px"] / entry_px - 1.0) * 100.0
-                    trail_px = pos["peak_px"] * (1.0 - trail_dd / 100.0)
-
-                    if lo <= stop_px:
-                        to_close.append((sym, min(sd["opens"][idx], stop_px), "硬止损离场"))
-                    elif peak_ret >= trail_trig and lo <= trail_px:
-                        to_close.append((sym, min(sd["opens"][idx], trail_px), "移动追踪止盈"))
-                    elif pos["hold_days"] >= hold_cap:
-                        to_close.append((sym, cl, f"满 {hold_cap} 日周期轮换"))
-
-                for sym, raw_exit_px, reason in to_close:
-                    pos = positions.pop(sym)
-                    exit_px = max(0.01, raw_exit_px * (1.0 - slip))
-                    amt = exit_px * pos["shares"]
-                    is_etf = normalize_symbol(sym).board == MarketBoard.ETF
-                    fee = max(5.0, amt * 0.00025) + (0.0 if is_etf else amt * 0.0005)
-                    cash += amt - fee
-                    pnl_yuan = round((amt - fee) - pos["entry_px"] * pos["shares"], 2)
-                    pnl_pct = round((exit_px / pos["entry_px"] - 1.0) * 100.0, 2)
-                    trades.append(
+                    sm = res["summary"]
+                    cells.append(
                         {
-                            "symbol": sym,
-                            "entry_date": pos["entry_date"],
-                            "exit_date": td,
-                            "entry_price": round(pos["entry_px"], 3),
-                            "exit_price": round(exit_px, 3),
-                            "shares": pos["shares"],
-                            "hold_days": pos["hold_days"],
-                            "pnl_yuan": pnl_yuan,
-                            "pnl_pct": pnl_pct,
-                            "exit_reason": reason,
-                            "entry_regime": pos["entry_regime"],
+                            "stop_loss_pct": sl,
+                            "max_hold_days": hd,
+                            "total_return_pct": sm["total_return_pct"],
+                            "excess_return_pct": sm["excess_return_pct"],
+                            "max_drawdown_pct": sm["max_drawdown_pct"],
+                            "sharpe_ratio": sm["sharpe_ratio"],
+                            "win_rate_pct": sm["win_rate_pct"],
+                            "total_trades": sm["total_trades"],
                         }
                     )
 
-                # C. 收盘扫描候选池生成明日开盘买入计划（若还有空槽位且闸门放行）
-                if gate_ok and len(positions) < max_pos:
-                    cands: list[tuple[str, float]] = []
-                    for sym, sd in stock_series.items():
-                        if sym in positions:
-                            continue
-                        idx = sd["date_idx"].get(td)
-                        if idx is None or idx < 60:
-                            continue
-                        snap = ScreenerEngine._fast_historical_snapshot(
-                            sym,
-                            sym,
-                            "",
-                            sd["opens"],
-                            sd["closes"],
-                            sd["highs"],
-                            sd["lows"],
-                            sd["vols"],
-                            sd["amounts"],
-                            sd["turns"],
-                            idx,
-                        )
-                        ok, sc, _ = self._screener.evaluate_dsl(snap, dsl)
-                        if ok:
-                            cands.append((sym, sc))
-                    cands.sort(key=lambda x: x[1], reverse=True)
-                    pending_buys = cands[: max_pos * 2]
+            pos_cnt = sum(1 for c in cells if c["total_return_pct"] > 0)
+            pos_ratio = round(pos_cnt / max(1, len(cells)) * 100.0, 1)
+            best_cell = max(
+                cells,
+                key=lambda c: (
+                    c["sharpe_ratio"] if c["sharpe_ratio"] is not None else -99.0,
+                    c["total_return_pct"],
+                ),
+            )
+            avg_ret = round(sum(c["total_return_pct"] for c in cells) / max(1, len(cells)), 2)
 
-                # D. 日终盯市净值核算
-                mv = 0.0
-                for sym, pos in positions.items():
-                    sd = stock_series[sym]
-                    idx = sd["date_idx"].get(td)
-                    px = sd["closes"][idx] if idx is not None else pos["entry_px"]
-                    mv += pos["shares"] * px
-                eq = cash + mv
-                if eq > peak_eq:
-                    peak_eq = eq
-                dd = (eq - peak_eq) / max(peak_eq, 1.0) * 100.0
-                if dd < max_dd:
-                    max_dd = dd
+            if pos_ratio >= 70.0 and (best_cell["total_return_pct"] - avg_ret) <= 15.0:
+                robustness = "high"
+                diagnosis = (
+                    f"【稳健参数高原】{pos_ratio:.0f}% 网格参数组合录得正收益（均值 {avg_ret:+.1f}%），"
+                    f"最优组合（止损 {best_cell['stop_loss_pct']}% / 持有 {best_cell['max_hold_days']}日）与邻域差异温和，过拟合风险较低。"
+                )
+            elif pos_ratio >= 45.0:
+                robustness = "medium"
+                diagnosis = (
+                    f"【中等敏感度】{pos_ratio:.0f}% 参数组合录得正收益（均值 {avg_ret:+.1f}%），建议优先选用收益平稳区而非极端尖峰。"
+                )
+            else:
+                robustness = "low"
+                diagnosis = (
+                    f"【过拟合孤岛风险】仅 {pos_ratio:.0f}% 参数组合为正收益（均值 {avg_ret:+.1f}%），策略对止损或持有周期高度敏感，不建议盲目实盘参考。"
+                )
 
-                bc = bench_close_map.get(td)
-                if bc and bc > 0 and bench_base is None:
-                    bench_base = bc
-                b_ret = round((bc / bench_base - 1.0) * 100.0, 2) if (bc and bench_base) else None
+            return {
+                "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                "strategy_id": ctx["strategy_id"],
+                "strategy_name": ctx["strategy_name"],
+                "status": "ok",
+                "stop_loss_values": sl_grid,
+                "hold_days_values": hd_grid,
+                "positive_cell_ratio_pct": pos_ratio,
+                "avg_return_pct": avg_ret,
+                "best_cell": best_cell,
+                "robustness": robustness,
+                "diagnosis": diagnosis,
+                "cells": cells,
+            }
 
-                equity_curve.append(
+        return await asyncio.to_thread(_sweep)
+
+    async def run_walk_forward_validation(
+        self,
+        *,
+        strategy_id: str | None = "builtin_right_ma_bull",
+        custom_dsl: dict[str, Any] | None = None,
+        days: int = 240,
+        folds: int = 3,
+        max_positions: int = 5,
+        trailing_trigger_pct: float = 8.0,
+        trailing_drawdown_pct: float = 5.0,
+        use_market_gate: bool = True,
+        exit_indicator_rule: str = "none",
+        initial_capital: float = 500_000.0,
+        universe_limit: int = 160,
+        slippage_bps: float = 10.0,
+    ) -> dict[str, Any]:
+        """滚动样本内(IS)寻优 + 样本外(OOS)盲测 Walk-Forward 防过拟合检验。"""
+        ctx = await self._prepare_context(
+            strategy_id=strategy_id,
+            custom_dsl=custom_dsl,
+            days=max(90, int(days)),
+            universe_limit=universe_limit,
+        )
+        if not ctx.get("ok"):
+            return {
+                "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                "strategy_name": ctx["strategy_name"],
+                "status": "insufficient_data",
+                "message": ctx["message"],
+                "folds": [],
+                "oos_equity_curve": [],
+            }
+
+        timeline: list[str] = ctx["timeline"]
+        n_total = len(timeline)
+        k_folds = max(2, min(int(folds), 5))
+        if n_total < 45:
+            return {
+                "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                "strategy_name": ctx["strategy_name"],
+                "status": "insufficient_data",
+                "message": f"Walk-Forward 样本外检验至少需要 45 个交易日，当前仅 {n_total} 日。",
+                "folds": [],
+                "oos_equity_curve": [],
+            }
+
+        def _run_wf() -> dict[str, Any]:
+            # 将时间轴划分为 (k_folds + 1) 等段，滚动用前 2 段作样本内 IS、后 1 段作样本外 OOS
+            seg_len = max(15, n_total // (k_folds + 1))
+            param_grid = [(-5.0, 6), (-5.0, 10), (-7.0, 10), (-7.0, 15), (-9.0, 10), (-9.0, 15)]
+
+            fold_reports: list[dict[str, Any]] = []
+            oos_curve: list[dict[str, Any]] = []
+            compounded_nav = 1.0
+            peak_nav = 1.0
+
+            for f_idx in range(k_folds):
+                is_start = f_idx * seg_len
+                is_end = min(n_total - 10, is_start + max(25, int(seg_len * 1.4)))
+                oos_start = is_end
+                oos_end = n_total if f_idx == k_folds - 1 else min(n_total, oos_start + seg_len)
+                if is_end - is_start < 15 or oos_end - oos_start < 10:
+                    continue
+
+                is_slice = timeline[is_start:is_end]
+                oos_slice = timeline[oos_start:oos_end]
+
+                best_params = (-6.0, 10)
+                best_is_summary: dict[str, Any] | None = None
+                best_score = -1e9
+                for sl, hd in param_grid:
+                    is_res = self._simulate_slice(
+                        ctx,
+                        is_slice,
+                        max_positions=max_positions,
+                        stop_loss_pct=sl,
+                        trailing_trigger_pct=trailing_trigger_pct,
+                        trailing_drawdown_pct=trailing_drawdown_pct,
+                        max_hold_days=hd,
+                        use_market_gate=use_market_gate,
+                        exit_indicator_rule=exit_indicator_rule,
+                        initial_capital=initial_capital,
+                        slippage_bps=slippage_bps,
+                    )
+                    sm = is_res["summary"]
+                    sh = sm["sharpe_ratio"] if sm["sharpe_ratio"] is not None else 0.0
+                    score = sh * 10.0 + sm["total_return_pct"] * 0.5
+                    if score > best_score:
+                        best_score = score
+                        best_params = (sl, hd)
+                        best_is_summary = sm
+
+                oos_res = self._simulate_slice(
+                    ctx,
+                    oos_slice,
+                    max_positions=max_positions,
+                    stop_loss_pct=best_params[0],
+                    trailing_trigger_pct=trailing_trigger_pct,
+                    trailing_drawdown_pct=trailing_drawdown_pct,
+                    max_hold_days=best_params[1],
+                    use_market_gate=use_market_gate,
+                    exit_indicator_rule=exit_indicator_rule,
+                    initial_capital=initial_capital,
+                    slippage_bps=slippage_bps,
+                )
+                oos_sm = oos_res["summary"]
+
+                base_nav = compounded_nav
+                for pt in oos_res["equity_curve"]:
+                    cur_nav = base_nav * (1.0 + pt["return_pct"] / 100.0)
+                    if cur_nav > peak_nav:
+                        peak_nav = cur_nav
+                    dd = (cur_nav / max(peak_nav, 1e-6) - 1.0) * 100.0
+                    oos_curve.append(
+                        {
+                            "trade_date": pt["trade_date"],
+                            "equity": round(initial_capital * cur_nav, 2),
+                            "return_pct": round((cur_nav - 1.0) * 100.0, 2),
+                            "drawdown_pct": round(dd, 2),
+                            "benchmark_return_pct": pt["benchmark_return_pct"],
+                        }
+                    )
+                if oos_res["equity_curve"]:
+                    compounded_nav = base_nav * (1.0 + oos_sm["total_return_pct"] / 100.0)
+
+                fold_reports.append(
                     {
-                        "trade_date": td,
-                        "equity": round(eq, 2),
-                        "return_pct": round((eq / cap_init - 1.0) * 100.0, 2),
-                        "drawdown_pct": round(dd, 2),
-                        "benchmark_return_pct": b_ret,
-                        "positions_count": len(positions),
+                        "fold": f_idx + 1,
+                        "is_range": f"{is_slice[0]} ~ {is_slice[-1]}",
+                        "oos_range": f"{oos_slice[0]} ~ {oos_slice[-1]}",
+                        "best_stop_loss_pct": best_params[0],
+                        "best_max_hold_days": best_params[1],
+                        "is_return_pct": best_is_summary["total_return_pct"] if best_is_summary else 0.0,
+                        "oos_return_pct": oos_sm["total_return_pct"],
+                        "is_sharpe": best_is_summary["sharpe_ratio"] if best_is_summary else None,
+                        "oos_sharpe": oos_sm["sharpe_ratio"],
+                        "oos_max_drawdown_pct": oos_sm["max_drawdown_pct"],
+                        "oos_win_rate_pct": oos_sm["win_rate_pct"],
+                        "oos_trades": oos_sm["total_trades"],
                     }
                 )
 
-            # 统计汇总
-            total_ret = equity_curve[-1]["return_pct"] if equity_curve else 0.0
-            bench_ret = next(
-                (p["benchmark_return_pct"] for p in reversed(equity_curve) if p["benchmark_return_pct"] is not None),
-                0.0,
-            )
-            n_days = max(1, len(equity_curve))
-            ann_ret = round(((1.0 + total_ret / 100.0) ** (252.0 / n_days) - 1.0) * 100.0, 2) if total_ret > -99.0 else -99.0
-            wins = [t for t in trades if t["pnl_yuan"] > 0]
-            losses = [t for t in trades if t["pnl_yuan"] <= 0]
-            win_rate = round(len(wins) / len(trades) * 100.0, 1) if trades else 0.0
-            avg_w = sum(t["pnl_pct"] for t in wins) / len(wins) if wins else 0.0
-            avg_l = abs(sum(t["pnl_pct"] for t in losses) / len(losses)) if losses else 0.0
-            pl_ratio = round(avg_w / avg_l, 2) if avg_l > 1e-6 else (round(avg_w, 2) if avg_w > 0 else None)
+            avg_is = round(sum(f["is_return_pct"] for f in fold_reports) / max(1, len(fold_reports)), 2)
+            avg_oos = round(sum(f["oos_return_pct"] for f in fold_reports) / max(1, len(fold_reports)), 2)
+            total_oos_ret = round((compounded_nav - 1.0) * 100.0, 2)
+            oos_max_dd = round(min((pt["drawdown_pct"] for pt in oos_curve), default=0.0), 2)
+            oos_win_folds = sum(1 for f in fold_reports if f["oos_return_pct"] >= 0)
 
-            daily_rets = [
-                (equity_curve[i]["equity"] / equity_curve[i - 1]["equity"] - 1.0)
-                for i in range(1, len(equity_curve))
-                if equity_curve[i - 1]["equity"] > 0
-            ]
-            sharpe: float | None = None
-            if len(daily_rets) >= 10:
-                mr = sum(daily_rets) / len(daily_rets)
-                vr = sum((r - mr) ** 2 for r in daily_rets) / len(daily_rets)
-                sd_r = math.sqrt(vr)
-                if sd_r > 1e-9:
-                    sharpe = round((mr - 0.02 / 252.0) / sd_r * math.sqrt(252.0), 2)
-            calmar = round(ann_ret / abs(max_dd), 2) if max_dd < -0.1 else None
-
-            # 按大盘行情状态拆分胜率矩阵
-            reg_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
-            for t in trades:
-                reg_buckets[str(t["entry_regime"])].append(t)
-            regime_breakdown = [
-                {
-                    "regime": k,
-                    "trades": len(arr),
-                    "win_rate_pct": round(sum(1 for x in arr if x["pnl_yuan"] > 0) / len(arr) * 100.0, 1),
-                    "avg_pnl_pct": round(sum(x["pnl_pct"] for x in arr) / len(arr), 2),
-                }
-                for k, arr in reg_buckets.items()
-            ]
+            if avg_oos > 0 and (avg_is <= 0 or avg_oos >= avg_is * 0.5):
+                overfit_risk = "low"
+                verdict = (
+                    f"【样本外稳健通过】{len(fold_reports)} 折滚动 OOS 累计收益 {total_oos_ret:+.2f}%（均折 IS {avg_is:+.2f}% → OOS {avg_oos:+.2f}%），"
+                    "样本外收益保留度良好，未发现明显参数过拟合衰减。"
+                )
+            elif total_oos_ret >= -2.0 and oos_win_folds >= max(1, len(fold_reports) // 2):
+                overfit_risk = "medium"
+                verdict = (
+                    f"【存在温和衰减】样本内均折 {avg_is:+.2f}%，样本外均折 {avg_oos:+.2f}%（OOS 累计 {total_oos_ret:+.2f}%），"
+                    "建议收紧选股过滤或叠加大盘闸门控制回撤。"
+                )
+            else:
+                overfit_risk = "high"
+                verdict = (
+                    f"【高过拟合风险】样本内均折 {avg_is:+.2f}% 但在样本外显著回撤至 {avg_oos:+.2f}%（OOS 累计 {total_oos_ret:+.2f}%），"
+                    "策略可能过度拟合历史局部噪音，切忌直接实盘套用。"
+                )
 
             return {
                 "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-                "strategy_id": strategy_id or "custom_dsl",
-                "strategy_name": strategy_name,
+                "strategy_id": ctx["strategy_id"],
+                "strategy_name": ctx["strategy_name"],
                 "status": "ok",
-                "params": {
-                    "days": sim_days,
-                    "universe_tested": len(stock_series),
-                    "max_positions": max_pos,
-                    "stop_loss_pct": stop_pct,
-                    "trailing_trigger_pct": trail_trig,
-                    "trailing_drawdown_pct": trail_dd,
-                    "max_hold_days": hold_cap,
-                    "use_market_gate": use_market_gate,
-                    "initial_capital": cap_init,
-                },
                 "summary": {
-                    "total_return_pct": total_ret,
-                    "benchmark_return_pct": bench_ret,
-                    "excess_return_pct": round(total_ret - (bench_ret or 0.0), 2),
-                    "annualized_return_pct": ann_ret,
-                    "max_drawdown_pct": round(max_dd, 2),
-                    "sharpe_ratio": sharpe,
-                    "calmar_ratio": calmar,
-                    "total_trades": len(trades),
-                    "win_rate_pct": win_rate,
-                    "profit_loss_ratio": pl_ratio,
-                    "avg_win_pct": round(avg_w, 2),
-                    "avg_loss_pct": round(avg_l, 2),
-                    "final_equity": equity_curve[-1]["equity"] if equity_curve else cap_init,
+                    "folds_completed": len(fold_reports),
+                    "avg_is_return_pct": avg_is,
+                    "avg_oos_return_pct": avg_oos,
+                    "oos_compounded_return_pct": total_oos_ret,
+                    "oos_max_drawdown_pct": oos_max_dd,
+                    "overfit_risk": overfit_risk,
+                    "verdict": verdict,
                 },
-                "equity_curve": equity_curve,
-                "regime_breakdown": regime_breakdown,
-                "trades": list(reversed(trades[-60:])),
+                "folds": fold_reports,
+                "oos_equity_curve": oos_curve,
             }
 
-        return await asyncio.to_thread(_simulate)
+        return await asyncio.to_thread(_run_wf)

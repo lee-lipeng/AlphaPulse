@@ -213,6 +213,13 @@ export interface MultiPeriodResonanceResponse {
   items: MultiPeriodResonanceItem[];
 }
 
+export interface PluginIndicatorMeta {
+  plugin_id: string;
+  name: string;
+  overlay: boolean;
+  series_keys: string[];
+}
+
 export interface KlineResponse {
   symbol: string;
   name: string;
@@ -231,6 +238,7 @@ export interface KlineResponse {
   news_events?: KlineNewsEvent[];
   bars: KlineBar[];
   indicators: Record<string, Array<number | null>>;
+  plugin_indicators?: PluginIndicatorMeta[];
   vol_flags?: Array<"double_vol" | "ground_vol" | null>;
   candle_tags?: Array<"limit_up" | "broken_board" | "limit_down" | null>;
   td_seq?: Array<number | null>;
@@ -1450,6 +1458,47 @@ export interface ThemeLifecycleItem {
   lifecycle_action: string;
 }
 
+export interface PortfolioQuantRiskReport {
+  method: "duckdb_realized" | "insufficient_history" | string;
+  window_days: number;
+  portfolio_heat_pct: number;
+  total_risk_yuan: number;
+  heat_level: "green" | "yellow" | "red";
+  stop_missing_count: number;
+  per_position_heat: Array<{
+    symbol: string;
+    name: string;
+    risk_yuan: number;
+    risk_pct_of_capital: number;
+    stop_missing: boolean;
+  }>;
+  daily_vol_pct: number | null;
+  var_95_pct: number | null;
+  portfolio_beta: number | null;
+  correlation_matrix: {
+    symbols: string[];
+    names: string[];
+    matrix: Array<Array<number | null>>;
+  };
+  high_corr_pairs: Array<{
+    sym_a: string;
+    name_a: string;
+    sym_b: string;
+    name_b: string;
+    corr: number;
+  }>;
+  progressive_exposure: {
+    invested_pct: number;
+    profit_cushion_pct: number;
+    gate_cap_pct: number;
+    recommended_max_exposure_pct: number;
+    incremental_budget_pct: number;
+    stage_label: string;
+    tone: "ok" | "accent" | "warn" | "danger" | string;
+    guidance: string;
+  };
+}
+
 export interface SimulatedPortfolioResponse {
   total_capital: number;
   total_market_value: number;
@@ -1469,6 +1518,7 @@ export interface SimulatedPortfolioResponse {
   discipline_warnings: string[];
   exit_coach?: PortfolioExitCoachItem[];
   concentration_report?: PortfolioConcentrationReport;
+  quant_risk?: PortfolioQuantRiskReport;
   compliance_note: string;
 }
 
@@ -1480,10 +1530,35 @@ export interface ArchivedResearchReportItem {
   base_price: number;
   current_price: number | null;
   ret_since_report_pct: number | null;
+  ret_t3?: number | null;
+  ret_t5?: number | null;
+  ret_t10?: number | null;
   verdict: string;
+  stance?: "bullish" | "avoid" | "neutral" | string;
+  confidence?: number | null;
   engine_mode: string;
   report_md: string;
   created_at: string;
+}
+
+export interface ResearchCalibrationStats {
+  total_reports: number;
+  evaluated_t3: number;
+  evaluated_t5: number;
+  evaluated_t10: number;
+  bullish_hit_rate_t3: number | null;
+  bullish_hit_rate_t5: number | null;
+  bullish_hit_rate_t10: number | null;
+  bullish_avg_ret_t5: number | null;
+  avoid_dodge_rate_t5: number | null;
+  by_engine: Array<{
+    engine: string;
+    label: string;
+    count: number;
+    evaluated_t5: number;
+    bullish_hit_rate_t5: number | null;
+    avg_ret_t5: number | null;
+  }>;
 }
 
 // === Phase 4: 多角色多空辩论、自然语言选股、双向 MCP ===
@@ -1499,6 +1574,8 @@ export interface DebateDossierMeta {
   right_score: number;
   sentiment_stage: string;
   sentiment_score: number;
+  total_nodes?: number;
+  plugin_agents?: Array<{ role_id: string; role_name: string }>;
 }
 
 export interface AgentReportEvent {
@@ -1506,6 +1583,7 @@ export interface AgentReportEvent {
   role_id: string;
   role_name: string;
   mode: string;
+  plugin?: boolean;
   content: string;
 }
 
@@ -2303,8 +2381,27 @@ export interface TradeExecutionItem {
   market_stage: string;
   thesis: string;
   cost_basis_before: number | null;
+  initial_stop_loss?: number | null;
   realized_pnl_yuan: number | null;
   realized_pnl_pct: number | null;
+}
+
+export interface TradeExecutionImportResponse {
+  imported: number;
+  parsed_total: number;
+  skipped_duplicates: number;
+  skipped_non_trade: number;
+  skipped_invalid: number;
+  detected_columns: Record<string, string>;
+  errors: string[];
+}
+
+export interface WatchlistImportResponse {
+  group_name: string;
+  parsed_count: number;
+  added_count: number;
+  skipped_count: number;
+  added: Array<{ symbol: string; name: string }>;
 }
 
 export interface PortfolioEquityPoint {
@@ -2322,9 +2419,11 @@ export interface ClosedTradeDiagnostic {
   close_date: string;
   entry_price: number;
   exit_price: number;
+  initial_stop_loss?: number | null;
   shares: number;
   pnl_yuan: number;
   pnl_pct: number;
+  r_multiple?: number | null;
   mae_pct: number;
   mfe_pct: number;
   post5_rebound_pct: number | null;
@@ -2337,6 +2436,11 @@ export interface PortfolioAttributionRow {
   trades: number;
   win_rate_pct: number;
   avg_pnl_pct: number;
+  expectancy_pct?: number;
+  profit_factor?: number | null;
+  avg_r_multiple?: number | null;
+  avg_mae_pct?: number;
+  avg_mfe_pct?: number;
   total_pnl_yuan: number;
 }
 
@@ -2349,6 +2453,10 @@ export interface PortfolioAnalyticsResponse {
     closed_trades: number;
     win_rate_pct: number;
     profit_loss_ratio: number | null;
+    profit_factor?: number | null;
+    expectancy_pct?: number;
+    avg_r_multiple?: number | null;
+    r_sample_count?: number;
     avg_win_pct: number;
     avg_loss_pct: number;
     total_realized_pnl_yuan: number;
@@ -2379,15 +2487,76 @@ export interface StrategyBacktestTrade {
   entry_regime: string;
 }
 
+export interface MultiFactorWeightItem {
+  field: string;
+  weight: number;
+  direction: "asc" | "desc";
+}
+
+export interface MultiFactorPreset {
+  preset_id: string;
+  name: string;
+  description: string;
+  standardize: "rank" | "zscore";
+  industry_neutral: boolean;
+  factors: MultiFactorWeightItem[];
+}
+
+export interface MultiFactorMatchItem {
+  symbol: string;
+  name: string;
+  theme: string;
+  price: number;
+  pct_chg: number;
+  ret_5d: number;
+  ret_20d: number;
+  rps20: number;
+  rps60: number;
+  drawdown_60d: number;
+  volume_ratio: number;
+  turnover_rate: number;
+  rsi14: number;
+  bias20: number;
+  amount_yi: number;
+  pe_ttm: number | null;
+  pb: number | null;
+  score: number;
+  reasons: string[];
+  factor_contributions: Array<{
+    field: string;
+    label: string;
+    raw_value: number | null;
+    std_score: number;
+    weight_pct: number;
+  }>;
+}
+
+export interface MultiFactorScoreResponse {
+  as_of: string;
+  source: string;
+  preset_name: string;
+  standardize: "rank" | "zscore";
+  industry_neutral: boolean;
+  universe_scope?: string;
+  scanned_count: number;
+  matched_count: number;
+  matches: MultiFactorMatchItem[];
+}
+
 export interface StrategyBacktestResponse {
   as_of: string;
   strategy_id?: string;
   strategy_name: string;
+  strategy_source?: "builtin" | "plugin" | "custom" | "custom_dsl" | string;
   status: "ok" | "insufficient_data" | string;
   message?: string;
   params?: {
     days: number;
     universe_tested: number;
+    valuation_covered_symbols?: number;
+    capital_flow_covered_symbols?: number;
+    cross_sectional_rps?: boolean;
+    board_aware_limits?: boolean;
     max_positions: number;
     stop_loss_pct: number;
     trailing_trigger_pct: number;
@@ -2419,6 +2588,67 @@ export interface StrategyBacktestResponse {
     avg_pnl_pct: number;
   }>;
   trades: StrategyBacktestTrade[];
+}
+
+export interface BacktestHeatmapCell {
+  stop_loss_pct: number;
+  max_hold_days: number;
+  total_return_pct: number;
+  excess_return_pct: number;
+  max_drawdown_pct: number;
+  sharpe_ratio: number | null;
+  win_rate_pct: number;
+  total_trades: number;
+}
+
+export interface BacktestHeatmapResponse {
+  as_of: string;
+  strategy_id?: string;
+  strategy_name: string;
+  status: string;
+  message?: string;
+  stop_loss_values: number[];
+  hold_days_values: number[];
+  positive_cell_ratio_pct?: number;
+  avg_return_pct?: number;
+  best_cell?: BacktestHeatmapCell;
+  robustness?: "high" | "medium" | "low";
+  diagnosis?: string;
+  cells: BacktestHeatmapCell[];
+}
+
+export interface BacktestWalkForwardFold {
+  fold: number;
+  is_range: string;
+  oos_range: string;
+  best_stop_loss_pct: number;
+  best_max_hold_days: number;
+  is_return_pct: number;
+  oos_return_pct: number;
+  is_sharpe: number | null;
+  oos_sharpe: number | null;
+  oos_max_drawdown_pct: number;
+  oos_win_rate_pct: number;
+  oos_trades: number;
+}
+
+export interface BacktestWalkForwardResponse {
+  as_of: string;
+  strategy_id?: string;
+  strategy_name: string;
+  status: string;
+  message?: string;
+  summary?: {
+    folds_completed: number;
+    avg_is_return_pct: number;
+    avg_oos_return_pct: number;
+    oos_compounded_return_pct: number;
+    oos_max_drawdown_pct: number;
+    overfit_risk: "low" | "medium" | "high";
+    verdict: string;
+  };
+  folds: BacktestWalkForwardFold[];
+  oos_equity_curve: PortfolioEquityPoint[];
 }
 
 export interface DataLakeTableHealth {

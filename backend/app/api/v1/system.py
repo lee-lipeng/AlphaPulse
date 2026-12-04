@@ -7,11 +7,12 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app import __version__
 from app.container import get_container
+from app.core.backup import export_encrypted_backup, restore_encrypted_backup
 from app.core.calendar import trading_calendar
 from app.core.plugin_manager import PluginCategory
 from app.storage.models import ProviderConfig
@@ -32,6 +33,20 @@ class PluginToggleRequest(BaseModel):
     """动态启用/禁用插件请求体。"""
 
     enabled: bool
+
+
+class EncryptedBackupExportRequest(BaseModel):
+    """本地隐私数据加密备份导出请求体。"""
+
+    passphrase: str = Field(..., min_length=6, max_length=128, description="用于派生 AES-256-GCM 密钥的备份口令（至少 6 位）")
+
+
+class EncryptedBackupRestoreRequest(BaseModel):
+    """本地加密备份还原请求体。"""
+
+    raw_text: str = Field(..., min_length=20, description=".apbak 加密备份文件内容")
+    passphrase: str = Field(..., min_length=6, max_length=128, description="导出时设置的加密口令")
+    mode: str = Field(default="merge", pattern="^(merge|replace)$", description="merge=幂等合并 / replace=清空后全量还原")
 
 
 @router.get("/health")
@@ -123,9 +138,22 @@ async def reset_provider_breaker(provider_id: str) -> dict[str, Any]:
 
 @router.get("/plugins")
 async def list_plugins() -> dict[str, Any]:
-    """返回五大扩展点已注册的全部内置与外部插件清单。"""
+    """返回六大扩展点已注册的全部内置与外部插件清单。"""
     c = get_container()
     return {
+        "plugins_dir": str(c.settings.plugins_dir),
+        "items": c.plugin_manager.list_all(),
+    }
+
+
+@router.post("/plugins/reload")
+async def reload_plugins() -> dict[str, Any]:
+    """热重载外部插件目录（plugins/），无需重启后端即可生效新增或修改的插件。"""
+    c = get_container()
+    stats = c.plugin_manager.reload_external_plugins(c.settings.plugins_dir)
+    return {
+        "reloaded": True,
+        **stats,
         "plugins_dir": str(c.settings.plugins_dir),
         "items": c.plugin_manager.list_all(),
     }
@@ -175,3 +203,23 @@ async def trigger_lake_sync_eod() -> dict[str, Any]:
     c = get_container()
     res = await c.universe_engine.persist_eod_snapshot_to_lake()
     return {"ok": True, "result": res, "health": c.lake.get_health_dashboard()}
+
+
+@router.post("/backup/export")
+async def export_local_encrypted_backup(req: EncryptedBackupExportRequest) -> dict[str, Any]:
+    """将自选股、持仓、买卖流水、错题本、复盘手记、自定义策略与预警规则加密导出为 .apbak 包。"""
+    c = get_container()
+    try:
+        return await export_encrypted_backup(c.db, req.passphrase)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/backup/restore")
+async def restore_local_encrypted_backup(req: EncryptedBackupRestoreRequest) -> dict[str, Any]:
+    """校验口令并还原 .apbak 本地加密备份文件（支持幂等合并或覆盖还原）。"""
+    c = get_container()
+    try:
+        return await restore_encrypted_backup(c.db, req.raw_text, req.passphrase, mode=req.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

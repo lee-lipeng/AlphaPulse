@@ -30,6 +30,9 @@ const PLACEHOLDER_BY_TYPE: Record<string, string> = {
   wechat: "例如：企业微信 / 个人微信推送",
   dingtalk: "例如：钉钉交易提醒群",
   email: "例如：盘后复盘邮箱归档",
+  telegram: "例如：Telegram 个人交易信号Bot",
+  discord: "例如：Discord 投研频道提醒",
+  bark: "例如：iPhone Bark 极速弹窗",
 };
 
 export function NotificationsPage() {
@@ -50,6 +53,12 @@ export function NotificationsPage() {
   const [smtpUser, setSmtpUser] = useState("");
   const [smtpPass, setSmtpPass] = useState("");
   const [smtpTo, setSmtpTo] = useState("");
+  const [tgBotToken, setTgBotToken] = useState("");
+  const [tgChatId, setTgChatId] = useState("");
+  const [tgApiBase, setTgApiBase] = useState("https://api.telegram.org");
+  const [barkDeviceKey, setBarkDeviceKey] = useState("");
+  const [barkServerUrl, setBarkServerUrl] = useState("https://api.day.app");
+  const [barkGroup, setBarkGroup] = useState("AlphaPulse");
   const [topics, setTopics] = useState("*");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
@@ -178,6 +187,15 @@ export function NotificationsPage() {
       if (!smtpUser.trim()) errs.smtpUser = "请填写发件人邮箱账号";
       if (!smtpPass) errs.smtpPass = "请填写 SMTP 授权码";
       if (!smtpTo.trim()) errs.smtpTo = "请填写至少一个收件人地址";
+    } else if (channelType === "telegram") {
+      if (!tgBotToken.trim().includes(":")) errs.tgBotToken = "Bot Token 格式须包含冒号";
+      if (!tgChatId.trim()) errs.tgChatId = "请填写目标 Chat ID";
+    } else if (channelType === "discord") {
+      if (!webhookUrl.trim().startsWith("https://")) {
+        errs.webhookUrl = "Discord Webhook URL 须以 https:// 开头";
+      }
+    } else if (channelType === "bark") {
+      if (barkDeviceKey.trim().length < 6) errs.barkDeviceKey = "请填写有效的 Bark Device Key";
     }
     return errs;
   };
@@ -205,6 +223,23 @@ export function NotificationsPage() {
         password: smtpPass,
         to_addrs: smtpTo.trim(),
       };
+    } else if (channelType === "telegram") {
+      config = {
+        bot_token: tgBotToken.trim(),
+        chat_id: tgChatId.trim(),
+        api_base: tgApiBase.trim() || "https://api.telegram.org",
+      };
+    } else if (channelType === "discord") {
+      config = {
+        webhook_url: webhookUrl.trim(),
+        username: name.trim() || "AlphaPulse",
+      };
+    } else if (channelType === "bark") {
+      config = {
+        device_key: barkDeviceKey.trim(),
+        server_url: barkServerUrl.trim() || "https://api.day.app",
+        group: barkGroup.trim() || "AlphaPulse",
+      };
     }
 
     setCreating(true);
@@ -225,6 +260,9 @@ export function NotificationsPage() {
       setSecret("");
       setWechatToken("");
       setSmtpPass("");
+      setTgBotToken("");
+      setTgChatId("");
+      setBarkDeviceKey("");
       setFieldErrors({});
       await refreshNotifyData();
       toast.ok("推送渠道已保存，敏感凭据已本地加密落库");
@@ -517,6 +555,82 @@ export function NotificationsPage() {
                   />
                 </Field>
               </>
+            )}
+
+            {channelType === "discord" && (
+              <Field label="Discord Webhook URL" error={fieldErrors.webhookUrl}>
+                <SecretInput
+                  invalid={Boolean(fieldErrors.webhookUrl)}
+                  value={webhookUrl}
+                  onChange={(e) => setWebhookUrl(e.target.value)}
+                  placeholder="https://discord.com/api/webhooks/…"
+                  toggleLabel="切换 Discord Webhook 可见性"
+                />
+              </Field>
+            )}
+
+            {channelType === "telegram" && (
+              <div className="space-y-2.5">
+                <Field label="Telegram Bot Token" error={fieldErrors.tgBotToken}>
+                  <SecretInput
+                    invalid={Boolean(fieldErrors.tgBotToken)}
+                    value={tgBotToken}
+                    onChange={(e) => setTgBotToken(e.target.value)}
+                    placeholder="123456789:AAH…"
+                    toggleLabel="切换 Bot Token 可见性"
+                  />
+                </Field>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <Field label="目标 Chat ID" error={fieldErrors.tgChatId}>
+                    <Input
+                      mono
+                      invalid={Boolean(fieldErrors.tgChatId)}
+                      value={tgChatId}
+                      onChange={(e) => setTgChatId(e.target.value)}
+                      placeholder="例如 123456789 或 -100..."
+                    />
+                  </Field>
+                  <Field label="API Base / 自建反代">
+                    <Input
+                      mono
+                      value={tgApiBase}
+                      onChange={(e) => setTgApiBase(e.target.value)}
+                      placeholder="https://api.telegram.org"
+                    />
+                  </Field>
+                </div>
+              </div>
+            )}
+
+            {channelType === "bark" && (
+              <div className="space-y-2.5">
+                <Field label="Bark Device Key" error={fieldErrors.barkDeviceKey}>
+                  <SecretInput
+                    invalid={Boolean(fieldErrors.barkDeviceKey)}
+                    value={barkDeviceKey}
+                    onChange={(e) => setBarkDeviceKey(e.target.value)}
+                    placeholder="从 iOS Bark App 复制设备 Key"
+                    toggleLabel="切换 Bark Key 可见性"
+                  />
+                </Field>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <Field label="Bark 服务端地址">
+                    <Input
+                      mono
+                      value={barkServerUrl}
+                      onChange={(e) => setBarkServerUrl(e.target.value)}
+                      placeholder="https://api.day.app"
+                    />
+                  </Field>
+                  <Field label="推送分组">
+                    <Input
+                      value={barkGroup}
+                      onChange={(e) => setBarkGroup(e.target.value)}
+                      placeholder="AlphaPulse"
+                    />
+                  </Field>
+                </div>
+              </div>
             )}
 
             {channelType === "wechat" && (

@@ -7,7 +7,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useIsFetching } from "@tanstack/react-query";
-import { AlertTriangle, Bot, Keyboard, PanelRight, Search, WifiOff } from "lucide-react";
+import { AlertTriangle, Bot, Keyboard, Menu, PanelRight, Search, WifiOff } from "lucide-react";
 import { useMarketConnection } from "../../hooks/useMarketSocket";
 import { computeSessionCountdown, formatSessionLabel } from "../../lib/format";
 import type { SystemHealth } from "../../types/market";
@@ -23,6 +23,7 @@ interface Props {
   miniRailOpen?: boolean;
   chordArmed: boolean;
   onOpenCommand: () => void;
+  onOpenMobileNav?: () => void;
   onToggleCopilot: () => void;
   onToggleMiniRail?: () => void;
   onOpenShortcutHelp: () => void;
@@ -35,6 +36,7 @@ export function TopBar({
   miniRailOpen = false,
   chordArmed,
   onOpenCommand,
+  onOpenMobileNav,
   onToggleCopilot,
   onToggleMiniRail,
   onOpenShortcutHelp,
@@ -69,18 +71,30 @@ export function TopBar({
         style={{ zIndex: "var(--z-header)" }}
         className="relative flex h-11 items-center justify-between gap-2.5 border-b border-line bg-panel px-3.5"
       >
-        {/* 左侧：统一命令与证券搜索触发器 */}
-        <button
-          type="button"
-          onClick={onOpenCommand}
-          className="flex h-7 w-40 shrink-0 items-center justify-between gap-1.5 rounded-[3px] border border-line-strong bg-canvas px-2 text-sm text-faint transition-colors hover:border-line-hover hover:text-muted 2xl:w-52"
-        >
-          <span className="flex min-w-0 items-center gap-1.5">
-            <Search className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">搜证券 / 跳模块</span>
-          </span>
-          <Kbd className="shrink-0">Ctrl+K</Kbd>
-        </button>
+        {/* 左侧：窄屏汉堡导航触发 + 统一命令与证券搜索触发器 */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {onOpenMobileNav && (
+            <IconButton
+              aria-label="打开导航菜单"
+              title="打开工作台导航菜单"
+              onClick={onOpenMobileNav}
+              className="md:hidden"
+            >
+              <Menu className="h-4 w-4" />
+            </IconButton>
+          )}
+          <button
+            type="button"
+            onClick={onOpenCommand}
+            className="flex h-7 w-36 shrink-0 items-center justify-between gap-1.5 rounded-[3px] border border-line-strong bg-canvas px-2 text-sm text-faint transition-colors hover:border-line-hover hover:text-muted sm:w-40 2xl:w-52"
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <Search className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">搜证券 / 跳模块</span>
+            </span>
+            <Kbd className="hidden shrink-0 sm:inline-flex">Ctrl+K</Kbd>
+          </button>
+        </div>
 
         {/* 中部：全局核心指数实时磁带 */}
         <MarketTape />

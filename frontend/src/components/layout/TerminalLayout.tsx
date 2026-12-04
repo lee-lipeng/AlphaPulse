@@ -139,7 +139,22 @@ export function TerminalLayout() {
 
   const [cmdOpen, setCmdOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [chordArmed, setChordArmed] = useState(false);
+
+  // 路由切换或按 Esc 时自动收起窄屏侧边抽屉
+  useEffect(() => {
+    setMobileNavOpen(false);
+  }, [location.pathname]);
+
+  useEffect(() => {
+    if (!mobileNavOpen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMobileNavOpen(false);
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [mobileNavOpen]);
 
   // 同步界面密度与 6 套主题皮肤至根元素
   useEffect(() => {
@@ -338,6 +353,8 @@ export function TerminalLayout() {
     <div className="flex h-screen w-full max-w-full overflow-hidden bg-canvas text-fg">
       <Sidebar
         collapsed={collapsed}
+        mobileOpen={mobileNavOpen}
+        onCloseMobile={() => setMobileNavOpen(false)}
         onToggle={toggleSidebar}
         navGroups={navGroups}
         health={health}
@@ -351,6 +368,7 @@ export function TerminalLayout() {
           miniRailOpen={miniRailOpen && !copilotOpen}
           chordArmed={chordArmed}
           onOpenCommand={() => setCmdOpen(true)}
+          onOpenMobileNav={() => setMobileNavOpen(true)}
           onToggleCopilot={toggleCopilot}
           onToggleMiniRail={toggleMiniRail}
           onOpenShortcutHelp={() => setHelpOpen(true)}
