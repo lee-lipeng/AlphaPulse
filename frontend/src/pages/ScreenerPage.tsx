@@ -24,6 +24,7 @@ import {
   useTableSort,
 } from "../components/ui/primitives";
 import { api } from "../lib/api";
+import { MultiFactorPanel } from "../components/widgets/MultiFactorPanel";
 import { StrategyBacktestPanel } from "../components/widgets/StrategyBacktestPanel";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../lib/format";
 import { useCopilotContext } from "../stores/copilotContext";
@@ -861,10 +862,23 @@ export function ScreenerPage() {
         </div>
       </div>
 
+      {/* P1-3：横截面多因子加权复合打分选股 */}
+      <MultiFactorPanel
+        fieldCatalog={catalog?.field_catalog || []}
+        presets={(catalog as { multifactor_presets?: import("../types/market").MultiFactorPreset[] } | undefined)?.multifactor_presets}
+        universeScope={universeScope}
+        excludeSt={excludeSt}
+        excludeBse={excludeBse}
+      />
+
       {/* V4 组合级事件驱动回测实验室 */}
       <StrategyBacktestPanel
         strategyId={activeId}
-        customDsl={dsl}
+        customDsl={
+          catalog?.strategies.find((s) => s.strategy_id === activeId)?.source === "plugin"
+            ? undefined
+            : dsl
+        }
         strategyLabel={
           catalog?.strategies.find((s) => s.strategy_id === activeId)?.name || activeId
         }

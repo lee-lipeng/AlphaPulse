@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import uuid
+from collections import defaultdict
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import polars as pl
 from loguru import logger
@@ -233,6 +235,52 @@ BUILTIN_STRATEGIES: list[dict[str, Any]] = [
     },
 ]
 
+# P1-3：多因子加权综合打分预设模型（替代单一硬阈值一票否决，支持 Rank/Z-Score + 行业中性化）
+MULTIFACTOR_PRESETS: list[dict[str, Any]] = [
+    {
+        "preset_id": "mf_trend_balanced",
+        "name": "全天候趋势成长均衡",
+        "description": "兼顾中线相对强弱(RPS60)、对沪深300超额、VCP 收缩蓄势、主力资金与低套牢阻力。",
+        "standardize": "rank",
+        "industry_neutral": True,
+        "factors": [
+            {"field": "rps60", "weight": 30, "direction": "desc"},
+            {"field": "rs_excess_20d", "weight": 20, "direction": "desc"},
+            {"field": "vcp_score", "weight": 20, "direction": "desc"},
+            {"field": "main_net_5d_wan", "weight": 15, "direction": "desc"},
+            {"field": "overhead_supply_pct", "weight": 15, "direction": "asc"},
+        ],
+    },
+    {
+        "preset_id": "mf_rs_low_resistance",
+        "name": "强势动量轻阻力领跑",
+        "description": "聚焦短期横截面最强 RPS20、超额收益与低上方套牢筹码，适合主升进攻环境。",
+        "standardize": "rank",
+        "industry_neutral": False,
+        "factors": [
+            {"field": "rps20", "weight": 35, "direction": "desc"},
+            {"field": "rs_excess_20d", "weight": 25, "direction": "desc"},
+            {"field": "overhead_supply_pct", "weight": 20, "direction": "asc"},
+            {"field": "profit_ratio", "weight": 10, "direction": "desc"},
+            {"field": "volume_ratio", "weight": 10, "direction": "desc"},
+        ],
+    },
+    {
+        "preset_id": "mf_left_value_margin",
+        "name": "低估安全边际左侧潜伏",
+        "description": "筛选低 PE/PB、筹码集中且经历充分回撤缩量的价值修复标的，适合防御/震荡局。",
+        "standardize": "rank",
+        "industry_neutral": True,
+        "factors": [
+            {"field": "pe_ttm", "weight": 30, "direction": "asc"},
+            {"field": "pb", "weight": 20, "direction": "asc"},
+            {"field": "drawdown_60d", "weight": 20, "direction": "asc"},
+            {"field": "chip_conc90", "weight": 15, "direction": "asc"},
+            {"field": "volume_ratio", "weight": 15, "direction": "asc"},
+        ],
+    },
+]
+
 
 class ScreenerEngine:
     """多策略选股工厂、可视化 DSL 编排与 A 股 T+1 真实摩擦验证引擎。"""
@@ -298,6 +346,7 @@ class ScreenerEngine:
         return {
             "strategies": items,
             "field_catalog": DSL_FIELD_CATALOG,
+            "multifactor_presets": MULTIFACTOR_PRESETS,
             "universe_size": max(len(ACTIVE_UNIVERSE), lake_stats.get("covered_symbols", 0)),
             "lake_hydration": {
                 "mature_count": hyd["mature_count"],
@@ -536,6 +585,285 @@ class ScreenerEngine:
             "matched_count": len(matched_rows),
             "matches": matched_rows[:120],
             "validation": validation,
+        }
+
+    # =========================================================================
+    # P1-3：多因子复合打分选股（Rank 百分位 / 去极值 Z-Score + 申万行业中性化）
+    # =========================================================================
+    @staticmethod
+    def score_snapshots_multifactor(
+        snaps: list[dict[str, Any]],
+        factors: list[dict[str, Any]],
+        *,
+        standardize: Literal["rank", "zscore"] = "rank",
+        industry_neutral: bool = False,
+        min_amount_yi: float = 0.0,
+        top_n: int = 30,
+    ) -> list[dict[str, Any]]:
+        """纯函数版横截面多因子加权复合打分排名引擎（便于单元测试与实时选股复用）。"""
+        allowed_fields = {f["field"]: f["label"] for f in DSL_FIELD_CATALOG}
+        clean_factors: list[dict[str, Any]] = []
+        for f in factors:
+            field = str(f.get("field") or "").strip()
+            weight = float(f.get("weight") or 0.0)
+            direction = str(f.get("direction") or "desc").strip().lower()
+            if field not in allowed_fields:
+                raise ValueError(f"不支持的多因子字段: {field}")
+            if weight <= 0:
+                continue
+            if direction not in ("asc", "desc"):
+                raise ValueError(f"不支持的因子方向: {direction}")
+            clean_factors.append(
+                {
+                    "field": field,
+                    "label": allowed_fields[field],
+                    "weight": weight,
+                    "direction": direction,
+                }
+            )
+        if not clean_factors:
+            raise ValueError("请至少配置 1 项权重 > 0 的有效因子")
+
+        filtered = [
+            s
+            for s in snaps
+            if float(s.get("amount_yi") or 0.0) >= max(0.0, float(min_amount_yi))
+        ]
+        if not filtered:
+            return []
+
+        def _standardize_group(
+            items: list[tuple[int, float]], direction: str
+        ) -> dict[int, float]:
+            """将一组 (idx, raw_val) 映射至 0~100 统一得分（越高越优）。"""
+            n = len(items)
+            if n == 0:
+                return {}
+            if n == 1:
+                return {items[0][0]: 50.0}
+            if standardize == "zscore":
+                vals = [v for _, v in items]
+                mean_v = sum(vals) / n
+                var_v = sum((v - mean_v) ** 2 for v in vals) / n
+                std_v = math.sqrt(var_v)
+                out: dict[int, float] = {}
+                for idx_i, val in items:
+                    if std_v <= 1e-10:
+                        z = 0.0
+                    else:
+                        z = max(-3.0, min(3.0, (val - mean_v) / std_v))
+                    if direction == "asc":
+                        z = -z
+                    out[idx_i] = round(max(0.0, min(100.0, 50.0 + z * 16.6667)), 2)
+                return out
+            # 默认横截面百分位 Rank 标准化（对极端值天然稳健）
+            ordered = sorted(items, key=lambda x: x[1], reverse=(direction == "asc"))
+            out_r: dict[int, float] = {}
+            for rk, (idx_i, _) in enumerate(ordered):
+                out_r[idx_i] = round(rk / (n - 1) * 100.0, 2)
+            return out_r
+
+        # 按因子执行全局或行业内中性化标准化
+        factor_scores: list[dict[int, float]] = []
+        for f in clean_factors:
+            field = f["field"]
+            direction = f["direction"]
+            valid_all: list[tuple[int, float]] = []
+            for idx_i, s in enumerate(filtered):
+                raw = s.get(field)
+                if raw is None:
+                    continue
+                val = float(raw)
+                # PE/PB 选低估时过滤负值亏损股，避免亏损股排到“最低PE”第一名
+                if field in ("pe_ttm", "pb") and direction == "asc" and val <= 0:
+                    continue
+                valid_all.append((idx_i, val))
+
+            global_map = _standardize_group(valid_all, direction)
+            if not industry_neutral:
+                factor_scores.append(global_map)
+                continue
+
+            by_theme: dict[str, list[tuple[int, float]]] = defaultdict(list)
+            for idx_i, val in valid_all:
+                th = str(filtered[idx_i].get("theme") or "其他")
+                by_theme[th].append((idx_i, val))
+
+            neutral_map: dict[int, float] = {}
+            for group in by_theme.values():
+                if len(group) >= 2:
+                    neutral_map.update(_standardize_group(group, direction))
+                else:
+                    idx_only = group[0][0]
+                    neutral_map[idx_only] = global_map.get(idx_only, 50.0)
+            factor_scores.append(neutral_map)
+
+        total_w = sum(f["weight"] for f in clean_factors)
+        ranked_out: list[dict[str, Any]] = []
+        for idx_i, s in enumerate(filtered):
+            covered_w = 0.0
+            weighted_sum = 0.0
+            contribs: list[dict[str, Any]] = []
+            for f_idx, f in enumerate(clean_factors):
+                sc = factor_scores[f_idx].get(idx_i)
+                if sc is None:
+                    continue
+                w = f["weight"]
+                covered_w += w
+                weighted_sum += sc * w
+                contribs.append(
+                    {
+                        "field": f["field"],
+                        "label": f["label"],
+                        "raw_value": s.get(f["field"]),
+                        "std_score": round(sc, 1),
+                        "weight_pct": round(w / total_w * 100.0, 1),
+                    }
+                )
+            if covered_w < total_w * 0.5:
+                continue
+            comp_score = round(weighted_sum / covered_w, 1)
+            contribs.sort(key=lambda c: c["std_score"] * c["weight_pct"], reverse=True)
+            reasons = [
+                f"{c['label'].split(' ')[0]}={c['raw_value']}({c['std_score']:.0f}分)"
+                for c in contribs[:3]
+            ]
+            ranked_out.append(
+                {
+                    "symbol": s["symbol"],
+                    "name": s["name"],
+                    "theme": s.get("theme") or "",
+                    "price": s["price"],
+                    "pct_chg": s["pct_chg"],
+                    "ret_5d": s["ret_5d"],
+                    "ret_20d": s["ret_20d"],
+                    "rps20": s["rps20"],
+                    "rps60": s["rps60"],
+                    "drawdown_60d": s["drawdown_60d"],
+                    "volume_ratio": s["volume_ratio"],
+                    "turnover_rate": s["turnover_rate"],
+                    "rsi14": s["rsi14"],
+                    "bias20": s["bias20"],
+                    "amount_yi": s["amount_yi"],
+                    "pe_ttm": s.get("pe_ttm"),
+                    "pb": s.get("pb"),
+                    "score": comp_score,
+                    "reasons": reasons,
+                    "factor_contributions": contribs,
+                }
+            )
+
+        ranked_out.sort(key=lambda x: (x["score"], x["rps20"], x["ret_20d"]), reverse=True)
+        return ranked_out[: max(1, min(int(top_n), 120))]
+
+    async def run_multifactor_score(
+        self,
+        *,
+        factors: list[dict[str, Any]],
+        standardize: Literal["rank", "zscore"] = "rank",
+        industry_neutral: bool = False,
+        universe_scope: str = "core",
+        exclude_st: bool = True,
+        exclude_bse: bool = False,
+        min_amount_yi: float = 0.0,
+        top_n: int = 30,
+        preset_name: str = "自定义多因子打分",
+    ) -> dict[str, Any]:
+        """执行横截面多因子加权复合打分选股并返回按综合分排序的领跑清单。"""
+        universe = await self._resolve_universe(
+            universe_scope, exclude_st=exclude_st, exclude_bse=exclude_bse
+        )
+        syms = [s for s, _, _ in universe]
+        if not syms:
+            return {
+                "as_of": trading_calendar.last_trading_day().isoformat(),
+                "source": "none",
+                "preset_name": preset_name,
+                "standardize": standardize,
+                "industry_neutral": industry_neutral,
+                "scanned_count": 0,
+                "matched_count": 0,
+                "matches": [],
+            }
+
+        if len(syms) > 80:
+            async def _fetch_fast_quotes() -> tuple[list[Any], str]:
+                if self._universe is not None:
+                    snaps_q, src = await self._universe.get_market_snapshot()
+                    if snaps_q:
+                        return snaps_q, src
+                return [], "local_duckdb"
+
+            (quotes, source), batch_bars, bench_df = await asyncio.gather(
+                _fetch_fast_quotes(),
+                asyncio.to_thread(self._lake.get_daily_bars_batch, syms, 220),
+                self._load_benchmark_bars(),
+            )
+            qmap = {q.symbol: q for q in quotes}
+            dfs = [batch_bars.get(s, pl.DataFrame()) for s in syms]
+        else:
+            sem = asyncio.Semaphore(16)
+
+            async def _guarded_bars(sym: str) -> pl.DataFrame:
+                async with sem:
+                    return await self._load_bars(sym, sync_if_missing=True)
+
+            quotes_tuple, dfs, bench_df = await asyncio.gather(
+                self._router.fetch_spot_quotes(syms),
+                asyncio.gather(*[_guarded_bars(s) for s in syms]),
+                self._load_benchmark_bars(),
+            )
+            quotes, source = quotes_tuple
+            qmap = {q.symbol: q for q in quotes}
+
+        snaps: list[dict[str, Any]] = []
+        for (sym, name, theme), df in zip(universe, dfs, strict=False):
+            if df.is_empty() or len(df) < 25:
+                continue
+            spot = qmap.get(sym)
+            if exclude_st and ("ST" in name.upper() or (spot and "ST" in spot.name.upper())):
+                continue
+            cur_px = spot.price if (spot and spot.price > 0) else float(df["close"][-1])
+            if cur_px < 1.5 and normalize_symbol(sym).board != MarketBoard.ETF:
+                continue
+            snaps.append(self._extract_factor_snapshot(sym, name, theme, df, spot))
+
+        self._assign_cross_sectional_rps(snaps)
+        bench_ret_20d = 0.0
+        if not bench_df.is_empty() and len(bench_df) >= 21:
+            b_closes = bench_df["close"].to_list()
+            if b_closes[-21] and float(b_closes[-21]) > 0:
+                bench_ret_20d = (float(b_closes[-1]) / float(b_closes[-21]) - 1.0) * 100.0
+        cap_map = await asyncio.to_thread(
+            self._lake.get_latest_capital_flows_batch,
+            [s["symbol"] for s in snaps],
+            5,
+        )
+        for snap in snaps:
+            snap["rs_excess_20d"] = round(float(snap.get("ret_20d") or 0.0) - bench_ret_20d, 2)
+            cf = cap_map.get(snap["symbol"])
+            if cf:
+                snap["main_net_5d_wan"] = cf["main_net_5d_wan"]
+                snap["main_net_ratio"] = cf["main_net_ratio"]
+
+        matches = self.score_snapshots_multifactor(
+            snaps,
+            factors,
+            standardize=standardize,
+            industry_neutral=industry_neutral,
+            min_amount_yi=min_amount_yi,
+            top_n=top_n,
+        )
+        return {
+            "as_of": trading_calendar.effective_data_trading_day().isoformat(),
+            "source": source,
+            "preset_name": preset_name,
+            "standardize": standardize,
+            "industry_neutral": industry_neutral,
+            "universe_scope": universe_scope,
+            "scanned_count": len(snaps),
+            "matched_count": len(matches),
+            "matches": matches,
         }
 
     @staticmethod

@@ -162,6 +162,7 @@ class TradeAdvisorEngine:
         short_term_engine: Any,
         intraday_engine: Any,
         options_engine: Any | None = None,
+        memory_service: Any | None = None,
     ) -> None:
         self._db = db
         self._lake = lake
@@ -173,6 +174,7 @@ class TradeAdvisorEngine:
         self._short_term = short_term_engine
         self._intraday = intraday_engine
         self._options = options_engine
+        self._memory = memory_service
 
     # =========================================================================
     # ADVICE-01：个股结构化交易作战卡（Actionable Trade Plan Card）
@@ -918,6 +920,275 @@ class TradeAdvisorEngine:
         }
 
     # =========================================================================
+    # P1-1：组合真·风控 2.0（DuckDB 60日相关性矩阵 / Portfolio Heat / VaR / 渐进式仓位暴露）
+    # =========================================================================
+    async def evaluate_portfolio_quant_risk(
+        self,
+        positions: list[dict[str, Any]],
+        total_capital: float,
+        *,
+        regime_cap_pct: float = 70.0,
+    ) -> dict[str, Any]:
+        """基于本地 DuckDB 历史日线实算组合 60 日相关性矩阵、Beta、历史 VaR(95%)、总在险风险与渐进式暴露。"""
+        import asyncio
+
+        syms = [str(p["symbol"]) for p in positions if p.get("symbol")]
+        bars_map: dict[str, Any] = {}
+        bench_df: Any = None
+        if syms and self._lake is not None:
+            try:
+                bars_map, bench_df = await asyncio.gather(
+                    asyncio.to_thread(self._lake.get_daily_bars_batch, syms, 80),
+                    asyncio.to_thread(
+                        self._lake.get_daily_bars, "000300.SH", 80, "qfq", True
+                    ),
+                )
+            except Exception:  # noqa: BLE001
+                bars_map = {}
+                bench_df = None
+
+        return self.compute_portfolio_quant_risk_deterministic(
+            positions=positions,
+            total_capital=total_capital,
+            bars_map=bars_map,
+            bench_df=bench_df,
+            regime_cap_pct=regime_cap_pct,
+        )
+
+    @staticmethod
+    def _extract_return_series(df: Any) -> dict[str, float]:
+        """从 Polars DataFrame 提取按交易日索引的日收益率字典（小数口径）。"""
+        if df is None or getattr(df, "is_empty", lambda: True)():
+            return {}
+        dates = [str(d) for d in df["trade_date"].to_list()]
+        closes = [float(x) for x in df["close"].to_list()]
+        out: dict[str, float] = {}
+        for i in range(1, len(closes)):
+            if closes[i - 1] > 0 and closes[i] > 0:
+                out[dates[i]] = (closes[i] - closes[i - 1]) / closes[i - 1]
+        return out
+
+    @classmethod
+    def compute_portfolio_quant_risk_deterministic(
+        cls,
+        *,
+        positions: list[dict[str, Any]],
+        total_capital: float,
+        bars_map: dict[str, Any] | None = None,
+        bench_df: Any = None,
+        regime_cap_pct: float = 70.0,
+    ) -> dict[str, Any]:
+        """纯函数版组合真·风控 2.0 核算（便于直接单测与买前体检复用）。"""
+        bars_map = bars_map or {}
+        cap = max(1.0, float(total_capital or 0.0))
+        total_mv = sum(float(p.get("market_value") or 0.0) for p in positions)
+        total_pnl = sum(float(p.get("unrealized_pnl") or 0.0) for p in positions)
+        invested_pct = round(total_mv / cap * 100.0, 1)
+        profit_cushion_pct = round(total_pnl / cap * 100.0, 2)
+        gate_cap = max(0.0, min(100.0, float(regime_cap_pct)))
+
+        # 1. Portfolio Heat（组合总止损在险风险：若全部持仓同时触及止损，总资金最大回撤%）
+        per_pos_heat: list[dict[str, Any]] = []
+        total_risk_yuan = 0.0
+        stop_missing_cnt = 0
+        for p in positions:
+            sym = str(p.get("symbol") or "")
+            name = str(p.get("name") or sym)
+            mv = float(p.get("market_value") or 0.0)
+            shares = float(p.get("shares") or 0.0)
+            mkt_px = float(p.get("market_price") or p.get("avg_cost") or 0.0)
+            stop_px = p.get("stop_loss")
+            if stop_px is not None and float(stop_px) > 0 and mkt_px > 0 and shares > 0:
+                risk_yuan = max(0.0, (mkt_px - float(stop_px)) * shares)
+                missing = False
+            else:
+                # 未设硬止损按默认 7% 波动风险计提，并提示补全止损位
+                risk_yuan = max(0.0, mv * 0.07)
+                missing = True
+                stop_missing_cnt += 1
+            total_risk_yuan += risk_yuan
+            per_pos_heat.append(
+                {
+                    "symbol": sym,
+                    "name": name,
+                    "risk_yuan": round(risk_yuan, 2),
+                    "risk_pct_of_capital": round(risk_yuan / cap * 100.0, 2),
+                    "stop_missing": missing,
+                }
+            )
+
+        portfolio_heat_pct = round(total_risk_yuan / cap * 100.0, 2)
+        heat_level = (
+            "red"
+            if portfolio_heat_pct >= 6.0
+            else ("yellow" if portfolio_heat_pct >= 4.0 else "green")
+        )
+
+        # 2. 基于 DuckDB 实算近 60 日收益率相关性矩阵、组合 Realized Beta 与历史 VaR(95%)
+        ret_by_sym: dict[str, dict[str, float]] = {}
+        name_by_sym: dict[str, str] = {}
+        weight_by_sym: dict[str, float] = {}
+        for p in positions:
+            sym = str(p.get("symbol") or "")
+            if not sym:
+                continue
+            name_by_sym[sym] = str(p.get("name") or sym)
+            weight_by_sym[sym] = float(p.get("market_value") or 0.0) / cap
+            if sym in bars_map:
+                rs = cls._extract_return_series(bars_map[sym])
+                if len(rs) >= 15:
+                    ret_by_sym[sym] = rs
+
+        corr_syms = [str(p["symbol"]) for p in positions if str(p.get("symbol") or "") in ret_by_sym]
+        corr_names = [name_by_sym[s] for s in corr_syms]
+        corr_matrix: list[list[float | None]] = []
+        high_corr_pairs: list[dict[str, Any]] = []
+
+        for i, sa in enumerate(corr_syms):
+            row_vals: list[float | None] = []
+            ra = ret_by_sym[sa]
+            for j, sb in enumerate(corr_syms):
+                if i == j:
+                    row_vals.append(1.0)
+                    continue
+                rb = ret_by_sym[sb]
+                common_d = sorted(set(ra.keys()) & set(rb.keys()))[-60:]
+                if len(common_d) < 15:
+                    row_vals.append(None)
+                    continue
+                va = np.asarray([ra[d] for d in common_d], dtype=np.float64)
+                vb = np.asarray([rb[d] for d in common_d], dtype=np.float64)
+                sa_std = float(np.std(va))
+                sb_std = float(np.std(vb))
+                if sa_std <= 1e-10 or sb_std <= 1e-10:
+                    corr_v = 0.0
+                else:
+                    corr_v = float(np.corrcoef(va, vb)[0, 1])
+                    if np.isnan(corr_v) or np.isinf(corr_v):
+                        corr_v = 0.0
+                corr_r = round(corr_v, 2)
+                row_vals.append(corr_r)
+                if j > i and corr_r >= 0.72:
+                    high_corr_pairs.append(
+                        {
+                            "sym_a": sa,
+                            "name_a": name_by_sym[sa],
+                            "sym_b": sb,
+                            "name_b": name_by_sym[sb],
+                            "corr": corr_r,
+                        }
+                    )
+            corr_matrix.append(row_vals)
+        high_corr_pairs.sort(key=lambda x: x["corr"], reverse=True)
+
+        # 计算真实历史组合收益序列 → 95% 历史单日 VaR & 相对沪深 300 Realized Beta
+        method = "insufficient_history"
+        var_95_pct: float | None = None
+        daily_vol_pct: float | None = None
+        portfolio_beta: float | None = None
+        if corr_syms:
+            all_dates_union = sorted({d for s in corr_syms for d in ret_by_sym[s].keys()})[-60:]
+            port_rets_by_date: dict[str, float] = {}
+            for d in all_dates_union:
+                day_r = 0.0
+                covered_w = 0.0
+                for s in corr_syms:
+                    rv = ret_by_sym[s].get(d)
+                    if rv is not None:
+                        day_r += weight_by_sym[s] * rv
+                        covered_w += weight_by_sym[s]
+                if covered_w > 0:
+                    port_rets_by_date[d] = day_r
+            if len(port_rets_by_date) >= 15:
+                method = "duckdb_realized"
+                p_arr = np.asarray(list(port_rets_by_date.values()), dtype=np.float64)
+                daily_vol_pct = round(float(np.std(p_arr, ddof=1)) * 100.0, 2)
+                p05 = float(np.percentile(p_arr, 5))
+                var_95_pct = round(abs(min(0.0, p05)) * 100.0, 2)
+
+                bench_rets = cls._extract_return_series(bench_df)
+                if bench_rets:
+                    b_common = sorted(set(port_rets_by_date.keys()) & set(bench_rets.keys()))[-60:]
+                    if len(b_common) >= 15:
+                        pa = np.asarray([port_rets_by_date[d] for d in b_common], dtype=np.float64)
+                        ba = np.asarray([bench_rets[d] for d in b_common], dtype=np.float64)
+                        b_var = float(np.var(ba, ddof=1))
+                        if b_var > 1e-10:
+                            cov = float(np.cov(pa, ba, ddof=1)[0, 1])
+                            portfolio_beta = round(cov / b_var, 2)
+
+        # 3. 渐进式仓位暴露（Progressive Exposure — Minervini 顺风扩仓 / 逆风缩仓原则）
+        if not positions:
+            rec_max = round(min(gate_cap, 30.0), 1)
+            prog_stage = "空仓试错先锋期"
+            prog_tone = "accent"
+            prog_guidance = (
+                f"当前空仓起步：建议先用 ≤{rec_max:.0f}% 先锋仓验证赚钱效应，切忌一次性打满。"
+            )
+        elif portfolio_heat_pct >= 6.0:
+            rec_max = round(invested_pct, 1)
+            prog_stage = "在险风险超载 · 冻结扩仓"
+            prog_tone = "danger"
+            prog_guidance = (
+                f"组合总止损在险风险达 {portfolio_heat_pct:.1f}%（突破 6% 红线），"
+                "严禁继续加仓，优先收紧止损或减仓降低总热度。"
+            )
+        elif profit_cushion_pct < -0.5 and invested_pct >= 25.0:
+            rec_max = round(min(gate_cap, max(20.0, invested_pct - 10.0)), 1)
+            prog_stage = "逆风浮亏收缩期"
+            prog_tone = "warn"
+            prog_guidance = (
+                f"现有持仓处于浮亏状态（浮盈安全垫 {profit_cushion_pct:+.2f}%），"
+                "严禁逆势摊平加仓，先去弱留强待仓位转正后再扩仓。"
+            )
+        elif profit_cushion_pct >= 2.0 and portfolio_heat_pct < 4.5:
+            rec_max = round(gate_cap, 1)
+            prog_stage = "顺风浮盈扩仓期"
+            prog_tone = "ok"
+            prog_guidance = (
+                f"已有 {profit_cushion_pct:+.2f}% 浮盈安全垫且在险风险仅 {portfolio_heat_pct:.1f}%，"
+                f"允许围绕主线顺势扩仓至大盘闸门上限 {rec_max:.0f}%。"
+            )
+        else:
+            rec_max = round(min(gate_cap, max(invested_pct, 50.0)), 1)
+            prog_stage = "底仓稳健观察期"
+            prog_tone = "accent"
+            prog_guidance = (
+                f"当前仓位 {invested_pct:.1f}% / 安全垫 {profit_cushion_pct:+.2f}%，"
+                f"建议在 {rec_max:.0f}% 以内精选核心，待底仓拉出利润并上移保本止损后再扩仓。"
+            )
+
+        incremental_budget_pct = round(max(0.0, rec_max - invested_pct), 1)
+        return {
+            "method": method,
+            "window_days": 60,
+            "portfolio_heat_pct": portfolio_heat_pct,
+            "total_risk_yuan": round(total_risk_yuan, 2),
+            "heat_level": heat_level,
+            "stop_missing_count": stop_missing_cnt,
+            "per_position_heat": per_pos_heat,
+            "daily_vol_pct": daily_vol_pct,
+            "var_95_pct": var_95_pct,
+            "portfolio_beta": portfolio_beta,
+            "correlation_matrix": {
+                "symbols": corr_syms,
+                "names": corr_names,
+                "matrix": corr_matrix,
+            },
+            "high_corr_pairs": high_corr_pairs,
+            "progressive_exposure": {
+                "invested_pct": invested_pct,
+                "profit_cushion_pct": profit_cushion_pct,
+                "gate_cap_pct": round(gate_cap, 1),
+                "recommended_max_exposure_pct": rec_max,
+                "incremental_budget_pct": incremental_budget_pct,
+                "stage_label": prog_stage,
+                "tone": prog_tone,
+                "guidance": prog_guidance,
+            },
+        }
+
+    # =========================================================================
     # V4 买前 6 项「反冲动冷静闸门」风控体检卡（Pre-Trade Risk Checklist）
     # =========================================================================
     async def run_pre_trade_checklist(
@@ -1085,16 +1356,20 @@ class TradeAdvisorEngine:
                 }
             )
 
-        # 4. 组合隐性赛道集中度穿透（模拟计入新仓位后的风格暴露）
+        # 4. 组合隐性赛道集中度 + Portfolio Heat 总在险风险 + 60日真实相关性穿透
         total_cap = float((pf_data or {}).get("total_capital") or 500_000.0)
         existing_positions = list((pf_data or {}).get("positions") or [])
         sim_amt = float(planned_amount or (total_cap * 0.15))
+        sim_shares = int(sim_amt / max(price, 0.01)) if price > 0 else 0
         sim_positions = [
             *existing_positions,
             {
                 "symbol": symbol,
                 "name": plan.get("name") or symbol,
                 "theme": plan.get("theme") or "",
+                "shares": sim_shares,
+                "market_price": price,
+                "stop_loss": stop if stop > 0 else None,
                 "market_value": sim_amt,
                 "weight_pct": round(sim_amt / max(total_cap, 1.0) * 100.0, 2),
             },
@@ -1102,31 +1377,61 @@ class TradeAdvisorEngine:
         conc = self.compute_concentration_deterministic(
             positions=sim_positions, total_capital=total_cap
         )
-        if conc["risk_level"] == "red":
+        # 实算模拟买入后的 Portfolio Heat 与与现有持仓的最高 60 日收益率相关性
+        sim_quant = await self.evaluate_portfolio_quant_risk(
+            sim_positions, total_cap, regime_cap_pct=float(gate_cap)
+        )
+        sim_heat = float(sim_quant.get("portfolio_heat_pct") or 0.0)
+        max_corr_peer: tuple[str, float] | None = None
+        for hp in sim_quant.get("high_corr_pairs") or []:
+            if hp["sym_a"] == symbol:
+                max_corr_peer = (hp["name_b"], float(hp["corr"]))
+                break
+            if hp["sym_b"] == symbol:
+                max_corr_peer = (hp["name_a"], float(hp["corr"]))
+                break
+
+        if sim_heat >= 6.0 or conc["risk_level"] == "red":
+            heat_note = (
+                f"组合总止损在险风险将升至 {sim_heat:.1f}%（超 6% 红线）"
+                if sim_heat >= 6.0
+                else f"买入后【{conc['dominant_style']}】占总资金达 {conc['dominant_style_weight_pct']:.1f}%"
+            )
             checks.append(
                 {
                     "id": "concentration",
-                    "title": "同赛道隐性集中度",
+                    "title": "组合相关性与在险风险 (Heat)",
                     "status": "block",
-                    "summary": f"买入后【{conc['dominant_style']}】占总资金达 {conc['dominant_style_weight_pct']:.1f}%（极端波动 ±{conc['stress_test_daily_swing_pct']:.1f}%）",
+                    "summary": f"{heat_note}（极端波动 ±{conc['stress_test_daily_swing_pct']:.1f}%）",
                 }
             )
-        elif conc["risk_level"] == "yellow":
+        elif max_corr_peer is not None or conc["risk_level"] == "yellow" or sim_heat >= 4.5:
+            corr_note = (
+                f"与持仓「{max_corr_peer[0]}」近60日相关性达 {max_corr_peer[1]:.2f} · "
+                if max_corr_peer
+                else ""
+            )
             checks.append(
                 {
                     "id": "concentration",
-                    "title": "同赛道隐性集中度",
+                    "title": "组合相关性与在险风险 (Heat)",
                     "status": "warn",
-                    "summary": f"买入后【{conc['dominant_style']}】占已投仓位 {conc['dominant_style_share_pct']:.0f}%，注意分散风格风险",
+                    "summary": (
+                        f"{corr_note}预计组合在险风险 {sim_heat:.1f}% · "
+                        f"主风格【{conc['dominant_style']}】占已投仓位 {conc['dominant_style_share_pct']:.0f}%"
+                    ),
                 }
             )
         else:
             checks.append(
                 {
                     "id": "concentration",
-                    "title": "同赛道隐性集中度",
+                    "title": "组合相关性与在险风险 (Heat)",
                     "status": "pass",
-                    "summary": f"组合风格分散良好（主风格 {conc['dominant_style'] or '均衡'} {conc['dominant_style_weight_pct']:.1f}%）",
+                    "summary": (
+                        f"组合分散良好 · 预计总在险风险 {sim_heat:.1f}%（<4.5%）· "
+                        f"主风格 {conc['dominant_style'] or '均衡'} {conc['dominant_style_weight_pct']:.1f}%"
+                    ),
                 }
             )
 
@@ -1194,10 +1499,51 @@ class TradeAdvisorEngine:
                 }
             )
 
+        # 7. 本地反思记忆（P1-4：召回历史同类标的/题材/环境交易胜率与错题教训）
+        if self._memory is not None:
+            try:
+                mem = await self._memory.recall_context(
+                    symbol=symbol,
+                    theme=str(plan.get("theme") or ""),
+                    market_stage=str(gate.get("label") or gate_mode),
+                    max_lessons=3,
+                )
+                if mem.get("has_memory"):
+                    m_status = str(mem.get("status") or "pass")
+                    m_summary = (
+                        mem.get("risk_bias_warning")
+                        or mem.get("personal_edge_note")
+                        or (
+                            mem["lessons"][0]["summary"]
+                            if mem.get("lessons")
+                            else "已核对历史交易反思记录，未命中高危复发错题"
+                        )
+                    )
+                    checks.append(
+                        {
+                            "id": "reflective_memory",
+                            "title": "历史同类情景反思记忆",
+                            "status": m_status if m_status in ("pass", "warn", "block") else "pass",
+                            "summary": m_summary,
+                        }
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+
         block_cnt = sum(1 for c in checks if c["status"] == "block")
         warn_cnt = sum(1 for c in checks if c["status"] == "warn")
         pass_cnt = sum(1 for c in checks if c["status"] == "pass")
-        readiness_score = round(max(0.0, min(100.0, pass_cnt * 16.7 + warn_cnt * 7.0 - block_cnt * 15.0)), 0)
+        total_chk = max(1, len(checks))
+        readiness_score = round(
+            max(
+                0.0,
+                min(
+                    100.0,
+                    (pass_cnt * 100.0 + warn_cnt * 45.0) / total_chk - block_cnt * 15.0,
+                ),
+            ),
+            0,
+        )
 
         if block_cnt >= 1:
             verdict = "禁止冲动开仓（存在红灯阻断项）"

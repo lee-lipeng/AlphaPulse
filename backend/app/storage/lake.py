@@ -687,6 +687,43 @@ class MarketDataLake:
             out[str(item["symbol"])] = item
         return out
 
+    def get_valuation_percentile(
+        self,
+        symbol: str,
+        *,
+        current_pe: float | None = None,
+        current_pb: float | None = None,
+        lookback_days: int = 1250,
+    ) -> dict[str, Any]:
+        """计算个股 PE-TTM / PB 在本地数据湖近 N 交易日（最高约 5 年）中的真实历史分位（0~100）。"""
+        with self._lock:
+            cur = self.conn.execute(
+                """
+                SELECT pe_ttm, pb
+                FROM daily_valuation_snapshot
+                WHERE symbol = ?
+                ORDER BY trade_date DESC
+                LIMIT ?
+                """,
+                [symbol, max(20, int(lookback_days))],
+            )
+            rows = cur.fetchall()
+        pe_vals = [float(r[0]) for r in rows if r[0] is not None and float(r[0]) > 0]
+        pb_vals = [float(r[1]) for r in rows if r[1] is not None and float(r[1]) > 0]
+        pe_pct: float | None = None
+        pb_pct: float | None = None
+        if len(pe_vals) >= 15 and current_pe is not None and current_pe > 0:
+            pe_pct = round(sum(1 for x in pe_vals if x <= current_pe) / len(pe_vals) * 100.0, 1)
+        if len(pb_vals) >= 15 and current_pb is not None and current_pb > 0:
+            pb_pct = round(sum(1 for x in pb_vals if x <= current_pb) / len(pb_vals) * 100.0, 1)
+        return {
+            "sample_days": len(rows),
+            "pe_samples": len(pe_vals),
+            "pb_samples": len(pb_vals),
+            "pe_percentile": pe_pct,
+            "pb_percentile": pb_pct,
+        }
+
     def get_daily_bars_batch(
         self, symbols: list[str], limit_per_symbol: int = 260
     ) -> dict[str, pl.DataFrame]:
@@ -1527,6 +1564,121 @@ class MarketDataLake:
             }
             for r in rows
         }
+
+    def get_valuations_history_batch(
+        self, symbols: list[str], start_date: str | None = None
+    ) -> dict[str, list[tuple[str, dict[str, Any]]]]:
+        """批量拉取多标的估值历史序列（按日期升序，供无未来函数组合回测按日对齐）。"""
+        if not symbols:
+            return {}
+        with self._lock:
+            params: list[Any] = list(symbols)
+            ph = ", ".join(["?"] * len(symbols))
+            date_clause = ""
+            if start_date:
+                date_clause = " AND trade_date >= ?"
+                params.append(start_date)
+            cur = self.conn.execute(
+                f"""
+                SELECT symbol, trade_date, pe_ttm, pb, total_mv, circ_mv, is_st
+                FROM daily_valuation_snapshot
+                WHERE symbol IN ({ph}){date_clause}
+                ORDER BY symbol ASC, trade_date ASC
+                """,
+                params,
+            )
+            rows = cur.fetchall()
+        out: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for r in rows:
+            sym = str(r[0])
+            td = str(r[1])
+            total_mv = float(r[4]) if r[4] is not None else None
+            total_mv_yi = (
+                round(total_mv / 1e8, 2)
+                if (total_mv is not None and total_mv > 1e6)
+                else (round(total_mv, 2) if total_mv is not None else None)
+            )
+            out.setdefault(sym, []).append(
+                (
+                    td,
+                    {
+                        "pe_ttm": round(float(r[2]), 2) if r[2] is not None else None,
+                        "pb": round(float(r[3]), 2) if r[3] is not None else None,
+                        "total_mv_yi": total_mv_yi,
+                        "is_st": bool(r[6]) if r[6] is not None else False,
+                    },
+                )
+            )
+        return out
+
+    def get_capital_flows_history_batch(
+        self, symbols: list[str], start_date: str | None = None
+    ) -> dict[str, list[tuple[str, float, float]]]:
+        """批量拉取多标的主力资金日度历史（按日期升序，供回测无未来函数计算滚动 5 日净流）。"""
+        if not symbols:
+            return {}
+        with self._lock:
+            params: list[Any] = list(symbols)
+            ph = ", ".join(["?"] * len(symbols))
+            date_clause = ""
+            if start_date:
+                date_clause = " AND trade_date >= ?"
+                params.append(start_date)
+            cur = self.conn.execute(
+                f"""
+                SELECT symbol, trade_date, main_net, main_net_ratio
+                FROM capital_flow_daily
+                WHERE symbol IN ({ph}){date_clause}
+                ORDER BY symbol ASC, trade_date ASC
+                """,
+                params,
+            )
+            rows = cur.fetchall()
+        out: dict[str, list[tuple[str, float, float]]] = {}
+        for r in rows:
+            out.setdefault(str(r[0]), []).append(
+                (str(r[1]), float(r[2] or 0.0), float(r[3] or 0.0))
+            )
+        return out
+
+    def get_qfq_closes_from_date(
+        self, symbols: list[str], start_date: str
+    ) -> dict[str, list[tuple[str, float]]]:
+        """批量拉取指定日期起的前复权收盘序列（按日期升序，用于 AI 研报 T+3/5/10 真实收益回填）。"""
+        if not symbols:
+            return {}
+        with self._lock:
+            ph = ", ".join(["?"] * len(symbols))
+            cur = self.conn.execute(
+                f"""
+                WITH latest_adj AS (
+                    SELECT symbol, adj_factor AS latest_factor
+                    FROM daily_bars
+                    WHERE symbol IN ({ph})
+                    QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) = 1
+                )
+                SELECT
+                    b.symbol,
+                    b.trade_date,
+                    CASE
+                        WHEN COALESCE(l.latest_factor, 1.0) > 1e-6
+                        THEN b.close * (COALESCE(b.adj_factor, 1.0) / COALESCE(l.latest_factor, 1.0))
+                        ELSE b.close
+                    END AS qfq_close
+                FROM daily_bars b
+                LEFT JOIN latest_adj l ON b.symbol = l.symbol
+                WHERE b.symbol IN ({ph}) AND b.trade_date >= ?
+                ORDER BY b.symbol ASC, b.trade_date ASC
+                """,
+                [*symbols, *symbols, start_date],
+            )
+            rows = cur.fetchall()
+        out: dict[str, list[tuple[str, float]]] = {}
+        for r in rows:
+            px = float(r[2] or 0.0)
+            if px > 0:
+                out.setdefault(str(r[0]), []).append((str(r[1]), round(px, 4)))
+        return out
 
     def get_health_dashboard(self) -> dict[str, Any]:
         """汇总数据湖各核心时序表的覆盖度、最新日期与成熟度体检报告。"""

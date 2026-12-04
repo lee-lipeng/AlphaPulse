@@ -14,11 +14,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +122,62 @@ def classify_announcement_title(title: str) -> tuple[str, str]:
         return "回购/增持/催化", "green"
 
     return "常规公告", "green"
+
+
+def evaluate_structural_risk_flags(
+    structural: dict[str, Any],
+    *,
+    ref_date: date | None = None,
+) -> tuple[list[str], list[str]]:
+    """根据限售股解禁、股权质押、商誉占净资产与财报披露窗口生成确定性红/黄灯排雷条款。"""
+    red: list[str] = []
+    yellow: list[str] = []
+    today = ref_date or datetime.now(CN_TZ).date()
+
+    # 1. 限售股解禁预警（未来 30 天 ≥10% 红灯；未来 90 天 ≥5% 黄灯）
+    for ul in structural.get("upcoming_unlocks") or []:
+        days_away = int(ul.get("days_away", 999))
+        ratio = float(ul.get("ratio_circ_pct") or 0.0)
+        ul_date = str(ul.get("unlock_date") or "")
+        if 0 <= days_away <= 30 and ratio >= 10.0:
+            red.append(
+                f"巨额限售股解禁高危：{ul_date}（{days_away}天后）拟解禁占流通盘 {ratio:.1f}%，谨防集中减持抛压"
+            )
+        elif 0 <= days_away <= 90 and ratio >= 5.0:
+            yellow.append(
+                f"大额解禁窗口：{ul_date}（{days_away}天后）拟解禁占流通盘 {ratio:.1f}%，留意阶段压制"
+            )
+
+    # 2. 股权质押率预警（>=65% 红灯；>=50% 黄灯）
+    pledge = structural.get("pledge_ratio_pct")
+    if pledge is not None:
+        pv = float(pledge)
+        if pv >= 65.0:
+            red.append(f"高比例股权质押高危：全股本累计质押比例达 {pv:.1f}%（≥65% 强平风险区）")
+        elif pv >= 50.0:
+            yellow.append(f"股权质押偏高：累计质押比例达 {pv:.1f}%（≥50% 关注线）")
+
+    # 3. 商誉占净资产比例（>=30% 黄灯）
+    gw = structural.get("goodwill_ratio_pct")
+    if gw is not None and float(gw) >= 30.0:
+        yellow.append(f"商誉减值隐患：商誉占归母净资产比例达 {float(gw):.1f}%（≥30% 警戒线）")
+
+    # 4. 定期财报披露前 5 天窗口期预警
+    ear_days = structural.get("earnings_window_days")
+    ear_date = str(structural.get("next_earnings_date") or "")
+    if ear_days is not None and 0 <= int(ear_days) <= 5:
+        yellow.append(
+            f"财报披露窗口临近：预约 {ear_date}（{int(ear_days)}天后）披露定期报告，谨防业绩波动"
+        )
+    elif (
+        (today.month == 4 and today.day >= 22)
+        or (today.month == 8 and today.day >= 25)
+        or (today.month == 10 and today.day >= 25)
+        or (today.month == 1 and today.day >= 24)
+    ):
+        yellow.append("处于 A 股定期财报/业绩预告收官密集披露期，注意规避业绩不确定性")
+
+    return red, yellow
 
 
 class RiskRadarEngine:
@@ -428,6 +485,144 @@ class RiskRadarEngine:
 
         return [], "live" if live_ok else "unavailable"
 
+    async def _fetch_structural_risk_profile(self, symbol: str) -> dict[str, Any]:
+        """并发免密拉取东财公开数据中心的解禁日历、股权质押、商誉占比与财报预约日期（12小时缓存）。"""
+        cache_key = f"risk:structural:{symbol}"
+        cached = await self._cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        code = symbol.split(".")[0]
+        today = datetime.now(CN_TZ).date()
+        client = shared_http_pool.get_client()
+        em_url = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+        headers = {"Referer": "https://data.eastmoney.com/"}
+
+        async def _query(params: dict[str, str]) -> list[dict[str, Any]]:
+            try:
+                resp = await client.get(
+                    em_url,
+                    params=params,
+                    headers=headers,
+                    timeout=httpx.Timeout(2.8, connect=1.4),
+                )
+                if resp.status_code != 200:
+                    return []
+                payload = resp.json()
+                rows = ((payload.get("result") or {}).get("data")) if isinstance(payload, dict) else None
+                return rows if isinstance(rows, list) else []
+            except Exception:  # noqa: BLE001
+                return []
+
+        unlock_rows, pledge_rows, balance_rows, appoint_rows = await asyncio.gather(
+            _query(
+                {
+                    "reportName": "RPT_LIFT_STAGE",
+                    "columns": "FREE_DATE,FREE_RATIO,FREE_SHARES",
+                    "filter": f'(SECURITY_CODE="{code}")(FREE_DATE>=\'{today.isoformat()}\')',
+                    "pageNumber": "1",
+                    "pageSize": "5",
+                    "sortTypes": "1",
+                    "sortColumns": "FREE_DATE",
+                }
+            ),
+            _query(
+                {
+                    "reportName": "RPT_CSDC_LIST",
+                    "columns": "TRADE_DATE,PLEDGE_RATIO",
+                    "filter": f'(SECURITY_CODE="{code}")',
+                    "pageNumber": "1",
+                    "pageSize": "1",
+                    "sortTypes": "-1",
+                    "sortColumns": "TRADE_DATE",
+                }
+            ),
+            _query(
+                {
+                    "reportName": "RPT_DMSK_FN_BALANCE",
+                    "columns": "REPORT_DATE,GOODWILL,TOTAL_PARENT_EQUITY",
+                    "filter": f'(SECURITY_CODE="{code}")',
+                    "pageNumber": "1",
+                    "pageSize": "1",
+                    "sortTypes": "-1",
+                    "sortColumns": "REPORT_DATE",
+                }
+            ),
+            _query(
+                {
+                    "reportName": "RPT_PUBLIC_BS_APPOIN",
+                    "columns": "FIRST_APPOINT_DATE,ACTUAL_PUBLISH_DATE,REPORT_DATE",
+                    "filter": f'(SECURITY_CODE="{code}")',
+                    "pageNumber": "1",
+                    "pageSize": "2",
+                    "sortTypes": "-1",
+                    "sortColumns": "REPORT_DATE",
+                }
+            ),
+        )
+
+        upcoming_unlocks: list[dict[str, Any]] = []
+        for r in unlock_rows:
+            d_str = str(r.get("FREE_DATE") or "")[:10]
+            try:
+                ul_d = date.fromisoformat(d_str)
+            except ValueError:
+                continue
+            days_away = (ul_d - today).days
+            raw_ratio = r.get("FREE_RATIO")
+            ratio_pct = float(raw_ratio) * 100.0 if (raw_ratio is not None and float(raw_ratio) <= 1.0) else float(raw_ratio or 0.0)
+            if 0 <= days_away <= 120 and ratio_pct > 0:
+                upcoming_unlocks.append(
+                    {
+                        "unlock_date": d_str,
+                        "days_away": days_away,
+                        "ratio_circ_pct": round(ratio_pct, 2),
+                    }
+                )
+
+        pledge_ratio: float | None = None
+        if pledge_rows and pledge_rows[0].get("PLEDGE_RATIO") is not None:
+            try:
+                pledge_ratio = round(float(pledge_rows[0]["PLEDGE_RATIO"]), 2)
+            except (TypeError, ValueError):
+                pledge_ratio = None
+
+        goodwill_ratio: float | None = None
+        if balance_rows:
+            gw_raw = balance_rows[0].get("GOODWILL")
+            eq_raw = balance_rows[0].get("TOTAL_PARENT_EQUITY")
+            try:
+                if gw_raw is not None and eq_raw is not None and float(eq_raw) > 0 and float(gw_raw) > 0:
+                    goodwill_ratio = round(float(gw_raw) / float(eq_raw) * 100.0, 2)
+            except (TypeError, ValueError):
+                goodwill_ratio = None
+
+        next_earnings_date: str | None = None
+        earnings_window_days: int | None = None
+        for r in appoint_rows:
+            if r.get("ACTUAL_PUBLISH_DATE"):
+                continue
+            ap_str = str(r.get("FIRST_APPOINT_DATE") or "")[:10]
+            try:
+                ap_d = date.fromisoformat(ap_str)
+            except ValueError:
+                continue
+            delta = (ap_d - today).days
+            if 0 <= delta <= 30:
+                next_earnings_date = ap_str
+                earnings_window_days = delta
+                break
+
+        profile = {
+            "upcoming_unlocks": upcoming_unlocks,
+            "pledge_ratio_pct": pledge_ratio,
+            "goodwill_ratio_pct": goodwill_ratio,
+            "next_earnings_date": next_earnings_date,
+            "earnings_window_days": earnings_window_days,
+        }
+        await self._cache.set(cache_key, profile, ttl_seconds=43200.0)
+        return profile
+
     async def scan_stock_risk(
         self, raw_symbol: str, spot: QuoteSnapshot | None = None
     ) -> dict[str, Any]:
@@ -469,6 +664,12 @@ class RiskRadarEngine:
                 pass
 
         announcements, ann_status = await self.fetch_cninfo_announcements(symbol, limit=10)
+        structural_risks: dict[str, Any] = {}
+        if not is_idx and not is_etf:
+            try:
+                structural_risks = await self._fetch_structural_risk_profile(symbol)
+            except Exception:  # noqa: BLE001
+                structural_risks = {}
 
         red_flags: list[str] = []
         yellow_flags: list[str] = []
@@ -479,10 +680,14 @@ class RiskRadarEngine:
             if 0 < price < 1.50:
                 red_flags.append(f"面值退市高危：最新价 {price:.2f} 元逼近 1.00 元面值退市红线")
 
+            s_red, s_yellow = evaluate_structural_risk_flags(structural_risks)
+            red_flags.extend(s_red[:3])
+            yellow_flags.extend(s_yellow[:3])
+
             for ann in announcements:
-                if ann["risk_level"] == "red" and len(red_flags) < 5:
+                if ann["risk_level"] == "red" and len(red_flags) < 6:
                     red_flags.append(f"[{ann['publish_date']} {ann['category']}] {ann['title']}")
-                elif ann["risk_level"] == "yellow" and len(yellow_flags) < 4:
+                elif ann["risk_level"] == "yellow" and len(yellow_flags) < 6:
                     yellow_flags.append(f"[{ann['publish_date']} {ann['category']}] {ann['title']}")
 
             if pe_ttm is not None and pe_ttm < 0:
@@ -528,6 +733,7 @@ class RiskRadarEngine:
                 "pb": round(float(pb), 2) if pb is not None else None,
                 "total_mv_yi": total_mv_yi,
             },
+            "structural_risks": structural_risks or None,
             "announcements": announcements,
             "data_status": ann_status,
         }

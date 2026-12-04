@@ -618,20 +618,50 @@ class TrendAndSidesEngine:
         if val_pe is not None or val_pb is not None:
             pe_str = f"PE {val_pe:.1f}" if val_pe is not None else "PE —"
             pb_str = f"PB {val_pb:.2f}" if val_pb is not None else "PB —"
+            val_pct_info: dict[str, Any] = {}
+            if self._lake is not None and not is_idx and not is_etf:
+                try:
+                    val_pct_info = self._lake.get_valuation_percentile(
+                        symbol, current_pe=val_pe, current_pb=val_pb, lookback_days=1250
+                    )
+                except Exception:  # noqa: BLE001
+                    val_pct_info = {}
+
+            pe_pct = val_pct_info.get("pe_percentile")
+            pb_pct = val_pct_info.get("pb_percentile")
+            pct_list = [x for x in (pe_pct, pb_pct) if x is not None]
+
             if val_pe is not None and val_pe < 0:
                 val_score = 20.0
-            elif val_pe is not None and 0 < val_pe <= 22.0:
-                val_score = 86.0 if (val_pb is not None and 0 < val_pb <= 1.8) else 80.0
-            elif val_pb is not None and 0 < val_pb <= 1.2:
-                val_score = 76.0
+                val_status = "亏损警示"
+                val_display = f"{pe_str} / {pb_str}"
+            elif pct_list:
+                # 优先按近 5 年历史估值分位打分（消除银行与科技股静态 PE 阈值一刀切偏差）
+                avg_pct = sum(pct_list) / len(pct_list)
+                val_score = round(max(15.0, min(95.0, 100.0 - avg_pct * 0.85)), 1)
+                val_status = (
+                    "历史低估安全垫"
+                    if avg_pct <= 25.0
+                    else ("历史高位估值" if avg_pct >= 80.0 else "历史中性分位")
+                )
+                pct_note = f"历史分位 {avg_pct:.0f}%({val_pct_info.get('sample_days', 0)}日)"
+                val_display = f"{pe_str} / {pb_str} · {pct_note}"
             else:
-                val_score = 55.0
+                if val_pe is not None and 0 < val_pe <= 22.0:
+                    val_score = 86.0 if (val_pb is not None and 0 < val_pb <= 1.8) else 80.0
+                elif val_pb is not None and 0 < val_pb <= 1.2:
+                    val_score = 76.0
+                else:
+                    val_score = 55.0
+                val_status = "低估安全垫(绝对)" if val_score >= 75 else "常规估值(绝对)"
+                val_display = f"{pe_str} / {pb_str}"
+
             left_factors.append(
                 {
                     "name": "基本面估值水位",
-                    "value": f"{pe_str} / {pb_str}",
+                    "value": val_display,
                     "score": val_score,
-                    "status": "亏损警示" if (val_pe is not None and val_pe < 0) else ("低估安全垫" if val_score >= 75 else "常规估值"),
+                    "status": val_status,
                 }
             )
 

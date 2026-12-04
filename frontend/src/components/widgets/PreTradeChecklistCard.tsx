@@ -63,7 +63,7 @@ export function PreTradeChecklistCard({
           ) : (
             <ShieldCheck className="h-3.5 w-3.5 text-ok" />
           )}
-          买前 6 项反冲动风控体检
+          买前 {d ? d.checks.length : 6} 项反冲动风控体检
         </span>
         <div className="flex items-center gap-2">
           {d && (
@@ -99,8 +99,16 @@ export function PreTradeChecklistCard({
           <div className="grid grid-cols-3 gap-1.5 rounded-[3px] border border-line bg-canvas px-2 py-1.5 text-2xs">
             <div>
               <span className="text-faint">盈亏比：</span>
-              <span className={`num font-semibold ${d.risk_reward_ratio >= 2 ? "text-ok" : d.risk_reward_ratio < 1.3 ? "text-danger" : "text-warn"}`}>
-                {d.risk_reward_ratio.toFixed(2)}:1
+              <span
+                className={`num font-semibold ${
+                  d.risk_reward_ratio != null && d.risk_reward_ratio >= 2
+                    ? "text-ok"
+                    : d.risk_reward_ratio != null && d.risk_reward_ratio < 1.3
+                      ? "text-danger"
+                      : "text-warn"
+                }`}
+              >
+                {d.risk_reward_ratio != null ? `${d.risk_reward_ratio.toFixed(2)}:1` : "—"}
               </span>
             </div>
             <div>
