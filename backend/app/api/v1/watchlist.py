@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import base64
+import csv
+import io
+import re
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, select
 
 from app.container import get_container
-from app.core.symbol import CORE_INDICES, normalize_symbol
+from app.core.symbol import CORE_INDICES, Exchange, normalize_symbol
 from app.engines.market_sync import MAINSTREAM_ETFS
 from app.engines.short_term import UNIVERSE_NAME_MAP
 from app.storage.db import to_pinyin_abbr
@@ -137,6 +142,188 @@ async def update_watchlist_alerts(item_id: int, req: WatchlistAlertsPatch) -> di
             "alert_above": item.alert_above,
             "alert_below": item.alert_below,
         }
+
+
+class WatchlistImportRequest(BaseModel):
+    """自选股批量导入请求体（支持通达信 .ebk / 同花顺文本 / CSV / 自由粘贴代码）。"""
+
+    raw_text: str | None = Field(default=None, description="待导入文本内容")
+    content_base64: str | None = Field(default=None, description="上传文件 Base64 内容")
+    group_name: str = Field(default="导入自选", max_length=32)
+
+
+def parse_watchlist_import_text(raw_text: str) -> list[str]:
+    """智能解析通达信 .ebk（7位前缀码）、同花顺文本、标准代码与自由粘贴的 A 股/ETF/可转债列表。"""
+    if not raw_text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(sym: str) -> None:
+        if sym not in seen:
+            seen.add(sym)
+            found.append(sym)
+
+    for line in raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        s = line.strip()
+        if not s:
+            continue
+        # 1. 优先识别通达信 .ebk 单行 7 位编码：1+6位=沪市，0+6位=深市，2+6位=北交所
+        if re.fullmatch(r"[012]\d{6}", s):
+            mkt_digit, code6 = s[0], s[1:]
+            exch = "SH" if mkt_digit == "1" else ("SZ" if mkt_digit == "0" else "BJ")
+            try:
+                _add(normalize_symbol(f"{code6}.{exch}").standard)
+                continue
+            except ValueError:
+                pass
+
+        # 2. 按从左到右出现顺序提取标准代码（600519.SH / sh600519）与独立 6 位数字代码
+        token_re = re.compile(
+            r"(?<![A-Za-z0-9])(\d{6}\.(?:SH|SZ|BJ)|(?:sh|sz|bj)\.?\d{6})(?![A-Za-z0-9])|(?<!\d)(\d{6})(?!\d)",
+            re.IGNORECASE,
+        )
+        for m in token_re.finditer(s):
+            explicit_sym, plain6 = m.group(1), m.group(2)
+            raw_tok = explicit_sym or plain6
+            if not raw_tok:
+                continue
+            if plain6 and plain6.startswith(("201", "202", "199")):
+                continue
+            try:
+                _add(normalize_symbol(raw_tok).standard)
+            except ValueError:
+                continue
+
+    return found
+
+
+def format_watchlist_export(items: list[WatchlistItem], fmt: str) -> tuple[str, str, str]:
+    """将自选股列表格式化为通达信 .ebk / 同花顺 .txt / 标准 .csv。"""
+    clean_fmt = (fmt or "ebk").strip().lower()
+    if clean_fmt == "ebk":
+        # 通达信自选板块文件：首行空行，随后每行 1(SH)/0(SZ)/2(BJ) + 6 位代码
+        lines = [""]
+        for it in items:
+            try:
+                norm = normalize_symbol(it.symbol)
+            except ValueError:
+                continue
+            prefix = "1" if norm.exchange == Exchange.SH else ("0" if norm.exchange == Exchange.SZ else "2")
+            lines.append(f"{prefix}{norm.code}")
+        return "\r\n".join(lines) + "\r\n", "text/plain; charset=utf-8", "alphapulse_watchlist.ebk"
+
+    if clean_fmt in ("ths", "txt"):
+        codes = []
+        for it in items:
+            try:
+                codes.append(normalize_symbol(it.symbol).code)
+            except ValueError:
+                continue
+        return "\r\n".join(codes) + ("\r\n" if codes else ""), "text/plain; charset=utf-8", "alphapulse_watchlist.txt"
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["代码", "名称", "分组", "备注", "上破预警", "下破预警"])
+    for it in items:
+        writer.writerow(
+            [
+                it.symbol,
+                it.name,
+                it.group_name,
+                it.note,
+                it.alert_above if it.alert_above is not None else "",
+                it.alert_below if it.alert_below is not None else "",
+            ]
+        )
+    return "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", "alphapulse_watchlist.csv"
+
+
+@router.post("/import")
+async def import_watchlist_batch(req: WatchlistImportRequest) -> dict[str, Any]:
+    """批量导入通达信 .ebk / 同花顺文本 / 自由粘贴代码到指定自选分组。"""
+    text = (req.raw_text or "").strip()
+    if not text and req.content_base64:
+        raw_bytes = base64.b64decode(req.content_base64)
+        for enc in ("utf-8-sig", "gb18030", "gbk", "utf-8"):
+            try:
+                text = raw_bytes.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+    symbols = parse_watchlist_import_text(text)
+    if not symbols:
+        raise HTTPException(status_code=400, detail="未能从导入内容中识别出有效 A 股/ETF/可转债代码")
+
+    group_name = req.group_name.strip() or "导入自选"
+    c = get_container()
+    added: list[dict[str, str]] = []
+    skipped = 0
+
+    async with c.db.session() as sess:
+        existing_syms = set(
+            (
+                await sess.execute(
+                    select(WatchlistItem.symbol).where(WatchlistItem.group_name == group_name)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        sec_rows = (
+            await sess.execute(select(Security).where(Security.symbol.in_(symbols)))
+        ).scalars().all()
+        sec_map = {s.symbol: s.name for s in sec_rows if s.name}
+
+        for idx, sym in enumerate(symbols):
+            if sym in existing_syms:
+                skipped += 1
+                continue
+            sec_name = (
+                sec_map.get(sym)
+                or _ETF_NAME_MAP.get(sym)
+                or UNIVERSE_NAME_MAP.get(sym)
+                or CORE_INDICES.get(sym)
+                or sym
+            )
+            sess.add(
+                WatchlistItem(
+                    symbol=sym,
+                    name=sec_name,
+                    group_name=group_name,
+                    sort_order=idx,
+                )
+            )
+            existing_syms.add(sym)
+            added.append({"symbol": sym, "name": sec_name})
+
+    return {
+        "group_name": group_name,
+        "parsed_count": len(symbols),
+        "added_count": len(added),
+        "skipped_count": skipped,
+        "added": added[:50],
+    }
+
+
+@router.get("/export")
+async def export_watchlist_file(
+    fmt: str = Query("ebk", pattern="^(ebk|ths|txt|csv)$", description="导出格式: ebk(通达信) / ths / csv"),
+    group_name: str | None = Query(default=None, description="可选仅导出指定分组"),
+) -> PlainTextResponse:
+    """导出自选股为通达信 .ebk、同花顺 .txt 或 .csv 文件。"""
+    c = get_container()
+    async with c.db.session() as sess:
+        stmt = select(WatchlistItem).order_by(WatchlistItem.group_name.asc(), WatchlistItem.sort_order.asc())
+        if group_name and group_name.strip() and group_name.strip() != "ALL":
+            stmt = stmt.where(WatchlistItem.group_name == group_name.strip())
+        items = list((await sess.execute(stmt)).scalars().all())
+    content, media_type, filename = format_watchlist_export(items, fmt)
+    return PlainTextResponse(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.delete("/{item_id}")

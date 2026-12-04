@@ -110,9 +110,9 @@ def infer_exchange(code: str, is_index: bool = False) -> Exchange:
             return Exchange.BJ
         return Exchange.SH
 
-    if code.startswith(("60", "68", "51", "56", "58", "90")):
+    if code.startswith(("60", "68", "51", "56", "58", "90", "11")):
         return Exchange.SH
-    if code.startswith(("00", "30", "15", "16", "20", "39")):
+    if code.startswith(("00", "30", "15", "16", "20", "39", "12")):
         return Exchange.SZ
     if code.startswith(("4", "8", "92")):
         return Exchange.BJ

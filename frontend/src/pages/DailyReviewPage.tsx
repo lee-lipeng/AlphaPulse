@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useBlocker, useNavigate } from "react-router-dom";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { AlertTriangle, Play, Plus, RefreshCw, Save, Send, Square, Trash2 } from "lucide-react";
+import { AlertTriangle, Download, Play, Plus, RefreshCw, Save, Send, Square, Trash2 } from "lucide-react";
 import { MarkdownLite } from "../components/ui/MarkdownLite";
 import { PortfolioAnalyticsPanel } from "../components/widgets/PortfolioAnalyticsPanel";
 import { PreMarketBattlePlanPanel } from "../components/widgets/PreMarketBattlePlanPanel";
@@ -27,6 +27,11 @@ import {
   interactiveRowProps,
 } from "../components/ui/primitives";
 import { api, streamDailyReviewAI } from "../lib/api";
+import {
+  buildDailyReviewMarkdown,
+  downloadTextFile,
+  markdownToStandaloneHtml,
+} from "../lib/exportDoc";
 import { formatAmount, formatPct, formatPrice, trendClass } from "../lib/format";
 import { validateSymbolCode } from "../lib/validation";
 import { toast } from "../stores/toast";
@@ -270,6 +275,44 @@ export function DailyReviewPage() {
           {!pushing && <Send className="h-3 w-3" />}
           推送复盘至飞书/渠道
         </Button>
+        {data && (
+          <>
+            <Button
+              size="sm"
+              onClick={() => {
+                const md = buildDailyReviewMarkdown(data, aiText, note);
+                downloadTextFile(
+                  md,
+                  `AlphaPulse_每日复盘_${data.trade_date}.md`,
+                  "text/markdown;charset=utf-8"
+                );
+                toast.ok("已导出每日复盘 Markdown 文件");
+              }}
+            >
+              <Download className="h-3 w-3" />
+              导出 MD
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => {
+                const md = buildDailyReviewMarkdown(data, aiText, note);
+                const html = markdownToStandaloneHtml(
+                  `AlphaPulse 每日复盘 (${data.trade_date})`,
+                  md
+                );
+                downloadTextFile(
+                  html,
+                  `AlphaPulse_每日复盘_${data.trade_date}.html`,
+                  "text/html;charset=utf-8"
+                );
+                toast.ok("已导出可打印 HTML 复盘报告");
+              }}
+            >
+              <Download className="h-3 w-3" />
+              导出 HTML
+            </Button>
+          </>
+        )}
         <Button size="sm" onClick={() => void reviewQuery.refetch()}>
           <RefreshCw
             className={`h-3 w-3 ${reviewQuery.isFetching ? "animate-spin text-accent" : ""}`}

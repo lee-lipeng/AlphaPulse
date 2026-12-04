@@ -3,12 +3,13 @@
  * 嵌入 DailyReviewPage，实现散户「录流水 → 看净值回撤 → 抓坐过山车/止损被洗盘毒瘤 → 策略归因」闭环。
  */
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, AlertTriangle, Plus, Trash2, TrendingUp } from "lucide-react";
+import { Activity, AlertTriangle, Download, Plus, Trash2, TrendingUp, Upload } from "lucide-react";
 import { useEChart } from "../../hooks/useEChart";
 import { api } from "../../lib/api";
 import { buildChartTooltip, getDynamicChartPalette } from "../../lib/chartTheme";
+import { readFileAsBase64 } from "../../lib/exportDoc";
 import { formatPct, trendClass } from "../../lib/format";
 import { toast } from "../../stores/toast";
 import type { PortfolioEquityPoint } from "../../types/market";
@@ -135,10 +136,16 @@ export function PortfolioAnalyticsPanel() {
   const [side, setSide] = useState<"buy" | "sell" | "t_buy" | "t_sell">("buy");
   const [price, setPrice] = useState("");
   const [shares, setShares] = useState("100");
+  const [stopLoss, setStopLoss] = useState("");
   const [tradeDate, setTradeDate] = useState("");
   const [strategyTag, setStrategyTag] = useState("主线低吸");
   const [marketStage, setMarketStage] = useState("发酵期");
   const [thesis, setThesis] = useState("");
+  const [showImport, setShowImport] = useState(false);
+  const [csvRawText, setCsvRawText] = useState("");
+  const [importStrategyTag, setImportStrategyTag] = useState("券商导入");
+  const [importSyncPos, setImportSyncPos] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const analyticsQuery = useQuery({
     queryKey: ["portfolio-analytics"],
@@ -163,12 +170,14 @@ export function PortfolioAnalyticsPanel() {
         strategy_tag: strategyTag,
         market_stage: marketStage,
         thesis: thesis.trim(),
+        stop_loss: Number(stopLoss) > 0 ? Number(stopLoss) : null,
         sync_position: true,
       }),
     onSuccess: () => {
       toast.ok("已记录模拟买卖流水并同步模拟持仓");
       setSymbol("");
       setPrice("");
+      setStopLoss("");
       setThesis("");
       void queryClient.invalidateQueries({ queryKey: ["portfolio-analytics"] });
       void queryClient.invalidateQueries({ queryKey: ["portfolio-executions"] });
@@ -188,6 +197,45 @@ export function PortfolioAnalyticsPanel() {
     },
   });
 
+  const importMutation = useMutation({
+    mutationFn: (payload: { raw_text?: string; content_base64?: string }) =>
+      api.importTradeExecutionsCsv({
+        ...payload,
+        default_strategy_tag: importStrategyTag,
+        sync_position: importSyncPos,
+        deduplicate: true,
+      }),
+    onSuccess: (res) => {
+      if (res.imported > 0) {
+        toast.ok(
+          `成功导入 ${res.imported} 笔成交（跳过重复 ${res.skipped_duplicates}、非交易行 ${res.skipped_non_trade}）`
+        );
+        setCsvRawText("");
+        setShowImport(false);
+        void queryClient.invalidateQueries({ queryKey: ["portfolio-analytics"] });
+        void queryClient.invalidateQueries({ queryKey: ["portfolio-executions"] });
+        void queryClient.invalidateQueries({ queryKey: ["portfolio"] });
+      } else if (res.errors.length > 0) {
+        toast.error(res.errors[0]);
+      } else {
+        toast.ok(`无新增记录（共解析 ${res.parsed_total} 条，重复 ${res.skipped_duplicates} 条）`);
+      }
+    },
+    onError: (err: Error) => toast.error(err.message || "导入券商成交明细失败"),
+  });
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const b64 = await readFileAsBase64(file);
+      importMutation.mutate({ content_base64: b64 });
+    } catch (err) {
+      toast.error((err as Error).message || "读取文件失败");
+    }
+  };
+
   const data = analyticsQuery.data;
   const s = data?.summary;
   const execs = execsQuery.data?.items || [];
@@ -203,17 +251,98 @@ export function PortfolioAnalyticsPanel() {
 
   return (
     <div className="panel">
-      <div className="panel-head">
+      <div className="panel-head flex-wrap gap-2">
         <span className="panel-title inline-flex items-center gap-1.5">
           <TrendingUp className="h-3.5 w-3.5 text-accent" />
-          模拟买卖流水 · 净值曲线 vs 沪深300 · MAE/MFE 行为诊断
+          模拟买卖流水 · 净值曲线 vs 沪深300 · R倍数与 Playbook 行为诊断
         </span>
-        <span className="text-2xs text-faint">
-          本地 SQLite 隐私账本，自动扣算 A 股佣金与卖出印花税并追踪平仓后 5 日反抽洗盘
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button
+            size="sm"
+            variant={showImport ? "primary" : "default"}
+            onClick={() => setShowImport((v) => !v)}
+          >
+            <Upload className="h-3 w-3" />
+            导入券商 CSV
+          </Button>
+          <a
+            href={api.getTradeExecutionsExportUrl()}
+            download="alphapulse_executions.csv"
+            className="inline-flex h-7 items-center gap-1 rounded-[3px] border border-line bg-surface px-2.5 text-xs text-fg transition-colors hover:border-accent hover:text-fg-strong"
+          >
+            <Download className="h-3 w-3" />
+            导出 CSV
+          </a>
+        </div>
       </div>
 
       <div className="space-y-4 p-3 text-xs">
+        {showImport && (
+          <div className="space-y-2 rounded-[3px] border border-accent/40 bg-canvas p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-medium text-fg-strong">
+                券商成交明细一键导入（自动识别同花顺 / 东方财富 / 华泰 / 雪球 UTF-8 与 GBK 编码，自动幂等去重）
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Select
+                  controlSize="sm"
+                  value={importStrategyTag}
+                  onChange={(e) => setImportStrategyTag(e.target.value)}
+                >
+                  <option value="券商导入">默认标签：券商导入</option>
+                  {STRATEGY_TAGS.map((t) => (
+                    <option key={t} value={t}>
+                      默认标签：{t}
+                    </option>
+                  ))}
+                </Select>
+                <label className="inline-flex cursor-pointer items-center gap-1 text-2xs text-muted">
+                  <input
+                    type="checkbox"
+                    checked={importSyncPos}
+                    onChange={(e) => setImportSyncPos(e.target.checked)}
+                  />
+                  同步至当前模拟持仓
+                </label>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".csv,.tsv,.txt"
+                  className="hidden"
+                  onChange={(e) => void handleImportFile(e)}
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={importMutation.isPending}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  <Upload className="h-3 w-3" />
+                  选择本地 CSV/TSV 文件
+                </Button>
+              </div>
+            </div>
+            <textarea
+              value={csvRawText}
+              onChange={(e) => setCsvRawText(e.target.value)}
+              rows={3}
+              placeholder="也可直接从券商交割单/Excel 复制粘贴文本（包含：成交日期、证券代码、买卖标志、成交均价、成交数量，逗号或 Tab 分隔）"
+              className="w-full rounded-[3px] border border-line bg-surface p-2 font-mono text-2xs text-fg outline-none focus:border-accent"
+            />
+            {csvRawText.trim() && (
+              <div className="flex justify-end">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={importMutation.isPending}
+                  onClick={() => importMutation.mutate({ raw_text: csvRawText })}
+                >
+                  解析并导入粘贴内容
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
         {/* 快速录单表单 */}
         <form onSubmit={handleSubmit} className="grid grid-cols-2 gap-2 rounded-[3px] border border-line bg-canvas p-2.5 md:grid-cols-8">
           <Input
@@ -276,13 +405,23 @@ export function PortfolioAnalyticsPanel() {
             <Plus className="h-3.5 w-3.5" />
             记一笔
           </Button>
-          <div className="col-span-2 md:col-span-8">
-            <Input
-              value={thesis}
-              onChange={(e) => setThesis(e.target.value)}
-              placeholder="交易逻辑 / 止损纪律备忘（可选）"
-              className="h-7 text-xs"
-            />
+          <div className="col-span-2 grid grid-cols-1 gap-2 md:col-span-8 md:grid-cols-12">
+            <div className="md:col-span-3">
+              <NumberInput
+                value={stopLoss}
+                onChange={setStopLoss}
+                placeholder="初始止损价（选填，用于计算 R 倍数）"
+                controlSize="sm"
+              />
+            </div>
+            <div className="md:col-span-9">
+              <Input
+                value={thesis}
+                onChange={(e) => setThesis(e.target.value)}
+                placeholder="交易逻辑 / 止损纪律备忘（可选）"
+                className="h-7 text-xs"
+              />
+            </div>
           </div>
         </form>
 
@@ -317,11 +456,16 @@ export function PortfolioAnalyticsPanel() {
               </div>
             </div>
             <div className="rounded-[3px] border border-line bg-canvas p-2">
-              <div className="text-2xs text-faint">平均盈亏比</div>
+              <div className="text-2xs text-faint">盈亏比 / 盈利因子 (PF)</div>
               <div className="num mt-0.5 text-base font-semibold text-accent">
                 {s.profit_loss_ratio != null && Number.isFinite(s.profit_loss_ratio)
                   ? `${s.profit_loss_ratio.toFixed(2)}:1`
                   : "—"}
+                {s.profit_factor != null && (
+                  <span className="ml-1.5 text-xs font-normal text-muted">
+                    PF {s.profit_factor.toFixed(2)}
+                  </span>
+                )}
               </div>
               <div className="num text-2xs text-muted">
                 均盈 {fmtFixed(s.avg_win_pct, 1, "+", "%")} / 均亏{" "}
@@ -329,11 +473,21 @@ export function PortfolioAnalyticsPanel() {
               </div>
             </div>
             <div className="rounded-[3px] border border-line bg-canvas p-2">
-              <div className="text-2xs text-faint">平均最大浮亏 (MAE)</div>
-              <div className="num mt-0.5 text-base font-semibold text-warn">
-                {fmtFixed(s.avg_mae_pct, 2, "", "%")}
+              <div className="text-2xs text-faint">单笔期望 / 平均 R 倍数</div>
+              <div className={`num mt-0.5 text-base font-semibold ${trendClass(s.expectancy_pct ?? 0)}`}>
+                {fmtFixed(s.expectancy_pct, 2, (s.expectancy_pct ?? 0) >= 0 ? "+" : "", "%")}
+                {s.avg_r_multiple != null && (
+                  <span className="ml-1.5 text-xs text-accent">
+                    ({s.avg_r_multiple >= 0 ? "+" : ""}
+                    {s.avg_r_multiple.toFixed(2)}R)
+                  </span>
+                )}
               </div>
-              <div className="text-2xs text-faint">持有期间最大承受逆风</div>
+              <div className="text-2xs text-faint">
+                {(s.r_sample_count ?? 0) > 0
+                  ? `含止损样本 ${s.r_sample_count} 笔 · MAE ${fmtFixed(s.avg_mae_pct, 1, "", "%")}`
+                  : `MAE ${fmtFixed(s.avg_mae_pct, 1, "", "%")} · 填止损解锁 R 倍数`}
+              </div>
             </div>
             <div className="rounded-[3px] border border-line bg-canvas p-2">
               <div className="text-2xs text-faint">平均最大浮盈 (MFE)</div>
@@ -368,13 +522,14 @@ export function PortfolioAnalyticsPanel() {
             </div>
             {(data?.strategy_attribution?.length ?? 0) > 0 && (
               <div className="pt-1">
-                <div className="mb-1 text-2xs font-medium text-muted">按策略模式归因</div>
+                <div className="mb-1 text-2xs font-medium text-muted">Playbook 策略模式战绩归因</div>
                 <table className="dt w-full text-2xs">
                   <thead>
                     <tr>
-                      <th>策略</th>
+                      <th>Playbook</th>
                       <th className="text-right">笔数</th>
                       <th className="text-right">胜率</th>
+                      <th className="text-right">PF / 均R</th>
                       <th className="text-right">累计盈亏</th>
                     </tr>
                   </thead>
@@ -384,6 +539,12 @@ export function PortfolioAnalyticsPanel() {
                         <td>{r.label}</td>
                         <td className="num text-right">{r.trades}</td>
                         <td className="num text-right">{fmtFixed(r.win_rate_pct, 0, "", "%")}</td>
+                        <td className="num text-right text-muted">
+                          {r.profit_factor != null ? r.profit_factor.toFixed(1) : "—"}
+                          {r.avg_r_multiple != null
+                            ? ` / ${r.avg_r_multiple >= 0 ? "+" : ""}${r.avg_r_multiple.toFixed(1)}R`
+                            : ""}
+                        </td>
                         <td className={`num text-right ${trendClass(r.total_pnl_yuan ?? 0)}`}>
                           {fmtFixed(
                             r.total_pnl_yuan,
@@ -411,7 +572,7 @@ export function PortfolioAnalyticsPanel() {
                 <tr>
                   <th>标的</th>
                   <th>区间</th>
-                  <th className="text-right">平仓收益</th>
+                  <th className="text-right">收益 / R</th>
                   <th className="text-right">MAE(最亏)</th>
                   <th className="text-right">MFE(最盈)</th>
                   <th className="text-right">平后5日</th>
@@ -436,6 +597,12 @@ export function PortfolioAnalyticsPanel() {
                       </td>
                       <td className={`num text-right font-semibold ${trendClass(t.pnl_pct ?? 0)}`}>
                         {formatPct(t.pnl_pct ?? 0)}
+                        {t.r_multiple != null && (
+                          <span className="ml-1 text-2xs font-normal text-accent">
+                            ({t.r_multiple >= 0 ? "+" : ""}
+                            {t.r_multiple.toFixed(1)}R)
+                          </span>
+                        )}
                       </td>
                       <td className="num text-right text-warn">{fmtFixed(t.mae_pct, 1, "", "%")}</td>
                       <td className="num text-right text-ok">{fmtFixed(t.mfe_pct, 1, "+", "%")}</td>

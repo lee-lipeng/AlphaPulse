@@ -6,10 +6,10 @@
  * - 模拟持仓录入内置 A 股手数与科创板规则校验，专业指标挂载 Tooltip 释义。
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bell, Database, Plus, ShieldAlert, Trash2 } from "lucide-react";
+import { Bell, Database, Download, Plus, ShieldAlert, Trash2, Upload } from "lucide-react";
 import { IndexOverviewChart } from "../components/charts/IndexOverviewChart";
 import { MarketCycleResonanceCard } from "../components/widgets/MarketCycleResonanceCard";
 import {
@@ -34,6 +34,7 @@ import {
 import { useMarketSocket } from "../hooks/useMarketSocket";
 import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
 import { api } from "../lib/api";
+import { readFileAsBase64 } from "../lib/exportDoc";
 import {
   formatAmount,
   formatPct,
@@ -111,6 +112,11 @@ export function OverviewPage() {
 
   const [newSymbol, setNewSymbol] = useState("");
   const [addingWatch, setAddingWatch] = useState(false);
+  const [showWatchImport, setShowWatchImport] = useState(false);
+  const [watchImportText, setWatchImportText] = useState("");
+  const [watchImportGroup, setWatchImportGroup] = useState("核心观察");
+  const [importingWatch, setImportingWatch] = useState(false);
+  const watchFileRef = useRef<HTMLInputElement | null>(null);
 
   // 模拟持仓录入表单与校验态
   const [posSymbol, setPosSymbol] = useState("");
@@ -284,6 +290,39 @@ export function OverviewPage() {
       toast.error((err as Error).message || "添加自选失败");
     } finally {
       setAddingWatch(false);
+    }
+  };
+
+  const handleBatchImportWatchlist = async (payload: {
+    raw_text?: string;
+    content_base64?: string;
+  }) => {
+    setImportingWatch(true);
+    try {
+      const grp = watchImportGroup.trim() || (groupFilter !== "ALL" ? groupFilter : "核心观察");
+      const res = await api.importWatchlistBatch({ ...payload, group_name: grp });
+      await watchlistQuery.refetch();
+      toast.ok(
+        `自选导入完成：识别 ${res.parsed_count} 只，新增 ${res.added_count} 只至「${res.group_name}」（跳过重复 ${res.skipped_count}）`
+      );
+      setWatchImportText("");
+      setShowWatchImport(false);
+    } catch (err) {
+      toast.error((err as Error).message || "批量导入自选失败");
+    } finally {
+      setImportingWatch(false);
+    }
+  };
+
+  const handleWatchFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const b64 = await readFileAsBase64(file);
+      await handleBatchImportWatchlist({ content_base64: b64 });
+    } catch (err) {
+      toast.error((err as Error).message || "读取自选文件失败");
     }
   };
 
@@ -529,22 +568,104 @@ export function OverviewPage() {
                 />
               )}
             </div>
-            <form onSubmit={(e) => void handleAddWatchlist(e)} className="flex items-center gap-1.5">
-              <Input
-                controlSize="sm"
-                mono
-                value={newSymbol}
-                onChange={(e) => setNewSymbol(e.target.value)}
-                placeholder="代码如 600519 / 510300"
-                aria-label="添加自选证券代码"
-                className="w-44"
-              />
-              <Button type="submit" size="sm" variant="primary" loading={addingWatch}>
-                {!addingWatch && <Plus className="h-3.5 w-3.5" />}
-                添加
+            <div className="flex flex-wrap items-center gap-1.5">
+              <form onSubmit={(e) => void handleAddWatchlist(e)} className="flex items-center gap-1.5">
+                <Input
+                  controlSize="sm"
+                  mono
+                  value={newSymbol}
+                  onChange={(e) => setNewSymbol(e.target.value)}
+                  placeholder="代码如 600519 / 510300"
+                  aria-label="添加自选证券代码"
+                  className="w-40"
+                />
+                <Button type="submit" size="sm" variant="primary" loading={addingWatch}>
+                  {!addingWatch && <Plus className="h-3.5 w-3.5" />}
+                  添加
+                </Button>
+              </form>
+              <Button
+                size="sm"
+                variant={showWatchImport ? "primary" : "default"}
+                onClick={() => setShowWatchImport((v) => !v)}
+                title="批量导入通达信 .ebk / 同花顺文本 / 自由粘贴代码"
+              >
+                <Upload className="h-3 w-3" />
+                导入
               </Button>
-            </form>
+              <a
+                href={api.getWatchlistExportUrl("ebk", groupFilter)}
+                download="alphapulse_watchlist.ebk"
+                className="inline-flex h-7 items-center gap-1 rounded-[3px] border border-line bg-surface px-2 text-xs text-fg transition-colors hover:border-accent hover:text-fg-strong"
+                title="导出当前自选为通达信 .ebk 板块文件"
+              >
+                <Download className="h-3 w-3" />
+                .ebk
+              </a>
+              <a
+                href={api.getWatchlistExportUrl("csv", groupFilter)}
+                download="alphapulse_watchlist.csv"
+                className="inline-flex h-7 items-center gap-1 rounded-[3px] border border-line bg-surface px-2 text-xs text-muted transition-colors hover:border-accent hover:text-fg-strong"
+                title="导出当前自选为带预警价的 CSV 表格"
+              >
+                .csv
+              </a>
+            </div>
           </div>
+
+          {showWatchImport && (
+            <div className="space-y-2 border-b border-line bg-canvas px-3 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-fg-strong">
+                  批量导入自选（支持通达信 .ebk / 同花顺文本 / CSV / 自由粘贴 6 位代码）
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Input
+                    controlSize="sm"
+                    value={watchImportGroup}
+                    onChange={(e) => setWatchImportGroup(e.target.value)}
+                    placeholder="目标分组名"
+                    className="w-28"
+                  />
+                  <input
+                    ref={watchFileRef}
+                    type="file"
+                    accept=".ebk,.txt,.csv,.tsv"
+                    className="hidden"
+                    onChange={(e) => void handleWatchFileChange(e)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={importingWatch}
+                    onClick={() => watchFileRef.current?.click()}
+                  >
+                    <Upload className="h-3 w-3" />
+                    选择 .ebk / .txt
+                  </Button>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  controlSize="sm"
+                  mono
+                  value={watchImportText}
+                  onChange={(e) => setWatchImportText(e.target.value)}
+                  placeholder="或直接粘贴多个代码，如 600519 300750 1688981 0000001..."
+                  className="min-w-[220px] flex-1"
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={!watchImportText.trim()}
+                  loading={importingWatch}
+                  onClick={() => void handleBatchImportWatchlist({ raw_text: watchImportText })}
+                >
+                  解析并导入
+                </Button>
+              </div>
+            </div>
+          )}
 
           {watchlistQuery.isLoading && liveWatchlist.length === 0 ? (
             <SkeletonTable rows={6} cols={6} />
@@ -975,6 +1096,147 @@ export function OverviewPage() {
                 >
                   <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>{portfolio.concentration_report.warning}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* P1-1：组合真·风控 2.0（Portfolio Heat / 渐进式仓位暴露 / DuckDB 60日相关性热力矩阵） */}
+          {portfolio.quant_risk && (
+            <div className="space-y-2 border-b border-line bg-canvas/40 px-3.5 py-2.5 text-xs">
+              <div className="grid grid-cols-2 gap-2 @[760px]/main:grid-cols-4">
+                <div className="rounded-[3px] border border-line bg-panel px-2.5 py-1.5">
+                  <div className="text-2xs text-faint">总在险风险 (Portfolio Heat)</div>
+                  <div
+                    className={`num mt-0.5 text-sm font-semibold ${
+                      portfolio.quant_risk.heat_level === "red"
+                        ? "text-danger"
+                        : portfolio.quant_risk.heat_level === "yellow"
+                          ? "text-warn"
+                          : "text-ok"
+                    }`}
+                  >
+                    {portfolio.quant_risk.portfolio_heat_pct.toFixed(2)}%
+                    <span className="ml-1.5 text-2xs font-normal text-muted">
+                      (¥{Math.round(portfolio.quant_risk.total_risk_yuan).toLocaleString("zh-CN")})
+                    </span>
+                  </div>
+                  <div className="text-2xs text-faint">
+                    {portfolio.quant_risk.stop_missing_count > 0
+                      ? `${portfolio.quant_risk.stop_missing_count} 只未设止损(按7%计提)`
+                      : "全持仓已设硬止损 · 红线 6%"}
+                  </div>
+                </div>
+                <div className="rounded-[3px] border border-line bg-panel px-2.5 py-1.5">
+                  <div className="text-2xs text-faint">渐进式暴露建议</div>
+                  <div
+                    className={`mt-0.5 text-xs font-semibold ${
+                      portfolio.quant_risk.progressive_exposure.tone === "danger"
+                        ? "text-danger"
+                        : portfolio.quant_risk.progressive_exposure.tone === "warn"
+                          ? "text-warn"
+                          : portfolio.quant_risk.progressive_exposure.tone === "ok"
+                            ? "text-ok"
+                            : "text-accent"
+                    }`}
+                  >
+                    {portfolio.quant_risk.progressive_exposure.stage_label}
+                  </div>
+                  <div className="num text-2xs text-muted">
+                    建议上限 {portfolio.quant_risk.progressive_exposure.recommended_max_exposure_pct}% · 可扩{" "}
+                    +{portfolio.quant_risk.progressive_exposure.incremental_budget_pct}%
+                  </div>
+                </div>
+                <div className="rounded-[3px] border border-line bg-panel px-2.5 py-1.5">
+                  <div className="text-2xs text-faint">95% 历史单日 VaR</div>
+                  <div className="num mt-0.5 text-sm font-semibold text-fg-strong">
+                    {portfolio.quant_risk.var_95_pct != null
+                      ? `-${portfolio.quant_risk.var_95_pct.toFixed(2)}%`
+                      : "—"}
+                  </div>
+                  <div className="num text-2xs text-faint">
+                    日波 {portfolio.quant_risk.daily_vol_pct != null ? `${portfolio.quant_risk.daily_vol_pct.toFixed(2)}%` : "待补日线"}
+                  </div>
+                </div>
+                <div className="rounded-[3px] border border-line bg-panel px-2.5 py-1.5">
+                  <div className="text-2xs text-faint">组合 Realized Beta</div>
+                  <div className="num mt-0.5 text-sm font-semibold text-accent">
+                    {portfolio.quant_risk.portfolio_beta != null
+                      ? portfolio.quant_risk.portfolio_beta.toFixed(2)
+                      : "—"}
+                  </div>
+                  <div className="text-2xs text-faint">
+                    相对沪深300（{portfolio.quant_risk.window_days}日实算）
+                  </div>
+                </div>
+              </div>
+
+              <div className="text-2xs text-muted">
+                {portfolio.quant_risk.progressive_exposure.guidance}
+              </div>
+
+              {portfolio.quant_risk.correlation_matrix.symbols.length >= 2 && (
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+                    <span className="font-medium text-fg-strong">
+                      持仓近 60 日真实收益率相关性矩阵（DuckDB）
+                    </span>
+                    {portfolio.quant_risk.high_corr_pairs.length > 0 && (
+                      <span className="text-warn">
+                        高相关共振对：
+                        {portfolio.quant_risk.high_corr_pairs
+                          .slice(0, 3)
+                          .map((p) => `${p.name_a}↔${p.name_b}(${p.corr.toFixed(2)})`)
+                          .join("、")}
+                      </span>
+                    )}
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="num w-full border-collapse text-center text-2xs">
+                      <thead>
+                        <tr className="border-b border-line text-faint">
+                          <th className="py-1 pr-2 text-left font-normal">标的</th>
+                          {portfolio.quant_risk.correlation_matrix.names.map((nm, idx) => (
+                            <th
+                              key={`corr-h-${portfolio.quant_risk!.correlation_matrix.symbols[idx]}`}
+                              className="px-1.5 py-1 font-normal"
+                            >
+                              {nm.slice(0, 4)}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {portfolio.quant_risk.correlation_matrix.matrix.map((row, ri) => (
+                          <tr
+                            key={`corr-r-${portfolio.quant_risk!.correlation_matrix.symbols[ri]}`}
+                            className="border-b border-line/50"
+                          >
+                            <td className="py-1 pr-2 text-left font-medium text-fg">
+                              {portfolio.quant_risk!.correlation_matrix.names[ri].slice(0, 5)}
+                            </td>
+                            {row.map((val, ci) => {
+                              const cellCls =
+                                ri === ci
+                                  ? "bg-raised/60 text-faint"
+                                  : val != null && val >= 0.72
+                                    ? "bg-danger/15 font-semibold text-danger"
+                                    : val != null && val >= 0.45
+                                      ? "bg-warn/10 text-warn"
+                                      : val != null && val <= -0.1
+                                        ? "bg-ok/10 text-ok"
+                                        : "text-muted";
+                              return (
+                                <td key={`c-${ri}-${ci}`} className={`px-1.5 py-1 ${cellCls}`}>
+                                  {val != null ? val.toFixed(2) : "—"}
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               )}
             </div>

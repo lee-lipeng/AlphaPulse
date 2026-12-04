@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from loguru import logger
 from pypinyin import Style, lazy_pinyin
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -90,9 +91,24 @@ class DatabaseManager:
 
         async with self._engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            if self._database_url.startswith("sqlite"):
+                await self._ensure_sqlite_columns(conn)
 
         await self._seed_defaults()
         logger.info("SQLite/SQLAlchemy 业务数据库初始化完成")
+
+    @staticmethod
+    async def _ensure_sqlite_columns(conn: Any) -> None:
+        """为存量 SQLite 数据库轻量幂等补齐新增可选列，避免升级时丢弃本地数据。"""
+        migrations: list[tuple[str, str, str]] = [
+            ("trade_executions", "initial_stop_loss", "REAL"),
+        ]
+        for table, col, col_type in migrations:
+            res = await conn.execute(text(f"PRAGMA table_info({table})"))
+            existing_cols = {row[1] for row in res.fetchall()}
+            if existing_cols and col not in existing_cols:
+                await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}"))
+                logger.info(f"SQLite 轻量迁移：已为 {table} 补齐列 {col} ({col_type})")
 
     async def close(self) -> None:
         """释放数据库连接池。"""

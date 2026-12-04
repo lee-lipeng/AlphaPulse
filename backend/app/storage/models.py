@@ -352,6 +352,7 @@ class TradeExecution(Base):
     market_stage: Mapped[str] = mapped_column(String(32), default="")
     thesis: Mapped[str] = mapped_column(String(255), default="")
     cost_basis_before: Mapped[float | None] = mapped_column(Float, nullable=True)
+    initial_stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
     realized_pnl_yuan: Mapped[float | None] = mapped_column(Float, nullable=True)
     realized_pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)

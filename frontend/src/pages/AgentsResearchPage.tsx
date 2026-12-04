@@ -15,6 +15,7 @@ import {
   Clock,
   Compass,
   Copy,
+  Download,
   Loader2,
   Play,
   RefreshCw,
@@ -31,6 +32,11 @@ import {
   interactiveRowProps,
 } from "../components/ui/primitives";
 import { api, streamMultiAgentDebate } from "../lib/api";
+import {
+  buildAiDebateMarkdown,
+  downloadTextFile,
+  markdownToStandaloneHtml,
+} from "../lib/exportDoc";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../lib/format";
 import { validateSymbolCode } from "../lib/validation";
 import { toast } from "../stores/toast";
@@ -244,19 +250,38 @@ export function AgentsResearchPage() {
     }
   };
 
+  const coreAnalystIds = [
+    "technical_analyst",
+    "capital_analyst",
+    "sentiment_analyst",
+    "news_analyst",
+  ];
+  const pluginAnalysts = Object.values(reports).filter(
+    (r) => r.phase === "analyst" && !coreAnalystIds.includes(r.role_id)
+  );
   const analysts = [
-    reports.technical_analyst,
-    reports.capital_analyst,
-    reports.sentiment_analyst,
-    reports.news_analyst,
-  ].filter(Boolean) as AgentReportEvent[];
+    ...coreAnalystIds.map((id) => reports[id]).filter(Boolean),
+    ...pluginAnalysts,
+  ] as AgentReportEvent[];
 
   const bull = reports.bull_advocate;
   const bear = reports.bear_advocate;
   const chief = reports.chief_strategist;
   const completedCount = Object.keys(reports).length;
+  const pluginNodeSpecs = (dossier?.plugin_agents || []).map((a) => ({
+    id: a.role_id,
+    short: a.role_name.slice(0, 6),
+    isPlugin: true,
+  }));
+  const dynamicDagNodes = [
+    ...DAG_NODES.slice(0, 4).map((n) => ({ ...n, isPlugin: false })),
+    ...pluginNodeSpecs,
+    ...DAG_NODES.slice(4).map((n) => ({ ...n, isPlugin: false })),
+  ];
+  const totalNodeCount = dossier?.total_nodes || dynamicDagNodes.length;
   const mcpStatus = mcpQuery.data;
   const archivedReports = archivedQuery.data?.items || [];
+  const calibration = archivedQuery.data?.calibration;
 
   return (
     <div className="space-y-4">
@@ -313,7 +338,7 @@ export function AgentsResearchPage() {
                 }}
               >
                 <Square className="h-3 w-3 text-danger" />
-                中止推演 ({completedCount}/7)
+                中止推演 ({completedCount}/{totalNodeCount})
               </Button>
             ) : (
               <Button type="submit" variant="primary">
@@ -361,23 +386,24 @@ export function AgentsResearchPage() {
           </div>
         </form>
 
-        {/* 7 节点状态时间线 */}
+        {/* 动态多节点 DAG 状态时间线（4 核心专家 + N 扩展插件专家 + Bull/Bear + 终审） */}
         <div className="mt-3 space-y-2 border-t border-line pt-2.5">
           <div className="flex flex-wrap items-center gap-1.5">
-            {DAG_NODES.map((node, idx) => {
+            {dynamicDagNodes.map((node, idx) => {
               const isDone = Boolean(reports[node.id]);
-              const isAnalystsDone =
-                Boolean(reports.technical_analyst) &&
-                Boolean(reports.capital_analyst) &&
-                Boolean(reports.sentiment_analyst) &&
-                Boolean(reports.news_analyst);
+              const analystEndIdx = 4 + pluginNodeSpecs.length;
+              const isAnalystsDone = dynamicDagNodes
+                .slice(0, analystEndIdx)
+                .every((n) => Boolean(reports[n.id]));
               const isDebatersDone = Boolean(reports.bull_advocate) && Boolean(reports.bear_advocate);
               const isActiveStage =
                 running &&
                 !isDone &&
-                ((idx < 4 && !isAnalystsDone) ||
-                  ((idx === 4 || idx === 5) && isAnalystsDone && !isDebatersDone) ||
-                  (idx === 6 && isDebatersDone));
+                ((idx < analystEndIdx && !isAnalystsDone) ||
+                  ((idx === analystEndIdx || idx === analystEndIdx + 1) &&
+                    isAnalystsDone &&
+                    !isDebatersDone) ||
+                  (idx === analystEndIdx + 2 && isDebatersDone));
 
               return (
                 <div
@@ -474,9 +500,16 @@ export function AgentsResearchPage() {
               collapsible
               title={rep.role_name}
               actions={
-                <span className="tag text-2xs">
-                  {rep.mode === "llm" ? "LLM" : "量化核验"}
-                </span>
+                <div className="flex items-center gap-1.5">
+                  {rep.plugin && (
+                    <span className="tag border-accent/40 bg-accent-deep text-2xs text-accent">
+                      插件专家
+                    </span>
+                  )}
+                  <span className="tag text-2xs">
+                    {rep.mode === "llm" ? "LLM" : "量化核验"}
+                  </span>
+                </div>
               }
               bodyClassName="p-3.5 text-sm leading-[1.7] text-fg"
             >
@@ -521,29 +554,148 @@ export function AgentsResearchPage() {
           className="border-l-2 border-l-accent"
           title={<span className="text-accent">{chief.role_name}</span>}
           meta="综合定性 · 关键风控位 · 逻辑证伪条件"
+          actions={
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="sm"
+                onClick={() => {
+                  const ordered = [
+                    ...analysts,
+                    ...(bull ? [bull] : []),
+                    ...(bear ? [bear] : []),
+                    chief,
+                  ];
+                  const md = buildAiDebateMarkdown(dossier, ordered);
+                  const symTag = (dossier?.symbol || symbol).replace(/[^A-Za-z0-9._-]/g, "_");
+                  downloadTextFile(
+                    md,
+                    `AlphaPulse_投研辩论_${symTag}.md`,
+                    "text/markdown;charset=utf-8"
+                  );
+                  toast.ok("已导出完整多智能体 Markdown 研报");
+                }}
+              >
+                <Download className="h-3 w-3" />
+                导出 MD
+              </Button>
+              <Button
+                size="sm"
+                onClick={() => {
+                  const ordered = [
+                    ...analysts,
+                    ...(bull ? [bull] : []),
+                    ...(bear ? [bear] : []),
+                    chief,
+                  ];
+                  const md = buildAiDebateMarkdown(dossier, ordered);
+                  const symTag = (dossier?.symbol || symbol).replace(/[^A-Za-z0-9._-]/g, "_");
+                  const html = markdownToStandaloneHtml(
+                    `${dossier?.name || symTag} (${dossier?.symbol || symTag}) 多智能体投研辩论报告`,
+                    md
+                  );
+                  downloadTextFile(
+                    html,
+                    `AlphaPulse_投研辩论_${symTag}.html`,
+                    "text/html;charset=utf-8"
+                  );
+                  toast.ok("已导出可打印 HTML 研报");
+                }}
+              >
+                <Download className="h-3 w-3" />
+                导出 HTML
+              </Button>
+            </div>
+          }
           bodyClassName="p-4 text-base leading-[1.75] text-fg"
         >
           <MarkdownLite text={chief.content} />
         </Panel>
       )}
 
-      {/* AI 多智能体研报归档与发布后真实涨跌追踪 */}
+      {/* AI 多智能体研报归档与 T+3/T+5/T+10 胜率校准追踪 */}
       {archivedReports.length > 0 && (
         <Panel
           fill
-          className="max-h-[300px]"
-          title="AI 辩论研报归档与实盘跟踪"
-          meta="对比研报生成基准价与最新现价验证结论质量"
+          className="max-h-[420px]"
+          title="AI 辩论研报归档与 T+3/5/10 胜率校准"
+          meta="自动对接本地 DuckDB 前复权日线回填 T+3/5/10 真实收益，量化检验大模型与量化引擎结论质量"
+          actions={
+            <Button
+              size="sm"
+              onClick={() => {
+                api
+                  .backfillResearchReports()
+                  .then((res) => {
+                    void archivedQuery.refetch();
+                    toast.ok(`T+N 收益回填完成：检查 ${res.checked} 篇，更新 ${res.updated} 篇`);
+                  })
+                  .catch((err: unknown) =>
+                    toast.error((err as Error).message || "回填研报收益失败")
+                  );
+              }}
+            >
+              <RefreshCw className="h-3 w-3" />
+              刷新 T+N 校准
+            </Button>
+          }
         >
+          {calibration && calibration.total_reports > 0 && (
+            <div className="grid grid-cols-2 gap-px border-b border-line bg-line sm:grid-cols-5">
+              <div className="bg-canvas px-3 py-2 text-xs">
+                <div className="text-2xs text-faint">归档 / 已兑现(T+5)</div>
+                <div className="num mt-0.5 font-semibold text-fg-strong">
+                  {calibration.total_reports} 篇 / {calibration.evaluated_t5} 篇
+                </div>
+              </div>
+              <div className="bg-canvas px-3 py-2 text-xs">
+                <div className="text-2xs text-faint">看多 T+3 / T+5 胜率</div>
+                <div className="num mt-0.5 font-semibold text-accent">
+                  {calibration.bullish_hit_rate_t3 != null ? `${calibration.bullish_hit_rate_t3}%` : "—"}
+                  {" / "}
+                  {calibration.bullish_hit_rate_t5 != null ? `${calibration.bullish_hit_rate_t5}%` : "—"}
+                </div>
+              </div>
+              <div className="bg-canvas px-3 py-2 text-xs">
+                <div className="text-2xs text-faint">看多 T+5 均盈 / T+10 胜率</div>
+                <div className={`num mt-0.5 font-semibold ${trendClass(calibration.bullish_avg_ret_t5)}`}>
+                  {calibration.bullish_avg_ret_t5 != null ? formatPct(calibration.bullish_avg_ret_t5) : "—"}
+                  <span className="ml-1.5 text-2xs font-normal text-muted">
+                    ({calibration.bullish_hit_rate_t10 != null ? `${calibration.bullish_hit_rate_t10}%` : "—"})
+                  </span>
+                </div>
+              </div>
+              <div className="bg-canvas px-3 py-2 text-xs">
+                <div className="text-2xs text-faint">回避信号 T+5 躲跌率</div>
+                <div className="num mt-0.5 font-semibold text-ok">
+                  {calibration.avoid_dodge_rate_t5 != null ? `${calibration.avoid_dodge_rate_t5}%` : "—"}
+                </div>
+              </div>
+              <div className="bg-canvas px-3 py-2 text-xs">
+                <div className="text-2xs text-faint">引擎 T+5 对比</div>
+                <div className="num mt-0.5 flex flex-wrap gap-x-2 text-2xs text-muted">
+                  {calibration.by_engine.map((eng) => (
+                    <span key={eng.engine}>
+                      {eng.engine === "llm" ? "LLM" : "量化"}:
+                      <strong className="ml-0.5 text-fg-strong">
+                        {eng.bullish_hit_rate_t5 != null ? `${eng.bullish_hit_rate_t5}%` : `${eng.count}篇`}
+                      </strong>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
           <table className="dt">
             <thead>
               <tr>
                 <th>归档时间</th>
                 <th>研判标的</th>
-                <th>综合定性</th>
+                <th>终审定性</th>
                 <th className="text-right">基准价</th>
-                <th className="text-right">最新价</th>
-                <th className="text-right">研报后表现</th>
+                <th className="text-right">最新表现</th>
+                <th className="text-right">T+3</th>
+                <th className="text-right">T+5</th>
+                <th className="text-right">T+10</th>
                 <th>引擎模式</th>
               </tr>
             </thead>
@@ -560,16 +712,33 @@ export function AgentsResearchPage() {
                     <span className="num text-xs text-faint">{ar.symbol}</span>
                   </td>
                   <td className="whitespace-nowrap">
-                    <span className="tag text-accent">{ar.verdict}</span>
+                    <span
+                      className={`tag ${
+                        ar.stance === "avoid"
+                          ? "border-danger/40 text-danger"
+                          : ar.stance === "bullish"
+                            ? "border-[var(--color-up)]/40 up"
+                            : "text-accent"
+                      }`}
+                    >
+                      {ar.verdict}
+                      {ar.confidence != null ? ` · ${ar.confidence}%` : ""}
+                    </span>
                   </td>
                   <td className="num text-right text-muted">{ar.base_price.toFixed(2)}</td>
-                  <td className="num text-right text-fg">
-                    {ar.current_price != null ? ar.current_price.toFixed(2) : "—"}
-                  </td>
                   <td
                     className={`num text-right font-medium ${trendClass(ar.ret_since_report_pct)}`}
                   >
                     {ar.ret_since_report_pct != null ? formatPct(ar.ret_since_report_pct) : "—"}
+                  </td>
+                  <td className={`num text-right ${trendClass(ar.ret_t3)}`}>
+                    {ar.ret_t3 != null ? formatPct(ar.ret_t3) : "—"}
+                  </td>
+                  <td className={`num text-right font-medium ${trendClass(ar.ret_t5)}`}>
+                    {ar.ret_t5 != null ? formatPct(ar.ret_t5) : "—"}
+                  </td>
+                  <td className={`num text-right ${trendClass(ar.ret_t10)}`}>
+                    {ar.ret_t10 != null ? formatPct(ar.ret_t10) : "—"}
                   </td>
                   <td className="whitespace-nowrap text-xs text-muted">
                     {ar.engine_mode === "llm" ? "大模型推演" : "确定性量化"}

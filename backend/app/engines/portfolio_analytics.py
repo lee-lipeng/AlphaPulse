@@ -9,7 +9,11 @@
 
 from __future__ import annotations
 
+import base64
+import csv
+import io
 import math
+import re
 from collections import defaultdict
 from datetime import datetime
 from typing import Any
@@ -31,6 +35,225 @@ def estimate_a_share_fee(amount_yuan: float, side: str, board: MarketBoard) -> f
     commission = max(5.0, amt * 0.00025)
     stamp_duty = amt * 0.0005 if (side in ("sell", "t_sell") and board != MarketBoard.ETF) else 0.0
     return round(commission + stamp_duty, 2)
+
+
+def decode_uploaded_text(raw_text: str | None = None, content_base64: str | None = None) -> str:
+    """兼容 UTF-8-SIG 与 Windows 国内券商常用的 GB18030/GBK 编码文本解码。"""
+    if raw_text is not None and raw_text.strip():
+        return raw_text.lstrip("\ufeff")
+    if content_base64:
+        raw_bytes = base64.b64decode(content_base64)
+        for enc in ("utf-8-sig", "gb18030", "gbk", "utf-8"):
+            try:
+                return raw_bytes.decode(enc).lstrip("\ufeff")
+            except UnicodeDecodeError:
+                continue
+        return raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
+    return ""
+
+
+_COL_ALIASES: dict[str, tuple[str, ...]] = {
+    "trade_date": ("成交日期", "发生日期", "交割日期", "委托日期", "交易日期", "日期", "trade_date", "date"),
+    "symbol": ("证券代码", "股票代码", "标的代码", "代码", "symbol", "code", "ticker"),
+    "name": ("证券名称", "股票名称", "标的名称", "名称", "name"),
+    "side": ("买卖标志", "业务名称", "委托方向", "交易方向", "操作", "买卖", "交易类别", "方向", "side", "action"),
+    "price": ("成交均价", "成交价格", "成交价", "价格", "price", "avg_price"),
+    "shares": ("成交数量", "成交股数", "发生数量", "数量", "股数", "shares", "volume", "qty", "quantity"),
+    "fee": ("总费用", "费用", "手续费", "佣金", "净佣金", "fee", "fee_yuan", "commission"),
+    "stamp_tax": ("印花税", "stamp_tax"),
+    "transfer_fee": ("过户费", "其他杂费", "transfer_fee"),
+    "strategy_tag": ("策略标签", "策略模式", "策略", "标签", "strategy_tag", "playbook", "strategy"),
+    "market_stage": ("市场阶段", "情绪阶段", "大盘阶段", "market_stage"),
+    "stop_loss": ("初始止损", "止损价", "止损", "initial_stop_loss", "stop_loss"),
+    "thesis": ("交易逻辑", "备注", "说明", "thesis", "note", "notes"),
+}
+
+
+def _clean_header_token(token: str) -> str:
+    return re.sub(r"[\s\"'（()）\[\]]+", "", (token or "").strip()).lower()
+
+
+def _parse_trade_date(val: str) -> str | None:
+    s = (val or "").strip()
+    if not s:
+        return None
+    m = re.search(r"(\d{4})[-/.]?(\d{1,2})[-/.]?(\d{1,2})", s)
+    if not m:
+        return None
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (2000 <= y <= 2100 and 1 <= mo <= 12 and 1 <= d <= 31):
+        return None
+    return f"{y:04d}-{mo:02d}-{d:02d}"
+
+
+def _parse_broker_side(val: str) -> str | None:
+    s = (val or "").strip().lower()
+    if not s:
+        return None
+    if s in ("t_buy", "做t买", "做t低买", "日内买"):
+        return "t_buy"
+    if s in ("t_sell", "做t卖", "做t高卖", "日内卖"):
+        return "t_sell"
+    if any(k in s for k in ("银证", "转账", "利息", "红利", "派息", "股息", "托管", "申购", "配号", "中签", "融券", "回购")):
+        return None
+    if s in ("buy", "b", "买", "买入") or "买入" in s or "买进" in s:
+        return "buy"
+    if s in ("sell", "s", "卖", "卖出") or "卖出" in s:
+        return "sell"
+    return None
+
+
+def _parse_float_safe(val: str | None) -> float | None:
+    if val is None:
+        return None
+    s = re.sub(r"[,，¥￥元股手%\s]", "", str(val).strip())
+    if not s or s in ("-", "--", "—", "nan", "null", "none"):
+        return None
+    try:
+        v = float(s)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
+def parse_broker_executions_csv(
+    raw_text: str,
+    *,
+    default_strategy_tag: str = "券商导入",
+) -> dict[str, Any]:
+    """智能解析同花顺/东方财富/华泰/雪球/通用券商导出的成交明细 CSV/TSV 文本。"""
+    text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return {
+            "records": [],
+            "detected_columns": {},
+            "skipped_non_trade": 0,
+            "skipped_invalid": 0,
+            "errors": ["导入文本为空"],
+        }
+
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    # 自动识别分隔符（支持制表符 / 逗号 / 分号）
+    sample_block = "\n".join(lines[:15])
+    delimiter = "\t" if sample_block.count("\t") >= max(sample_block.count(","), 2) else (
+        ";" if sample_block.count(";") > sample_block.count(",") and sample_block.count(";") >= 3 else ","
+    )
+
+    rows = list(csv.reader(io.StringIO("\n".join(lines)), delimiter=delimiter))
+    header_idx = -1
+    col_map: dict[str, int] = {}
+
+    # 扫描前 15 行定位真正的表头（跳过券商导出前置摘要行）
+    for idx, row in enumerate(rows[:15]):
+        candidate_map: dict[str, int] = {}
+        for ci, cell in enumerate(row):
+            tok = _clean_header_token(cell)
+            if not tok:
+                continue
+            for field, aliases in _COL_ALIASES.items():
+                if field in candidate_map:
+                    continue
+                if any(tok == _clean_header_token(a) for a in aliases):
+                    candidate_map[field] = ci
+                    break
+        if {"symbol", "side", "price", "shares"}.issubset(candidate_map.keys()):
+            header_idx = idx
+            col_map = candidate_map
+            break
+
+    if header_idx < 0:
+        return {
+            "records": [],
+            "detected_columns": {},
+            "skipped_non_trade": 0,
+            "skipped_invalid": len(rows),
+            "errors": [
+                "未能识别成交明细表头：至少需要包含「证券代码」「买卖标志/方向」「成交均价」「成交数量」四列（支持逗号或制表符分隔）。"
+            ],
+        }
+
+    records: list[dict[str, Any]] = []
+    skipped_non_trade = 0
+    skipped_invalid = 0
+    errors: list[str] = []
+    fallback_td = trading_calendar.last_trading_day(datetime.now(CN_TZ).date()).isoformat()
+
+    for line_no, row in enumerate(rows[header_idx + 1 :], start=header_idx + 2):
+        if not any((c or "").strip() for c in row):
+            continue
+
+        def _cell(key: str, cur_row: list[str] = row) -> str:
+            ci = col_map.get(key)
+            if ci is None or ci >= len(cur_row):
+                return ""
+            return (cur_row[ci] or "").strip()
+
+        raw_side = _cell("side")
+        side = _parse_broker_side(raw_side)
+        if side is None:
+            skipped_non_trade += 1
+            continue
+
+        raw_sym = re.sub(r"[\s\"'=]", "", _cell("symbol"))
+        if raw_sym.isdigit() and 1 <= len(raw_sym) < 6:
+            raw_sym = raw_sym.zfill(6)
+        try:
+            norm = normalize_symbol(raw_sym)
+        except ValueError:
+            skipped_invalid += 1
+            if len(errors) < 10:
+                errors.append(f"第 {line_no} 行证券代码无法识别: {raw_sym!r}")
+            continue
+
+        px = _parse_float_safe(_cell("price"))
+        qty_raw = _parse_float_safe(_cell("shares"))
+        if px is None or px <= 0 or qty_raw is None or abs(qty_raw) < 1:
+            skipped_invalid += 1
+            if len(errors) < 10:
+                errors.append(f"第 {line_no} 行价格或股数无效: price={_cell('price')!r}, shares={_cell('shares')!r}")
+            continue
+
+        shares = int(round(abs(qty_raw)))
+        td = _parse_trade_date(_cell("trade_date")) or fallback_td
+
+        # 合并券商分列费用（佣金+印花税+过户费），缺失时自动按 A 股费率估算
+        fee_parts = [
+            _parse_float_safe(_cell("fee")),
+            _parse_float_safe(_cell("stamp_tax")),
+            _parse_float_safe(_cell("transfer_fee")),
+        ]
+        valid_fees = [abs(x) for x in fee_parts if x is not None]
+        fee_yuan = round(sum(valid_fees), 2) if valid_fees else estimate_a_share_fee(px * shares, side, norm.board)
+
+        sl_val = _parse_float_safe(_cell("stop_loss"))
+        if sl_val is not None and (sl_val <= 0 or sl_val >= px):
+            sl_val = None
+
+        records.append(
+            {
+                "trade_date": td,
+                "symbol": norm.standard,
+                "name": _cell("name")[:64],
+                "side": side,
+                "price": round(px, 4),
+                "shares": shares,
+                "fee_yuan": fee_yuan,
+                "strategy_tag": (_cell("strategy_tag") or default_strategy_tag).strip()[:64] or "券商导入",
+                "market_stage": _cell("market_stage").strip()[:32],
+                "stop_loss": round(sl_val, 4) if sl_val is not None else None,
+                "thesis": _cell("thesis").strip()[:255],
+            }
+        )
+
+    # 按交易日期正序排列，确保先买后卖顺畅配对
+    records.sort(key=lambda r: (r["trade_date"], 0 if r["side"] in ("buy", "t_buy") else 1, r["symbol"]))
+    return {
+        "records": records,
+        "detected_columns": {k: rows[header_idx][v].strip() for k, v in col_map.items()},
+        "skipped_non_trade": skipped_non_trade,
+        "skipped_invalid": skipped_invalid,
+        "errors": errors,
+    }
 
 
 class PortfolioAnalyticsEngine:
@@ -147,6 +370,11 @@ class PortfolioAnalyticsEngine:
                             pos.shares = rem_shares
                             pos.updated_at = datetime.now(CN_TZ)
 
+            valid_initial_sl = (
+                round(float(stop_loss), 4)
+                if (clean_side in ("buy", "t_buy") and stop_loss is not None and 0 < float(stop_loss) < float(price))
+                else None
+            )
             rec = TradeExecution(
                 trade_date=td,
                 symbol=std,
@@ -159,6 +387,7 @@ class PortfolioAnalyticsEngine:
                 market_stage=market_stage.strip()[:32],
                 thesis=thesis.strip()[:255],
                 cost_basis_before=round(cost_before, 4) if cost_before is not None else None,
+                initial_stop_loss=valid_initial_sl,
                 realized_pnl_yuan=realized_pnl,
                 realized_pnl_pct=realized_pct,
             )
@@ -204,11 +433,127 @@ class PortfolioAnalyticsEngine:
                 "market_stage": r.market_stage,
                 "thesis": r.thesis,
                 "cost_basis_before": r.cost_basis_before,
+                "initial_stop_loss": r.initial_stop_loss,
                 "realized_pnl_yuan": r.realized_pnl_yuan,
                 "realized_pnl_pct": r.realized_pnl_pct,
             }
             for r in rows
         ]
+
+    async def import_executions_from_csv(
+        self,
+        *,
+        raw_text: str | None = None,
+        content_base64: str | None = None,
+        default_strategy_tag: str = "券商导入",
+        sync_position: bool = False,
+        deduplicate: bool = True,
+    ) -> dict[str, Any]:
+        """批量解析券商成交明细 CSV/TSV 并幂等导入本地流水账本。"""
+        text = decode_uploaded_text(raw_text=raw_text, content_base64=content_base64)
+        parsed = parse_broker_executions_csv(text, default_strategy_tag=default_strategy_tag)
+        records: list[dict[str, Any]] = parsed["records"]
+        if not records:
+            return {
+                "imported": 0,
+                "parsed_total": 0,
+                "skipped_duplicates": 0,
+                "skipped_non_trade": parsed["skipped_non_trade"],
+                "skipped_invalid": parsed["skipped_invalid"],
+                "detected_columns": parsed["detected_columns"],
+                "errors": parsed["errors"],
+            }
+
+        existing_keys: set[tuple[str, str, str, float, int]] = set()
+        if deduplicate:
+            async with self._db.session() as sess:
+                rows = (await sess.execute(select(TradeExecution))).scalars().all()
+                for r in rows:
+                    existing_keys.add(
+                        (r.trade_date, r.symbol, r.side, round(float(r.price), 3), int(r.shares))
+                    )
+
+        imported = 0
+        skipped_duplicates = 0
+        for rec in records:
+            key = (
+                rec["trade_date"],
+                rec["symbol"],
+                rec["side"],
+                round(float(rec["price"]), 3),
+                int(rec["shares"]),
+            )
+            if deduplicate and key in existing_keys:
+                skipped_duplicates += 1
+                continue
+            await self.record_execution(
+                symbol=rec["symbol"],
+                side=rec["side"],
+                price=rec["price"],
+                shares=rec["shares"],
+                trade_date=rec["trade_date"],
+                name=rec["name"],
+                strategy_tag=rec["strategy_tag"],
+                market_stage=rec["market_stage"],
+                thesis=rec["thesis"],
+                stop_loss=rec["stop_loss"],
+                sync_position=sync_position,
+            )
+            existing_keys.add(key)
+            imported += 1
+
+        return {
+            "imported": imported,
+            "parsed_total": len(records),
+            "skipped_duplicates": skipped_duplicates,
+            "skipped_non_trade": parsed["skipped_non_trade"],
+            "skipped_invalid": parsed["skipped_invalid"],
+            "detected_columns": parsed["detected_columns"],
+            "errors": parsed["errors"],
+        }
+
+    async def export_executions_csv(self) -> str:
+        """导出全部模拟交易流水为标准 UTF-8 CSV 文本。"""
+        items = await self.list_executions(limit=500)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "成交日期",
+                "证券代码",
+                "证券名称",
+                "买卖标志",
+                "成交均价",
+                "成交数量",
+                "总费用",
+                "初始止损",
+                "策略标签",
+                "市场阶段",
+                "实现盈亏(元)",
+                "实现盈亏(%)",
+                "备注",
+            ]
+        )
+        side_cn = {"buy": "买入", "sell": "卖出", "t_buy": "做T买", "t_sell": "做T卖"}
+        for it in reversed(items):
+            writer.writerow(
+                [
+                    it["trade_date"],
+                    it["symbol"],
+                    it["name"],
+                    side_cn.get(it["side"], it["side"]),
+                    it["price"],
+                    it["shares"],
+                    it["fee_yuan"],
+                    it["initial_stop_loss"] if it["initial_stop_loss"] is not None else "",
+                    it["strategy_tag"],
+                    it["market_stage"],
+                    it["realized_pnl_yuan"] if it["realized_pnl_yuan"] is not None else "",
+                    it["realized_pnl_pct"] if it["realized_pnl_pct"] is not None else "",
+                    it["thesis"],
+                ]
+            )
+        return "\ufeff" + buf.getvalue()
 
     async def delete_execution(self, exec_id: int) -> bool:
         async with self._db.session() as sess:
@@ -238,6 +583,10 @@ class PortfolioAnalyticsEngine:
                     "closed_trades": 0,
                     "win_rate_pct": 0.0,
                     "profit_loss_ratio": None,
+                    "profit_factor": None,
+                    "expectancy_pct": 0.0,
+                    "avg_r_multiple": None,
+                    "r_sample_count": 0,
                     "avg_win_pct": 0.0,
                     "avg_loss_pct": 0.0,
                     "total_realized_pnl_yuan": 0.0,
@@ -316,6 +665,7 @@ class PortfolioAnalyticsEngine:
                         holdings[sym] = {
                             "shares": e.shares,
                             "avg_cost": (e.price * e.shares + e.fee_yuan) / max(1, e.shares),
+                            "initial_stop_loss": e.initial_stop_loss,
                             "open_date": td,
                             "strategy_tag": e.strategy_tag or "常规交易",
                             "market_stage": e.market_stage or "未标注",
@@ -325,6 +675,8 @@ class PortfolioAnalyticsEngine:
                         new_sh = h["shares"] + e.shares
                         h["avg_cost"] = (h["avg_cost"] * h["shares"] + e.price * e.shares + e.fee_yuan) / max(1, new_sh)
                         h["shares"] = new_sh
+                        if e.initial_stop_loss is not None and e.initial_stop_loss > 0:
+                            h["initial_stop_loss"] = e.initial_stop_loss
                 else:
                     cash += e.price * e.shares - e.fee_yuan
                     h = holdings.get(sym)
@@ -356,6 +708,12 @@ class PortfolioAnalyticsEngine:
                             if after_bars
                             else None
                         )
+                        init_sl = h.get("initial_stop_loss")
+                        r_multiple: float | None = None
+                        if init_sl is not None and 0 < float(init_sl) < entry_px:
+                            one_r = (entry_px - float(init_sl)) * sell_sh
+                            if one_r > 1e-6:
+                                r_multiple = round(pnl_yuan / one_r, 2)
                         closed_trades.append(
                             {
                                 "symbol": sym,
@@ -364,9 +722,11 @@ class PortfolioAnalyticsEngine:
                                 "close_date": td,
                                 "entry_price": round(entry_px, 3),
                                 "exit_price": round(e.price, 3),
+                                "initial_stop_loss": round(float(init_sl), 3) if init_sl is not None else None,
                                 "shares": sell_sh,
                                 "pnl_yuan": pnl_yuan,
                                 "pnl_pct": pnl_pct,
+                                "r_multiple": r_multiple,
                                 "mae_pct": mae_pct,
                                 "mfe_pct": mfe_pct,
                                 "post5_rebound_pct": post5_rebound_pct,
@@ -412,10 +772,24 @@ class PortfolioAnalyticsEngine:
         avg_loss = abs(sum(t["pnl_pct"] for t in losses) / len(losses)) if losses else 0.0
         pl_ratio = round(avg_win / avg_loss, 2) if avg_loss > 1e-6 else (round(avg_win, 2) if avg_win > 0 else None)
         total_realized = round(sum(t["pnl_yuan"] for t in closed_trades), 2)
+        gross_profit = sum(t["pnl_yuan"] for t in wins)
+        gross_loss = abs(sum(t["pnl_yuan"] for t in losses))
+        profit_factor = (
+            round(gross_profit / gross_loss, 2)
+            if gross_loss > 1e-6
+            else (round(gross_profit, 2) if gross_profit > 0 else None)
+        )
+        expectancy_pct = (
+            round(sum(t["pnl_pct"] for t in closed_trades) / len(closed_trades), 2)
+            if closed_trades
+            else 0.0
+        )
+        r_vals = [float(t["r_multiple"]) for t in closed_trades if t.get("r_multiple") is not None]
+        avg_r_multiple = round(sum(r_vals) / len(r_vals), 2) if r_vals else None
         avg_mae = round(sum(t["mae_pct"] for t in closed_trades) / len(closed_trades), 2) if closed_trades else None
         avg_mfe = round(sum(t["mfe_pct"] for t in closed_trades) / len(closed_trades), 2) if closed_trades else None
 
-        # 按策略 & 大盘阶段归因
+        # 按策略 Playbook & 大盘阶段归因（补齐 Profit Factor / 期望值 / 平均 R 倍数）
         def _group_attr(key_field: str) -> list[dict[str, Any]]:
             buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for t in closed_trades:
@@ -423,12 +797,21 @@ class PortfolioAnalyticsEngine:
             rows = []
             for k, arr in buckets.items():
                 w = sum(1 for x in arr if x["pnl_yuan"] > 0)
+                gp = sum(x["pnl_yuan"] for x in arr if x["pnl_yuan"] > 0)
+                gl = abs(sum(x["pnl_yuan"] for x in arr if x["pnl_yuan"] <= 0))
+                pf = round(gp / gl, 2) if gl > 1e-6 else (None if gp <= 0 else 99.0)
+                r_bucket = [float(x["r_multiple"]) for x in arr if x.get("r_multiple") is not None]
                 rows.append(
                     {
                         "label": k,
                         "trades": len(arr),
                         "win_rate_pct": round(w / len(arr) * 100.0, 1),
                         "avg_pnl_pct": round(sum(x["pnl_pct"] for x in arr) / len(arr), 2),
+                        "expectancy_pct": round(sum(x["pnl_pct"] for x in arr) / len(arr), 2),
+                        "profit_factor": pf,
+                        "avg_r_multiple": round(sum(r_bucket) / len(r_bucket), 2) if r_bucket else None,
+                        "avg_mae_pct": round(sum(x["mae_pct"] for x in arr) / len(arr), 2),
+                        "avg_mfe_pct": round(sum(x["mfe_pct"] for x in arr) / len(arr), 2),
                         "total_pnl_yuan": round(sum(x["pnl_yuan"] for x in arr), 2),
                     }
                 )
@@ -491,6 +874,10 @@ class PortfolioAnalyticsEngine:
                 "closed_trades": len(closed_trades),
                 "win_rate_pct": win_rate,
                 "profit_loss_ratio": pl_ratio,
+                "profit_factor": profit_factor,
+                "expectancy_pct": expectancy_pct,
+                "avg_r_multiple": avg_r_multiple,
+                "r_sample_count": len(r_vals),
                 "avg_win_pct": round(avg_win, 2),
                 "avg_loss_pct": round(avg_loss, 2),
                 "total_realized_pnl_yuan": total_realized,
