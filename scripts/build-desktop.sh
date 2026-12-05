@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# AlphaPulse macOS / Linux 桌面端一键打包脚本（输出 .dmg / .app / .AppImage / .deb）
+# [实验性 / 未在 macOS & Linux 实机验证] AlphaPulse macOS / Linux 桌面端源码构建参考脚本
+# macOS 打包前需先在 desktop/ 目录运行 `npx tauri icon src-tauri/icons/icon.png` 补齐 .icns 图标
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"

@@ -2,7 +2,7 @@
   "name": "alphapulse-desktop",
   "version": "1.1.0",
   "private": true,
-  "description": "AlphaPulse A 股智能投研与交易决策工作台原生桌面端（Windows / macOS / Linux）",
+  "description": "AlphaPulse A 股智能投研与交易决策工作台原生桌面端（当前正式支持 Windows x64）",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",

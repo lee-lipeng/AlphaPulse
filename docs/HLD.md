@@ -7,7 +7,7 @@
 
 ## 1. 工程仓库结构 (Monorepo)
 
-采用职责清晰的四层 Monorepo 结构，统一支撑 Web 终端、Tauri 2.x 跨平台桌面端、六大热插拔插件扩展点与双向 MCP / Open Tool Gateway 开放生态：
+采用职责清晰的四层 Monorepo 结构，统一支撑 Web 终端、Tauri 2.x 原生桌面端（当前正式验证 Windows x64）、六大热插拔插件扩展点与双向 MCP / Open Tool Gateway 开放生态：
 
 ```text
 AlphaPulse/
@@ -83,11 +83,11 @@ AlphaPulse/
 │       ├── stores/                        # Zustand 状态管理 (实时行情流/设置/最近访问/副驾驶上下文)
 │       ├── components/                    # 终端布局、K 线工作区、盲测回放器、驾驶舱与业务组件
 │       └── pages/                         # 14 个核心投研与运维工作台页面
-├── desktop/                               # Tauri 2.x (Rust) 原生跨平台桌面客户端（托盘常驻与子进程守护）
+├── desktop/                               # Tauri 2.x (Rust) 原生桌面客户端（当前正式支持 Windows x64，托盘常驻与子进程守护）
 ├── plugins/                               # 六大热插拔插件目录（内置 13 个开箱即用官方插件）
 │   ├── providers/ · indicators/ · strategies/ · notifiers/ · agents/ · tools/
 ├── integrations/magpie-plugin-alphapulse/ # Magpie 网关生态协同插件
-├── scripts/                               # 本地一键开发与跨平台桌面打包脚本
+├── scripts/                               # 本地一键开发与桌面打包脚本
 └── docker-compose.yml                     # 生产级双容器编排配置
 ```
 

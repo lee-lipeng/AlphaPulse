@@ -13,7 +13,7 @@
 
 <p align="center">
   开源、本地优先（Local-First）、零付费数据源的 <strong>A 股全周期智能投研与交易决策工作台</strong><br />
-  支持 Web 端（桌面与窄屏自适应抽屉）与 Windows / macOS / Linux 原生桌面客户端
+  支持 Web 端（桌面与窄屏自适应抽屉）与 Windows 原生桌面客户端（macOS / Linux 推荐 Web 或 Docker 部署）
 </p>
 
 AlphaPulse 面向进阶个人交易者与本地投研爱好者，将 **盘前计划 → 集合竞价 → 盘中策略与风控 → 期权与机构多空 → 全天候 ETF 轮动与可转债雷达 → 资金情绪与周期共振 → 趋势轮动与个股体检 → 多因子选股与防过拟合回测 → 盲测盘感训练与 MAE/MFE/R-Multiple 复盘 → 全工具感知 AI 副驾驶 → 社交软件推送** 整合在一个纯本地运行的专业终端中。所有行情、估值与交易所公开数据均来自免费渠道，所有个人账本、API Key 与推送密钥均在本地加密保存，不依赖任何付费行情接口或云端账号。
@@ -60,24 +60,27 @@ AlphaPulse 面向进阶个人交易者与本地投研爱好者，将 **盘前计
 - **前端**：Node.js `24 LTS`（根目录 `.node-version` 支持 `fnm use` 自动切换）
 - **桌面端打包（可选）**：Rust 稳定版工具链 + 对应系统编译工具（Windows 需 Visual Studio C++ Build Tools，详见 [desktop/README.md](desktop/README.md)）
 
-### 方式一：原生桌面客户端（推荐日常盯盘使用）
+### 方式一：Windows 原生桌面客户端（推荐日常盯盘使用）
 
-桌面客户端内置 **系统托盘常驻** 与 **本地服务自动拉起/回收**。点击窗口关闭按钮会默认最小化到托盘，继续执行盘中定时预警与社交软件推送，双击托盘图标随时唤起。
+> **平台支持说明**：原生桌面客户端当前**仅在 Windows (x64) 实机完成编译、打包与验证**（可直接从 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases) 下载 `.exe` / `.msi` 安装包）。macOS / Linux 原生桌面端尚未完成实机适配与预编译测试，推荐使用下方「方式二：本地浏览器一键启动」或「方式三：Docker Compose 一键部署」（如需自行在 macOS / Linux 源码构建实验性客户端，请参考 [desktop/README.md](desktop/README.md)）。
 
-```bash
+桌面客户端内置 **系统托盘常驻** 与 **本地服务自动拉起/回收**。点击窗口关闭按钮会默认最小化到托盘，继续执行盘中定时预警与社交软件推送，左键单击托盘图标随时唤起。
+
+```powershell
 # 1. 初始化本地后端依赖（首次运行执行一次）
 cd backend && uv sync
 
 # 2. 启动桌面端调试
-cd ../desktop && npm install && npm run dev
+cd ../desktop && npm ci && npm run dev
 ```
 
-打包独立安装包（Windows `.msi`/`.exe`、macOS `.dmg`/`.app`、Linux `.AppImage`/`.deb`）：
+打包 Windows 原生安装程序（生成简体中文 NSIS `setup.exe` 与 `.msi` 安装包，并自动记录本机后端路径使安装后开箱即用）：
 
-- **Windows**：`.\scripts\build-desktop.ps1`（生成简体中文 NSIS `setup.exe` 与 `.msi` 安装包，并自动记录本机后端路径使安装后开箱即用）
-- **macOS / Linux**：`bash ./scripts/build-desktop.sh`
+```powershell
+.\scripts\build-desktop.ps1
+```
 
-详细桌面端环境前置、后端查找优先级与日志排障（`~/.alphapulse/logs/backend.log`）请参见 [desktop/README.md](desktop/README.md)。
+详细桌面端环境前置、后端查找优先级、日志排障（`%USERPROFILE%\.alphapulse\logs\backend.log`）以及 macOS / Linux 实验性源码构建参考请参见 [desktop/README.md](desktop/README.md)。
 
 ### 方式二：本地浏览器一键启动
 
@@ -231,7 +234,7 @@ AlphaPulse 采用热插拔插件架构。**无需修改核心源码**，在 `plu
 AlphaPulse/
 ├── backend/              # FastAPI 本地投研引擎、量化计算、DuckDB 数据湖、AI 副驾驶与 MCP Server
 ├── frontend/             # React 19 + TypeScript + ECharts / Lightweight Charts 专业交易终端
-├── desktop/              # Tauri 2 原生跨平台桌面端外壳与系统托盘集成
+├── desktop/              # Tauri 2 原生桌面端外壳与系统托盘集成（当前正式支持 Windows x64）
 ├── plugins/              # 六大热插拔插件目录与 13 个开箱官方插件
 ├── integrations/         # 外部生态集成（含 Magpie LLM 网关插件）
 ├── scripts/              # Windows / macOS / Linux 本地开发与桌面端打包脚本
