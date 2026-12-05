@@ -4,10 +4,13 @@
 
 services:
   backend:
+    image: alphapulse-backend:latest
     build:
       context: .
       dockerfile: backend/Dockerfile
     container_name: alphapulse-backend
+    init: true
+    stop_grace_period: 20s
     restart: unless-stopped
     env_file:
       - path: .env
@@ -21,9 +24,9 @@ services:
       - ALPHAPULSE_HOME_DIR=/app/home
     ports:
       # 默认仅绑定本机环回供本地 MCP / 调试访问；如需局域网直连 API 可按需调整
-      - "127.0.0.1:18000:18000"
+      - "127.0.0.1:${ALPHAPULSE_BACKEND_BIND_PORT:-18000}:18000"
     volumes:
-      - ./data:/app/data
+      - ${ALPHAPULSE_DATA_VOLUME:-./data}:/app/data
       - ./plugins:/app/plugins
       - alphapulse_home:/app/home
     healthcheck:
@@ -37,16 +40,17 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 25s
 
   frontend:
+    image: alphapulse-frontend:latest
     build:
       context: .
       dockerfile: frontend/Dockerfile
     container_name: alphapulse-frontend
     restart: unless-stopped
     ports:
-      - "15173:80"
+      - "${ALPHAPULSE_WEB_PORT:-15173}:80"
     depends_on:
       backend:
         condition: service_healthy

@@ -1,0 +1,59 @@
+# 版本控制与编辑器配置
+.git
+.gitignore
+.gitattributes
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# 本地敏感凭据、环境变量与加密备份包（严禁进入镜像构建上下文）
+.env
+.env.*
+!.env.example
+.master.key
+llm.json
+*.apbak
+*.bak
+*.log
+*.pid
+
+# 本地业务库与量化数据湖
+data/
+backend/data/
+*.db
+*.db-wal
+*.db-shm
+*.duckdb
+*.duckdb.wal
+*.parquet
+
+# Python 虚拟环境、缓存与测试目录
+**/__pycache__/
+**/*.py[cod]
+**/*$py.class
+.venv/
+backend/.venv/
+backend/.pytest_cache/
+backend/.ruff_cache/
+backend/tests/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+coverage/
+htmlcov/
+.coverage
+
+# Node 依赖与本地构建产物（防止宿主机跨平台 node_modules 覆盖容器内依赖）
+**/node_modules/
+frontend/dist/
+frontend/.vite/
+frontend/.eslintcache
+*.tsbuildinfo
+
+# 桌面端产物及与容器构建无关的目录/文档
+desktop/
+docs/
+integrations/
+scripts/
+*.md

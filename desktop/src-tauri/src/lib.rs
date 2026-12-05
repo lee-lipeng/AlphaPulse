@@ -84,24 +84,34 @@ fn request_backend_shutdown_prepare() {
     );
 }
 
-fn wait_backend_ready(timeout: Duration) -> bool {
+fn wait_backend_ready(mut child: Option<&mut Child>, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if is_backend_alive() {
             return true;
         }
-        thread::sleep(Duration::from_millis(200));
+        if let Some(proc_ref) = child.as_deref_mut() {
+            if let Ok(Some(_)) = proc_ref.try_wait() {
+                // 受管子进程已提前异常退出，立即结束轮询避免空等超时
+                return is_backend_alive();
+            }
+        }
+        thread::sleep(Duration::from_millis(150));
     }
     is_backend_alive()
 }
 
+fn user_alphapulse_home() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".alphapulse"))
+}
+
 /// 将受管后端 stdout/stderr 重定向至 ~/.alphapulse/logs/backend.log，便于用户排障
 fn open_backend_log_stdio() -> (Stdio, Stdio) {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-    let Some(home_dir) = home else {
+    let Some(alpha_home) = user_alphapulse_home() else {
         return (Stdio::null(), Stdio::null());
     };
-    let log_dir = PathBuf::from(home_dir).join(".alphapulse").join("logs");
+    let log_dir = alpha_home.join("logs");
     if fs::create_dir_all(&log_dir).is_err() {
         return (Stdio::null(), Stdio::null());
     }
@@ -129,8 +139,9 @@ fn configure_hidden_window(cmd: &mut Command) {
 /// 按优先级查找本地可执行的 AlphaPulse 后端程序：
 /// 1. 环境变量 ALPHAPULSE_BACKEND_BIN；
 /// 2. 当前桌面程序同级目录或 resources/backend/；
-/// 3. 开发工作区 ../backend/.venv 或 ../../backend/.venv；
-/// 4. 系统 PATH 中的 alphapulse 命令。
+/// 3. 开发工作区祖先目录或相对目录中的 backend/.venv；
+/// 4. 用户级指针文件 ~/.alphapulse/backend_bin（支持安装版客户端免系统环境变量绑定本地工作区）；
+/// 5. 常见用户级 CLI 目录（~/.local/bin、/opt/homebrew/bin、/usr/local/bin）与系统 PATH。
 fn discover_backend_executables() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let bin_name = if cfg!(target_os = "windows") {
@@ -180,7 +191,68 @@ fn discover_backend_executables() -> Vec<PathBuf> {
     candidates.push(PathBuf::from("../../backend").join(&venv_rel));
     candidates.push(PathBuf::from("backend").join(&venv_rel));
 
+    if let Some(alpha_home) = user_alphapulse_home() {
+        let pointer_file = alpha_home.join("backend_bin");
+        if let Ok(raw) = fs::read_to_string(pointer_file) {
+            for line in raw.lines() {
+                let cleaned = line.trim().trim_start_matches('\u{feff}');
+                if !cleaned.is_empty() && !cleaned.starts_with('#') {
+                    candidates.push(PathBuf::from(cleaned));
+                    break;
+                }
+            }
+        }
+        if let Some(user_home) = alpha_home.parent() {
+            candidates.push(user_home.join(".local").join("bin").join(bin_name));
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin").join(bin_name));
+        candidates.push(PathBuf::from("/usr/local/bin").join(bin_name));
+    }
+
     candidates
+}
+
+fn apply_backend_working_env(cmd: &mut Command, candidate_exe: Option<&PathBuf>) {
+    // 1. 若后端位于源码仓库 backend/.venv/{Scripts,bin}/alphapulse，将工作目录设为仓库根目录以复用 .env、data/ 与 plugins/
+    if let Some(exe) = candidate_exe {
+        if let Some(repo_root) = exe
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            if repo_root.join("backend").join("pyproject.toml").is_file() {
+                cmd.current_dir(repo_root);
+                return;
+            }
+        }
+    }
+
+    // 2. 非源码仓库启动（如安装至 Program Files / Applications）：将工作目录切至可写的 ~/.alphapulse
+    if !PathBuf::from("backend").join("pyproject.toml").is_file() {
+        if let Some(alpha_home) = user_alphapulse_home() {
+            let _ = fs::create_dir_all(&alpha_home);
+            cmd.current_dir(&alpha_home);
+        }
+    }
+
+    // 3. 若桌面安装目录同级附带了 plugins/ 或 resources/plugins/ 且用户未自定义 ALPHAPULSE_PLUGINS_DIR，自动挂载
+    if std::env::var_os("ALPHAPULSE_PLUGINS_DIR").is_none() {
+        if let Ok(desktop_exe) = std::env::current_exe() {
+            if let Some(exe_dir) = desktop_exe.parent() {
+                for rel in [exe_dir.join("plugins"), exe_dir.join("resources").join("plugins")] {
+                    if rel.is_dir() {
+                        cmd.env("ALPHAPULSE_PLUGINS_DIR", rel);
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn spawn_local_backend() -> Option<Child> {
@@ -195,17 +267,7 @@ fn spawn_local_backend() -> Option<Child> {
         if exe.is_file() {
             let mut cmd = Command::new(&exe);
             cmd.args(args);
-            // 若命中仓库内 backend/.venv/Scripts/alphapulse.exe，将工作目录设为仓库根目录以便加载 .env
-            if let Some(repo_root) = exe
-                .parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-            {
-                if repo_root.join("backend").is_dir() {
-                    cmd.current_dir(repo_root);
-                }
-            }
+            apply_backend_working_env(&mut cmd, Some(&exe));
             configure_hidden_window(&mut cmd);
             if let Ok(child) = cmd.spawn() {
                 return Some(child);
@@ -221,6 +283,7 @@ fn spawn_local_backend() -> Option<Child> {
     };
     let mut cmd = Command::new(fallback_bin);
     cmd.args(args);
+    apply_backend_working_env(&mut cmd, None);
     configure_hidden_window(&mut cmd);
     cmd.spawn().ok()
 }
@@ -300,12 +363,19 @@ fn restart_backend(app: AppHandle) -> BackendStatus {
 
     stop_managed_backend(&app);
     thread::sleep(Duration::from_millis(300));
-    let next_child = spawn_local_backend();
+    let mut next_child = spawn_local_backend();
+    let alive = wait_backend_ready(next_child.as_mut(), Duration::from_secs(6));
+    let child_exited = next_child
+        .as_mut()
+        .and_then(|c| c.try_wait().ok().flatten())
+        .is_some();
+    if child_exited {
+        next_child = None;
+    }
     let managed = next_child.is_some();
     if let Ok(mut guard) = state.child.lock() {
         *guard = next_child;
     }
-    let alive = wait_backend_ready(Duration::from_secs(5));
     BackendStatus {
         alive,
         managed,
@@ -388,10 +458,17 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let backend_child = spawn_local_backend();
+    let mut backend_child = spawn_local_backend();
     if backend_child.is_some() {
-        // 最多短暂等待 4s 让本地后端完成冷启动，避免首屏闪烁离线提示
-        let _ = wait_backend_ready(Duration::from_millis(4000));
+        // 最多短暂等待 6s 让本地后端完成冷启动（就绪或提前退出会即刻返回），避免首屏闪烁离线提示
+        let _ = wait_backend_ready(backend_child.as_mut(), Duration::from_millis(6000));
+        if backend_child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten())
+            .is_some()
+        {
+            backend_child = None;
+        }
     }
 
     let app = tauri::Builder::default()

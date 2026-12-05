@@ -58,7 +58,7 @@ AlphaPulse 面向进阶个人交易者与本地投研爱好者，将 **盘前计
 
 - **后端**：Python `3.12` + [`uv`](https://docs.astral.sh/uv/)（推荐）
 - **前端**：Node.js `24 LTS`（根目录 `.node-version` 支持 `fnm use` 自动切换）
-- **桌面端打包（可选）**：Rust 稳定版工具链（参考 [desktop/README.md](desktop/README.md)）
+- **桌面端打包（可选）**：Rust 稳定版工具链 + 对应系统编译工具（Windows 需 Visual Studio C++ Build Tools，详见 [desktop/README.md](desktop/README.md)）
 
 ### 方式一：原生桌面客户端（推荐日常盯盘使用）
 
@@ -74,10 +74,10 @@ cd ../desktop && npm install && npm run dev
 
 打包独立安装包（Windows `.msi`/`.exe`、macOS `.dmg`/`.app`、Linux `.AppImage`/`.deb`）：
 
-- **Windows**：`.\scripts\build-desktop.ps1`
+- **Windows**：`.\scripts\build-desktop.ps1`（生成简体中文 NSIS `setup.exe` 与 `.msi` 安装包，并自动记录本机后端路径使安装后开箱即用）
 - **macOS / Linux**：`bash ./scripts/build-desktop.sh`
 
-详细桌面端说明与自定义后端路径配置请参见 [desktop/README.md](desktop/README.md)。
+详细桌面端环境前置、后端查找优先级与日志排障（`~/.alphapulse/logs/backend.log`）请参见 [desktop/README.md](desktop/README.md)。
 
 ### 方式二：本地浏览器一键启动
 
@@ -98,7 +98,7 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-启动后访问 `http://127.0.0.1:15173`。生产运维、反向代理、HTTPS 与备份方案请参见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
+启动后访问 `http://127.0.0.1:15173`。生产运维、低配云服务器离线镜像导入（防 OOM）、反向代理、HTTPS、备份与故障排查请参见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
 ---
 
@@ -236,7 +236,8 @@ AlphaPulse/
 ├── integrations/         # 外部生态集成（含 Magpie LLM 网关插件）
 ├── scripts/              # Windows / macOS / Linux 本地开发与桌面端打包脚本
 ├── docs/                 # 架构设计、部署运维与工程规范文档
-├── docker-compose.yml    # 生产级双容器编排配置
+├── docker-compose.yml    # 生产级双容器编排配置（非 root 自适应降权 + Nginx 流式/WS 反代）
+├── .dockerignore         # 容器构建上下文白名单与敏感凭据/跨平台产物隔离
 └── .env.example          # 环境变量配置模板
 ```
 

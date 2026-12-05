@@ -26,25 +26,29 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ALPHAPULSE_PLUGINS_DIR=/app/plugins \
     ALPHAPULSE_HOME_DIR=/app/home
 
-RUN apt-get update && apt-get install -y --no-install-recommends tzdata ca-certificates \
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata ca-certificates gosu \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system alphapulse \
-    && useradd --system --gid alphapulse --create-home alphapulse
+    && groupadd --gid 1000 alphapulse \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin alphapulse
 
 WORKDIR /app/backend
+
+COPY backend/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
+    && chmod +x /usr/local/bin/docker-entrypoint.sh
 
 COPY --from=builder --chown=alphapulse:alphapulse /app/backend/.venv /app/backend/.venv
 COPY --from=builder --chown=alphapulse:alphapulse /app/backend/app /app/backend/app
 COPY --chown=alphapulse:alphapulse plugins /app/plugins
 
-RUN mkdir -p /app/data/lake/parquet /app/home && chown -R alphapulse:alphapulse /app
-
-USER alphapulse
+RUN mkdir -p /app/data/lake/parquet /app/home \
+    && chown alphapulse:alphapulse /app /app/backend /app/data /app/data/lake /app/data/lake/parquet /app/home
 
 EXPOSE 18000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18000/api/v1/system/health', timeout=4)" || exit 1
 
+ENTRYPOINT ["docker-entrypoint.sh"]
 # 因内置 APScheduler 定时调度与盘中 24 帧内存环形队列，生产保持单进程运行
 CMD ["alphapulse", "--host", "0.0.0.0", "--port", "18000", "--log-level", "info"]

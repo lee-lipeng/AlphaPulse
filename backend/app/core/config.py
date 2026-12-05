@@ -14,8 +14,17 @@ from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# 仓库根目录（backend/app/core/config.py 向上四层）
+# 仓库根目录（backend/app/core/config.py 向上四层）；独立安装时自动回退至 ~/.alphapulse 子目录
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+_IS_SOURCE_CHECKOUT = (_REPO_ROOT / "backend" / "pyproject.toml").is_file()
+
+
+def _default_data_dir() -> Path:
+    return (_REPO_ROOT / "data") if _IS_SOURCE_CHECKOUT else (Path.home() / ".alphapulse" / "data")
+
+
+def _default_plugins_dir() -> Path:
+    return (_REPO_ROOT / "plugins") if _IS_SOURCE_CHECKOUT else (Path.home() / ".alphapulse" / "plugins")
 
 
 class Settings(BaseSettings):
@@ -55,8 +64,8 @@ class Settings(BaseSettings):
 
     # 本地数据与配置目录
     home_dir: Path = Field(default_factory=lambda: Path.home() / ".alphapulse")
-    data_dir: Path = Field(default_factory=lambda: _REPO_ROOT / "data")
-    plugins_dir: Path = Field(default_factory=lambda: _REPO_ROOT / "plugins")
+    data_dir: Path = Field(default_factory=_default_data_dir)
+    plugins_dir: Path = Field(default_factory=_default_plugins_dir)
 
     # 数据库连接串（默认零依赖 SQLite，可通过环境变量无痛切换 PostgreSQL）
     database_url: str | None = None

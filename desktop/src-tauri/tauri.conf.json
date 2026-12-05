@@ -24,12 +24,13 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http://127.0.0.1:18000 ws://127.0.0.1:18000 http://localhost:18000 ws://localhost:18000"
+      "csp": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:18000 ws://127.0.0.1:18000 http://localhost:18000 ws://localhost:18000"
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Finance",
     "shortDescription": "全维度 A 股智能投研与交易决策桌面终端",
     "longDescription": "本地优先、零付费数据源、原生集成 AI 助手与社交推送的 A 股全周期投研桌面客户端。",
     "icon": [
@@ -38,6 +39,16 @@
       "icons/128x128@2x.png",
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "wix": {
+        "language": "zh-CN"
+      },
+      "nsis": {
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": false,
+        "installMode": "currentUser"
+      }
+    }
   }
 }
