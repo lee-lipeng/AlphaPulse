@@ -1,35 +1,71 @@
-# AlphaPulse 第三方插件开发指南 (`plugins/`)
+# AlphaPulse 第三方插件开发指南
 
-AlphaPulse 内置热插拔插件发现机制：**无需修改内核代码**，只需在对应子目录下放置 `.py` 模块并导出 `register(manager)` 函数，后端启动时即会自动扫描注册，并在 Web / 桌面端 **「系统设置 → 插件中心」** 中支持动态启用或禁用。
+> [返回项目首页](../README.md) · [系统架构设计](../docs/HLD.md) · [贡献指南](../CONTRIBUTING.md)
 
-> **加载约定**：文件名以 `_` 开头的脚本（例如 `_example_indicator.py`、`_example_strategy.py`）默认作为示例模板跳过加载；复制并去掉前缀 `_` 后重启服务即可生效。
+AlphaPulse 采用**零侵入热插拔插件架构**：无需修改任何核心源码，只需在 `plugins/` 对应子目录下放置 `.py` 模块并导出 `register(manager)` 函数，即可在界面 **「系统配置 → 插件中心」** 点击 **「热重载插件」** 即时生效并动态启停。
+
+> [!NOTE]
+> 文件名以 `_` 开头的脚本（如 `_example_indicator.py`、`_example_strategy.py`）作为参考模板默认跳过加载；复制一份并去掉前缀 `_` 后点击「热重载插件」即可启用。
 
 ---
 
 ## 六大插件扩展点
 
-| 子目录 | 扩展能力 | 需继承基类 | 对应分类枚举 |
-| :--- | :--- | :--- | :--- |
-| `plugins/providers/` | 自定义免费行情 / 历史 K 线 / 公告数据源 | `app.providers.base.BaseDataProvider` | `PluginCategory.PROVIDER` |
-| `plugins/indicators/` | 自定义技术分析指标（输出至个股 K 线与选股） | `app.engines.technical.BaseIndicator` | `PluginCategory.INDICATOR` |
-| `plugins/strategies/` | 自定义量化选股策略（出现在「多策略选股」列表） | `app.strategies.base.BaseStrategy` | `PluginCategory.STRATEGY` |
-| `plugins/notifiers/` | 自定义社交软件 / Webhook / 通知推送渠道 | `app.notifiers.base.BaseNotifier` | `PluginCategory.NOTIFIER` |
-| `plugins/agents/` | 自定义 AI 投研分析师角色（并发介入多空对抗辩论） | `app.ai.base_agent.BaseAnalystAgent` | `PluginCategory.AGENT` |
-| `plugins/tools/` | 自定义统一数据工具（自动同时暴露至 AI 助手 Function Calling、MCP Server 与 `/api/v1/tools/*`） | `app.tools.base.BaseDataTool` | `PluginCategory.TOOL` |
+| 子目录 | 扩展能力 | 继承基类 | 分类枚举 | 参考模板 |
+| :--- | :--- | :--- | :--- | :--- |
+| `plugins/providers/` | 自定义免费行情 / K 线 / 公告数据源 | `app.providers.base.BaseDataProvider` | `PluginCategory.PROVIDER` | — |
+| `plugins/indicators/` | 自定义 K 线主图叠加 / 副图技术指标 | `app.engines.technical.BaseIndicator` | `PluginCategory.INDICATOR` | [_example_indicator.py](indicators/_example_indicator.py) |
+| `plugins/strategies/` | 自定义量化选股与组合回测策略 | `app.strategies.base.BaseStrategy` | `PluginCategory.STRATEGY` | [_example_strategy.py](strategies/_example_strategy.py) |
+| `plugins/notifiers/` | 自定义社交推送 / Webhook 渠道（支持声明式表单） | `app.notifiers.base.BaseNotifier` | `PluginCategory.NOTIFIER` | — |
+| `plugins/agents/` | 自定义多空辩论 AI 分析师角色 | `app.ai.base_agent.BaseAnalystAgent` | `PluginCategory.AGENT` | [_example_agent.py](agents/_example_agent.py) |
+| `plugins/tools/` | 自定义统一数据工具（同步暴露至 AI 副驾驶 / MCP / REST） | `app.tools.base.BaseDataTool` | `PluginCategory.TOOL` | [_example_tool.py](tools/_example_tool.py) |
 
 ---
 
-## 开发步骤（以各扩展点为例）
+## 内置开箱官方插件清单（13 个）
 
-### 1. 自定义技术指标插件 (`plugins/indicators/`)
+以下官方插件已随仓库默认启用，可在 **「系统配置 → 插件中心」** 随时热重载或切换启停：
 
-参考模板：[plugins/indicators/_example_indicator.py](indicators/_example_indicator.py)
+| 扩展类别 | 插件文件 | 核心能力 |
+| :--- | :--- | :--- |
+| **技术指标** | [kama_indicator.py](indicators/kama_indicator.py) | KAMA 考夫曼自适应均线（主图叠加） |
+| **技术指标** | [rsrs_timing.py](indicators/rsrs_timing.py) | RSRS 阻力支撑相对强度择时指标（副图） |
+| **技术指标** | [chan_structure.py](indicators/chan_structure.py) | 缠论笔与中枢上下轨 ZG / ZD（主图叠加） |
+| **选股与回测** | [shrink_pullback_low_risk.py](strategies/shrink_pullback_low_risk.py) | 强势回踩低阻波段策略（同时支持选股与组合回测） |
+| **AI 辩论专家** | [fundamental_auditor.py](agents/fundamental_auditor.py) | 财报质量与排雷审计官（并发接入多空对抗辩论） |
+| **推送渠道** | [telegram_notifier.py](notifiers/telegram_notifier.py) | Telegram Bot API 推送渠道（支持自定义反代） |
+| **推送渠道** | [discord_notifier.py](notifiers/discord_notifier.py) | Discord Webhook 富卡片 Embed 推送渠道 |
+| **推送渠道** | [bark_notifier.py](notifiers/bark_notifier.py) | iOS Bark 极速弹窗推送（P0 信号支持时效提醒） |
+| **统一数据工具** | [alt_alpha_factors.py](tools/alt_alpha_factors.py) | A 股另类预期差因子（股东户数筹码沉淀 / 机构调研 / PEAD） |
+| **统一数据工具** | [reflective_memory_tool.py](tools/reflective_memory_tool.py) | 个人历史交易反思记忆与错题本召回工具 |
+| **统一数据工具** | [etf_rotation_plugin.py](tools/etf_rotation_plugin.py) | 全天候 17 只多资产 ETF 动量轮动、RSRS 择时与溢价雷达 |
+| **统一数据工具** | [convertible_bond_radar.py](tools/convertible_bond_radar.py) | 全市场可转债双低排行、强赎红灯、下修博弈与正股联动雷达 |
+| **统一数据工具** | [factor_ic_lab.py](tools/factor_ic_lab.py) | 本地 DuckDB 单因子 RankIC / IC_IR / 分组多空有效性实验室 |
+
+---
+
+## 快速开发三步走
+
+1. 在 `plugins/<category>/` 下新建非 `_` 开头的 `.py` 文件，继承对应基类并实现核心方法；
+2. 在模块顶层导出 `register(manager: PluginManager) -> None`，通过 `manager.register(PluginDescriptor(...))` 注册插件元数据与实例；
+3. 进入 Web 端 **「系统配置 → 插件中心」** 点击 **「热重载插件」**（或调用 `POST /api/v1/system/plugins/reload`），在页面实时查看加载状态与异常诊断（无需重启后端）。
+
+> [!WARNING]
+> 若插件涉及用户可配置的外部 URL（如自定义推送 Webhook、反代地址），必须在 `validate_config()` 中调用 `app.core.net_guard.validate_outbound_url()` 执行出站 SSRF 防护校验，并将敏感字段名声明在 `secret_fields` 中以确保加密落库与接口脱敏。
+
+---
+
+## 各扩展点代码模板
+
+<details>
+<summary><strong>1. 自定义技术指标插件（plugins/indicators/）</strong></summary>
 
 ```python
 import numpy as np
 import polars as pl
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
 from app.engines.technical import BaseIndicator
+
 
 class Roc20Indicator(BaseIndicator):
     indicator_id = "roc20"
@@ -43,6 +79,7 @@ class Roc20Indicator(BaseIndicator):
             for i, c in enumerate(closes)
         ]
         return {"roc20": vals}
+
 
 def register(manager: PluginManager) -> None:
     manager.register(
@@ -59,18 +96,18 @@ def register(manager: PluginManager) -> None:
     )
 ```
 
----
+</details>
 
-### 2. 自定义量化选股策略插件 (`plugins/strategies/`)
+<details>
+<summary><strong>2. 自定义量化选股策略插件（plugins/strategies/）</strong></summary>
 
-参考模板：[plugins/strategies/_example_strategy.py](strategies/_example_strategy.py)
-
-`evaluate(snapshot)` 接收单只股票的最新因子快照（包含 `close`、`pct_chg`、`ret_5d`、`ret_20d`、`above_ma20`、`above_ma60`、`ma_bullish`、`macd_hist`、`rsi14`、`bias20`、`volume_ratio`、`rps20`、`pocket_pivot`、`pe_ttm`、`pb`、`turnover_rate` 等），返回 `(是否命中, 0~100 评分, 命中理由列表)`：
+`evaluate(snapshot)` 接收单只股票最新因子快照（含 `close`、`pct_chg`、`ret_5d`、`ret_20d`、`above_ma20`、`above_ma60`、`ma_bullish`、`macd_hist`、`rsi14`、`bias20`、`volume_ratio`、`rps20`、`pocket_pivot`、`pe_ttm`、`pb`、`turnover_rate` 等），返回 `(是否命中, 0~100 评分, 命中理由列表)`：
 
 ```python
 from typing import Any
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
 from app.strategies.base import BaseStrategy
+
 
 class GentleUptrendStrategy(BaseStrategy):
     strategy_id = "ext_gentle_uptrend"
@@ -87,6 +124,7 @@ class GentleUptrendStrategy(BaseStrategy):
         )
         return (True, 82.0, ["站上MA20/MA60", "RSI健康区", "温和放量"]) if ok else (False, 0.0, [])
 
+
 def register(manager: PluginManager) -> None:
     strat = GentleUptrendStrategy()
     manager.register(
@@ -102,17 +140,19 @@ def register(manager: PluginManager) -> None:
     )
 ```
 
----
+</details>
 
-### 3. 自定义社交推送通道插件 (`plugins/notifiers/`)
+<details>
+<summary><strong>3. 自定义社交推送通道插件（plugins/notifiers/）</strong></summary>
 
-继承 `app.notifiers.base.BaseNotifier`，实现 `validate_config(config)` 与异步 `send(config, payload)` 即可自动出现在 **「推送通道」** 下拉列表中（如接入 Telegram、Discord、Bark 或内部 IM）：
+继承 `BaseNotifier` 并声明 `config_schema` 与 `secret_fields`，系统前端会自动渲染动态配置表单并对密钥字段执行本地加密与掩码回显：
 
 ```python
 from typing import Any
 import httpx
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
 from app.notifiers.base import BaseNotifier, NotificationPayload
+
 
 class CustomWebhookNotifier(BaseNotifier):
     channel_type = "custom_webhook"
@@ -136,6 +176,7 @@ class CustomWebhookNotifier(BaseNotifier):
             if not (200 <= resp.status_code < 300):
                 raise RuntimeError(f"Webhook HTTP {resp.status_code}: {resp.text[:200]}")
 
+
 def register(manager: PluginManager) -> None:
     notifier = CustomWebhookNotifier()
     manager.register(
@@ -151,30 +192,13 @@ def register(manager: PluginManager) -> None:
     )
 ```
 
----
+</details>
 
-### 4. 自定义数据源插件 (`plugins/providers/`)
+<details>
+<summary><strong>4. 自定义数据源、AI 分析师与统一数据工具说明</strong></summary>
 
-继承 `app.providers.base.BaseDataProvider`，声明 `provider_id`、`display_name`、`priority`（数字越小优先级越高）及支持的能力集 `capabilities`，按需覆写 `fetch_spot_quotes` / `fetch_daily_bars` / `fetch_period_bars` 并在 `register(manager)` 中以 `PluginCategory.PROVIDER` 注册，系统路由与熔断降级器会自动纳管。
+- **数据源插件（`plugins/providers/`）**：继承 `app.providers.base.BaseDataProvider`，声明 `provider_id`、`display_name`、`priority`（越小越优先）与 `capabilities`，按需覆写 `fetch_spot_quotes` / `fetch_daily_bars` / `fetch_period_bars`，系统多源路由与熔断降级器会自动纳管。
+- **AI 分析师插件（`plugins/agents/`）**：参考 [plugins/agents/_example_agent.py](agents/_example_agent.py) 与内置 [fundamental_auditor.py](agents/fundamental_auditor.py)。
+- **统一数据工具插件（`plugins/tools/`）**：参考 [plugins/tools/_example_tool.py](tools/_example_tool.py)；注册后自动同步暴露给右侧 AI 副驾驶 Function Calling、HTTP/Stdio MCP Server 与 Open REST Tool Gateway。
 
----
-
-## 调试与生效验证
-
-1. 将插件文件放入对应子目录（确保不以 `_` 开头），在 Web 端 **「系统设置 → 插件中心」** 点击 **「热重载插件」**（或调用 `POST /api/v1/system/plugins/reload`），无需重启后端即可立即生效；
-2. 内置官方示范插件已开箱启用，可直接在插件中心启停：
-   - `plugins/indicators/kama_indicator.py`（KAMA 自适应均线，主图叠加）
-   - `plugins/indicators/rsrs_timing.py`（RSRS 阻力支撑相对强度，副图指标）
-   - `plugins/indicators/chan_structure.py`（缠论笔与中枢上下轨 ZG/ZD，主图叠加）
-   - `plugins/agents/fundamental_auditor.py`（财报质量与排雷审计官，接入多角色辩论）
-   - `plugins/strategies/shrink_pullback_low_risk.py`（强势回踩低阻波段，支持选股与组合回测）
-   - `plugins/tools/alt_alpha_factors.py`（A 股另类预期差因子：股东户数筹码沉淀 / 机构调研 / PEAD 业绩预告）
-   - `plugins/tools/reflective_memory_tool.py`（历史交易反思记忆与错题召回工具）
-   - `plugins/tools/etf_rotation_plugin.py`（全天候 17 只多资产 ETF 动量轮动、RSRS 择时与跨境溢价风险雷达）
-   - `plugins/tools/convertible_bond_radar.py`（可转债双低排行、强赎红灯预警、下修博弈与高弹性 T+0 联动雷达）
-   - `plugins/tools/factor_ic_lab.py`（本地 DuckDB 单因子 RankIC / IC_IR / 分组多空有效性实验室）
-   - `plugins/notifiers/telegram_notifier.py`（Telegram Bot API 推送渠道）
-   - `plugins/notifiers/discord_notifier.py`（Discord Webhook 富卡片 Embed 推送渠道）
-   - `plugins/notifiers/bark_notifier.py`（iOS Bark 极速弹窗推送渠道）
-3. `plugins/agents/` 模板请参见 [plugins/agents/_example_agent.py](agents/_example_agent.py)；`plugins/tools/` 模板请参见 [plugins/tools/_example_tool.py](tools/_example_tool.py)。
-4. 后端启动日志中出现 `已动态加载 N 个外部扩展插件` 即表示加载成功，打开 **「系统设置 → 插件中心」** 可随时查看版本、热重载或切换启停状态。
+</details>
