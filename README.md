@@ -13,7 +13,12 @@
 [![Tauri 2 (Windows)](https://img.shields.io/badge/Desktop-Windows%20x64-f59e0b?style=flat-square)](desktop/README.md)
 [![Docker Ready](https://img.shields.io/badge/Docker-Compose-0db7ed?style=flat-square)](docs/DEPLOYMENT.md)
 
-[快速开始](#快速开始) · [核心亮点](#核心亮点) · [系统架构](#系统架构) · [工作台一览](#核心工作台) · [Windows 桌面端](desktop/README.md) · [生产部署指南](docs/DEPLOYMENT.md) · [插件开发](plugins/README.md)
+[界面预览](#界面预览) · [快速开始](#快速开始) · [核心亮点](#核心亮点) · [系统架构](#系统架构) · [工作台一览](#核心工作台) · [Windows 桌面端](desktop/README.md) · [生产部署指南](docs/DEPLOYMENT.md) · [插件开发](plugins/README.md)
+
+<br />
+
+<img src="docs/assets/preview-showcase.gif" alt="AlphaPulse 核心工作台实景演示" width="100%" />
+<sub>行情首页驾驶舱 · 个股专业 K 线与历史相似走势 · AI 全工具副驾驶 · 涨停连板与情绪周期 · 宽基 ETF 与国家队监测</sub>
 
 </div>
 
@@ -33,6 +38,48 @@ AlphaPulse 面向个人进阶交易者与本地量化投研爱好者，将 **盘
 - **本地分层数据湖与隐私加密备份**：采用 `MemoryTTLCache + DuckDB/Parquet 数据湖 + SQLite WAL (可选 PostgreSQL)` 三层本地存储，盘后静默增量补齐全市场日线与情绪对账，支持一键导出/幂等还原 `.apbak` 端到端加密备份包。
 - **全工具感知 AI 副驾驶与双向 MCP 生态**：自由接入 DeepSeek / OpenAI / Claude / Gemini / 智谱 / 通义 / Ollama 或本地 Magpie 网关；**41+ 项统一量化工具**同时驱动右侧 AI 副驾驶（`Ctrl+J`）、7+N 节点多空对抗辩论、标准 MCP Server（HTTP & Stdio）与 REST Tool Gateway。
 - **热插拔插件体系与多渠道风控预警**：提供六大 Python 插件扩展点并内置 **13 个官方插件**，支持在界面一键热重载；支持飞书、钉钉、企微/微信、SMTP、Telegram、Discord 与 Bark 推送，内置防刷屏冷却去重与出站 SSRF 防护。
+
+---
+
+## 界面预览
+
+> 点击任意截图可查看 `1440×900` 原生高清界面细节（所有演示界面均基于真实公开市场数据渲染）。
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/assets/preview-overview.png"><img src="docs/assets/preview-overview.png" alt="行情首页驾驶舱" width="100%" /></a><br />
+      <strong>行情首页驾驶舱</strong><br />
+      <sub>全市场涨跌分布 · 五维晴雨表 · 跨日市场深度洞察</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/assets/preview-copilot.png"><img src="docs/assets/preview-copilot.png" alt="专业 K 线与 AI 副驾驶同屏" width="100%" /></a><br />
+      <strong>个股 K 线与全工具 AI 副驾驶同屏</strong><br />
+      <sub>多周期 K 线 · 历史相似走势 · 41+ 数据工具 Function Calling</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <a href="docs/assets/preview-sentiment.png"><img src="docs/assets/preview-sentiment.png" alt="涨停连板天梯与情绪周期" width="100%" /></a><br />
+      <strong>涨停连板与情绪周期</strong><br />
+      <sub>主线题材生命周期时钟 · 连板天梯 · 情绪周期双轴演进</sub>
+    </td>
+    <td align="center" width="50%">
+      <a href="docs/assets/preview-etf.png"><img src="docs/assets/preview-etf.png" alt="宽基 ETF 与国家队监测" width="100%" /></a><br />
+      <strong>宽基 ETF 与国家队监测</strong><br />
+      <sub>18 大宽基 ETF 交易所真实份额 · 净申赎曲线 · 国家队持仓穿透</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><strong>查看更多：个股分析全宽专业 K 线 / CYQ 筹码分布 / 历史相似走势视图</strong></summary>
+
+<p align="center">
+  <a href="docs/assets/preview-technical.png"><img src="docs/assets/preview-technical.png" alt="个股分析专业 K 线与 CYQ 筹码分布" width="100%" /></a>
+</p>
+
+</details>
 
 ---
 

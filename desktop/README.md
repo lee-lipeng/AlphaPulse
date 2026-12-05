@@ -4,6 +4,10 @@
 
 AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端，开箱即享深色交易终端体验、**系统托盘盘中常驻守护**与**本地后端静默拉起/优雅回收**。
 
+<p align="center">
+  <img src="../docs/assets/preview-overview.png" alt="AlphaPulse 桌面终端主界面预览" width="100%" />
+</p>
+
 ## 平台支持状态
 
 | 操作系统 | 支持状态 | 获取与推荐方式 |
