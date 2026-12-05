@@ -10,6 +10,7 @@ COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 
 COPY backend/app ./app
+COPY plugins /app/plugins
 RUN uv sync --frozen --no-dev
 
 

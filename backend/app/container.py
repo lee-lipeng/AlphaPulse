@@ -261,7 +261,15 @@ class AppContainer:
         self.lake.initialize()
         await self.db.initialize()
         self._register_builtin_plugins()
-        ext_count = self.plugin_manager.discover_external_plugins(self.settings.plugins_dir)
+        fallback_roots = (
+            (self.settings.bundled_plugins_dir,)
+            if self.settings.bundled_plugins_dir is not None
+            else ()
+        )
+        ext_count = self.plugin_manager.discover_external_plugins(
+            self.settings.plugins_dir,
+            fallback_roots=fallback_roots,
+        )
         if ext_count > 0:
             logger.info(f"已动态加载 {ext_count} 个外部扩展插件")
 

@@ -15,8 +15,10 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 仓库根目录（backend/app/core/config.py 向上四层）；独立安装时自动回退至 ~/.alphapulse 子目录
+_APP_DIR = Path(__file__).resolve().parents[1]
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _IS_SOURCE_CHECKOUT = (_REPO_ROOT / "backend" / "pyproject.toml").is_file()
+_WHEEL_BUNDLED_PLUGINS_DIR = _APP_DIR / "_bundled_plugins"
 
 
 def _default_data_dir() -> Path:
@@ -25,6 +27,13 @@ def _default_data_dir() -> Path:
 
 def _default_plugins_dir() -> Path:
     return (_REPO_ROOT / "plugins") if _IS_SOURCE_CHECKOUT else (Path.home() / ".alphapulse" / "plugins")
+
+
+def _default_bundled_plugins_dir() -> Path | None:
+    """独立 wheel 安装态（如 uv tool install ./backend）返回随包分发的官方插件目录。"""
+    if not _IS_SOURCE_CHECKOUT and _WHEEL_BUNDLED_PLUGINS_DIR.is_dir():
+        return _WHEEL_BUNDLED_PLUGINS_DIR
+    return None
 
 
 class Settings(BaseSettings):
@@ -66,6 +75,7 @@ class Settings(BaseSettings):
     home_dir: Path = Field(default_factory=lambda: Path.home() / ".alphapulse")
     data_dir: Path = Field(default_factory=_default_data_dir)
     plugins_dir: Path = Field(default_factory=_default_plugins_dir)
+    bundled_plugins_dir: Path | None = Field(default_factory=_default_bundled_plugins_dir)
 
     # 数据库连接串（默认零依赖 SQLite，可通过环境变量无痛切换 PostgreSQL）
     database_url: str | None = None

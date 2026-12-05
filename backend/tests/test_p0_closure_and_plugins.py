@@ -352,6 +352,56 @@ def test_official_plugins_discovery_indicator_meta_and_hot_reload(tmp_path: Path
     assert pm2.get(PluginCategory.INDICATOR, "dyn_test") is None
 
 
+def test_bundled_plugins_fallback_and_user_override(tmp_path: Path) -> None:
+    """验证独立 wheel 安装态：用户空插件目录自动回退加载随包 13 个官方插件，且用户同名文件可无冲突覆写。"""
+    user_plugins_dir = tmp_path / "user_plugins"
+    user_plugins_dir.mkdir(parents=True)
+
+    pm = PluginManager()
+    loaded = pm.discover_external_plugins(user_plugins_dir, fallback_roots=(REPO_PLUGINS_DIR,))
+    assert loaded == 13
+    assert pm.get(PluginCategory.NOTIFIER, "telegram") is not None
+    assert pm.get(PluginCategory.TOOL, "evaluate_factor_ic") is not None
+    assert pm.get(PluginCategory.INDICATOR, "kama") is not None
+
+    # 用户在自己的 plugins 目录放入同名文件覆盖内置官方插件，并新增自定义插件
+    (user_plugins_dir / "indicators").mkdir(parents=True)
+    (user_plugins_dir / "indicators" / "kama_indicator.py").write_text(
+        "from app.core.plugin_manager import PluginCategory, PluginDescriptor\n"
+        "from app.engines.technical import BaseIndicator\n"
+        "class CustomKama(BaseIndicator):\n"
+        "    indicator_id = 'kama'\n"
+        "    name = '自定义覆写KAMA'\n"
+        "    overlay = True\n"
+        "    def compute(self, df): return {'kama': [1.0] * len(df)}\n"
+        "def register(m):\n"
+        "    m.register(PluginDescriptor(plugin_id='kama', name='自定义覆写KAMA', version='9.9.9', category=PluginCategory.INDICATOR, builtin=False, instance=CustomKama()))\n",
+        encoding="utf-8",
+    )
+    (user_plugins_dir / "indicators" / "extra_custom.py").write_text(
+        "from app.core.plugin_manager import PluginCategory, PluginDescriptor\n"
+        "from app.engines.technical import BaseIndicator\n"
+        "class ExtraInd(BaseIndicator):\n"
+        "    indicator_id = 'extra_custom'\n"
+        "    name = '额外用户指标'\n"
+        "    overlay = False\n"
+        "    def compute(self, df): return {'v': [0.0] * len(df)}\n"
+        "def register(m):\n"
+        "    m.register(PluginDescriptor(plugin_id='extra_custom', name='额外用户指标', category=PluginCategory.INDICATOR, builtin=False, instance=ExtraInd()))\n",
+        encoding="utf-8",
+    )
+
+    assert pm.set_enabled(PluginCategory.NOTIFIER, "telegram", False) is True
+    stats = pm.reload_external_plugins(user_plugins_dir, fallback_roots=(REPO_PLUGINS_DIR,))
+    assert stats["loaded"] == 14
+    assert stats["load_errors"] == []
+    kama_desc = pm.get(PluginCategory.INDICATOR, "kama")
+    assert kama_desc is not None and kama_desc.version == "9.9.9"
+    assert pm.get(PluginCategory.INDICATOR, "extra_custom") is not None
+    tg_desc = pm.get(PluginCategory.NOTIFIER, "telegram")
+    assert tg_desc is not None and tg_desc.enabled is False
+
+
 @pytest.mark.asyncio
 async def test_fundamentals_dynamic_periods_and_free_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

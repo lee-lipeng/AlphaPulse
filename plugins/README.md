@@ -5,7 +5,8 @@
 AlphaPulse 采用**零侵入热插拔插件架构**：无需修改任何核心源码，只需在 `plugins/` 对应子目录下放置 `.py` 模块并导出 `register(manager)` 函数，即可在界面 **「系统配置 → 插件中心」** 点击 **「热重载插件」** 即时生效并动态启停。
 
 > [!NOTE]
-> 文件名以 `_` 开头的脚本（如 `_example_indicator.py`、`_example_strategy.py`）作为参考模板默认跳过加载；复制一份并去掉前缀 `_` 后点击「热重载插件」即可启用。
+> - 文件名以 `_` 开头的脚本（如 `_example_indicator.py`、`_example_strategy.py`）作为参考模板默认跳过加载；复制一份并去掉前缀 `_` 后点击「热重载插件」即可启用。
+> - 通过 `uv tool install ./backend` 等方式独立安装后端 wheel 时，仓库内置的 13 个官方插件已随包自动加载；用户新增或同名覆写的自定义插件默认放置于 `~/.alphapulse/plugins/<category>/`（Windows 为 `%USERPROFILE%\.alphapulse\plugins\<category>\`）。
 
 ---
 

@@ -210,7 +210,15 @@ async def list_plugins() -> dict[str, Any]:
 async def reload_plugins() -> dict[str, Any]:
     """热重载外部插件目录（释放旧连接、恢复持久化配置与启停态，并暴露加载异常）。"""
     c = get_container()
-    stats = c.plugin_manager.reload_external_plugins(c.settings.plugins_dir)
+    fallback_roots = (
+        (c.settings.bundled_plugins_dir,)
+        if c.settings.bundled_plugins_dir is not None
+        else ()
+    )
+    stats = c.plugin_manager.reload_external_plugins(
+        c.settings.plugins_dir,
+        fallback_roots=fallback_roots,
+    )
     old_instances = stats.pop("_old_instances", [])
     for inst in old_instances:
         close_fn = getattr(inst, "close", None)

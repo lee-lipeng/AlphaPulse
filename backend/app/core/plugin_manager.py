@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -118,20 +119,44 @@ class PluginManager:
         desc.enabled = enabled
         return True
 
-    def discover_external_plugins(self, plugins_root: Path) -> int:
-        """扫描 `plugins/<category>/*.py` 动态加载外部插件并记录加载异常以便前端排障。"""
+    def discover_external_plugins(
+        self,
+        plugins_root: Path,
+        *,
+        fallback_roots: Sequence[Path] = (),
+    ) -> int:
+        """扫描插件目录动态加载外部及随包官方插件（`plugins_root` 同名文件优先覆盖 `fallback_roots`）。"""
         loaded = 0
         self._load_errors = []
-        if not plugins_root.exists():
+
+        # 按“回退随包目录 -> 用户主插件目录”顺序构建最终待加载清单，确保同名文件仅执行一次且用户目录优先
+        ordered_roots: list[Path] = []
+        seen_resolved: set[Path] = set()
+        for root in (*fallback_roots, plugins_root):
+            if not root.exists():
+                continue
+            resolved = root.resolve()
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+            ordered_roots.append(root)
+
+        if not ordered_roots:
             return 0
 
         for cat in PluginCategory:
-            cat_dir = plugins_root / cat.value
-            if not cat_dir.exists():
-                continue
-            for py_file in sorted(cat_dir.glob("*.py")):
-                if py_file.name.startswith("_"):
+            merged_files: dict[str, Path] = {}
+            for root in ordered_roots:
+                cat_dir = root / cat.value
+                if not cat_dir.exists():
                     continue
+                for py_file in sorted(cat_dir.glob("*.py")):
+                    if py_file.name.startswith("_"):
+                        continue
+                    merged_files[py_file.name] = py_file
+
+            for filename in sorted(merged_files):
+                py_file = merged_files[filename]
                 try:
                     module_name = f"alphapulse_ext_{cat.value}_{py_file.stem}"
                     sys.modules.pop(module_name, None)
@@ -161,7 +186,12 @@ class PluginManager:
                     logger.error(f"加载外部插件失败 [{py_file}]: {err_str}")
         return loaded
 
-    def reload_external_plugins(self, plugins_root: Path) -> dict[str, Any]:
+    def reload_external_plugins(
+        self,
+        plugins_root: Path,
+        *,
+        fallback_roots: Sequence[Path] = (),
+    ) -> dict[str, Any]:
         """热重载外部插件目录：保留用户启停状态，返回旧外部实例供调用方安全关闭资源。"""
         saved_enabled: dict[tuple[PluginCategory, str], bool] = {}
         old_instances: list[Any] = []
@@ -176,7 +206,7 @@ class PluginManager:
                 del cat_map[pid]
                 removed += 1
 
-        loaded = self.discover_external_plugins(plugins_root)
+        loaded = self.discover_external_plugins(plugins_root, fallback_roots=fallback_roots)
         for (cat, pid), was_enabled in saved_enabled.items():
             desc = self.get(cat, pid)
             if desc is not None and not desc.builtin:

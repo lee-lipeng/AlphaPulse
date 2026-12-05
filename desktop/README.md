@@ -37,7 +37,7 @@ AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端�
 
 1. **准备本地后端（二选一）**：
    - **工作区模式**：在克隆的仓库目录中执行 `cd backend && uv sync`，并将 `backend\.venv\Scripts\alphapulse.exe` 绝对路径写入 `%USERPROFILE%\.alphapulse\backend_bin`（执行过 `.\scripts\build-desktop.ps1` 会自动写入）；
-   - **全局安装模式**：在仓库根目录执行 `uv tool install ./backend`（自动安装至 `%USERPROFILE%\.local\bin\alphapulse.exe`，桌面端启动时自动发现）。
+   - **全局安装模式**：在仓库根目录执行 `uv tool install ./backend`（自动安装至 `%USERPROFILE%\.local\bin\alphapulse.exe`，桌面端启动时自动发现；仓库内 13 个官方插件已随后端 wheel 一并打包内置开箱可用，如需新增或覆写自定义插件，直接放入 `%USERPROFILE%\.alphapulse\plugins` 即可）。
 2. **安装桌面客户端**：
    - 前往 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases) 下载：
      - `AlphaPulse_<version>_x64-setup.exe`（**推荐**：NSIS 简体中文向导，当前用户免管理员权限安装）
