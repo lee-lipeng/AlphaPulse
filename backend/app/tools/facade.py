@@ -52,11 +52,11 @@ _INDEX_ALIASES: dict[str, str] = {
     "沪深300": "000300.SH",
     "中证500": "000905.SH",
     "中证1000": "000852.SH",
-    "中证2000": "932000.CSI",
+    "中证2000": "563300.SH",
     "北证50": "899050.BJ",
     "微盘股": "399303.SZ",
 }
-_CODE_HINT_RE = re.compile(r"^(?:SH|SZ|BJ)?\d{6}(?:\.(?:SH|SZ|BJ|CSI))?$", re.IGNORECASE)
+_CODE_HINT_RE = re.compile(r"^(?:SH|SZ|BJ)?\d{6}(?:\.(?:SH|SZ|BJ))?$", re.IGNORECASE)
 
 
 async def resolve_symbol_or_name(container: AppContainer, raw: str) -> tuple[str, str]:
@@ -427,14 +427,11 @@ async def query_kline_with_indicators(
                 symbol=norm.standard, limit=15, local_only=True
             )
             bar_dates = {b["time"] for b in analysis.get("bars", [])}
-            last_bar_date = analysis["bars"][-1]["time"] if analysis.get("bars") else ""
             seen_dates: set[str] = set()
             ev_out: list[dict[str, Any]] = []
             for item in news_res.get("items", []):
                 ev_date = str(item.get("published_at") or "")[:10]
-                if ev_date not in bar_dates:
-                    ev_date = last_bar_date
-                if not ev_date or ev_date in seen_dates:
+                if not ev_date or ev_date not in bar_dates or ev_date in seen_dates:
                     continue
                 seen_dates.add(ev_date)
                 ev_out.append(
@@ -467,7 +464,7 @@ async def query_kline_with_indicators(
             amplitude_pct = round(
                 (quote_obj.high - quote_obj.low) / quote_obj.prev_close * 100.0, 2
             )
-        if quote_obj.volume > 0 and quote_obj.amount > 0:
+        if not norm.is_index and quote_obj.volume > 0 and quote_obj.amount > 0:
             raw_vwap = quote_obj.amount / quote_obj.volume
             if quote_obj.low > 0 and quote_obj.high > 0:
                 if quote_obj.low * 0.95 <= raw_vwap <= quote_obj.high * 1.05:
@@ -645,23 +642,24 @@ async def query_multi_period_resonance(container: AppContainer, symbol: str) -> 
     else:
         items.append({"period": "15m 动能", "signal": "—", "tone": "neutral"})
 
-    micro_map = (
-        container.universe_engine.get_microstructure_map()
-        if getattr(container, "universe_engine", None) is not None
-        else {}
-    )
-    micro = micro_map.get(norm.standard)
-    if micro is not None and micro.vwap > 0:
-        dv = micro.dist_vwap_pct
-        sig_txt = f"均线上 {dv:+.2f}%" if dv >= 0 else f"均线下 {dv:+.2f}%"
-        items.append({"period": "分时 VWAP", "signal": sig_txt, "tone": "up" if dv >= 0 else "down"})
+    # 优先基于最新 quote 快照现算精确 VWAP 偏离；指数无股数 VWAP，改显较今开强弱以免出现无意义横杠
+    if norm.is_index:
+        if quote and quote.price > 0 and quote.open > 0:
+            dv_idx = round((quote.price - quote.open) / quote.open * 100.0, 2)
+            idx_txt = f"今开上 {dv_idx:+.2f}%" if dv_idx >= 0 else f"今开下 {dv_idx:+.2f}%"
+            items.append({"period": "日内强弱", "signal": idx_txt, "tone": "up" if dv_idx >= 0 else "down"})
+        else:
+            items.append({"period": "日内强弱", "signal": "指数无VWAP", "tone": "neutral"})
     elif quote and quote.price > 0 and quote.volume > 0 and quote.amount > 0:
         from app.engines.universe import compute_adaptive_vwap
 
         vw = compute_adaptive_vwap(quote.price, quote.volume, quote.amount, quote.low, quote.high)
-        dv = round((quote.price - vw) / vw * 100.0, 2) if vw > 0 else 0.0
-        sig_txt = f"均线上 {dv:+.2f}%" if dv >= 0 else f"均线下 {dv:+.2f}%"
-        items.append({"period": "分时 VWAP", "signal": sig_txt, "tone": "up" if dv >= 0 else "down"})
+        if vw > 0 and abs(vw - quote.price) / quote.price <= 0.35:
+            dv = round((quote.price - vw) / vw * 100.0, 2)
+            sig_txt = f"均线上 {dv:+.2f}%" if dv >= 0 else f"均线下 {dv:+.2f}%"
+            items.append({"period": "分时 VWAP", "signal": sig_txt, "tone": "up" if dv >= 0 else "down"})
+        else:
+            items.append({"period": "分时 VWAP", "signal": "—", "tone": "neutral"})
     else:
         items.append({"period": "分时 VWAP", "signal": "—", "tone": "neutral"})
 

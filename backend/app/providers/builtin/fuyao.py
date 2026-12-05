@@ -7,12 +7,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import date, datetime
 from typing import Any
 
-from app.core.calendar import CN_TZ
+import httpx
+
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.http import create_direct_async_client
-from app.core.symbol import normalize_symbol
+from app.core.symbol import normalize_symbol, safe_float, safe_opt_float
 from app.providers.base import (
     BaseDataProvider,
     DailyBar,
@@ -31,19 +34,20 @@ class FuyaoProvider(BaseDataProvider):
     description = "同花顺官方免费开发者 REST/MCP 数据源，配置免费 API Key 后作为高优先数据源激活"
     priority = 10
     requires_api_key = True
+    # 扶摇 REST 行情接口覆盖沪深京 A 股个股快照与历史日 K（指数/ETF 交由全品种免费直连源）
     capabilities = {
         DataCapability.SPOT_QUOTE,
         DataCapability.DAILY_BAR,
-        DataCapability.INDEX_DAILY_BAR,
     }
 
     def __init__(self, api_key: str | None = None, base_url: str = "https://fuyao.aicubes.cn/api") -> None:
         self._api_key = (api_key or "").strip()
         self._base_url = base_url.rstrip("/")
-        self._bucket = AsyncTokenBucket(rate_per_sec=4.0, capacity=8, jitter_sec=0.02)
+        # 平滑令牌桶防后台水合突发触发上游限流
+        self._bucket = AsyncTokenBucket(rate_per_sec=3.5, capacity=6, jitter_sec=0.03)
         self._client = create_direct_async_client(
-            timeout_sec=4.0,
-            connect_timeout_sec=1.8,
+            timeout_sec=5.5,
+            connect_timeout_sec=2.0,
             headers={"Accept": "application/json"},
         )
 
@@ -59,28 +63,49 @@ class FuyaoProvider(BaseDataProvider):
     async def _request(self, path: str, params: dict[str, Any]) -> Any:
         if not self._api_key:
             raise RuntimeError("未配置同花顺扶摇 API Key")
-        await self._bucket.acquire()
-        resp = await self._client.get(
-            f"{self._base_url}{path}",
-            params=params,
-            headers={"X-api-key": self._api_key},
-        )
-        resp.raise_for_status()
-        payload = resp.json()
+        url = f"{self._base_url}{path}"
+        headers = {"X-api-key": self._api_key}
+        last_exc: Exception | None = None
+
+        for attempt in range(2):
+            await self._bucket.acquire()
+            try:
+                resp = await self._client.get(url, params=params, headers=headers)
+                status_code = getattr(resp, "status_code", 200)
+                if status_code in (429, 502, 503, 504) and attempt == 0:
+                    await asyncio.sleep(0.28)
+                    continue
+                resp.raise_for_status()
+                try:
+                    payload = resp.json()
+                except ValueError as exc:
+                    raise RuntimeError(f"扶摇返回非 JSON 响应 (HTTP {status_code})") from exc
+                break
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.22)
+                    continue
+                raise
+        else:
+            raise last_exc or RuntimeError("扶摇请求重试失败")
+
         # 扶摇统一信封格式：{"code": 0, "message": "success", "data": ...}
         if isinstance(payload, dict) and payload.get("code", 0) != 0:
             code_val = payload.get("code")
             msg_val = str(payload.get("message") or "")
-            # DATA-FIX-09：code=3001 (Target not found) 或参数方言不兼容时静默移交降级源，不计入熔断故障
+            low_msg = msg_val.lower()
+            # 3001(Target not found) / 1002(Unknown thscode 等不支持标的) / interval 方言不兼容静默移交降级源，不计入熔断
             if (
                 code_val == 3001
-                or "target not found" in msg_val.lower()
-                or (code_val == 1001 and "interval" in msg_val.lower())
+                or "target not found" in low_msg
+                or (code_val == 1002 and "unknown thscode" in low_msg)
+                or (code_val == 1001 and "interval" in low_msg)
             ):
-                raise ProviderUnsupportedError(f"扶摇不支持当前查询标的/路径 (code={code_val}): {msg_val}")
-            raise RuntimeError(
-                f"扶摇接口返回业务错误 code={code_val}: {msg_val}"
-            )
+                raise ProviderUnsupportedError(
+                    f"扶摇不支持当前查询标的/路径 (code={code_val}): {msg_val}"
+                )
+            raise RuntimeError(f"扶摇接口返回业务错误 code={code_val}: {msg_val}")
         return payload.get("data", payload) if isinstance(payload, dict) else payload
 
     async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
@@ -152,7 +177,7 @@ class FuyaoProvider(BaseDataProvider):
                         amount=raw_amt,
                         turnover_rate=_safe_opt_float(item.get("turnoverRatio") or item.get("turnover_rate")),
                         source=self.provider_id,
-                        updated_at=datetime.now(CN_TZ),
+                        updated_at=trading_calendar.effective_quote_datetime(),
                     )
                 )
         return results
@@ -165,17 +190,28 @@ class FuyaoProvider(BaseDataProvider):
         is_index: bool = False,
         adjust: str = "qfq",
     ) -> list[DailyBar]:
-        """调用扶摇历史日 K 接口（`/a-share/prices/historical`），自动适配复权、interval 与股数量纲。"""
+        """调用扶摇历史日 K 接口（`/a-share/prices/historical`），严格采用毫秒 Unix 时间戳协议。"""
         norm = normalize_symbol(symbol, is_index=is_index)
         if is_index or norm.board.value in ("index", "etf"):
             raise ProviderUnsupportedError("指数/ETF 历史 K 线交由全品种直连源获取")
         adj_map = {"qfq": "forward", "hfq": "backward", "none": "none"}
+        # 扶摇官方协议要求 start / end 为毫秒级 Unix 时间戳（按北京时间自然日起止计算）
+        start_ms = int(
+            datetime(start_date.year, start_date.month, start_date.day, 0, 0, 0, tzinfo=CN_TZ).timestamp()
+            * 1000
+        )
+        end_ms = int(
+            datetime(
+                end_date.year, end_date.month, end_date.day, 23, 59, 59, 999000, tzinfo=CN_TZ
+            ).timestamp()
+            * 1000
+        )
         data = await self._request(
             "/a-share/prices/historical",
             {
                 "thscode": norm.standard,
-                "start": start_date.strftime("%Y%m%d"),
-                "end": end_date.strftime("%Y%m%d"),
+                "start": start_ms,
+                "end": end_ms,
                 "interval": "1d",
                 "adjust": adj_map.get(adjust, "forward"),
             },
@@ -187,35 +223,74 @@ class FuyaoProvider(BaseDataProvider):
             if isinstance(data, dict)
             else []
         )
-        bars: list[DailyBar] = []
+        parsed_by_date: dict[date, DailyBar] = {}
         for row in rows:
-            dt_str = str(row.get("trade_date") or row.get("time") or row.get("date") or "")[:10]
-            if not dt_str:
+            if not isinstance(row, dict):
                 continue
-            if len(dt_str) == 8 and dt_str.isdigit():
-                dt_str = f"{dt_str[:4]}-{dt_str[4:6]}-{dt_str[6:8]}"
+            bar_date = _parse_fuyao_bar_date(row)
+            if bar_date is None or bar_date < start_date or bar_date > end_date:
+                continue
             close_p = _safe_float(row.get("close_price") or row.get("close"))
+            if close_p <= 0:
+                continue
+            open_p = _safe_float(row.get("open_price") or row.get("open")) or close_p
+            high_p = max(_safe_float(row.get("high_price") or row.get("high")), open_p, close_p)
+            raw_low = _safe_float(row.get("low_price") or row.get("low"))
+            low_p = min(raw_low, open_p, close_p) if raw_low > 0 else min(open_p, close_p)
             raw_vol = _safe_float(row.get("volume"))
             raw_amt = _safe_float(row.get("turnover") or row.get("amount"))
-            bars.append(
-                DailyBar(
-                    symbol=norm.standard,
-                    trade_date=date.fromisoformat(dt_str),
-                    open=_safe_float(row.get("open_price") or row.get("open")),
-                    high=_safe_float(row.get("high_price") or row.get("high")),
-                    low=_safe_float(row.get("low_price") or row.get("low")),
-                    close=close_p,
-                    volume=_normalize_volume_shares(raw_vol, raw_amt, close_p),
-                    amount=raw_amt,
-                    pct_chg=_safe_opt_float(row.get("price_change_ratio_pct") or row.get("pct_chg")),
-                    turnover_rate=_safe_opt_float(row.get("turnover_rate") or row.get("turnoverRatio")),
-                    adj_factor=_safe_float(row.get("adj_factor"), default=1.0),
-                )
+            parsed_by_date[bar_date] = DailyBar(
+                symbol=norm.standard,
+                trade_date=bar_date,
+                open=round(open_p, 4),
+                high=round(high_p, 4),
+                low=round(low_p, 4),
+                close=round(close_p, 4),
+                volume=_normalize_volume_shares(raw_vol, raw_amt, close_p),
+                amount=round(raw_amt, 2),
+                pct_chg=_safe_opt_float(row.get("price_change_ratio_pct") or row.get("pct_chg")),
+                turnover_rate=_safe_opt_float(row.get("turnover_rate") or row.get("turnoverRatio")),
+                # 已请求前/后复权价格时强制置 adj_factor=1.0，避免下游数据湖二次乘算复权因子
+                adj_factor=(
+                    1.0
+                    if adjust in ("qfq", "hfq")
+                    else _safe_float(row.get("adj_factor"), default=1.0)
+                ),
             )
+
+        bars = [parsed_by_date[d] for d in sorted(parsed_by_date.keys())]
+        # 扶摇历史日 K 行默认不返回 pct_chg，按前一日收盘价顺次补全
+        prev_close: float | None = None
+        for b in bars:
+            if b.pct_chg is None and prev_close is not None and prev_close > 0:
+                b.pct_chg = round((b.close - prev_close) / prev_close * 100.0, 2)
+            prev_close = b.close
         return bars
 
     async def close(self) -> None:
         await self._client.aclose()
+
+
+def _parse_fuyao_bar_date(row: dict[str, Any]) -> date | None:
+    """解析扶摇历史 K 线交易日（优先使用 `date_ms` 毫秒时间戳按北京时间转换，兼容字符串日期）。"""
+    date_ms = row.get("date_ms")
+    if date_ms not in (None, ""):
+        try:
+            ts_val = float(date_ms)
+            if ts_val > 1e11:
+                ts_val /= 1000.0
+            return datetime.fromtimestamp(ts_val, tz=CN_TZ).date()
+        except (TypeError, ValueError, OSError):
+            pass
+    dt_str = str(row.get("trade_date") or row.get("time") or row.get("date") or "").strip()[:10]
+    if not dt_str:
+        return None
+    if len(dt_str) == 8 and dt_str.isdigit():
+        dt_str = f"{dt_str[:4]}-{dt_str[4:6]}-{dt_str[6:8]}"
+    try:
+        return date.fromisoformat(dt_str)
+    except ValueError:
+        return None
 
 
 def _normalize_volume_shares(vol_raw: float, amount: float, price: float) -> float:
@@ -232,14 +307,8 @@ def _normalize_volume_shares(vol_raw: float, amount: float, price: float) -> flo
 
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
-    try:
-        return float(val) if val not in (None, "", "-") else default
-    except (TypeError, ValueError):
-        return default
+    return safe_float(val, default)
 
 
 def _safe_opt_float(val: Any) -> float | None:
-    try:
-        return float(val) if val not in (None, "", "-") else None
-    except (TypeError, ValueError):
-        return None
+    return safe_opt_float(val)

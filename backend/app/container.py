@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -26,7 +28,8 @@ from app.core.config import Settings, get_settings
 from app.core.crypto import SecretCipher
 from app.core.event_bus import EventBus, event_bus
 from app.core.http import patch_mini_racer_thread_safety, shared_http_pool
-from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager, plugin_manager
+from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
+from app.engines.auto_sync import AutoLakeSyncService
 from app.engines.automation import AutomationAlertEngine
 from app.engines.backtest import PortfolioBacktestEngine
 from app.engines.etf_national import NationalEtfEngine
@@ -58,10 +61,10 @@ from app.providers.builtin.sina import SinaQuoteProvider
 from app.providers.builtin.tdx import TdxNativeProvider
 from app.providers.builtin.tencent import TencentQuoteProvider
 from app.providers.router import DataRouter
-from app.storage.cache import MemoryTTLCache, hot_cache
+from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
-from app.storage.models import ProviderConfig
+from app.storage.models import ProviderConfig, SystemSetting
 from app.tools.builtin import register_builtin_tools
 from app.tools.registry import AlphaPulseToolRegistry
 
@@ -73,13 +76,13 @@ class AppContainer:
         self.settings = settings or get_settings()
         self.cipher = SecretCipher(self.settings.master_key_path)
         self.event_bus: EventBus = event_bus
-        self.plugin_manager: PluginManager = plugin_manager
-        self.cache: MemoryTTLCache = hot_cache
+        self.plugin_manager: PluginManager = PluginManager()
+        self.cache: MemoryTTLCache = MemoryTTLCache()
         self.db = DatabaseManager(self.settings.sqlite_url)
         self.lake = MarketDataLake(self.settings.duckdb_path, self.settings.parquet_dir)
         self.data_router = DataRouter(self.plugin_manager)
         self.technical_engine = TechnicalEngine(self.plugin_manager)
-        self.market_sync = MarketSyncService(self.data_router, self.lake, self.db)
+        self.market_sync = MarketSyncService(self.data_router, self.lake, self.db, self.cache)
         self.llm_config_mgr = LLMConfigManager(self.settings.llm_config_path, self.cipher)
         self.llm_gateway = LLMGatewayService(self.llm_config_mgr)
         self.notifier_dispatcher = NotifierDispatcher(self.plugin_manager, self.db, self.cipher)
@@ -230,8 +233,23 @@ class AppContainer:
             tool_registry=self.tool_registry,
         )
         self.mcp_server = AlphaPulseMcpServer(self, registry=self.tool_registry)
-        self.scheduler = AsyncIOScheduler(timezone=CN_TZ)
+        self.auto_sync = AutoLakeSyncService(self)
+        self._startup_sync_task: asyncio.Task[Any] | None = None
+        self.scheduler = AsyncIOScheduler(
+            timezone=CN_TZ,
+            job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 120},
+        )
         self._started = False
+
+    async def _run_startup_auto_sync(self) -> None:
+        """启动后短暂延迟 3 秒静默追平所有落后行情表，不阻塞首屏响应。"""
+        try:
+            await asyncio.sleep(3.0)
+            await self.auto_sync.run_catchup_cycle(reason="startup")
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"启动自动入库自检异常: {exc}")
 
     async def startup(self) -> None:
         """执行全链路启动初始化。"""
@@ -248,9 +266,16 @@ class AppContainer:
             logger.info(f"已动态加载 {ext_count} 个外部扩展插件")
 
         await self._restore_provider_configs()
+        await self.restore_plugin_states()
         self.llm_config_mgr.load()
         self.llm_config_mgr.start_watcher()
         self._configure_scheduler()
+        if (
+            self.settings.auto_sync_enabled
+            and self.settings.env != "test"
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            self._startup_sync_task = asyncio.create_task(self._run_startup_auto_sync())
         self._started = True
         logger.info("AlphaPulse 后端微内核启动完成")
 
@@ -258,8 +283,18 @@ class AppContainer:
         """优雅释放所有后台任务与连接池。"""
         if not self._started:
             return
+        if self._startup_sync_task is not None and not self._startup_sync_task.done():
+            self._startup_sync_task.cancel()
+            try:
+                await self._startup_sync_task
+            except asyncio.CancelledError:
+                pass
+            self._startup_sync_task = None
         if self.scheduler.running:
             self.scheduler.shutdown(wait=False)
+        backfill_task = getattr(self.national_etf_engine, "_backfill_task", None)
+        if backfill_task is not None and not backfill_task.done():
+            backfill_task.cancel()
         await self.llm_config_mgr.stop_watcher()
         await self.cache.clear()
         await self.options_engine.close()
@@ -318,8 +353,8 @@ class AppContainer:
             )
 
     async def _restore_provider_configs(self) -> None:
-        """从 SQLite 恢复用户已保存的加密数据源配置（例如扶摇 API Key）。"""
-        async with self.db.session() as sess:
+        """从 SQLite 恢复用户已保存的加密数据源配置与自定义优先级。"""
+        async with self.db.read_session() as sess:
             rows = (await sess.execute(select(ProviderConfig))).scalars().all()
         for row in rows:
             try:
@@ -328,10 +363,67 @@ class AppContainer:
                     raw_cfg["api_key"] = self.cipher.decrypt(str(raw_cfg["api_key"]))
                     if row.provider_id == "fuyao":
                         self.fuyao_mcp.configure(api_key=str(raw_cfg["api_key"]))
+                desc = self.plugin_manager.get(PluginCategory.PROVIDER, row.provider_id)
+                if desc is not None and desc.instance is not None and row.priority is not None:
+                    desc.instance.priority = int(row.priority)
                 self.data_router.configure_provider(row.provider_id, raw_cfg)
                 self.plugin_manager.set_enabled(PluginCategory.PROVIDER, row.provider_id, row.enabled)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"恢复数据源配置失败 [{row.provider_id}]: {exc}")
+
+    async def restore_plugin_states(self) -> None:
+        """从 SQLite 恢复全部插件的持久化启停状态。"""
+        try:
+            async with self.db.read_session() as sess:
+                row = await sess.scalar(
+                    select(SystemSetting).where(SystemSetting.key == "plugin_enabled_map")
+                )
+            if row is None or not row.value:
+                return
+            state_map = json.loads(row.value)
+            if not isinstance(state_map, dict):
+                return
+            for key, enabled in state_map.items():
+                if ":" not in str(key):
+                    continue
+                cat_str, pid = str(key).split(":", 1)
+                try:
+                    cat = PluginCategory(cat_str)
+                except ValueError:
+                    continue
+                self.plugin_manager.set_enabled(cat, pid, bool(enabled))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"恢复插件启停状态失败: {exc}")
+
+    async def persist_plugin_state(self, category: PluginCategory, plugin_id: str, enabled: bool) -> None:
+        """将单个插件的启停状态持久化至 SQLite SystemSetting。"""
+        from datetime import UTC, datetime
+
+        async with self.db.session() as sess:
+            row = await sess.scalar(
+                select(SystemSetting).where(SystemSetting.key == "plugin_enabled_map")
+            )
+            state_map: dict[str, bool] = {}
+            if row is not None and row.value:
+                try:
+                    loaded = json.loads(row.value)
+                    if isinstance(loaded, dict):
+                        state_map = {str(k): bool(v) for k, v in loaded.items()}
+                except json.JSONDecodeError:
+                    state_map = {}
+            state_map[f"{category.value}:{plugin_id}"] = bool(enabled)
+            encoded = json.dumps(state_map, ensure_ascii=False)
+            if row is None:
+                sess.add(
+                    SystemSetting(
+                        key="plugin_enabled_map",
+                        value=encoded,
+                        updated_at=datetime.now(UTC),
+                    )
+                )
+            else:
+                row.value = encoded
+                row.updated_at = datetime.now(UTC)
 
     def _configure_scheduler(self) -> None:
         """配置交易日历感知的定时同步任务（盘前证券目录刷新）。"""
@@ -411,9 +503,25 @@ class AppContainer:
             if not trading_calendar.is_trading_day():
                 return
             try:
-                await self.universe_engine.persist_eod_snapshot_to_lake()
+                await self.auto_sync.run_catchup_cycle(force=False, reason="eod_1512")
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"盘后全市场快照批量落湖失败: {exc}")
+                logger.warning(f"盘后全链路自动入库失败: {exc}")
+
+        async def _periodic_auto_sync_guard() -> None:
+            if not self.settings.auto_sync_enabled or os.environ.get("PYTEST_CURRENT_TEST"):
+                return
+            try:
+                await self.auto_sync.run_catchup_cycle(force=False, reason="periodic_30m")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"周期自动入库巡检异常: {exc}")
+
+        self.scheduler.add_job(
+            _periodic_auto_sync_guard,
+            trigger="interval",
+            minutes=30,
+            id="periodic_market_auto_sync_guard",
+            replace_existing=True,
+        )
 
         self.scheduler.add_job(
             self.intraday_strategy_engine.record_tail_t1_signals,
@@ -472,6 +580,24 @@ class AppContainer:
             hour=15,
             minute=35,
             id="auto_daily_review_push",
+            replace_existing=True,
+        )
+
+        # 18:30 龙虎榜与盘后公告披露完毕后自动刷新当日完整版复盘快照（OPT-21 二次固化）
+        async def _daily_post_lhb_review_refresh() -> None:
+            if not trading_calendar.is_trading_day():
+                return
+            try:
+                await self.short_term_engine.get_daily_review(force_refresh=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"18:30 龙虎榜完整版复盘快照固化失败: {exc}")
+
+        self.scheduler.add_job(
+            _daily_post_lhb_review_refresh,
+            trigger="cron",
+            hour=18,
+            minute=30,
+            id="daily_review_post_lhb_sync",
             replace_existing=True,
         )
 

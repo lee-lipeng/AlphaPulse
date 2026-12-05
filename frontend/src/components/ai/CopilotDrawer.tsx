@@ -5,7 +5,7 @@
  * - 左边缘支持拖拽调节宽度（360px–560px，自动持久化）；会话保存于 sessionStorage。
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -55,60 +55,73 @@ interface Props {
 const SESSION_KEY = "alphapulse.copilot.entries.v2";
 
 const CONTEXT_PROMPTS: Record<string, string[]> = {
-  市场全景: [
-    "结合当前页面指数、涨跌分布中位数与黄白线剪刀差，研判今天盘面风格和仓位建议。",
-    "帮我体检一下我当前的模拟持仓与自选股，哪些标的触发了风险或止盈信号？",
-    "查一下今天最新的 S/A 级重要消息面催化与主力资金主线方向。",
+  行情首页: [
+    "结合当前页面指数、涨跌家数分布与大盘建议仓位，研判今天盘面风格和操作策略。",
+    "帮我检查一下我当前的模拟持仓与自选股，哪些股票触发了止损或价格提醒？",
+    "查一下今天最新的重要财经资讯与主力资金净流入方向。",
   ],
-  盘中实战策略: [
-    "结合当前盘中红绿灯总闸门和七大策略实时命中信号，现在有哪些高性价比机会？",
-    "看看冲板封单质量榜和防炸衰减雷达，哪些连板股封单稳固、哪些有炸板风险？",
-    "检查一下我持仓股今天的盘中做T信号与防守价位。",
+  盘中机会: [
+    "结合当前大盘环境提示和盘中触发的重点机会，现在有哪些高性价比标的？",
+    "看看涨停封单情况，哪些连板股封单较稳、哪些有炸板风险？",
+    "检查一下我持仓股今天的盘中做T机会与防守价位。",
   ],
   集合竞价: [
-    "列出今天集合竞价真弱转强与爆量抢筹前排真实标的，结合题材给出早盘盯盘优先级。",
-    "今天竞价核按钮标的有哪些？结合隔夜外盘和盘前作战图判断开盘基调。",
+    "列出今天集合竞价真弱转强与爆量抢筹前排真实标的，结合板块给出早盘盯盘优先级。",
+    "今天竞价大跌低开的股票有哪些？结合隔夜外盘判断开盘基调。",
     "帮我分析当前页面竞价最强板块与龙头承接预期。",
   ],
-  异动与资金: [
-    "结合今日两市预测成交额、板块共振和个股主力净流入前十，拆解今天真正的主线资金方向。",
+  资金异动: [
+    "结合今日两市预测成交额、领涨板块和个股主力净流入前十，拆解今天真正的主线资金方向。",
     "当前有哪些板块或个股出现了量价资金背离警示？需要规避什么风险？",
-    "查一下主力净流入前 3 名股票的技术形态与相关消息面催化。",
+    "查一下主力净流入前 3 名股票的技术形态与相关消息面。",
   ],
-  连板与情绪: [
-    "详细拆解今天的完整连板天梯各高度标的、分层晋级率与涨停/炸板/跌停池结构。",
-    "当前情绪温度与最高连板高度是否匹配？有哪些高标触发了监管异动红线？",
-    "结合今日龙虎榜焦点席位和主线题材生命周期，现在适合龙头接力还是低吸首板？",
+  涨停连板: [
+    "详细拆解今天的连板高度分布、晋级率与涨停/炸板/跌停池结构。",
+    "当前市场情绪温度与最高连板高度是否匹配？有哪些高标触发了监管异动红线？",
+    "结合今日龙虎榜焦点席位和主线板块，现在适合龙头接力还是低吸首板？",
   ],
-  趋势与左右侧: [
-    "结合多指数趋势阶段、市场宽度与申万行业 RRG 强弱象限，当前占优风格与领先行业是什么？",
-    "结合当前焦点标的的左右侧评测、ATR 止损与盈亏比，分析左侧潜伏还是右侧突破更优。",
+  趋势与板块: [
+    "结合多指数趋势阶段、涨跌宽度与申万行业强弱轮动，当前占优风格与领先行业是什么？",
+    "结合当前焦点标的的走势评测、止损位与盈亏比，分析低吸潜伏还是突破跟随更优。",
     "查一下当前股债性价比 ERP 与 IF/IC/IM 期指基差贴水状态。",
   ],
-  国家队与宽基: [
-    "拆解当前 18 大宽基 ETF 1D/5D/20D 份额净申购资金流向，大盘蓝筹与中小盘谁在获资金增配？",
-    "当前国家队三因子疑似护盘评分处于什么级别？最新报告期汇金/证金持仓有何变化？",
-    "结合当前焦点宽基 ETF 的份额曲线与大盘情绪，给出中期仓位配置思路。",
+  "ETF与国家队": [
+    "拆解当前 18 大宽基 ETF 近 1/5/20 日份额净申购资金流向，大盘蓝筹与中小盘谁在获资金增配？",
+    "当前国家队护盘评分处于什么级别？最新报告期汇金/证金持仓有何变化？",
+    "监测跨境 ETF 实时溢价风险，哪些品种存在明显高溢价回调风险？",
   ],
-  消息与公告: [
-    "汇总当前三源快讯中最核心的 S/A 级催化事件，哪些题材利好最具持续性？",
-    "帮我结合最新消息面与今日连板涨停池，找出消息催化与资金共振最强的方向。",
+  资讯与公告: [
+    "汇总当前三源快讯中最核心的重要利好事件，哪些板块催化最具持续性？",
+    "帮我结合最新消息面与今日涨停池，找出消息面与资金共振最强的方向。",
     "近期有哪些偏利空的宏观或行业消息需要防范？",
   ],
   个股分析: [
-    "深度分析当前焦点标的：整合 K 线技术指标、多周期共振、筹码、估值财报、公告排雷与最新消息给出全面研判。",
-    "结合当前标的交易作战卡与左右侧评分，给出具体介入区间、证伪止损位与目标盈亏比。",
-    "查看当前标的今日逐笔大单流向与五档盘口，主力是在吸筹还是派发？",
+    "深度分析当前焦点股票：整合 K 线指标、多周期走势、筹码成本、财报估值、最新公告与消息给出全面研判。",
+    "结合当前股票的买卖价位参考，给出具体关注区间、止损位与目标盈亏比。",
+    "查看当前股票今日逐笔大单流向与五档盘口，主力是在吸筹还是派发？",
   ],
-  策略选股工厂: [
-    "结合当前页面选股命中结果与大盘情绪周期，帮我从命中标的中进一步精选 3 只并说明逻辑。",
+  条件选股: [
+    "结合当前页面选股结果与大盘环境，帮我进一步精选 3 只并说明逻辑。",
     "用“站上20日线且均线多头排列、成交额大于20亿、放量”帮我跑一次选股并分析胜率。",
-    "对比当前市场环境下右侧趋势突破与左侧超跌回归哪类策略更占优？",
+    "对比当前市场环境下右侧趋势突破与左侧超跌反弹哪类策略更占优？",
   ],
-  多角色投研: [
-    "汇总近期已归档的多角色投研报告及发布后的真实收益回溯表现。",
-    "帮我查询一下当前系统健康、可用数据源状态与已注册的数据工具概览。",
-    "结合大盘情绪与主线资金，推荐今天最值得深度多空辩论的 2 只核心标的。",
+  "AI 深度研报": [
+    "汇总近期已归档的 AI 深度研报及发布后的真实涨跌回溯表现。",
+    "帮我查询一下当前系统健康状态与已启用的数据源概览。",
+    "结合大盘情绪与主线资金，推荐今天最值得做深度分析的 2 只核心股票。",
+  ],
+  期权与期指: [
+    "拆解当前焦点 ETF 期权的 PCR、最大痛点与波动率分位，给出压力支撑参考。",
+    "分析中金所 IF/IC/IM 股指期货席位多空净变动，机构主力是在加多还是加空？",
+    "对比今日 ETF 期权大户方向与大盘现货走势是否存在预期差。",
+  ],
+  预警与推送: [
+    "检查我当前启用的盘中预警规则与最新推送记录，有没有遗漏关键止损提醒？",
+    "为我生成一份今日自选股与模拟持仓的简明摘要。",
+  ],
+  系统设置: [
+    "帮我检查当前行情数据源健康度、本地历史数据覆盖率与已加载插件列表。",
+    "目前哪些免费行情源响应最快、是否存在熔断降级？",
   ],
   每日复盘: [
     "结合当前复盘日期的大盘量能、情绪、连板梯队、龙虎榜与次日锚定观察池，做一份核心作战总结。",
@@ -255,19 +268,53 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
   const listRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevCtxRef = useRef<string>(`${pageContext}|${focusSymbol}`);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const persistTimerRef = useRef<number | undefined>(undefined);
+  const stickToBottomRef = useRef(true);
 
-  useEffect(() => {
-    return () => abortRef.current?.abort();
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+
+  const finalizeRunningTraces = useCallback((reason: string) => {
+    setEntries((prev) => {
+      const idx = prev.length - 1;
+      const last = prev[idx];
+      if (!last || last.kind !== "message" || last.role !== "assistant" || !last.toolTraces?.length) {
+        return prev;
+      }
+      if (!last.toolTraces.some((t) => t.status === "running")) return prev;
+      const patchedTraces = last.toolTraces.map((t) =>
+        t.status === "running" ? { ...t, status: "error" as const, error: reason } : t
+      );
+      return [...prev.slice(0, idx), { ...last, toolTraces: patchedTraces }];
+    });
   }, []);
 
-  // 持久化会话到 sessionStorage
   useEffect(() => {
-    try {
-      window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(entries.slice(-40)));
-    } catch {
-      // ignore
-    }
-  }, [entries]);
+    return () => {
+      abortRef.current?.abort();
+      resizeCleanupRef.current?.();
+      window.clearTimeout(persistTimerRef.current);
+      try {
+        window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(entriesRef.current.slice(-40)));
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
+
+  // 防抖持久化会话到 sessionStorage（避免 SSE 流式每 token 触发 50~200 次/秒同步序列化）
+  useEffect(() => {
+    window.clearTimeout(persistTimerRef.current);
+    const delay = streaming ? 600 : 120;
+    persistTimerRef.current = window.setTimeout(() => {
+      try {
+        window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(entries.slice(-40)));
+      } catch {
+        // ignore
+      }
+    }, delay);
+  }, [entries, streaming]);
 
   // 当页面或焦点标的变化且已有对话历史时，插入上下文切换分隔线
   useEffect(() => {
@@ -286,9 +333,11 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
     });
   }, [pageContext, focusSymbol]);
 
+  // 仅当用户原本贴近底部时自动跟随滚动，允许流式输出期间向上回看历史消息不被强拉
   useEffect(() => {
-    if (listRef.current) {
-      listRef.current.scrollTop = listRef.current.scrollHeight;
+    const el = listRef.current;
+    if (el && stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
     }
   }, [entries, open]);
 
@@ -421,6 +470,7 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
             setStreaming(false);
           },
           onError: (msg) => {
+            finalizeRunningTraces("连接中断");
             updateLastAssistant((last) => ({
               ...last,
               content: last.content ? `${last.content}\n\n> 请求中断：${msg}` : `请求中断：${msg}`,
@@ -439,6 +489,7 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startX = e.clientX;
     const startW = width;
     document.body.style.userSelect = "none";
@@ -448,14 +499,16 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
       const delta = startX - ev.clientX;
       setWidth(Math.min(COPILOT_MAX_WIDTH, Math.max(COPILOT_MIN_WIDTH, startW + delta)));
     };
-    const onUp = () => {
+    const cleanup = () => {
       document.body.style.userSelect = "";
       document.body.style.cursor = "";
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
+      resizeCleanupRef.current = null;
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   };
 
   const hasAnyMessage = entries.some((e) => e.kind === "message");
@@ -495,7 +548,7 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
             value={tier}
             disabled={streaming}
             onChange={(e) => setTier(e.target.value as "default" | "fast" | "reasoning")}
-            className="h-6 rounded-[3px] border border-line bg-canvas px-1.5 text-2xs text-muted outline-none focus:border-accent"
+            className="select select-sm h-6 pr-6 text-2xs text-muted"
             title="选择 AI 助手推理档位"
           >
             <option value="default">主力</option>
@@ -526,7 +579,14 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
         </div>
       </div>
 
-      <div ref={listRef} className="flex-1 space-y-3 overflow-y-auto p-3.5">
+      <div
+        ref={listRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+        }}
+        className="flex-1 space-y-3 overflow-y-auto p-3.5"
+      >
         {!hasAnyMessage ? (
           <div className="space-y-3 pt-1">
             <div className="rounded-[3px] border border-line bg-canvas p-2.5 text-xs leading-relaxed text-muted">
@@ -664,6 +724,7 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
             type="button"
             onClick={() => {
               abortRef.current?.abort();
+              finalizeRunningTraces("已手动停止");
               setStreaming(false);
             }}
             className="btn shrink-0"

@@ -129,7 +129,7 @@ def parse_convertible_bond_rows(
                 "expire_date": expire_date,
                 "redeem_triggered": redeem_triggered,
                 "redeem_risk_level": redeem_risk_level,
-                "redeem_reason": redeem_reason or redeem_clause,
+                "redeem_reason": redeem_reason or (f"强赎触发价 {redeem_clause}" if redeem_triggered and redeem_clause else ""),
                 "is_downward_watch": is_downward_watch,
                 "is_high_beta_t0": is_high_beta_t0,
             }
@@ -276,7 +276,7 @@ class ConvertibleBondRadarTool(BaseDataTool):
         result = {
             "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
             "source": "eastmoney_public_cb",
-            "source_status": source_status if parsed["available"] else source_status,
+            "source_status": source_status if parsed["available"] else (source_status if source_status != "ok" else "empty"),
             "max_double_low": max_dl,
             **parsed,
         }

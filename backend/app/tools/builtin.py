@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from app import __version__
 from app.core.calendar import trading_calendar
+from app.engines.market_insight import build_deep_market_insight
 from app.tools.base import ToolDefinition
 from app.tools.facade import (
     query_core_indices,
@@ -233,6 +234,44 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
                     if isinstance(d.get("breadth_distribution"), dict)
                     else ""
                 )
+            ),
+        )
+    )
+
+    async def _get_deep_market_insight(c: AppContainer, args: dict[str, Any]) -> dict[str, Any]:
+        td = str(args.get("trade_date") or "").strip() or None
+        lookback = max(10, min(int(args.get("lookback_days") or 25), 60))
+        res = await build_deep_market_insight(c, trade_date=td, lookback_days=lookback)
+        # 压缩 series 保留近 15 日给大模型，兼顾上下文精炼与趋势完整性
+        return {
+            **res,
+            "series": (res.get("series") or [])[-15:],
+        }
+
+    registry.register(
+        ToolDefinition(
+            name="get_deep_market_insight",
+            label="跨日大盘与情绪深度研判",
+            category="market",
+            description=(
+                "结合近 5/10/20/60 个交易日历史数据深度分析大盘与短线生态：包含主要指数多周期趋势均线结构、量价异象"
+                "（放量滞涨/缩量反抽/缩量洗盘/地量磨底）、大小盘风格切换、情绪温度近3/5日变化斜率与30日分位、"
+                "连板高度扩张或断层、独家「指数 vs 情绪」顶底背离诊断、近5日题材主线延续性（真主线 vs 快速轮动）、"
+                "宽基 ETF 与期权市场宽度暗线印证，以及明日转强/走弱双条件执行剧本。分析大盘走势和情绪周期时应优先调用。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "trade_date": {"type": "string", "description": "可选历史交易日 YYYY-MM-DD，留空默认最新"},
+                    "lookback_days": {"type": "integer", "default": 25, "minimum": 10, "maximum": 60},
+                },
+            },
+            handler=_get_deep_market_insight,
+            pages=("overview", "sentiment", "trend", "review"),
+            tags=("market", "deep_insight", "divergence", "sentiment_cycle", "theme_continuity"),
+            timeout_sec=15.0,
+            summarizer=lambda d: (
+                f"[{d.get('stance_tag', '-')}] {str(d.get('headline') or '')[:64]}"
             ),
         )
     )

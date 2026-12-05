@@ -42,18 +42,23 @@ class MemoryTTLCache:
         self._store: dict[str, tuple[float, float, Any]] = {}
         self._inflight: dict[str, asyncio.Task[Any]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._hits: int = 0
+        self._misses: int = 0
 
     async def get(self, key: str) -> Any | None:
         """读取仍处于新鲜期（Fresh TTL）的缓存值。"""
         entry = self._store.get(key)
         if entry is None:
+            self._misses += 1
             return None
         fresh_until, stale_until, value = entry
         now = time.monotonic()
         if now < fresh_until:
+            self._hits += 1
             return value
         if now >= stale_until:
             self._store.pop(key, None)
+        self._misses += 1
         return None
 
     async def get_stale(self, key: str) -> Any | None:
@@ -186,6 +191,24 @@ class MemoryTTLCache:
             if not t.done():
                 t.cancel()
         self._bg_tasks.clear()
+        for t in list(self._inflight.values()):
+            if not t.done():
+                t.cancel()
+        self._inflight.clear()
+
+    def stats(self) -> dict[str, Any]:
+        """返回 L1 热缓存命中率与容量诊断指标。"""
+        total = self._hits + self._misses
+        hit_rate = round(self._hits / total * 100.0, 1) if total > 0 else 0.0
+        return {
+            "entries": len(self._store),
+            "max_items": self._max_items,
+            "inflight": len(self._inflight),
+            "bg_tasks": len(self._bg_tasks),
+            "hits": self._hits,
+            "misses": self._misses,
+            "hit_rate_pct": hit_rate,
+        }
 
     def _evict_expired(self) -> None:
         now = time.monotonic()

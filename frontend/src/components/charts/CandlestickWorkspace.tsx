@@ -28,11 +28,8 @@ import {
   Trash2,
   TrendingUp,
 } from "lucide-react";
-import {
-  buildLwChartOptions,
-  getChartTokens,
-  getDynamicChartPalette,
-} from "../../lib/chartTheme";
+import { getChartTokens, getDynamicChartPalette } from "../../lib/chartTokens";
+import { buildLwChartOptions } from "../../lib/lwChartOptions";
 import { formatAmount, formatPct, formatPrice, trendClass } from "../../lib/format";
 import { useSettings } from "../../stores/settings";
 import type {
@@ -143,25 +140,17 @@ function toChartTime(rawTime: string): Time {
   return s.slice(0, 10) as Time;
 }
 
-/** 生成 A 股单日未完结分时的后续空白分钟时间槽（09:30~11:30, 13:01~15:00），对齐同花顺固定全天时间轴 */
-function buildRemainingIntradaySlots(datePart: string, lastHhMm: string): Time[] {
-  const [y, m, d] = datePart.split("-").map(Number);
-  if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(d)) return [];
-  const slots: Time[] = [];
-  const pushSlot = (hh: number, mm: number) => {
-    const label = `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
-    if (label > lastHhMm) {
-      slots.push(Math.floor(Date.UTC(y, m - 1, d, hh, mm, 0) / 1000) as Time);
-    }
-  };
+/** 生成 A 股单日标准 241 个连续竞价分钟标签（09:30~11:30 共 121 槽 + 13:01~15:00 共 120 槽） */
+const CANONICAL_1M_HHMM: readonly string[] = (() => {
+  const list: string[] = [];
   for (let mins = 9 * 60 + 30; mins <= 11 * 60 + 30; mins++) {
-    pushSlot(Math.floor(mins / 60), mins % 60);
+    list.push(`${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`);
   }
   for (let mins = 13 * 60 + 1; mins <= 15 * 60; mins++) {
-    pushSlot(Math.floor(mins / 60), mins % 60);
+    list.push(`${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`);
   }
-  return slots;
-}
+  return list;
+})();
 
 /**
  * 构建带 WhitespaceData 占位的折线序列数据：
@@ -214,11 +203,24 @@ function loadSavedDrawings(storageKey: string): SavedDrawing[] {
   }
 }
 
+const EMPTY_PLUGIN_INDICATORS: PluginIndicatorMeta[] = [];
+const EMPTY_EVENTS: KlineNewsEvent[] = [];
+const EMPTY_VOL_FLAGS: NonNullable<Props["volFlags"]> = [];
+const EMPTY_CANDLE_TAGS: NonNullable<Props["candleTags"]> = [];
+const EMPTY_NUM_OR_NULL: Array<number | null> = [];
+const EMPTY_GAPS: UnfilledGapZone[] = [];
+const EMPTY_DIVERGENCES: TechnicalDivergence[] = [];
+
+function compareChartTime(a: Time, b: Time): number {
+  if (typeof a === "number" && typeof b === "number") return a - b;
+  return String(a).localeCompare(String(b));
+}
+
 export function CandlestickWorkspace({
   symbol = "",
   bars,
   indicators,
-  pluginIndicators = [],
+  pluginIndicators = EMPTY_PLUGIN_INDICATORS,
   period = "day",
   overlay,
   subChart,
@@ -227,20 +229,33 @@ export function CandlestickWorkspace({
   prevClose: propPrevClose,
   upLimit,
   downLimit,
-  events = [],
-  volFlags = [],
-  candleTags = [],
-  tdSeq = [],
-  unfilledGaps = [],
-  divergences = [],
+  events = EMPTY_EVENTS,
+  volFlags = EMPTY_VOL_FLAGS,
+  candleTags = EMPTY_CANDLE_TAGS,
+  tdSeq = EMPTY_NUM_OR_NULL,
+  unfilledGaps = EMPTY_GAPS,
+  divergences = EMPTY_DIVERGENCES,
   refreshing = false,
 }: Props) {
   const stackWrapRef = useRef<HTMLDivElement | null>(null);
   const guideLineRef = useRef<HTMLDivElement | null>(null);
   const mainRef = useRef<HTMLDivElement | null>(null);
+  const mainChartApiRef = useRef<IChartApi | null>(null);
+  const savedRangeRef = useRef<{ key: string; from: number; to: number } | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const volRef = useRef<HTMLDivElement | null>(null);
   const subRef = useRef<HTMLDivElement | null>(null);
   const sub2Ref = useRef<HTMLDivElement | null>(null);
+  const [previewThemeTick, setPreviewThemeTick] = useState(0);
+
+  useEffect(() => {
+    const onTheme = () => setPreviewThemeTick((v) => v + 1);
+    window.addEventListener("alphapulse:theme-change", onTheme);
+    return () => {
+      window.removeEventListener("alphapulse:theme-change", onTheme);
+      resizeCleanupRef.current?.();
+    };
+  }, []);
   const isPointerInsideStackRef = useRef<boolean>(false);
   const syncByClientXRef = useRef<((clientX: number) => void) | null>(null);
   const clearAllCrosshairsRef = useRef<(() => void) | null>(null);
@@ -312,50 +327,149 @@ export function CandlestickWorkspace({
   );
 
   const safeData = useMemo(() => {
-    const seen = new Set<string>();
     const safeBars: KlineBar[] = [];
     const chartTimes: Time[] = [];
     const safeIndicators: Record<string, Array<number | null>> = {};
-    const keptIndices: number[] = [];
     const chartKeyToIdx = new Map<string, number>();
 
-    for (let i = 0; i < bars.length; i++) {
-      const t = bars[i].time;
-      const ct = toChartTime(t);
-      const key = String(ct);
-      if (!seen.has(key)) {
-        seen.add(key);
-        chartKeyToIdx.set(key, safeBars.length);
-        safeBars.push(bars[i]);
-        chartTimes.push(ct);
-        keptIndices.push(i);
-      }
-    }
-    for (const [k, arr] of Object.entries(indicators)) {
-      safeIndicators[k] = keptIndices.map((idx) => arr[idx] ?? null);
-    }
+    const indexed = bars.map((bar, origIdx) => {
+      const ct = toChartTime(bar.time);
+      return { bar, origIdx, ct, key: String(ct) };
+    });
+    indexed.sort((a, b) => compareChartTime(a.ct, b.ct));
 
-    const safeVolFlags = keptIndices.map((idx) => volFlags[idx] ?? null);
-    const safeCandleTags = keptIndices.map((idx) => candleTags[idx] ?? null);
-    const safeTdSeq = keptIndices.map((idx) => tdSeq[idx] ?? null);
+    let allTimeline: Time[] = [];
+    let safeVolFlags: Array<"double_vol" | "ground_vol" | null> = [];
+    let safeCandleTags: Array<"limit_up" | "broken_board" | "limit_down" | null> = [];
+    let safeTdSeq: Array<number | null> = [];
+
+    if (period === "1m" && indexed.length > 0) {
+      // 严格按 A 股 241 分钟标准槽位对齐（09:30=槽0, 10:30=槽60, 11:30=槽120, 14:00=槽180, 15:00=槽240）
+      const lastNormTime = indexed[indexed.length - 1].bar.time.replace("T", " ");
+      const sessionDate = lastNormTime.slice(0, 10);
+      const byHhMm = new Map<string, { bar: KlineBar; origIdx: number }>();
+
+      for (const entry of indexed) {
+        const normT = entry.bar.time.replace("T", " ");
+        if (!normT.startsWith(sessionDate)) continue;
+        const hhmm = normT.slice(11, 16);
+        if (!hhmm || hhmm < "09:30" || hhmm > "15:00") continue;
+        if (hhmm > "11:30" && hhmm < "13:00") continue;
+        if (hhmm === "13:00") {
+          // 13:00 午盘开盘点归并至 13:01 首分钟槽位，保持上/下午严格 121+120 对称比例
+          const existing1301 = byHhMm.get("13:01");
+          if (existing1301) {
+            byHhMm.set("13:01", {
+              origIdx: existing1301.origIdx,
+              bar: {
+                ...existing1301.bar,
+                open: entry.bar.open,
+                high: Math.max(entry.bar.high, existing1301.bar.high),
+                low: Math.min(entry.bar.low, existing1301.bar.low),
+                volume: entry.bar.volume + existing1301.bar.volume,
+                amount: entry.bar.amount + existing1301.bar.amount,
+              },
+            });
+          } else {
+            byHhMm.set("13:01", {
+              origIdx: entry.origIdx,
+              bar: { ...entry.bar, time: `${sessionDate} 13:01` },
+            });
+          }
+          continue;
+        }
+        byHhMm.set(hhmm, { bar: entry.bar, origIdx: entry.origIdx });
+      }
+
+      allTimeline = CANONICAL_1M_HHMM.map((hhmm) => toChartTime(`${sessionDate} ${hhmm}`));
+      let lastSlotWithData = -1;
+      for (let s = CANONICAL_1M_HHMM.length - 1; s >= 0; s--) {
+        if (byHhMm.has(CANONICAL_1M_HHMM[s])) {
+          lastSlotWithData = s;
+          break;
+        }
+      }
+
+      if (lastSlotWithData >= 0) {
+        let firstKnownEntry: { bar: KlineBar; origIdx: number } | undefined;
+        for (let s = 0; s <= lastSlotWithData; s++) {
+          const hit = byHhMm.get(CANONICAL_1M_HHMM[s]);
+          if (hit) {
+            firstKnownEntry = hit;
+            break;
+          }
+        }
+        const slotOrigIndices: Array<number | null> = [];
+        let prevCloseCarry = firstKnownEntry
+          ? firstKnownEntry.bar.open > 0
+            ? firstKnownEntry.bar.open
+            : firstKnownEntry.bar.close
+          : 0;
+
+        for (let s = 0; s <= lastSlotWithData; s++) {
+          const hhmm = CANONICAL_1M_HHMM[s];
+          const ct = allTimeline[s];
+          const hit = byHhMm.get(hhmm);
+          if (hit) {
+            prevCloseCarry = hit.bar.close;
+            safeBars.push({ ...hit.bar, time: `${sessionDate} ${hhmm}` });
+            slotOrigIndices.push(hit.origIdx);
+          } else {
+            safeBars.push({
+              time: `${sessionDate} ${hhmm}`,
+              open: prevCloseCarry,
+              high: prevCloseCarry,
+              low: prevCloseCarry,
+              close: prevCloseCarry,
+              volume: 0,
+              amount: 0,
+            });
+            slotOrigIndices.push(null);
+          }
+          chartTimes.push(ct);
+          chartKeyToIdx.set(String(ct), safeBars.length - 1);
+        }
+
+        for (const [k, arr] of Object.entries(indicators)) {
+          let lastIndVal: number | null = null;
+          safeIndicators[k] = slotOrigIndices.map((origIdx) => {
+            if (origIdx !== null) {
+              lastIndVal = arr[origIdx] ?? lastIndVal;
+              return arr[origIdx] ?? null;
+            }
+            return k === "vwap" ? lastIndVal : null;
+          });
+        }
+        safeVolFlags = slotOrigIndices.map((idx) => (idx !== null ? volFlags[idx] ?? null : null));
+        safeCandleTags = slotOrigIndices.map((idx) => (idx !== null ? candleTags[idx] ?? null : null));
+        safeTdSeq = slotOrigIndices.map((idx) => (idx !== null ? tdSeq[idx] ?? null : null));
+      }
+    } else {
+      const seen = new Set<string>();
+      const keptIndices: number[] = [];
+      for (const entry of indexed) {
+        if (!seen.has(entry.key)) {
+          seen.add(entry.key);
+          chartKeyToIdx.set(entry.key, safeBars.length);
+          safeBars.push(entry.bar);
+          chartTimes.push(entry.ct);
+          keptIndices.push(entry.origIdx);
+        }
+      }
+      for (const [k, arr] of Object.entries(indicators)) {
+        safeIndicators[k] = keptIndices.map((idx) => arr[idx] ?? null);
+      }
+      safeVolFlags = keptIndices.map((idx) => volFlags[idx] ?? null);
+      safeCandleTags = keptIndices.map((idx) => candleTags[idx] ?? null);
+      safeTdSeq = keptIndices.map((idx) => tdSeq[idx] ?? null);
+      allTimeline = [...chartTimes];
+    }
 
     const rawSeenDates = new Set(safeBars.map((b) => b.time));
     const eventMap = new Map<string, KlineNewsEvent>();
     for (const ev of events) {
       if (rawSeenDates.has(ev.time) && !eventMap.has(ev.time)) {
         eventMap.set(ev.time, ev);
-      }
-    }
-
-    // 分时（1m）若处于单日盘中未收盘时段，自动补齐至 15:00 的空白槽，使 09:30 / 11:30 / 15:00 比例与同花顺一致
-    const allTimeline: Time[] = [...chartTimes];
-    if (period === "1m" && safeBars.length > 0 && safeBars.length < 245) {
-      const firstDate = safeBars[0].time.slice(0, 10);
-      const lastRaw = safeBars[safeBars.length - 1].time.replace("T", " ");
-      const lastDate = lastRaw.slice(0, 10);
-      const lastHhMm = lastRaw.slice(11, 16);
-      if (firstDate === lastDate && lastHhMm.length === 5 && lastHhMm < "15:00") {
-        allTimeline.push(...buildRemainingIntradaySlots(lastDate, lastHhMm));
       }
     }
 
@@ -393,7 +507,7 @@ export function CandlestickWorkspace({
         Math.abs(b.close - refPrev)
       );
       const vw = safeIndicators.vwap?.[i];
-      if (vw != null && vw > 0 && vw >= refPrev * 0.5 && vw <= refPrev * 1.5) {
+      if (vw != null && vw > 0 && vw >= refPrev * 0.7 && vw <= refPrev * 1.3) {
         maxDev = Math.max(maxDev, Math.abs(vw - refPrev));
       }
     }
@@ -469,6 +583,7 @@ export function CandlestickWorkspace({
         hideRightAxisTicks: isMinuteLine,
       })
     );
+    mainChartApiRef.current = mainChart;
     const volChart: IChartApi = createChart(
       volRef.current,
       buildLwChartOptions(width, 104, isIntraday, {
@@ -512,22 +627,24 @@ export function CandlestickWorkspace({
           })
         : undefined;
 
-      // 先绘制暖金黄分时均价线（VWAP），再绘制纯白/高对比分时价格线使其始终压在均价线上方（对齐同花顺层级）
+      // 先绘制暖金黄分时均价线（VWAP），再绘制纯白/高对比分时价格线使其始终压在均价线上方（指数无 VWAP 自动跳过）
       if (safeIndicators.vwap) {
         const cleanVwap = safeBars.map((b, i) => {
           const v = safeIndicators.vwap?.[i];
           if (v == null || v <= 0) return null;
-          if (b.close > 0 && (v < b.close * 0.5 || v > b.close * 1.5)) return null;
+          if (b.close > 0 && (v < b.close * 0.7 || v > b.close * 1.3)) return null;
           return v;
         });
-        const vwapSeries = mainChart.addLineSeries({
-          color: palette.vwap,
-          lineWidth: 2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-          autoscaleInfoProvider: autoscaleFn,
-        });
-        vwapSeries.setData(buildLineData(allTimeline, cleanVwap));
+        if (cleanVwap.some((v) => v != null)) {
+          const vwapSeries = mainChart.addLineSeries({
+            color: palette.vwap,
+            lineWidth: 2,
+            priceLineVisible: false,
+            lastValueVisible: false,
+            autoscaleInfoProvider: autoscaleFn,
+          });
+          vwapSeries.setData(buildLineData(allTimeline, cleanVwap));
+        }
       }
 
       const priceLine = mainChart.addAreaSeries({
@@ -662,7 +779,7 @@ export function CandlestickWorkspace({
       }
 
       if (mainMarkers.length > 0) {
-        mainMarkers.sort((a, b) => String(a.time).localeCompare(String(b.time)));
+        mainMarkers.sort((a, b) => compareChartTime(a.time, b.time));
         candleSeries.setMarkers(mainMarkers);
       }
 
@@ -1050,7 +1167,10 @@ export function CandlestickWorkspace({
             shape: d.kind === "bottom" ? "arrowUp" : "arrowDown",
             text: d.kind === "bottom" ? "底背" : "顶背",
           }));
-        if (macdDivMarkers.length > 0) difLine.setMarkers(macdDivMarkers);
+        if (macdDivMarkers.length > 0) {
+          macdDivMarkers.sort((a, b) => compareChartTime(a.time, b.time));
+          difLine.setMarkers(macdDivMarkers);
+        }
         return { chart: chartApi, series: hist, valueByTime: histValMap };
       }
       if (mode === "kdj") {
@@ -1104,7 +1224,10 @@ export function CandlestickWorkspace({
             shape: d.kind === "bottom" ? "arrowUp" : "arrowDown",
             text: d.kind === "bottom" ? "底背" : "顶背",
           }));
-        if (rsiDivMarkers.length > 0) s6.setMarkers(rsiDivMarkers);
+        if (rsiDivMarkers.length > 0) {
+          rsiDivMarkers.sort((a, b) => compareChartTime(a.time, b.time));
+          s6.setMarkers(rsiDivMarkers);
+        }
         return {
           chart: chartApi,
           series: s6,
@@ -1567,8 +1690,19 @@ export function CandlestickWorkspace({
       }
     });
 
-    // 初始视图：日线默认展示最近 100 根 K 线，分时与短周期完整铺满画布
-    if (!isIntraday && safeBars.length > 105) {
+    // 初始视图：若当前标与周期存在已缩放区间则恢复，避免切换指标或刷新时强冲用户视野
+    const rangeKey = `${symbol}|${period}`;
+    const savedRange = savedRangeRef.current;
+    if (
+      savedRange &&
+      savedRange.key === rangeKey &&
+      !isIntraday &&
+      Number.isFinite(savedRange.from) &&
+      Number.isFinite(savedRange.to)
+    ) {
+      const r = { from: savedRange.from, to: savedRange.to };
+      allCharts.forEach((ch) => ch.timeScale().setVisibleLogicalRange(r));
+    } else if (!isIntraday && safeBars.length > 105) {
       const range = { from: safeBars.length - 100, to: safeBars.length + 3 };
       allCharts.forEach((ch) => ch.timeScale().setVisibleLogicalRange(range));
     } else {
@@ -1577,17 +1711,27 @@ export function CandlestickWorkspace({
 
     const rafId = window.requestAnimationFrame(equalizeRightAxisWidths);
 
-    const observer = new ResizeObserver(() => {
-      if (!mainRef.current) return;
-      const nextW = mainRef.current.clientWidth;
-      if (nextW > 0) {
+    const observeTarget = stackWrapRef.current || mainRef.current;
+    const observer = new ResizeObserver((entries) => {
+      const boxW = entries[0]?.contentRect?.width ?? observeTarget?.clientWidth ?? 0;
+      const nextW = Math.floor(boxW);
+      if (nextW > 60) {
         allCharts.forEach((ch) => ch.applyOptions({ width: nextW }));
         equalizeRightAxisWidths();
       }
     });
-    observer.observe(mainRef.current);
+    observer.observe(observeTarget);
 
     return () => {
+      try {
+        const curRange = mainChart.timeScale().getVisibleLogicalRange();
+        if (curRange && !isIntraday) {
+          savedRangeRef.current = { key: rangeKey, from: curRange.from, to: curRange.to };
+        }
+      } catch {
+        // ignore
+      }
+      mainChartApiRef.current = null;
       window.cancelAnimationFrame(rafId);
       syncByClientXRef.current = null;
       clearAllCrosshairsRef.current = null;
@@ -1596,6 +1740,7 @@ export function CandlestickWorkspace({
       allCharts.forEach((ch) => ch.remove());
     };
   }, [
+    symbol,
     safeData,
     intradayAxisMeta,
     period,
@@ -1608,6 +1753,7 @@ export function CandlestickWorkspace({
     downLimit,
     events,
     themeKey,
+    previewThemeTick,
     volMetric,
     highlightLimitCandles,
     showGaps,
@@ -1616,26 +1762,39 @@ export function CandlestickWorkspace({
     unfilledGaps,
     divergences,
     drawings,
-    mainHeight,
     overlayPlugins,
     enabledPluginOverlays,
     pluginById,
   ]);
 
+  // 独立轻量高度同步：拖拽分隔条直接调用 applyOptions({ height })，彻底告别每像素销毁重建 4 个画布
+  useEffect(() => {
+    if (mainChartApiRef.current) {
+      mainChartApiRef.current.applyOptions({ height: mainHeight });
+    }
+  }, [mainHeight]);
+
   const startResizeMain = (e: React.MouseEvent) => {
     e.preventDefault();
+    resizeCleanupRef.current?.();
     const startY = e.clientY;
     const startH = mainHeight;
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "row-resize";
     const onMove = (ev: MouseEvent) => {
       const next = Math.max(240, Math.min(580, startH + (ev.clientY - startY)));
       setMainHeight(next);
     };
-    const onUp = () => {
+    const cleanup = () => {
+      document.body.style.userSelect = "";
+      document.body.style.cursor = "";
       window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", cleanup);
+      resizeCleanupRef.current = null;
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", cleanup);
   };
 
   const { safeBars, safeIndicators, safeCandleTags, safeVolFlags, eventMap } = safeData;
@@ -1645,8 +1804,10 @@ export function CandlestickWorkspace({
       : safeBars.length - 1;
   const activeBar = activeIdx >= 0 ? safeBars[activeIdx] : null;
   const prevClose =
-    period === "1m" && propPrevClose && propPrevClose > 0
-      ? propPrevClose
+    period === "1m"
+      ? propPrevClose && propPrevClose > 0
+        ? propPrevClose
+        : 0
       : activeBar && activeIdx > 0
         ? safeBars[activeIdx - 1].close
         : propPrevClose && propPrevClose > 0
@@ -1791,15 +1952,22 @@ export function CandlestickWorkspace({
       {/* 窗格 1 顶部读数头：分时模式采用同花顺「时间 + 均价 + 数值 + 涨跌额 + 涨跌幅」规范，K线模式展示完整 OHLC */}
       <div className="panel-head flex-wrap gap-2 py-1.5">
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
-          <span className="panel-title">{PERIOD_LABELS[period]}</span>
+          <span className="panel-title">
+            {period === "1m" && vwapAt == null ? "分时走势" : PERIOD_LABELS[period]}
+          </span>
           {activeBar && period === "1m" && (
             <>
               <span className="num text-muted">
-                时间 {activeBar.time.length > 10 ? activeBar.time.slice(11, 16) : activeBar.time}
+                时间{" "}
+                {activeBar.time.length >= 16
+                  ? `${activeBar.time.slice(5, 10)} ${activeBar.time.slice(11, 16)}`
+                  : activeBar.time}
               </span>
-              <span className="num" style={{ color: livePalette.vwap }}>
-                均价:{fmtInd(vwapAt ?? activeBar.close, precision)}
-              </span>
+              {vwapAt != null && (
+                <span className="num" style={{ color: livePalette.vwap }}>
+                  均价:{fmtInd(vwapAt, precision)}
+                </span>
+              )}
               <span className="num text-muted">
                 数值:<strong className={`ml-0.5 font-semibold ${barCls}`}>{formatPrice(activeBar.close, precision)}</strong>
               </span>
@@ -1808,14 +1976,12 @@ export function CandlestickWorkspace({
                 {activeDiff.toFixed(precision)}
               </span>
               <span className={`num font-semibold ${barCls}`}>{formatPct(activePct)}</span>
-              {intradayAxisMeta &&
-                upLimit &&
-                Math.abs(activeBar.close - upLimit) <= (precision === 3 ? 0.001 : 0.01) && (
+              {Boolean(intradayAxisMeta && upLimit && upLimit > 0) &&
+                Math.abs(activeBar.close - upLimit!) <= (precision === 3 ? 0.001 : 0.01) && (
                   <span className="tag border-[var(--color-up)] text-2xs up">涨停</span>
                 )}
-              {intradayAxisMeta &&
-                downLimit &&
-                Math.abs(activeBar.close - downLimit) <= (precision === 3 ? 0.001 : 0.01) && (
+              {Boolean(intradayAxisMeta && downLimit && downLimit > 0) &&
+                Math.abs(activeBar.close - downLimit!) <= (precision === 3 ? 0.001 : 0.01) && (
                   <span className="tag border-[var(--color-down)] text-2xs down">跌停</span>
                 )}
             </>
@@ -1860,8 +2026,10 @@ export function CandlestickWorkspace({
               <span className="text-muted">
                 昨收:{formatPrice(intradayAxisMeta.refPrev, precision)}
               </span>
-              {upLimit ? <span className="up">涨停:{formatPrice(upLimit, precision)}</span> : null}
-              {downLimit ? (
+              {upLimit != null && upLimit > 0 ? (
+                <span className="up">涨停:{formatPrice(upLimit, precision)}</span>
+              ) : null}
+              {downLimit != null && downLimit > 0 ? (
                 <span className="down">跌停:{formatPrice(downLimit, precision)}</span>
               ) : null}
             </>
@@ -1872,16 +2040,7 @@ export function CandlestickWorkspace({
                 <span
                   key={k}
                   style={{
-                    color:
-                      k === "ma5"
-                        ? livePalette.ma5
-                        : k === "ma10"
-                          ? livePalette.ma10
-                          : k === "ma20"
-                            ? livePalette.ma20
-                            : k === "ma60"
-                              ? livePalette.ma60
-                              : livePalette.seriesSecondary,
+                    color: livePalette[k] || livePalette.seriesSecondary,
                   }}
                 >
                   {k.toUpperCase()}:{fmtInd(indAt(k), precision)}
@@ -2109,7 +2268,7 @@ export function CandlestickWorkspace({
             setHoverIdx(null);
           }
         }}
-        className="relative select-none"
+        className="relative w-full min-w-0 overflow-hidden select-none"
       >
         <div
           ref={guideLineRef}
@@ -2123,8 +2282,11 @@ export function CandlestickWorkspace({
         />
 
         {/* 窗格 1：主图画布 + 同花顺分时内嵌对称网格与「左价右幅」五档刻度 */}
-        <div className="relative">
-          <div ref={mainRef} className={`w-full ${drawTool !== "none" ? "cursor-crosshair" : ""}`} />
+        <div className="relative w-full min-w-0 overflow-hidden">
+          <div
+            ref={mainRef}
+            className={`w-full min-w-0 overflow-hidden ${drawTool !== "none" ? "cursor-crosshair" : ""}`}
+          />
           {period === "1m" && intradayAxisMeta && (
             <div
               aria-hidden="true"

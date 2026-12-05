@@ -32,6 +32,13 @@ export function formatAmount(yuan: number | null | undefined): string {
   return yuan.toFixed(0);
 }
 
+/** 自适应总市值/流通市值（兼容『元』与『亿元』双量纲，输出亿元数值字符串） */
+export function formatMarketCapYi(raw: number | null | undefined, digits = 1): string {
+  if (isMissing(raw) || raw <= 0) return EMPTY;
+  const yi = raw > 1e6 ? raw / 1e8 : raw;
+  return yi.toFixed(digits);
+}
+
 /** A 股红涨绿跌文字色类名 */
 export function trendClass(val: number | null | undefined): "up" | "down" | "flat" {
   if (isMissing(val) || val === 0) return "flat";
@@ -151,8 +158,10 @@ export function computeSessionCountdown(
  * 后端以 UTC 存储且可能不带时区后缀，此处统一按 UTC 解析，避免显示偏差 8 小时。
  */
 export function formatLocalTime(iso: string): string {
-  const hasTz = /([zZ]|[+-]\d{2}:?\d{2})$/.test(iso);
-  const d = new Date(hasTz ? iso : `${iso}Z`);
+  if (!iso) return EMPTY;
+  const normalized = iso.trim().replace(" ", "T");
+  const hasTz = /([zZ]|[+-]\d{2}:?\d{2})$/.test(normalized);
+  const d = new Date(hasTz ? normalized : `${normalized}Z`);
   if (Number.isNaN(d.getTime())) return iso;
   const p = (n: number) => String(n).padStart(2, "0");
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;

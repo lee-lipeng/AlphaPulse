@@ -19,10 +19,10 @@ from loguru import logger
 from sqlalchemy import select
 
 from app.core.calendar import CN_TZ, trading_calendar
-from app.core.symbol import CORE_INDICES, MarketBoard, normalize_symbol
+from app.core.symbol import MarketBoard, is_index_symbol, normalize_symbol
 from app.providers.base import SecurityInfo
 from app.providers.router import AllProvidersFailedError, DataRouter
-from app.storage.cache import hot_cache
+from app.storage.cache import MemoryTTLCache, hot_cache
 from app.storage.db import DatabaseManager, to_pinyin_abbr
 from app.storage.lake import MarketDataLake
 from app.storage.models import Security
@@ -79,10 +79,12 @@ class MarketSyncService:
         router: DataRouter,
         lake: MarketDataLake,
         db: DatabaseManager,
+        cache: MemoryTTLCache | None = None,
     ) -> None:
         self._router = router
         self._lake = lake
         self._db = db
+        self._cache = cache if cache is not None else hot_cache
 
     async def sync_security_directory(self) -> dict[str, object]:
         """同步全市场 A 股与主流场内 ETF 代码、名称与拼音首字母缩写至 SQLite（FIX-08）。"""
@@ -155,20 +157,20 @@ class MarketSyncService:
         force_refresh: bool = False,
     ) -> tuple[pl.DataFrame, str]:
         """确保指定标的拥有最新且除权连续的历史日 K 线并返回 DataFrame（OPT-02）。"""
-        upper_sym = symbol.strip().upper()
-        is_index = upper_sym in CORE_INDICES or upper_sym.startswith("399")
+        is_index = is_index_symbol(symbol)
         norm = normalize_symbol(symbol, is_index=is_index)
 
         if not norm.is_index and adjust in ("hfq", "none"):
             cache_key = f"kline:{norm.standard}:{adjust}:{limit}"
             if not force_refresh:
-                cached = await hot_cache.get(cache_key)
+                cached = await self._cache.get(cache_key)
                 if cached is not None:
                     return cached
+            today_cn = trading_calendar.today_cn()
             bars, source_used = await self._router.fetch_daily_bars(
                 norm.standard,
-                start_date=date.today() - timedelta(days=lookback_days),
-                end_date=date.today(),
+                start_date=today_cn - timedelta(days=lookback_days),
+                end_date=today_cn,
                 is_index=False,
                 adjust=adjust,
             )
@@ -177,17 +179,19 @@ class MarketSyncService:
                 if bars
                 else pl.DataFrame()
             )
-            await hot_cache.set(cache_key, (df, f"{source_used}({adjust})"), ttl_seconds=300.0)
+            await self._cache.set(cache_key, (df, f"{source_used}({adjust})"), ttl_seconds=300.0)
             return df, f"{source_used}({adjust})"
 
         target_end = trading_calendar.last_trading_day()
-        latest_local, row_count = self._lake.get_bar_stats(norm.standard, is_index=norm.is_index)
+        latest_local, row_count = await self._lake.run_async(
+            lambda: self._lake.get_bar_stats(norm.standard, is_index=norm.is_index)
+        )
         source_used = "local_duckdb"
 
         # DATA-FIX-02：历史深度不足（如仅经单日 EOD 写入 1~11 根但页面需要 >=60 根长周期历史，或 latest_local 已锁死在今日）时强制全量补齐
         min_expected = min(limit, 120)
         young_marker_key = f"kline:young_ipo:{norm.standard}"
-        is_known_young = (await hot_cache.get(young_marker_key)) is True
+        is_known_young = (await self._cache.get(young_marker_key)) is True
         needs_history_backfill = (
             (not is_known_young)
             and row_count < min_expected
@@ -196,32 +200,35 @@ class MarketSyncService:
 
         need_sync = force_refresh or latest_local is None or latest_local < target_end or needs_history_backfill
         if need_sync:
+            today_cn = trading_calendar.today_cn()
             is_full_pull = latest_local is None or force_refresh or needs_history_backfill
             start_dt = (
-                date.today() - timedelta(days=lookback_days)
+                today_cn - timedelta(days=lookback_days)
                 if is_full_pull
                 else latest_local - timedelta(days=12)
             )
             old_closes = (
                 {}
                 if is_full_pull
-                else self._lake.get_close_map(norm.standard, limit=15, is_index=norm.is_index)
+                else await self._lake.run_async(
+                    lambda: self._lake.get_close_map(norm.standard, limit=15, is_index=norm.is_index)
+                )
             )
 
             try:
                 bars, source_used = await self._router.fetch_daily_bars(
                     norm.standard,
                     start_date=start_dt,
-                    end_date=date.today(),
+                    end_date=today_cn,
                     is_index=norm.is_index,
                     adjust="qfq",
                 )
                 # 若全量回拉返回条数依然少于预期，说明系次新股，缓存标记 6 小时避免重复全拉
                 if is_full_pull and bars and len(bars) < min_expected:
-                    await hot_cache.set(young_marker_key, True, ttl_seconds=21600.0)
+                    await self._cache.set(young_marker_key, True, ttl_seconds=21600.0)
                 # OPT-02 重叠窗口除权跳变守卫：若历史重叠日收盘价偏差 > 0.15%，说明期间发生除权派息，立即触发全量重拉覆盖
                 if bars and old_closes and not norm.is_index:
-                    today_dt = date.today()
+                    today_dt = today_cn
                     discontinuity_detected = False
                     for b in bars:
                         if b.trade_date < today_dt and b.trade_date in old_closes:
@@ -236,17 +243,17 @@ class MarketSyncService:
                     if discontinuity_detected:
                         bars, source_used = await self._router.fetch_daily_bars(
                             norm.standard,
-                            start_date=date.today() - timedelta(days=lookback_days),
-                            end_date=date.today(),
+                            start_date=today_cn - timedelta(days=lookback_days),
+                            end_date=today_cn,
                             is_index=False,
                             adjust="qfq",
                         )
                         source_used = f"{source_used}(recalibrated)"
 
                 if bars:
-                    self._lake.upsert_daily_bars(
-                        [b.model_dump() for b in bars],
-                        is_index=norm.is_index,
+                    bar_dicts = [b.model_dump() for b in bars]
+                    await self._lake.run_async(
+                        lambda: self._lake.upsert_daily_bars(bar_dicts, is_index=norm.is_index)
                     )
             except AllProvidersFailedError as exc:
                 if latest_local is None:
@@ -254,11 +261,13 @@ class MarketSyncService:
                 logger.warning(f"增量拉取 {norm.standard} 失败，回退本地历史缓存: {exc}")
                 source_used = "local_duckdb_fallback"
 
-        df = self._lake.get_daily_bars(
-            norm.standard,
-            limit=limit,
-            is_index=norm.is_index,
-            adjust=adjust if not norm.is_index else "none",
+        df = await self._lake.run_async(
+            lambda: self._lake.get_daily_bars(
+                norm.standard,
+                limit=limit,
+                is_index=norm.is_index,
+                adjust=adjust if not norm.is_index else "none",
+            )
         )
         return df, source_used
 
@@ -302,8 +311,8 @@ class MarketSyncService:
             row_dict["turnover_rate"] = round(float(turn), 2) if turn is not None else None
             row_dict["adj_factor"] = 1.0
 
-        # 盘后收盘定格帧直接回写 DuckDB，避免早盘半截帧长期滞留本地数据湖
-        if persist_post_market and not trading_calendar.is_market_live() and amt > 0 and sym:
+        # 仅在当日 15:00 收盘定格后（严禁在 11:30-13:00 午休时段）回写 DuckDB，防止半日量价永久污染日线
+        if persist_post_market and trading_calendar.is_post_close_of_day() and amt > 0 and sym:
             try:
                 self._lake.upsert_daily_bars([row_dict], is_index=is_index)
             except Exception:  # noqa: BLE001
@@ -332,12 +341,22 @@ class MarketSyncService:
         return pl.concat([existing, today_df], how="vertical").sort("trade_date")
 
     async def hydrate_lake_batch(self, batch_size: int = 60) -> int:
-        """DATA-FIX-02：后台渐进式历史日线水合，按成交活跃度分批静默补齐不足 60 根历史日线的标的。"""
+        """DATA-FIX-02：后台渐进式历史日线水合，自动补齐不足 60 根或近期存在断档的活跃标的日线。"""
         now_t = datetime.now(CN_TZ).time()
         # 避开 09:15-09:35 竞价高峰，优先把通道留给盘前与开盘行情
         if time(9, 15) <= now_t <= time(9, 35):
             return 0
-        candidates = self._lake.list_underhydrated_symbols(min_bars=60, limit=batch_size)
+        today_cn = trading_calendar.today_cn()
+        target_dt = (
+            trading_calendar.last_trading_day(today_cn)
+            if trading_calendar.is_post_close_of_day()
+            else trading_calendar.previous_trading_day(today_cn)
+        )
+        candidates = await self._lake.run_async(
+            lambda: self._lake.list_stale_active_symbols(
+                target_date=target_dt, min_bars=60, limit=batch_size
+            )
+        )
         if not candidates:
             return 0
         sem = asyncio.Semaphore(6)
@@ -346,7 +365,9 @@ class MarketSyncService:
         async def _sync_one(sym: str) -> bool:
             async with sem:
                 try:
-                    await self.ensure_daily_bars(sym, lookback_days=360, limit=180, adjust="qfq")
+                    await self.ensure_daily_bars(
+                        sym, lookback_days=360, limit=180, adjust="qfq", force_refresh=True
+                    )
                     return True
                 except Exception:  # noqa: BLE001
                     return False
@@ -354,7 +375,7 @@ class MarketSyncService:
         results = await asyncio.gather(*[_sync_one(s) for s in candidates])
         hydrated = sum(1 for ok in results if ok)
         if hydrated > 0:
-            logger.info(f"[DATA-FIX-02 后台水合] 本批次静默补齐 {hydrated}/{len(candidates)} 只股票完整历史日线")
+            logger.info(f"[后台自动水合] 本批次静默补齐 {hydrated}/{len(candidates)} 只股票完整日线")
         return hydrated
 
     async def ensure_period_bars(
@@ -375,25 +396,25 @@ class MarketSyncService:
                 force_refresh=force_refresh,
             )
 
-        upper_sym = symbol.strip().upper()
-        is_index = upper_sym in CORE_INDICES or upper_sym.startswith("399")
+        is_index = is_index_symbol(symbol)
         norm = normalize_symbol(symbol, is_index=is_index)
-        cache_key = f"period_kline:{norm.standard}:{period}:{adjust}:{limit}"
+        cache_key = f"period_kline:v3:{norm.standard}:{period}:{adjust}:{limit}"
         ttl = 8.0 if period in ("1m", "5m", "15m") and trading_calendar.is_market_live() else 90.0
 
         async def _load_period() -> tuple[pl.DataFrame, str]:
+            req_count = 300 if period == "1m" else limit
             rows, source = await self._router.fetch_period_bars(
                 norm.standard,
                 period=period,
-                count=limit,
+                count=req_count,
                 is_index=norm.is_index,
                 adjust=adjust,
             )
-            df = self._rows_to_period_df(rows, limit=limit)
+            df = self._rows_to_period_df(rows, limit=limit, period=period)
             return df, f"{source}({period})"
 
         try:
-            return await hot_cache.get_or_swr(
+            return await self._cache.get_or_swr(
                 cache_key,
                 _load_period,
                 ttl_seconds=ttl,
@@ -415,9 +436,26 @@ class MarketSyncService:
             raise exc
 
     @staticmethod
-    def _rows_to_period_df(rows: list[dict[str, Any]], limit: int = 240) -> pl.DataFrame:
+    def _rows_to_period_df(
+        rows: list[dict[str, Any]], limit: int = 240, period: str = "day"
+    ) -> pl.DataFrame:
         if not rows:
             return pl.DataFrame()
+        if period == "1m":
+            # 1m 分时严格保留最新单一交易日 09:30~15:00 完整序列，严禁 .tail(240) 截掉早盘 09:30 开盘段！
+            latest_date = max(str(r["time"])[:10] for r in rows if r.get("time"))
+            filtered_1m: list[dict[str, Any]] = []
+            for r in rows:
+                t_s = str(r.get("time") or "").replace("T", " ").strip()
+                if not t_s.startswith(latest_date):
+                    continue
+                hhmm = t_s[11:16] if len(t_s) >= 16 else ""
+                if hhmm and not (("09:30" <= hhmm <= "11:30") or ("13:00" <= hhmm <= "15:00")):
+                    continue
+                filtered_1m.append(r)
+            if filtered_1m:
+                rows = sorted(filtered_1m, key=lambda x: str(x["time"]))
+
         has_vwap = any("vwap" in r and r["vwap"] is not None for r in rows)
         schema: dict[str, pl.DataType] = {
             "trade_date": pl.String,
@@ -444,7 +482,8 @@ class MarketSyncService:
             if has_vwap:
                 item["vwap"] = float(r.get("vwap") or r["close"])
             norm_rows.append(item)
-        return pl.DataFrame(norm_rows, schema=schema).tail(limit)
+        df_out = pl.DataFrame(norm_rows, schema=schema)
+        return df_out if period == "1m" else df_out.tail(limit)
 
     @staticmethod
     def _resample_daily_to_period(

@@ -73,6 +73,7 @@ export function ScreenerPage() {
   const queryClient = useQueryClient();
 
   const [activeId, setActiveId] = useState<string>("builtin_right_ma_bull");
+  const [screenerTab, setScreenerTab] = useState<"dsl" | "multifactor" | "backtest">("dsl");
   const [dsl, setDsl] = useState<StrategyDsl>({
     logic: "AND",
     rules: [
@@ -336,8 +337,8 @@ export function ScreenerPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="多策略选股工厂"
-        meta="内置四大类经典量化策略 + AI 自然语言转 DSL 编排器 + 多股票池扫描与 T+1/3/5/10 胜率验证"
+        title="条件选股与回测"
+        meta="经典条件筛选 + 中文一句话 AI 选股 + 多指标打分与历史胜率回测"
       >
         <label className="inline-flex cursor-pointer items-center gap-1 text-xs text-muted">
           <input
@@ -439,7 +440,33 @@ export function ScreenerPage() {
         </section>
       )}
 
+      {/* 工作台三模式分段切换：避免单页长滚动，按使用流程聚焦 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Segmented<"dsl" | "multifactor" | "backtest">
+          ariaLabel="选股功能切换"
+          value={screenerTab}
+          onChange={setScreenerTab}
+          options={[
+            {
+              value: "dsl",
+              label: result ? `条件与 AI 选股 (${result.matches.length})` : "条件与 AI 选股",
+            },
+            { value: "multifactor", label: "多指标综合打分" },
+            { value: "backtest", label: "历史策略回测" },
+          ]}
+        />
+        <span className="text-2xs text-faint">
+          {screenerTab === "dsl"
+            ? "输入中文条件自动转为透明筛选规则，并统计历史 T+1/3/5/10 胜率"
+            : screenerTab === "multifactor"
+              ? "按动量、估值、筹码等多项指标综合权重打分排序"
+              : "模拟真实 A 股 T+1、涨跌停与交易税费，检验策略历史收益与回撤"}
+        </span>
+      </div>
+
       {/* AI 自然语言转透明 JSON DSL 选股条 */}
+      {screenerTab === "dsl" && (
+      <>
       <section className="panel space-y-2 p-3">
         <form
           onSubmit={(e) => {
@@ -861,28 +888,34 @@ export function ScreenerPage() {
           </section>
         </div>
       </div>
+      </>
+      )}
 
       {/* P1-3：横截面多因子加权复合打分选股 */}
-      <MultiFactorPanel
-        fieldCatalog={catalog?.field_catalog || []}
-        presets={(catalog as { multifactor_presets?: import("../types/market").MultiFactorPreset[] } | undefined)?.multifactor_presets}
-        universeScope={universeScope}
-        excludeSt={excludeSt}
-        excludeBse={excludeBse}
-      />
+      {screenerTab === "multifactor" && (
+        <MultiFactorPanel
+          fieldCatalog={catalog?.field_catalog || []}
+          presets={catalog?.multifactor_presets}
+          universeScope={universeScope}
+          excludeSt={excludeSt}
+          excludeBse={excludeBse}
+        />
+      )}
 
       {/* V4 组合级事件驱动回测实验室 */}
-      <StrategyBacktestPanel
-        strategyId={activeId}
-        customDsl={
-          catalog?.strategies.find((s) => s.strategy_id === activeId)?.source === "plugin"
-            ? undefined
-            : dsl
-        }
-        strategyLabel={
-          catalog?.strategies.find((s) => s.strategy_id === activeId)?.name || activeId
-        }
-      />
+      {screenerTab === "backtest" && (
+        <StrategyBacktestPanel
+          strategyId={activeId}
+          customDsl={
+            catalog?.strategies.find((s) => s.strategy_id === activeId)?.source === "plugin"
+              ? undefined
+              : dsl
+          }
+          strategyLabel={
+            catalog?.strategies.find((s) => s.strategy_id === activeId)?.name || activeId
+          }
+        />
+      )}
     </div>
   );
 }

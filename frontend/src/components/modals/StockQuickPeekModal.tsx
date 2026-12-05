@@ -10,7 +10,8 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Compass, ExternalLink, Loader2, Star, X } from "lucide-react";
 import { useEChart } from "../../hooks/useEChart";
 import { api } from "../../lib/api";
-import { buildChartTooltip, getDynamicChartPalette } from "../../lib/chartTheme";
+import { getDynamicChartPalette } from "../../lib/chartTokens";
+import { buildChartTooltip } from "../../lib/echartsRegistry";
 import {
   boardLabel,
   formatAmount,
@@ -19,6 +20,7 @@ import {
   priceDigitsOf,
   trendClass,
 } from "../../lib/format";
+import { isTopOverlay, useOverlayDismiss } from "../../stores/overlayStack";
 import { useQuickPeek } from "../../stores/quickPeek";
 import { toast } from "../../stores/toast";
 import type { KlineBar } from "../../types/market";
@@ -281,10 +283,14 @@ export function StockQuickPeekModal() {
     staleTime: 15_000,
   });
 
+  useOverlayDismiss("stock-quick-peek", open, closePeek);
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" || e.key === " ") {
+      // 若 CommandPalette 等上层浮层已压在栈顶，则让渡键盘事件避免冲突
+      if (!isTopOverlay("stock-quick-peek")) return;
+      if (e.key === " ") {
         e.preventDefault();
         e.stopPropagation();
         closePeek();

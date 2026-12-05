@@ -8,10 +8,13 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bell, Database, Download, Plus, ShieldAlert, Trash2, Upload } from "lucide-react";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Bell, CheckCircle2, Download, Plus, RefreshCw, ShieldAlert, Trash2, Upload } from "lucide-react";
 import { IndexOverviewChart } from "../components/charts/IndexOverviewChart";
+import { ErrorBoundary } from "../components/ui/ErrorBoundary";
+import { CommandDeckHero } from "../components/widgets/CommandDeckHero";
 import { MarketCycleResonanceCard } from "../components/widgets/MarketCycleResonanceCard";
+import { MarketDeepInsightCard } from "../components/widgets/MarketDeepInsightCard";
 import {
   AutoRefreshControl,
   Button,
@@ -37,6 +40,7 @@ import { api } from "../lib/api";
 import { readFileAsBase64 } from "../lib/exportDoc";
 import {
   formatAmount,
+  formatMarketCapYi,
   formatPct,
   formatPrice,
   formatSigned,
@@ -107,6 +111,7 @@ export function OverviewPage() {
   const { intervalMs } = useRefreshPolicy("overview");
 
   const [distTab, setDistTab] = useState<"full" | "indices">("full");
+  const [lowerDeckTab, setLowerDeckTab] = useState<"watch" | "portfolio" | "all">("watch");
   const [groupFilter, setGroupFilter] = useState<string>("ALL");
   const [syncingEod, setSyncingEod] = useState(false);
 
@@ -145,6 +150,7 @@ export function OverviewPage() {
   const breadthQuery = useQuery({
     queryKey: ["breadth-distribution", excludeStBreadth],
     queryFn: ({ signal }) => api.getBreadthDistribution(false, { signal }, excludeStBreadth),
+    placeholderData: keepPreviousData,
     refetchInterval: intervalMs,
   });
 
@@ -159,6 +165,29 @@ export function OverviewPage() {
     queryFn: ({ signal }) => api.getPortfolio({ signal }),
     refetchInterval: intervalMs,
   });
+
+  const autoSyncQuery = useQuery({
+    queryKey: ["auto-sync-status"],
+    queryFn: ({ signal }) => api.getAutoSyncStatus({ signal }),
+    refetchInterval: (q) => (q.state.data?.state === "syncing" ? 3_500 : 60_000),
+  });
+
+  const autoSync = autoSyncQuery.data ?? null;
+  const prevSyncStateRef = useRef<string>("");
+
+  // 后台自动入库完成后，静默刷新首页分布、指数与跨日深研卡片，无需用户手动刷新
+  useEffect(() => {
+    const cur = autoSync?.state ?? "";
+    if (prevSyncStateRef.current === "syncing" && cur === "up_to_date") {
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["breadth-distribution"] }),
+        queryClient.invalidateQueries({ queryKey: ["deep-market-insight"] }),
+        queryClient.invalidateQueries({ queryKey: ["sentiment-ladder"] }),
+        queryClient.invalidateQueries({ queryKey: ["core-indices"] }),
+      ]);
+    }
+    prevSyncStateRef.current = cur;
+  }, [autoSync?.state, queryClient]);
 
   const indices = indicesQuery.data?.items || [];
   const watchlist = watchlistQuery.data?.items || [];
@@ -349,14 +378,20 @@ export function OverviewPage() {
   const handleTriggerEodSync = async () => {
     setSyncingEod(true);
     try {
-      const res = await api.triggerEodSync();
-      const freshDist = await api.getBreadthDistribution(true);
-      queryClient.setQueryData(["breadth-distribution"], freshDist);
+      const res = await api.triggerAutoSyncNow(false);
+      queryClient.setQueryData(["auto-sync-status"], res);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["breadth-distribution"] }),
+        queryClient.invalidateQueries({ queryKey: ["deep-market-insight"] }),
+        queryClient.invalidateQueries({ queryKey: ["sentiment-ladder"] }),
+      ]);
       toast.ok(
-        `全市场落湖完成：${res.trade_date} 写入日线 ${res.synced_bars} 只、估值 ${res.synced_valuations} 只`
+        res.last_actions.length > 0
+          ? `行情自动同步完成：${res.last_actions.join("、")}`
+          : `全部市场数据已是最新（截至 ${res.latest_closed_day}）`
       );
     } catch (err) {
-      toast.error((err as Error).message || "全市场快照同步失败", {
+      toast.error((err as Error).message || "行情同步失败", {
         action: { label: "重试", onClick: () => void handleTriggerEodSync() },
       });
     } finally {
@@ -441,7 +476,7 @@ export function OverviewPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="市场全景"
+        title="行情首页"
         meta={
           <span className="inline-flex flex-wrap items-center gap-2">
             <span>数据源：{ws.source || indicesQuery.data?.source || "—"}</span>
@@ -454,15 +489,43 @@ export function OverviewPage() {
           </span>
         }
       >
-        <Button
-          size="sm"
-          loading={syncingEod}
+        <button
+          type="button"
           onClick={() => void handleTriggerEodSync()}
-          title="拉取全市场 5300+ A 股当日 OHLCV 与估值快照批量写入本地 DuckDB 数据湖"
+          disabled={syncingEod || autoSync?.state === "syncing"}
+          className="inline-flex h-7 items-center gap-1.5 rounded-[3px] border border-line bg-panel px-2.5 text-xs text-muted transition-colors hover:border-line-hover hover:text-fg-strong disabled:opacity-75"
+          title={
+            autoSync
+              ? [
+                  "系统于启动、收盘后及每30分钟自动补齐入库，无需手动操作（点击可立即复检）",
+                  `· 指数日线：${autoSync.coverage.indices_date || "待同步"}`,
+                  `· 全市场日线：${autoSync.coverage.daily_bars_full_date || "待同步"} (${autoSync.coverage.daily_bars_target_count} 只)`,
+                  `· 市场宽度：${autoSync.coverage.breadth_date || "待同步"}`,
+                  `· 情绪周期：${autoSync.coverage.sentiment_date || "待同步"}`,
+                  `· 宽基 ETF：${autoSync.coverage.etf_date || "待同步"}`,
+                ].join("\n")
+              : "系统后台自动同步全市场行情数据"
+          }
         >
-          {!syncingEod && <Database className="h-3 w-3 text-accent" />}
-          {syncingEod ? "落湖同步中…" : "全市场落湖"}
-        </Button>
+          {syncingEod || autoSync?.state === "syncing" ? (
+            <>
+              <RefreshCw className="h-3 w-3 animate-spin text-accent" />
+              <span className="text-fg">
+                自动同步中{autoSync?.current_step ? ` · ${autoSync.current_step}` : "…"}
+              </span>
+            </>
+          ) : autoSync?.all_fresh ? (
+            <>
+              <CheckCircle2 className="h-3 w-3 text-[var(--color-ok)]" />
+              <span className="num">数据已自动同步 · {autoSync.latest_closed_day.slice(5)}</span>
+            </>
+          ) : (
+            <>
+              <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-warn)]" />
+              <span>自动补齐待更新</span>
+            </>
+          )}
+        </button>
         <AutoRefreshControl
           page="overview"
           updatedAt={indicesQuery.dataUpdatedAt || watchlistQuery.dataUpdatedAt}
@@ -470,6 +533,11 @@ export function OverviewPage() {
           onRefresh={refreshAll}
         />
       </PageHeader>
+
+      {/* v4.0 交易时钟智能驾驶舱主控卡：随盘前/竞价/盘中/尾盘/盘后动态切换核心决策焦点 */}
+      <ErrorBoundary resetKey="command-deck">
+        <CommandDeckHero refetchInterval={intervalMs} />
+      </ErrorBoundary>
 
       {/* 隔夜全球外盘与离岸人民币映射条 */}
       {macro && macro.global_anchors.length > 0 && (
@@ -500,6 +568,11 @@ export function OverviewPage() {
 
       {/* 五维跨市场周期顶底共振灯 */}
       <MarketCycleResonanceCard compact />
+
+      {/* v5.0 跨日行情深度解读：结合近5~20日量价、情绪斜率与主线延续性给出独到定调 */}
+      <ErrorBoundary resetKey="overview-deep-insight">
+        <MarketDeepInsightCard compact />
+      </ErrorBoundary>
 
       {/* 10 大核心宽基指数发丝网格 */}
       <DataState
@@ -552,7 +625,49 @@ export function OverviewPage() {
         </section>
       </DataState>
 
+      {/* 工作台视图分页条：减少首屏长滚动，同时保留一键全展开 */}
+      <div className="flex min-h-[32px] flex-wrap items-center justify-between gap-2">
+        <Segmented<"watch" | "portfolio" | "all">
+          ariaLabel="首页内容切换"
+          value={lowerDeckTab}
+          onChange={setLowerDeckTab}
+          options={[
+            { value: "watch", label: `自选股与涨跌分布 (${watchlist.length})` },
+            {
+              value: "portfolio",
+              label: portfolio
+                ? `模拟持仓 (${portfolio.positions.length} · ${formatSigned(portfolio.total_unrealized_pnl)})`
+                : "模拟持仓",
+            },
+            { value: "all", label: "全部显示" },
+          ]}
+        />
+        {portfolio && lowerDeckTab === "watch" && portfolio.positions.length > 0 && (
+          <button
+            type="button"
+            onClick={() => setLowerDeckTab("portfolio")}
+            className="inline-flex items-center gap-2 rounded-[3px] border border-line bg-panel px-2.5 py-1 text-xs text-muted transition-colors hover:border-line-hover hover:text-fg-strong"
+          >
+            <span>持仓暴露</span>
+            <strong
+              className={`num ${
+                portfolio.total_exposure_pct > portfolio.regime_cap_pct + 5
+                  ? "text-danger"
+                  : "text-fg-strong"
+              }`}
+            >
+              {portfolio.total_exposure_pct.toFixed(1)}%
+            </strong>
+            <span className="text-line-strong">·</span>
+            <span className={`num font-medium ${trendClass(portfolio.total_unrealized_pnl)}`}>
+              浮盈 {formatSigned(portfolio.total_unrealized_pnl)}
+            </span>
+          </button>
+        )}
+      </div>
+
       {/* 自选表格 + 全市场 5300+ 11档分布与黄白线剪刀差 */}
+      {lowerDeckTab !== "portfolio" && (
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         <section className="@container panel xl:col-span-8">
           <div className="panel-head flex-wrap gap-2 py-1.5">
@@ -577,7 +692,7 @@ export function OverviewPage() {
                   onChange={(e) => setNewSymbol(e.target.value)}
                   placeholder="代码如 600519 / 510300"
                   aria-label="添加自选证券代码"
-                  className="w-40"
+                  className="w-44"
                 />
                 <Button type="submit" size="sm" variant="primary" loading={addingWatch}>
                   {!addingWatch && <Plus className="h-3.5 w-3.5" />}
@@ -765,7 +880,7 @@ export function OverviewPage() {
                             {q?.turnover_rate ? `${q.turnover_rate.toFixed(2)}%` : "—"}
                           </td>
                           <td className="num hidden text-right text-muted @[680px]:table-cell">
-                            {q?.total_mv ? q.total_mv.toFixed(1) : "—"}
+                            {formatMarketCapYi(q?.total_mv)}
                           </td>
                           <td
                             className="whitespace-nowrap text-right"
@@ -963,7 +1078,7 @@ export function OverviewPage() {
                   </Button>
                 </div>
               ) : (
-                <div className="py-12">暂无全市场分布样本，可点击顶部「全市场落湖」或切换至「宽基对比」。</div>
+                <div className="py-12">后台正在自动同步全市场行情，稍候将自动更新，或切换至「宽基对比」。</div>
               )}
             </div>
           ) : (
@@ -973,13 +1088,14 @@ export function OverviewPage() {
           )}
         </section>
       </div>
+      )}
 
       {/* 本地隐私优先模拟持仓与组合暴露风控账本 */}
-      {portfolio && (
+      {lowerDeckTab !== "watch" && portfolio && (
         <section className="panel">
           <div className="panel-head flex-wrap gap-2 py-1.5">
             <div className="flex flex-wrap items-center gap-3">
-              <span className="panel-title">模拟持仓与组合风控账本</span>
+              <span className="panel-title">模拟持仓与仓位管理</span>
               <span className="num text-xs text-muted">
                 总本金{" "}
                 <strong className="text-fg-strong">

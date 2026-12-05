@@ -5,7 +5,7 @@
  * - 自动维护路由切换滚动复位与历史回退恢复、窗口标题更新及密度令牌同步。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Outlet,
   useLocation,
@@ -15,19 +15,31 @@ import {
 } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
+import { hasActiveOverlay } from "../../stores/overlayStack";
+import { useQuickPeek } from "../../stores/quickPeek";
 import { useRecents } from "../../stores/recents";
 import { applyDensity, applyTheme, useSettings } from "../../stores/settings";
 import { toast } from "../../stores/toast";
-import { CopilotDrawer } from "../ai/CopilotDrawer";
-import { StockQuickPeekModal } from "../modals/StockQuickPeekModal";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { ToastViewport } from "../ui/ToastViewport";
-import { CommandPalette } from "./CommandPalette";
 import { buildNavGroups } from "./navConfig";
-import { ShortcutHelpModal } from "./ShortcutHelpModal";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
 import { WatchlistMiniRail } from "./WatchlistMiniRail";
+
+// 懒加载重型浮层与 AI 抽屉，避免在轻量路由首屏提前拉取 ECharts 与 1700+ 行辅助模块
+const CopilotDrawer = lazy(() =>
+  import("../ai/CopilotDrawer").then((m) => ({ default: m.CopilotDrawer }))
+);
+const StockQuickPeekModal = lazy(() =>
+  import("../modals/StockQuickPeekModal").then((m) => ({ default: m.StockQuickPeekModal }))
+);
+const CommandPalette = lazy(() =>
+  import("./CommandPalette").then((m) => ({ default: m.CommandPalette }))
+);
+const ShortcutHelpModal = lazy(() =>
+  import("./ShortcutHelpModal").then((m) => ({ default: m.ShortcutHelpModal }))
+);
 
 const STORAGE_SIDEBAR_KEY = "alphapulse.sidebar_collapsed";
 const STORAGE_LAST_SYM_KEY = "alphapulse.last_symbol";
@@ -45,6 +57,7 @@ export function TerminalLayout() {
   const theme = useSettings((s) => s.theme);
   const quoteColorMode = useSettings((s) => s.quoteColorMode);
   const recordRoute = useRecents((s) => s.recordRoute);
+  const peekOpen = useQuickPeek((s) => s.open);
 
   const mainRef = useRef<HTMLElement | null>(null);
   const scrollPositionsRef = useRef<Map<string, number>>(new Map());
@@ -118,11 +131,12 @@ export function TerminalLayout() {
     });
   }, [copilotOpen, closeCopilot]);
 
-  // 页面首次挂载（含 sessionStorage 恢复 Ctrl+J 展开态）及窗口缩放时，窄视口自动收起左侧栏防止主工作区挤压裁切
+  // 窄视口展开右侧抽屉（AI 副驾驶或自选窄栏）时自动收起左侧栏，防止主工作区过度挤压
   useEffect(() => {
-    if (!copilotOpen) return;
+    const rightOpen = copilotOpen || miniRailOpen;
+    if (!rightOpen) return;
     const syncNarrowCollapse = () => {
-      if (window.innerWidth < 1480) {
+      if (window.innerWidth < 1440) {
         setCollapsed((wasCollapsed) => {
           if (!wasCollapsed) {
             autoCollapsedByCopilotRef.current = true;
@@ -135,7 +149,20 @@ export function TerminalLayout() {
     syncNarrowCollapse();
     window.addEventListener("resize", syncNarrowCollapse);
     return () => window.removeEventListener("resize", syncNarrowCollapse);
-  }, [copilotOpen]);
+  }, [copilotOpen, miniRailOpen]);
+
+  // 监听桌面端 Tauri 托盘发出的安全路由事件（同时兼容 string 与 { path } 载荷，替代不安全的 eval pushState）
+  useEffect(() => {
+    const onExternalNav = (e: Event) => {
+      const detail = (e as CustomEvent<string | { path?: string }>).detail;
+      const route = typeof detail === "string" ? detail : detail?.path;
+      if (typeof route === "string" && route.startsWith("/")) {
+        navigate(route);
+      }
+    };
+    window.addEventListener("alphapulse:navigate", onExternalNav);
+    return () => window.removeEventListener("alphapulse:navigate", onExternalNav);
+  }, [navigate]);
 
   const [cmdOpen, setCmdOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -257,12 +284,12 @@ export function TerminalLayout() {
     }
   }, [location.key, navType]);
 
-  // 系统健康与模型状态查询（20s 共享缓存）
+  // 系统健康与模型状态查询（盘中 25s、休市 60s 低开销轮询）
   const { data: health, isError: healthError } = useQuery({
     queryKey: ["system-health"],
     queryFn: ({ signal }) => api.getSystemHealth({ signal }),
-    staleTime: 15_000,
-    refetchInterval: 20_000,
+    staleTime: 20_000,
+    refetchInterval: (q) => (q.state.data?.is_market_live ? 25_000 : 60_000),
   });
 
   const refreshCurrentPage = useCallback(() => {
@@ -300,7 +327,15 @@ export function TerminalLayout() {
         return;
       }
 
-      if (inEditable || e.ctrlKey || e.metaKey || e.altKey || cmdOpen || helpOpen) {
+      if (
+        inEditable ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey ||
+        cmdOpen ||
+        helpOpen ||
+        hasActiveOverlay()
+      ) {
         return;
       }
 
@@ -319,6 +354,9 @@ export function TerminalLayout() {
       if (e.key === "[") {
         e.preventDefault();
         toggleSidebar();
+      } else if (e.key === "]") {
+        e.preventDefault();
+        toggleMiniRail();
       } else if (e.key === "?") {
         e.preventDefault();
         setHelpOpen((v) => !v);
@@ -345,6 +383,7 @@ export function TerminalLayout() {
     flatNavItems,
     navigate,
     toggleCopilot,
+    toggleMiniRail,
     toggleSidebar,
     refreshCurrentPage,
   ]);
@@ -380,7 +419,7 @@ export function TerminalLayout() {
             onScroll={(e) => {
               scrollPositionsRef.current.set(location.key, e.currentTarget.scrollTop);
             }}
-            className="@container/main min-w-0 flex-1 overflow-y-auto p-4"
+            className="@container/main main-scroll-shell min-w-0 flex-1 overflow-y-auto p-4"
           >
             <ErrorBoundary resetKey={location.pathname}>
               <Outlet />
@@ -399,35 +438,55 @@ export function TerminalLayout() {
             }}
           />
 
-          <CopilotDrawer
-            open={copilotOpen}
-            onClose={closeCopilot}
-            pageContext={currentPageLabel}
-            focusSymbol={activeFocusSymbol}
-          />
+          {copilotOpen && (
+            <ErrorBoundary resetKey="copilot-drawer">
+              <Suspense fallback={null}>
+                <CopilotDrawer
+                  open={copilotOpen}
+                  onClose={closeCopilot}
+                  pageContext={currentPageLabel}
+                  focusSymbol={activeFocusSymbol}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          )}
         </div>
       </div>
 
-      <StockQuickPeekModal />
+      {peekOpen && (
+        <ErrorBoundary resetKey="stock-quick-peek">
+          <Suspense fallback={null}>
+            <StockQuickPeekModal />
+          </Suspense>
+        </ErrorBoundary>
+      )}
 
-      <CommandPalette
-        open={cmdOpen}
-        onClose={() => setCmdOpen(false)}
-        flatNavItems={flatNavItems}
-        lastSymbol={lastSymbol}
-        focusSymbol={activeFocusSymbol}
-        sidebarCollapsed={collapsed}
-        onToggleSidebar={toggleSidebar}
-        onToggleCopilot={toggleCopilot}
-        onOpenShortcutHelp={() => setHelpOpen(true)}
-        onRefreshCurrentPage={refreshCurrentPage}
-      />
+      {cmdOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={cmdOpen}
+            onClose={() => setCmdOpen(false)}
+            flatNavItems={flatNavItems}
+            lastSymbol={lastSymbol}
+            focusSymbol={activeFocusSymbol}
+            sidebarCollapsed={collapsed}
+            onToggleSidebar={toggleSidebar}
+            onToggleCopilot={toggleCopilot}
+            onOpenShortcutHelp={() => setHelpOpen(true)}
+            onRefreshCurrentPage={refreshCurrentPage}
+          />
+        </Suspense>
+      )}
 
-      <ShortcutHelpModal
-        open={helpOpen}
-        onClose={() => setHelpOpen(false)}
-        navGroups={navGroups}
-      />
+      {helpOpen && (
+        <Suspense fallback={null}>
+          <ShortcutHelpModal
+            open={helpOpen}
+            onClose={() => setHelpOpen(false)}
+            navGroups={navGroups}
+          />
+        </Suspense>
+      )}
 
       <ToastViewport />
     </div>

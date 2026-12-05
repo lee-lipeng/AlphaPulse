@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import struct
 import time
 import zlib
@@ -20,7 +21,7 @@ from typing import Any
 
 from loguru import logger
 
-from app.core.calendar import CN_TZ
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.symbol import (
     CORE_INDICES,
     Exchange,
@@ -145,6 +146,8 @@ def _maybe_decompress(raw: bytes) -> bytes:
 
 
 def _round_half_up(val: float, ndigits: int = 2) -> float:
+    if not math.isfinite(val):
+        return 0.0
     q = Decimal(1).scaleb(-ndigits)
     return float(Decimal(repr(float(val))).quantize(q, rounding=ROUND_HALF_UP))
 
@@ -253,6 +256,7 @@ class _TdxMultiHostPool:
         self._host_cursor = 0
         self._bad_hosts: dict[str, float] = {}
         self._dial_sem = asyncio.Semaphore(8)
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     async def execute(self, payload: bytes, timeout: float = 3.8) -> bytes:
         last_err: Exception | None = None
@@ -294,22 +298,31 @@ class _TdxMultiHostPool:
                 for nm, ip, pt in pair
             ]
             winner: _Tdx2026Connection | None = None
+            extras: list[_Tdx2026Connection] = []
             pending = set(tasks)
             while pending and winner is None:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 for d in done:
                     if d.exception() is None:
-                        winner = d.result()
-                        break
+                        conn_obj = d.result()
+                        if winner is None:
+                            winner = conn_obj
+                        else:
+                            extras.append(conn_obj)
 
-            # 将另一个成功建连的连接也收入空闲池复用，不白费握手
+            for ex in extras:
+                self._release(ex)
+
+            # 将另一个成功建连的连接也收入空闲池复用，不白费握手并持有强引用防 GC 丢弃
             async def _harvest(rem: set[asyncio.Task[_Tdx2026Connection]]) -> None:
                 for res in await asyncio.gather(*rem, return_exceptions=True):
                     if isinstance(res, _Tdx2026Connection):
                         self._release(res)
 
             if pending:
-                asyncio.create_task(_harvest(pending))
+                harvest_task = asyncio.create_task(_harvest(pending))
+                self._bg_tasks.add(harvest_task)
+                harvest_task.add_done_callback(self._bg_tasks.discard)
 
             if winner is not None:
                 logger.debug(f"[TDX-2026] 已连接活跃主站 {winner.name} ({winner.host}:{winner.port})")
@@ -323,9 +336,15 @@ class _TdxMultiHostPool:
         if self._idle.qsize() < self._max_conns:
             self._idle.put_nowait(conn)
         else:
-            asyncio.create_task(conn.close())
+            t = asyncio.create_task(conn.close())
+            self._bg_tasks.add(t)
+            t.add_done_callback(self._bg_tasks.discard)
 
     async def close_all(self) -> None:
+        for t in list(self._bg_tasks):
+            if not t.done():
+                t.cancel()
+        self._bg_tasks.clear()
         while not self._idle.empty():
             try:
                 c = self._idle.get_nowait()
@@ -505,7 +524,7 @@ class TdxNativeProvider(BaseDataProvider):
                         bids=bids,
                         asks=asks,
                         source=self.provider_id,
-                        updated_at=now_dt,
+                        updated_at=trading_calendar.effective_quote_datetime(now_dt),
                     )
                 )
             if valid_frame and parsed:
@@ -689,10 +708,10 @@ class TdxNativeProvider(BaseDataProvider):
                     events.append(
                         {
                             "date_int": d_int,
-                            "fenhong": float(fh or 0.0),
-                            "peigujia": float(pgj or 0.0),
-                            "songzhuangu": float(sg or 0.0),
-                            "peigu": float(pg or 0.0),
+                            "fenhong": float(fh) if (fh and math.isfinite(fh)) else 0.0,
+                            "peigujia": float(pgj) if (pgj and math.isfinite(pgj)) else 0.0,
+                            "songzhuangu": float(sg) if (sg and math.isfinite(sg)) else 0.0,
+                            "peigu": float(pg) if (pg and math.isfinite(pg)) else 0.0,
                         }
                     )
                 pos += 16
@@ -843,26 +862,67 @@ class TdxNativeProvider(BaseDataProvider):
 
         if period == "1m":
             latest_d = rows[-1]["date_int"]
-            day_rows = [r for r in rows if r["date_int"] == latest_d] or rows[-240:]
+            day_rows = [
+                r
+                for r in rows
+                if r["date_int"] == latest_d
+                and (
+                    (9, 30) <= (r["hour"], r["minute"]) <= (11, 30)
+                    or (13, 0) <= (r["hour"], r["minute"]) <= (15, 0)
+                )
+            ]
+            if not day_rows:
+                day_rows = [r for r in rows if r["date_int"] == latest_d] or rows[-240:]
+            day_low = min((r["low"] for r in day_rows if r["low"] > 0), default=0.0)
+            day_high = max((r["high"] for r in day_rows if r["high"] > 0), default=0.0)
             cum_vol = 0.0
             cum_amt = 0.0
             out_1m: list[dict[str, Any]] = []
-            for r in day_rows[-count:]:
-                cum_vol += r["volume"]
-                cum_amt += r["amount"]
-                vwap = round(cum_amt / cum_vol, 4) if cum_vol > 0 and cum_amt > 0 else r["close"]
-                out_1m.append(
-                    {
-                        "time": f"{r['year']:04d}-{r['month']:02d}-{r['day']:02d} {r['hour']:02d}:{r['minute']:02d}",
-                        "open": r["open"],
-                        "high": r["high"],
-                        "low": r["low"],
-                        "close": r["close"],
-                        "volume": r["volume"],
-                        "amount": r["amount"],
-                        "vwap": vwap,
-                    }
-                )
+            first_r = day_rows[0]
+            if (first_r["hour"], first_r["minute"]) == (9, 31) and first_r["open"] > 0:
+                anchor_px = first_r["open"]
+                anchor_row: dict[str, Any] = {
+                    "time": f"{first_r['year']:04d}-{first_r['month']:02d}-{first_r['day']:02d} 09:30",
+                    "open": anchor_px,
+                    "high": anchor_px,
+                    "low": anchor_px,
+                    "close": anchor_px,
+                    "volume": 0.0,
+                    "amount": 0.0,
+                }
+                if not eff_index:
+                    anchor_row["vwap"] = anchor_px
+                out_1m.append(anchor_row)
+            for r in day_rows:
+                bar_vol = float(r["volume"] or 0.0)
+                bar_amt = float(r["amount"] or 0.0)
+                bar_px = float(r["close"] or 0.0)
+                # 校准科创板 688 等品种手/股量纲（_parse_bars_resp 已乘 100，若原值已是股则回调 /100）
+                if not eff_index and bar_vol > 0 and bar_amt > 0 and bar_px > 0:
+                    est_vwap = bar_amt / bar_vol
+                    if est_vwap < bar_px * 0.05 and (bar_px * 0.5 <= est_vwap * 100.0 <= bar_px * 1.5):
+                        bar_vol = bar_vol / 100.0
+                cum_vol += bar_vol
+                cum_amt += bar_amt
+                row_1m: dict[str, Any] = {
+                    "time": f"{r['year']:04d}-{r['month']:02d}-{r['day']:02d} {r['hour']:02d}:{r['minute']:02d}",
+                    "open": r["open"],
+                    "high": r["high"],
+                    "low": r["low"],
+                    "close": bar_px,
+                    "volume": bar_vol,
+                    "amount": bar_amt,
+                }
+                if not eff_index:
+                    if cum_vol > 0 and cum_amt > 0:
+                        raw_vwap = cum_amt / cum_vol
+                        lo_b = (day_low if day_low > 0 else bar_px) * 0.85
+                        hi_b = (day_high if day_high > 0 else bar_px) * 1.15
+                        vwap = round(raw_vwap, 4) if lo_b <= raw_vwap <= hi_b else bar_px
+                    else:
+                        vwap = bar_px
+                    row_1m["vwap"] = vwap
+                out_1m.append(row_1m)
             return out_1m
 
         out_p: list[dict[str, Any]] = []

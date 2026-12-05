@@ -7,12 +7,17 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import os
 from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 _ENC_PREFIX = "enc:v1:"
+
+
+class SecretKeyCorruptedError(RuntimeError):
+    """本地主密钥文件损坏或长度异常时抛出，防止静默覆写导致历史密文永久不可解密。"""
 
 
 class SecretCipher:
@@ -28,8 +33,19 @@ class SecretCipher:
         self._key_path.parent.mkdir(parents=True, exist_ok=True)
         if self._key_path.exists():
             raw = self._key_path.read_text(encoding="utf-8").strip()
-            key = base64.urlsafe_b64decode(raw.encode("ascii"))
-            if len(key) == 32:
+            if raw:
+                try:
+                    key = base64.urlsafe_b64decode(raw.encode("ascii"))
+                except (ValueError, binascii.Error) as exc:
+                    raise SecretKeyCorruptedError(
+                        f"主密钥文件 {self._key_path} 内容损坏（非法 Base64），已拒绝覆写以保护历史加密凭据。"
+                        "请检查备份恢复该文件，或手动移走后重新配置 API Key。"
+                    ) from exc
+                if len(key) != 32:
+                    raise SecretKeyCorruptedError(
+                        f"主密钥文件 {self._key_path} 长度异常（期望 32 字节，实际 {len(key)} 字节），"
+                        "已拒绝自动覆盖以防历史密文报废。"
+                    )
                 return key
 
         key = os.urandom(32)

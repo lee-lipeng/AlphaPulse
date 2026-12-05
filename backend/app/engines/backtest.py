@@ -389,11 +389,19 @@ class PortfolioBacktestEngine:
 
             if pending_buys and gate_ok and len(positions) < max_pos:
                 slots = max_pos - len(positions)
-                cur_equity = cash + sum(
-                    p["shares"] * stock_series[s]["closes"][stock_series[s]["date_idx"].get(td, -1)]
-                    for s, p in positions.items()
-                    if s in stock_series
-                )
+                # 早盘开盘估值严禁使用当日收盘价或末日未来价（停牌沿用最近已知收盘价 last_px，无前视偏差）
+                cur_equity = cash
+                for s, p in positions.items():
+                    sd_p = stock_series.get(s)
+                    if sd_p is not None:
+                        idx_p = sd_p["date_idx"].get(td)
+                        if idx_p is not None and idx_p > 0:
+                            val_px = sd_p["opens"][idx_p] or sd_p["closes"][idx_p - 1]
+                        else:
+                            val_px = p.get("last_px", p["entry_px"])
+                    else:
+                        val_px = p.get("last_px", p["entry_px"])
+                    cur_equity += p["shares"] * val_px
                 per_slot_budget = cur_equity / max_pos
                 for sym, _score in pending_buys:
                     if slots <= 0:
@@ -431,6 +439,7 @@ class PortfolioBacktestEngine:
                         "entry_date": td,
                         "hold_days": 0,
                         "peak_px": max(buy_px, sd["highs"][idx]),
+                        "last_px": sd["closes"][idx],
                         "entry_regime": regime_today,
                         "is_st": is_st_flag,
                     }
@@ -447,7 +456,10 @@ class PortfolioBacktestEngine:
                     continue
                 pos["hold_days"] += 1
                 hi, lo, cl = sd["highs"][idx], sd["lows"][idx], sd["closes"][idx]
-                pos["peak_px"] = max(pos["peak_px"], hi)
+                pos["last_px"] = cl
+                # 先基于截至昨日的已知峰值检查移动止盈，避免当日 high 先更新再被当日 low 触发的日内顺序前视偏差
+                prev_peak = pos["peak_px"]
+                pos["peak_px"] = max(prev_peak, hi)
                 if pos["hold_days"] <= 1:
                     continue
                 prev_c = sd["closes"][idx - 1] if idx > 0 else cl
@@ -458,13 +470,15 @@ class PortfolioBacktestEngine:
 
                 entry_px = pos["entry_px"]
                 stop_px = entry_px * (1.0 + stop_pct / 100.0)
-                peak_ret = (pos["peak_px"] / entry_px - 1.0) * 100.0
-                trail_px = pos["peak_px"] * (1.0 - trail_dd / 100.0)
+                peak_ret = (prev_peak / entry_px - 1.0) * 100.0
+                trail_px = prev_peak * (1.0 - trail_dd / 100.0)
 
                 if lo <= stop_px:
-                    to_close.append((sym, min(sd["opens"][idx], stop_px), "硬止损离场"))
+                    exit_trigger = max(down_lim, min(sd["opens"][idx], stop_px))
+                    to_close.append((sym, exit_trigger, "硬止损离场"))
                 elif peak_ret >= trail_trig and lo <= trail_px:
-                    to_close.append((sym, min(sd["opens"][idx], trail_px), "移动追踪止盈"))
+                    exit_trigger = max(down_lim, min(sd["opens"][idx], trail_px))
+                    to_close.append((sym, exit_trigger, "移动追踪止盈"))
                 else:
                     ind_reason = self._check_indicator_exit(sd, idx, exit_indicator_rule)
                     if ind_reason:
@@ -478,9 +492,11 @@ class PortfolioBacktestEngine:
                 amt = exit_px * pos["shares"]
                 is_etf = normalize_symbol(sym).board == MarketBoard.ETF
                 fee = max(5.0, amt * 0.00025) + (0.0 if is_etf else amt * 0.0005)
-                cash += amt - fee
-                pnl_yuan = round((amt - fee) - pos["entry_px"] * pos["shares"], 2)
-                pnl_pct = round((exit_px / pos["entry_px"] - 1.0) * 100.0, 2)
+                net_proceeds = amt - fee
+                cash += net_proceeds
+                cost_total = pos["entry_px"] * pos["shares"]
+                pnl_yuan = round(net_proceeds - cost_total, 2)
+                pnl_pct = round((net_proceeds / max(cost_total, 1e-6) - 1.0) * 100.0, 2)
                 trades.append(
                     {
                         "symbol": sym,
@@ -508,7 +524,7 @@ class PortfolioBacktestEngine:
             for sym, pos in positions.items():
                 sd = stock_series[sym]
                 idx = sd["date_idx"].get(td)
-                px = sd["closes"][idx] if idx is not None else pos["entry_px"]
+                px = sd["closes"][idx] if idx is not None else pos.get("last_px", pos["entry_px"])
                 mv += pos["shares"] * px
             eq = cash + mv
             if eq > peak_eq:
@@ -840,13 +856,15 @@ class PortfolioBacktestEngine:
             compounded_nav = 1.0
             peak_nav = 1.0
 
+            prev_oos_end = -1
             for f_idx in range(k_folds):
                 is_start = f_idx * seg_len
                 is_end = min(n_total - 10, is_start + max(25, int(seg_len * 1.4)))
-                oos_start = is_end
+                oos_start = max(is_end, prev_oos_end)
                 oos_end = n_total if f_idx == k_folds - 1 else min(n_total, oos_start + seg_len)
-                if is_end - is_start < 15 or oos_end - oos_start < 10:
+                if is_end - is_start < 15 or oos_end - oos_start < 10 or oos_start < prev_oos_end:
                     continue
+                prev_oos_end = oos_end
 
                 is_slice = timeline[is_start:is_end]
                 oos_slice = timeline[oos_start:oos_end]

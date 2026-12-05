@@ -36,11 +36,29 @@ import type { AuctionStockItem } from "../types/market";
 type TabKey = "volume_burst" | "weak_to_strong" | "rush_buy" | "nuclear_drop";
 type AuctionSortField = "open_pct" | "slope" | "ratio_prev" | "auction_amount" | "current_pct";
 
+/** 独立 1s 倒计时叶组件：隔离竞价每秒重绘，避免整张集合竞价大表每秒重渲染 */
+function AuctionCountdownBadge({ session }: { session: string }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!session.startsWith("auction") && session !== "pre_market") return;
+    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [session]);
+
+  const countdown = computeSessionCountdown(session, nowMs);
+  if (!countdown) return null;
+  return (
+    <span className="num rounded-[2px] border border-accent bg-accent-deep px-2 py-0.5 text-xs font-medium text-accent-strong">
+      {countdown.label}
+    </span>
+  );
+}
+
 export function AuctionPage() {
   const navigate = useNavigate();
   const [tab, setTab] = useState<TabKey>("volume_burst");
   const [freshSymbols, setFreshSymbols] = useState<Set<string>>(new Set());
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const prevSymbolsRef = useRef<Set<string> | null>(null);
 
   const prelimPolicy = useRefreshPolicy("auction");
@@ -53,12 +71,6 @@ export function AuctionPage() {
 
   const data = auctionQuery.data;
   const session = data?.session || "closed";
-
-  useEffect(() => {
-    if (!session.startsWith("auction") && session !== "pre_market") return;
-    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, [session]);
 
   const rows = data?.tabs[tab] || [];
   const bm = data?.benchmark;
@@ -110,19 +122,13 @@ export function AuctionPage() {
     [rows]
   );
 
-  const countdown = computeSessionCountdown(session, nowMs);
-
   return (
     <div className="space-y-4">
       <PageHeader
         title={
           <span className="inline-flex flex-wrap items-center gap-2.5">
             <span>集合竞价</span>
-            {countdown && (
-              <span className="num rounded-[2px] border border-accent bg-accent-deep px-2 py-0.5 text-xs font-medium text-accent-strong">
-                {countdown.label}
-              </span>
-            )}
+            <AuctionCountdownBadge session={session} />
           </span>
         }
         meta={
@@ -229,7 +235,7 @@ export function AuctionPage() {
               />
             </div>
 
-            <div className="overflow-x-auto">
+            <div className="min-h-[380px] overflow-x-auto">
               <table className="dt">
                 <thead>
                   <tr>

@@ -38,6 +38,7 @@ from app.core.symbol import (
     normalize_theme_name,
 )
 from app.engines.market_sync import MarketSyncService
+from app.engines.sentiment_reconciler import is_corrupt_sentiment_row
 from app.engines.trade_advisor import classify_theme_lifecycle
 from app.engines.universe import MarketUniverseEngine, compute_adaptive_vwap
 from app.mcp.fuyao_client import FuyaoMcpClient
@@ -240,7 +241,7 @@ class ShortTermEngine:
                 }
             )
 
-        saved = self._lake.upsert_auction_ticks(rows)
+        saved = await self._lake.run_async(lambda: self._lake.upsert_auction_ticks(rows))
         logger.info(f"[FIX-01 竞价定格] {td.isoformat()} {phase} ({tick_time}): 落库 {saved} 只")
         return {"phase": phase, "saved": saved, "trade_date": td.isoformat(), "tick_time": tick_time}
 
@@ -319,14 +320,14 @@ class ShortTermEngine:
         )
 
         # 若正处于 09:25:00-09:29:59 撮合定盘窗口且尚未落库 0925_final，利用当前单次全市场快照自动定格
-        ticks_by_phase = self._lake.get_auction_ticks(eff_td)
+        ticks_by_phase = await self._lake.run_async(lambda: self._lake.get_auction_ticks(eff_td))
         if (
             session == MarketSession.AUCTION_MATCH
             and "0925_final" not in ticks_by_phase
             and stock_quotes
         ):
             await self.capture_auction_phase("0925_final", quotes=stock_quotes, now=dt_now)
-            ticks_by_phase = self._lake.get_auction_ticks(eff_td)
+            ticks_by_phase = await self._lake.run_async(lambda: self._lake.get_auction_ticks(eff_td))
 
         ticks_0919: dict[str, dict[str, Any]] = ticks_by_phase.get("0919_trial") or {}
         ticks_0920: dict[str, dict[str, Any]] = ticks_by_phase.get("0920_locked") or {}
@@ -383,7 +384,9 @@ class ShortTermEngine:
         # 批量读取候选标的近 3 日本地日 K 线，精准计算昨日全天成交额、上影线幅度与昨日涨跌幅
         cand_syms = [q.symbol for q in focus_candidates]
         prev_bars_map = (
-            self._lake.get_daily_bars_batch(cand_syms, limit_per_symbol=4)
+            await self._lake.run_async(
+                lambda: self._lake.get_daily_bars_batch(cand_syms, limit_per_symbol=4)
+            )
             if cand_syms
             else {}
         )
@@ -767,11 +770,12 @@ class ShortTermEngine:
             else 0.0
         )
 
-        # 2. FIX-02：分时段动态成交额门槛 + 环形队列真实 1m/3m/5m 涨速与爆量倍数扫描
+        # 2. FIX-02：分时段动态成交额门槛（非盘中实时态统一按全天 9000 万门槛，防止周末上午误套用早盘 2500 万低门槛）
         t_now = dt_now.time()
-        if time(9, 30) <= t_now < time(9, 45):
+        is_live_session = trading_calendar.is_market_live(dt_now)
+        if is_live_session and time(9, 30) <= t_now < time(9, 45):
             min_amt = 25_000_000.0
-        elif time(9, 45) <= t_now < time(10, 30):
+        elif is_live_session and time(9, 45) <= t_now < time(10, 30):
             min_amt = 50_000_000.0
         else:
             min_amt = 90_000_000.0
@@ -1268,7 +1272,7 @@ class ShortTermEngine:
             for x in raw_prev:
                 yb = int(x.get("prev_boards") or 1)
                 prev_k_sets.setdefault(yb, set()).add(x["symbol"])
-        if prev_day_lu_map:
+        elif prev_day_lu_map:
             for sym, rec in prev_day_lu_map.items():
                 if exclude_st and "ST" in str(rec.get("name") or "").upper():
                     continue
@@ -1518,8 +1522,10 @@ class ShortTermEngine:
                 }
             )
 
+        eff_td_str = trading_calendar.effective_data_trading_day().isoformat()
         return {
             "data_status": "live" if (limit_up_pool or stock_quotes) else "unavailable",
+            "trade_date": eff_td_str,
             "session": trading_calendar.get_session().value,
             "source": source,
             "exclude_st": exclude_st,
@@ -1789,34 +1795,73 @@ class ShortTermEngine:
             }
 
         watch_syms = [str(x.get("symbol") or "").strip() for x in raw_pool if x.get("symbol")]
-        q_map: dict[str, QuoteSnapshot] = dict(quotes_map or {})
-        missing_syms = [s for s in watch_syms if s not in q_map]
-        if missing_syms:
-            if self._universe is not None:
-                latest_map = self._universe.get_latest_quotes_map()
-                for s in list(missing_syms):
-                    if s in latest_map:
-                        q_map[s] = latest_map[s]
-                        missing_syms.remove(s)
-            if missing_syms:
+        eff_quote_td = trading_calendar.effective_data_trading_day(dt_now).isoformat()
+        # 仅当盘面已进入 prev_snap 之后的真实交易日（>=09:25）时，方可评估次日竞价/盘中兑现；
+        # 周末/节假日或次日 09:25 前绝不可拿昨日自身收盘行情充当“次日兑现胜率”
+        has_next_td_realization = eff_quote_td > prev_snap.trade_date and target_td > prev_snap.trade_date
+
+        q_map: dict[str, QuoteSnapshot] = {}
+        if has_next_td_realization:
+            if target_td == eff_quote_td:
+                q_map = dict(quotes_map or {})
+                missing_syms = [s for s in watch_syms if s not in q_map]
+                if missing_syms:
+                    if self._universe is not None:
+                        latest_map = self._universe.get_latest_quotes_map()
+                        for s in list(missing_syms):
+                            if s in latest_map:
+                                q_map[s] = latest_map[s]
+                                missing_syms.remove(s)
+                    if missing_syms:
+                        try:
+                            fetched, _ = await self._router.fetch_spot_quotes(missing_syms)
+                            for q in fetched:
+                                q_map[q.symbol] = q
+                        except Exception:  # noqa: BLE001
+                            pass
+            else:
+                # 历史指定复盘日：从 DuckDB 本地日线精确提取 target_td 当日表现，杜绝用最新交易日快照串日污染
                 try:
-                    fetched, _ = await self._router.fetch_spot_quotes(missing_syms)
-                    for q in fetched:
-                        q_map[q.symbol] = q
+                    td_date = date.fromisoformat(target_td)
+                    hist_map = self._lake.get_daily_bars_batch(watch_syms, limit_per_symbol=30)
+                    for s, bdf in hist_map.items():
+                        if bdf.is_empty():
+                            continue
+                        rows_list = bdf.to_dicts()
+                        for idx_r, r_row in enumerate(rows_list):
+                            if str(r_row.get("trade_date"))[:10] == td_date.isoformat():
+                                prev_c = (
+                                    float(rows_list[idx_r - 1]["close"])
+                                    if idx_r > 0 and float(rows_list[idx_r - 1].get("close") or 0) > 0
+                                    else 0.0
+                                )
+                                c_px = float(r_row.get("close") or 0.0)
+                                q_map[s] = QuoteSnapshot(
+                                    symbol=s,
+                                    name=UNIVERSE_NAME_MAP.get(s, s),
+                                    price=c_px,
+                                    open=float(r_row.get("open") or c_px),
+                                    high=float(r_row.get("high") or c_px),
+                                    low=float(r_row.get("low") or c_px),
+                                    prev_close=prev_c,
+                                    volume=float(r_row.get("volume") or 0.0),
+                                    amount=float(r_row.get("amount") or 0.0),
+                                    pct_chg=float(r_row.get("pct_chg") or 0.0),
+                                )
+                                break
                 except Exception:  # noqa: BLE001
-                    pass
+                    q_map = {}
 
-        # 读取当日真实 09:25 竞价定格切片（若存在）
+        # 读取目标兑现日真实 09:25 竞价定格切片（若存在）
         auction_0925: dict[str, dict[str, Any]] = {}
-        try:
-            td_obj = date.fromisoformat(target_td)
-            auction_0925 = self._lake.get_auction_ticks(td_obj, "0925_final")
-        except Exception:  # noqa: BLE001
-            auction_0925 = {}
+        if has_next_td_realization:
+            try:
+                td_obj = date.fromisoformat(target_td)
+                auction_0925 = self._lake.get_auction_ticks(td_obj, "0925_final")
+            except Exception:  # noqa: BLE001
+                auction_0925 = {}
 
-        is_after_auction = dt_now.time() >= time(9, 25) or not trading_calendar.is_trading_day(
-            dt_now.date()
-        )
+        is_after_auction = has_next_td_realization
         items: list[dict[str, Any]] = []
         open_vals: list[float] = []
         high_vals: list[float] = []
@@ -1840,8 +1885,10 @@ class ShortTermEngine:
             vwap_val: float | None = None
 
             if a_tick is not None:
-                auc_pct = round(float(a_tick.get("pct_chg") or 0.0), 2)
-                open_pct = auc_pct
+                raw_auc = a_tick.get("open_pct") if a_tick.get("open_pct") is not None else a_tick.get("pct_chg")
+                if raw_auc is not None:
+                    auc_pct = round(float(raw_auc), 2)
+                    open_pct = auc_pct
 
             if q is not None and q.prev_close > 0 and q.price > 0:
                 cur_px = round(q.price, 3)
@@ -1855,8 +1902,8 @@ class ShortTermEngine:
                 vwap_val = round(compute_adaptive_vwap(q.price, q.volume, q.amount, q.low, q.high), 3)
 
             rule_matched: bool | None = None
-            verdict_tag = "待竞价确认"
-            if open_pct is not None and (is_after_auction or cur_pct is not None):
+            verdict_tag = "待下个交易日竞价确认" if not has_next_td_realization else "待竞价确认"
+            if has_next_td_realization and open_pct is not None and (is_after_auction or cur_pct is not None):
                 is_high_board = "空间高标" in role or "板" in role
                 if is_high_board:
                     # 高标锚定：高开 > 2% 且站稳 VWAP 均价线（竞价阶段只需高开 > 2%）
@@ -2079,10 +2126,16 @@ class ShortTermEngine:
             bullets.append("持仓与自选股近 3 日未见红黄灯重大利空公告，持仓安全垫正常。")
 
         if prev_watch["total_count"] > 0:
-            bullets.append(
-                f"昨日观察池 ({prev_watch['source_trade_date']}) 共 {prev_watch['total_count']} 只，"
-                f"当前达标 {prev_watch['matched_count']} 只，均开 {prev_watch['avg_open_pct']:+.2f}% / 胜率 {prev_watch['win_rate_pct']:.0f}%。"
-            )
+            if prev_watch["tracked_count"] > 0:
+                bullets.append(
+                    f"昨日观察池 ({prev_watch['source_trade_date']}) 共 {prev_watch['total_count']} 只，"
+                    f"当前达标 {prev_watch['matched_count']} 只，均开 {prev_watch['avg_open_pct']:+.2f}% / 胜率 {prev_watch['win_rate_pct']:.0f}%。"
+                )
+            else:
+                bullets.append(
+                    f"上一交易日 ({prev_watch['source_trade_date']}) 复盘观察池共 {prev_watch['total_count']} 只，"
+                    "待下个交易日 09:25 集合竞价定盘后自动核验达标率。"
+                )
         else:
             bullets.append("暂未归档上一交易日复盘观察池，可在 15:05 收盘后进入每日复盘自动固化次日锚定池。")
 
@@ -2104,7 +2157,11 @@ class ShortTermEngine:
 
         return {
             "data_status": "live" if (global_anchors or prev_watch["total_count"] > 0 or scan_syms) else "partial",
-            "as_of": dt_now.strftime("%Y-%m-%d %H:%M:%S"),
+            "as_of": (
+                dt_now.strftime("%Y-%m-%d %H:%M:%S")
+                if is_pre_window or trading_calendar.is_market_live(dt_now)
+                else f"{trading_calendar.effective_data_trading_day(dt_now).isoformat()} 收盘"
+            ),
             "trade_date": target_td,
             "session": trading_calendar.get_session(dt_now).value,
             "is_pre_market_window": is_pre_window,
@@ -2191,9 +2248,12 @@ class ShortTermEngine:
         }
 
     async def save_review_note(
-        self, trade_date_str: str, user_note: str, ai_summary: str | None = None
+        self,
+        trade_date_str: str,
+        user_note: str | None = None,
+        ai_summary: str | None = None,
     ) -> dict[str, Any]:
-        """保存个人复盘笔记与 AI 复盘总结。"""
+        """保存个人复盘笔记与 AI 复盘总结（仅更新传入的非 None 字段，防止流式 AI 覆盖最新用户笔记）。"""
         async with self._db.session() as sess:
             snap = await sess.scalar(
                 select(DailyReviewSnapshot).where(DailyReviewSnapshot.trade_date == trade_date_str)
@@ -2201,13 +2261,14 @@ class ShortTermEngine:
             if snap is None:
                 snap = DailyReviewSnapshot(
                     trade_date=trade_date_str,
-                    user_note=user_note,
+                    user_note=user_note or "",
                     ai_summary=ai_summary or "",
                     updated_at=datetime.now(UTC),
                 )
                 sess.add(snap)
             else:
-                snap.user_note = user_note
+                if user_note is not None:
+                    snap.user_note = user_note
                 if ai_summary is not None:
                     snap.ai_summary = ai_summary
                 snap.updated_at = datetime.now(UTC)
@@ -2389,15 +2450,15 @@ class ShortTermEngine:
         sorted_dates = complete_dates if complete_dates else [
             d for d in sorted(date_sums.keys()) if date_sums.get(d, 0.0) >= 300_000_000_000.0
         ]
-        # 若盘中且最后一天恰好为今天，则取今天之前的已完成交易日作为昨日基准
-        if trading_calendar.is_market_live() and sorted_dates and sorted_dates[-1] == today_iso:
-            sorted_dates = sorted_dates[:-1]
-        elif not trading_calendar.is_market_live() and len(sorted_dates) >= 2:
-            # 盘后对比“上一交易日”与“近5日均量”时，prev_day 取倒数第二日以便衡量今日放缩量
-            prev_dt = sorted_dates[-2]
-            ma5_vals = [date_sums[d] for d in sorted_dates[-6:-1]]
-            res = (date_sums[prev_dt], sum(ma5_vals) / len(ma5_vals) if ma5_vals else date_sums[prev_dt])
-            await self._cache.set("short_term:turnover_baselines", res, ttl_seconds=600.0)
+        eff_td_iso = trading_calendar.effective_data_trading_day().isoformat()
+        # 严格取小于当前有效交易日 (eff_td_iso) 的上一已完成交易日与近 5 日均值，杜绝盘前/未落湖时错取前天 T-2
+        prior_dates = [d for d in sorted_dates if d < eff_td_iso]
+        if prior_dates:
+            prev_amt = date_sums[prior_dates[-1]]
+            recent5 = [date_sums[d] for d in prior_dates[-5:]]
+            ma5_amt = sum(recent5) / len(recent5)
+            res = (prev_amt, ma5_amt)
+            await self._cache.set("short_term:turnover_baselines", res, ttl_seconds=300.0)
             return res
 
         if not sorted_dates:
@@ -3273,26 +3334,75 @@ class ShortTermEngine:
         total_amt_yi: float,
         sh_pct: float,
     ) -> list[dict[str, Any]]:
-        """持久化并返回真实每日情绪记录（OPT-05 & FIX-04：按有效数据交易日落库）。"""
-        self._lake.upsert_sentiment_daily(
-            [
-                {
-                    "trade_date": trading_calendar.effective_data_trading_day(),
-                    "score": today_score,
-                    "stage": today_stage,
-                    "limit_up_count": zt_cnt,
-                    "limit_down_count": dt_cnt,
-                    "broken_board_rate": broken_rate,
-                    "max_continuous": max_board,
-                    "prev_zt_premium": prev_zt_premium,
-                    "promotion_rate": promo_rate,
-                    "up_ratio": up_ratio,
-                    "total_amount_yi": total_amt_yi,
-                    "index_pct_chg": round(sh_pct, 2),
-                }
-            ]
+        """持久化并返回真实每日情绪记录（v5.1 严守零污染守卫：拒写空池全零行与盘前未开盘行，且不降级已终盘记录）。"""
+        eff_td = trading_calendar.effective_data_trading_day()
+        session = trading_calendar.get_session()
+        is_pre_open = session in (
+            MarketSession.PRE_MARKET,
+            MarketSession.AUCTION_CANCEL,
+            MarketSession.AUCTION_LOCKED,
+            MarketSession.AUCTION_MATCH,
         )
-        return self._lake.get_sentiment_history(limit=60)
+        is_empty_pool = zt_cnt == 0 and dt_cnt == 0 and max_board == 0
+        is_final = not trading_calendar.is_market_live()
+        write_source = "live_eod" if is_final else "live_intraday"
+
+        should_write = (not is_empty_pool) and (not is_pre_open)
+        if should_write:
+            existing = self._lake.get_sentiment_by_date(eff_td)
+            existing_src = str((existing or {}).get("source") or "legacy")
+            # 已由官方四池或盘后终盘核验的记录，绝不被盘中未终盘快照覆盖降级
+            if existing is not None and existing_src in ("official_eod", "live_eod") and not is_final:
+                should_write = False
+
+        if should_write:
+            final_sh_pct = round(sh_pct, 2)
+            final_amt_yi = round(total_amt_yi, 2)
+            # 当实时指数快照瞬时缺失时，自动回补 DuckDB 指数日线真实涨跌与三市成交额
+            if final_sh_pct == 0.0 or final_amt_yi <= 0.0:
+                sh_df = self._lake.get_daily_bars(
+                    "000001.SH", limit=3, end_date=eff_td, is_index=True, adjust="none"
+                )
+                if not sh_df.is_empty():
+                    last_r = sh_df.to_dicts()[-1]
+                    if str(last_r.get("trade_date", ""))[:10] == eff_td.isoformat():
+                        if final_sh_pct == 0.0:
+                            final_sh_pct = round(float(last_r.get("pct_chg") or 0.0), 2)
+                        if final_amt_yi <= 0.0:
+                            with self._lake._lock:
+                                amt_row = self._lake.conn.execute(
+                                    """
+                                    SELECT SUM(amount) / 1e8 FROM index_daily_bars
+                                    WHERE symbol IN ('000001.SH', '399001.SZ', '899050.BJ')
+                                      AND trade_date = ?
+                                    """,
+                                    [eff_td],
+                                ).fetchone()
+                                if amt_row and amt_row[0]:
+                                    final_amt_yi = round(float(amt_row[0]), 2)
+
+            self._lake.upsert_sentiment_daily(
+                [
+                    {
+                        "trade_date": eff_td,
+                        "score": today_score,
+                        "stage": today_stage,
+                        "limit_up_count": zt_cnt,
+                        "limit_down_count": dt_cnt,
+                        "broken_board_rate": broken_rate,
+                        "max_continuous": max_board,
+                        "prev_zt_premium": prev_zt_premium,
+                        "promotion_rate": promo_rate,
+                        "up_ratio": up_ratio,
+                        "total_amount_yi": final_amt_yi,
+                        "index_pct_chg": final_sh_pct,
+                        "source": write_source,
+                    }
+                ]
+            )
+
+        raw_hist = self._lake.get_sentiment_history(limit=60)
+        return [r for r in raw_hist if not is_corrupt_sentiment_row(r)]
 
     @staticmethod
     def _classify_sentiment_stage(

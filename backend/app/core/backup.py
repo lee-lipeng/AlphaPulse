@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -91,11 +92,16 @@ def decrypt_backup_bundle(raw_text: str, passphrase: str) -> tuple[dict[str, Any
     except Exception as exc:  # noqa: BLE001
         raise ValueError("备份文件密文头损坏，无法解析") from exc
 
-    key = _derive_key(passphrase, salt, iterations=max(10_000, min(iters, 1_000_000)))
+    key = _derive_key(passphrase, salt, iterations=max(10_000, min(iters, 500_000)))
+    max_decompressed_bytes = 64 * 1024 * 1024
     try:
         plain_compressed = AESGCM(key).decrypt(nonce, ct, BACKUP_MAGIC.encode("ascii"))
-        data = json.loads(zlib.decompress(plain_compressed).decode("utf-8"))
-    except (InvalidTag, zlib.error, json.JSONDecodeError) as exc:
+        dobj = zlib.decompressobj()
+        raw_bytes = dobj.decompress(plain_compressed, max_decompressed_bytes)
+        if dobj.unconsumed_tail:
+            raise ValueError("备份解压体积超出 64MB 安全上限")
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (InvalidTag, zlib.error, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError("解密失败：口令错误或备份文件已被篡改") from exc
 
     if not isinstance(data, dict):
@@ -110,7 +116,7 @@ def decrypt_backup_bundle(raw_text: str, passphrase: str) -> tuple[dict[str, Any
 
 async def export_encrypted_backup(db: DatabaseManager, passphrase: str) -> dict[str, Any]:
     """从 SQLite 读取 7 张用户核心私有表并生成加密备份文件内容。"""
-    async with db.session() as sess:
+    async with db.read_session() as sess:
         watchlist = (await sess.execute(select(WatchlistItem))).scalars().all()
         positions = (await sess.execute(select(PortfolioPosition))).scalars().all()
         executions = (await sess.execute(select(TradeExecution))).scalars().all()
@@ -211,7 +217,7 @@ async def export_encrypted_backup(db: DatabaseManager, passphrase: str) -> dict[
             for x in alert_rules
         ],
     }
-    encrypted_content = encrypt_backup_bundle(payload, passphrase)
+    encrypted_content = await asyncio.to_thread(encrypt_backup_bundle, payload, passphrase)
     counts = {k: len(v) for k, v in payload.items()}
     ts = datetime.now(CN_TZ).strftime("%Y%m%d_%H%M%S")
     return {
@@ -233,7 +239,7 @@ async def restore_encrypted_backup(
     if clean_mode not in ("merge", "replace"):
         raise ValueError("mode 必须为 merge 或 replace")
 
-    data, meta = decrypt_backup_bundle(raw_text, passphrase)
+    data, meta = await asyncio.to_thread(decrypt_backup_bundle, raw_text, passphrase)
     restored: dict[str, int] = {}
 
     async with db.session() as sess:
@@ -256,6 +262,8 @@ async def restore_encrypted_backup(
         }
         wl_cnt = 0
         for row in data.get("watchlist_items") or []:
+            if not isinstance(row, dict) or not row.get("symbol"):
+                continue
             key = (str(row["symbol"]), str(row.get("group_name") or "核心观察"))
             if key in existing_wl:
                 continue
@@ -280,6 +288,8 @@ async def restore_encrypted_backup(
         }
         pos_cnt = 0
         for row in data.get("portfolio_positions") or []:
+            if not isinstance(row, dict) or not row.get("symbol"):
+                continue
             sym = str(row["symbol"])
             if sym in existing_pos:
                 continue
@@ -300,21 +310,27 @@ async def restore_encrypted_backup(
             pos_cnt += 1
         restored["portfolio_positions"] = pos_cnt
 
-        # 3. TradeExecution
-        existing_ex = {
-            (r.trade_date, r.symbol, r.side, round(float(r.price), 3), int(r.shares))
-            for r in (await sess.execute(select(TradeExecution))).scalars().all()
-        }
+        # 3. TradeExecution（replace 模式下保留同日同价同量分批成交，仅 merge 模式按特征键幂等去重）
+        existing_ex = (
+            set()
+            if clean_mode == "replace"
+            else {
+                (r.trade_date, r.symbol, r.side, round(float(r.price), 3), int(r.shares))
+                for r in (await sess.execute(select(TradeExecution))).scalars().all()
+            }
+        )
         ex_cnt = 0
         for row in data.get("trade_executions") or []:
+            if not isinstance(row, dict) or not row.get("symbol") or not row.get("trade_date"):
+                continue
             key = (
                 str(row["trade_date"]),
                 str(row["symbol"]),
-                str(row["side"]),
-                round(float(row["price"]), 3),
-                int(row["shares"]),
+                str(row.get("side") or "buy"),
+                round(float(row.get("price") or 0.0), 3),
+                int(row.get("shares") or 0),
             )
-            if key in existing_ex:
+            if clean_mode == "merge" and key in existing_ex:
                 continue
             sess.add(
                 TradeExecution(
@@ -322,7 +338,7 @@ async def restore_encrypted_backup(
                     symbol=key[1],
                     name=str(row.get("name") or key[1]),
                     side=key[2],
-                    price=float(row["price"]),
+                    price=float(row.get("price") or 0.0),
                     shares=key[4],
                     fee_yuan=float(row.get("fee_yuan") or 0.0),
                     strategy_tag=str(row.get("strategy_tag") or "常规交易"),
@@ -334,7 +350,8 @@ async def restore_encrypted_backup(
                     realized_pnl_pct=row.get("realized_pnl_pct"),
                 )
             )
-            existing_ex.add(key)
+            if clean_mode == "merge":
+                existing_ex.add(key)
             ex_cnt += 1
         restored["trade_executions"] = ex_cnt
 

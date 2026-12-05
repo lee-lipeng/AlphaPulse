@@ -39,7 +39,7 @@ export function MarketCycleResonanceCard({ compact = false }: { compact?: boolea
       <div className="panel-head">
         <span className="panel-title inline-flex items-center gap-1.5">
           <Gauge className="h-3.5 w-3.5 text-accent" />
-          五维市场周期顶底共振灯
+          大盘强弱晴雨表
         </span>
         <div className="flex items-center gap-2 text-2xs text-faint">
           {d && <span>截至 {d.as_of}</span>}

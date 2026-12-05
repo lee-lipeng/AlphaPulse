@@ -9,6 +9,7 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app.container import get_container
+from app.engines.workbench_hub import adopt_trade_plan, get_review_calendar
 from app.tools.facade import enrich_portfolio_payload, query_enriched_portfolio
 
 router = APIRouter(prefix="/research", tags=["Phase3 深度投研与选股"])
@@ -73,17 +74,21 @@ async def get_national_etf_overview(
 async def get_news_feed(
     importance: str = Query("ALL", description="重要度过滤: ALL/S/A/B/C"),
     sentiment: str = Query("ALL", description="情绪倾向过滤: ALL/bullish/neutral/bearish"),
-    source: str = Query("ALL", description="来源过滤: ALL/财联社电报/金十数据/同花顺扶摇"),
+    source: str = Query("ALL", description="来源过滤: ALL/财联社电报/金十数据/上市公司公告/同花顺扶摇"),
+    category: str = Query("ALL", description="分类过滤: ALL/宏观政策/公司公告/产业题材/外盘映射/市场快讯/盘面热度"),
+    hide_noise: bool = Query(True, description="是否默认屏蔽纯盘面人气榜单播报"),
     keyword: str = Query("", description="全文或题材关键词"),
     symbol: str = Query("", description="关联个股代码过滤"),
     limit: int = Query(50, ge=5, le=120),
-    refresh: bool = Query(False, description="是否强制拉取最新三源电报"),
+    refresh: bool = Query(False, description="是否强制拉取最新四源快讯与正式公告"),
 ) -> dict[str, Any]:
-    """获取财联社 + 金十数据 + 同花顺扶摇三源去重消息面流（含 S/A/B/C 分级与个股关联）。"""
+    """获取财联社 + 金十数据 + 上市公司正式公告 + 扶摇热度四源去重消息面流（计数一致、精准评级与情绪）。"""
     return await get_container().news_engine.get_news_feed(
         importance=importance,
         sentiment=sentiment,
         source_filter=source,
+        category=category,
+        hide_noise=hide_noise,
         keyword=keyword,
         symbol=symbol,
         limit=limit,
@@ -165,6 +170,21 @@ class PortfolioCapitalRequest(BaseModel):
     """更新本地模拟账户总本金请求体。"""
 
     total_capital: float = Field(..., gt=0)
+
+
+class TradePlanAdoptRequest(BaseModel):
+    """个股买卖前 3 秒闭环「一键采纳交易计划」请求体。"""
+
+    symbol: str = Field(..., min_length=4, max_length=16)
+    entry_price: float = Field(..., gt=0)
+    stop_loss: float = Field(..., gt=0)
+    target_price: float | None = Field(default=None, gt=0)
+    shares: int = Field(default=0, ge=0)
+    thesis: str = Field(default="", max_length=255)
+    strategy_tag: str = Field(default="交易计划", max_length=64)
+    add_to_watchlist: bool = Field(default=True)
+    add_to_portfolio: bool = Field(default=False)
+    record_journal: bool = Field(default=True)
 
 
 @router.get("/screener/strategies")
@@ -314,6 +334,36 @@ async def update_portfolio_capital(req: PortfolioCapitalRequest) -> dict[str, An
         return await _enrich_portfolio_payload(c, pf)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/trade-plan/adopt")
+async def adopt_stock_trade_plan(req: TradePlanAdoptRequest) -> dict[str, Any]:
+    """个股 3 秒交易闭环：一键写入自选预警价、登记模拟持仓并沉淀买前计划日志。"""
+    try:
+        return await adopt_trade_plan(
+            get_container(),
+            symbol=req.symbol,
+            entry_price=req.entry_price,
+            stop_loss=req.stop_loss,
+            target_price=req.target_price,
+            shares=req.shares,
+            thesis=req.thesis,
+            strategy_tag=req.strategy_tag,
+            add_to_watchlist=req.add_to_watchlist,
+            add_to_portfolio=req.add_to_portfolio,
+            record_journal=req.record_journal,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/review/calendar")
+async def get_monthly_review_calendar(
+    year: int | None = Query(default=None, ge=2020, le=2035),
+    month: int | None = Query(default=None, ge=1, le=12),
+) -> dict[str, Any]:
+    """获取月度交易盈亏日历热力图与个人纪律体检 3 条量化洞察。"""
+    return await get_review_calendar(get_container(), year=year, month=month)
 
 
 # =========================================================================

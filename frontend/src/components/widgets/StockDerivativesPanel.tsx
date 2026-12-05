@@ -7,7 +7,7 @@
  */
 
 import { useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ArrowRight, Scale, ShieldAlert, TrendingUp } from "lucide-react";
 import { useEChart } from "../../hooks/useEChart";
 import { api } from "../../lib/api";
@@ -123,6 +123,7 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
   const fusionQuery = useQuery({
     queryKey: ["stock-derivatives-fusion", symbol],
     queryFn: ({ signal }) => api.getStockDerivativesFusion(symbol, { signal }),
+    placeholderData: keepPreviousData,
     staleTime: 60_000,
     retry: 0,
   });

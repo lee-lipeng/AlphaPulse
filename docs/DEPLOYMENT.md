@@ -79,7 +79,8 @@ uv run alphapulse --host 127.0.0.1 --port 18000
 | `ALPHAPULSE_WEB_BASE_URL` | `http://127.0.0.1:15173` | 飞书/钉钉/企微推送卡片中的「查看详情」跳转地址 |
 | `ALPHAPULSE_DATABASE_URL` | 空（默认本地 SQLite） | 可选切换外部 PostgreSQL 数据库 |
 | `ALPHAPULSE_STATIC_DIR` | 空 | 可选指向 `frontend/dist` 启用单进程一体化静态托管 |
-| `ALPHAPULSE_EXTERNAL_API_KEY` | 空 | 可选开启对外 MCP / Open Tool Gateway (`/api/v1/tools/*`) 的 Bearer / `X-API-Key` 鉴权 |
+| `ALPHAPULSE_AUTO_SYNC_ENABLED` | `true` | 是否启用启动自检与盘后静默数据湖自动补齐同步 |
+| `ALPHAPULSE_EXTERNAL_API_KEY` | 空 | 可选开启对外 MCP / Open Tool Gateway (`/api/v1/tools/*`) 的 Bearer / `X-API-Key` 常量时间鉴权 |
 
 ---
 
@@ -91,7 +92,10 @@ uv run alphapulse --host 127.0.0.1 --port 18000
    - 进入 **「系统配置 → 本地隐私数据加密备份与还原」**，设置口令即可将自选股、模拟持仓、买卖流水、交易错题本、复盘手记、自定义策略与预警规则通过 `PBKDF2-HMAC-SHA256` + `AES-256-GCM` 导出为 `.apbak` 加密包（刻意排除外部 API Key 与通知密钥，支持幂等合并或覆盖还原）。
 2. **完整本地目录定期归档**（以下两处目录**严禁提交至 Git 仓库**）：
    - **业务与行情数据目录（`./data` 或 `ALPHAPULSE_DATA_DIR`）**：`alphapulse.db` 与 `lake/` 本地 DuckDB/Parquet 量化数据湖；
-   - **用户凭据与 AI 配置目录（`~/.alphapulse` 或 Docker 卷 `alphapulse_home`）**：`.master.key`（本地对称加密主密钥，权限 `0600`）与 `llm.json`（AI 网关配置）。
+   - **用户凭据与 AI 配置目录（`~/.alphapulse` 或 Docker 卷 `alphapulse_home`）**：`.master.key`（本地对称加密主密钥，权限 `0600`，若检测到文件损坏系统将主动阻断报错，绝不静默生成新密钥覆盖旧密文）与 `llm.json`（AI 网关配置）。
+3. **安全加固与运维诊断**：
+   - **出站 SSRF 防护**：所有通知渠道 Webhook、反代 API Base 与网关探测地址均强制通过私网/回环/云元数据地址校验（仅本地显式回环网关如 Ollama / Magpie 按白名单策略放行）。
+   - **脱敏诊断与优雅停机**：可通过 `GET /api/v1/system/diagnostics`（或在「系统设置」页）一键导出自动脱敏的系统健康、数据源熔断、插件加载与数据湖覆盖快照；容器或桌面端退出前可调用 `POST /api/v1/system/shutdown-prepare` 执行 SQLite WAL / DuckDB `CHECKPOINT` 刷盘。
 
 ---
 

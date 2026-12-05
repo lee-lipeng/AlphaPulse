@@ -575,7 +575,7 @@ export function NationalEtfPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="国家队深度动向与宽基 ETF 资金流"
+        title="ETF 资金与国家队持仓"
         meta={
           data
             ? `行情截至 ${data.as_of} · 沪深交易所官方份额截至 ${data.shares_as_of || "暂无披露数据"}${
@@ -1333,7 +1333,7 @@ export function NationalEtfPage() {
                   aria-label="选择财报报告期"
                   value={reportPeriod === "LATEST" ? "LATEST" : activeReportPeriod ?? "LATEST"}
                   onChange={(e) => setReportPeriod(e.target.value)}
-                  className="h-7 rounded-[3px] border border-line bg-canvas px-2 text-xs text-fg focus:border-accent focus:outline-none"
+                  className="select select-sm"
                 >
                   <option value="LATEST">
                     最新报告期 ({data.report_periods[0]?.split(" ")[0]})

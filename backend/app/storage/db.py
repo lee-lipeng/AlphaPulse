@@ -83,6 +83,9 @@ class DatabaseManager:
                 cursor.execute("PRAGMA journal_mode=WAL;")
                 cursor.execute("PRAGMA synchronous=NORMAL;")
                 cursor.execute("PRAGMA foreign_keys=ON;")
+                cursor.execute("PRAGMA busy_timeout=15000;")
+                cursor.execute("PRAGMA cache_size=-32000;")
+                cursor.execute("PRAGMA temp_store=MEMORY;")
                 cursor.close()
 
         self._session_factory = async_sessionmaker(
@@ -110,6 +113,19 @@ class DatabaseManager:
                 await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}"))
                 logger.info(f"SQLite 轻量迁移：已为 {table} 补齐列 {col} ({col_type})")
 
+        # 为高频复合过滤路径幂等建立复合索引，加速排雷、信号追踪、研报归档与交易流水查询
+        composite_indexes = (
+            "CREATE INDEX IF NOT EXISTS idx_corp_ann_sym_pub ON corporate_announcements (symbol, publish_date)",
+            "CREATE INDEX IF NOT EXISTS idx_corp_ann_risk_pub ON corporate_announcements (risk_level, publish_date)",
+            "CREATE INDEX IF NOT EXISTS idx_intraday_sig_date_strat ON intraday_signal_logs (trade_date, strategy_id)",
+            "CREATE INDEX IF NOT EXISTS idx_intraday_sig_sym_date ON intraday_signal_logs (symbol, trade_date)",
+            "CREATE INDEX IF NOT EXISTS idx_ai_report_sym_created ON ai_research_reports (symbol, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_trade_exec_sym_date ON trade_executions (symbol, trade_date)",
+            "CREATE INDEX IF NOT EXISTS idx_sec_index_sym ON securities (is_index, symbol)",
+        )
+        for ddl in composite_indexes:
+            await conn.execute(text(ddl))
+
     async def close(self) -> None:
         """释放数据库连接池。"""
         if self._engine is not None:
@@ -118,7 +134,7 @@ class DatabaseManager:
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
-        """获取异步数据库会话上下文。"""
+        """获取异步数据库读写会话上下文（退出自动提交）。"""
         if self._session_factory is None:
             raise RuntimeError("DatabaseManager 尚未初始化")
         async with self._session_factory() as sess:
@@ -128,6 +144,14 @@ class DatabaseManager:
             except Exception:
                 await sess.rollback()
                 raise
+
+    @asynccontextmanager
+    async def read_session(self) -> AsyncIterator[AsyncSession]:
+        """获取轻量只读会话上下文（零不必要 commit 开销，避免写锁争用）。"""
+        if self._session_factory is None:
+            raise RuntimeError("DatabaseManager 尚未初始化")
+        async with self._session_factory() as sess:
+            yield sess
 
     async def _seed_defaults(self) -> None:
         """首次启动时写入核心指数、代表性标的与默认自选观察池。"""

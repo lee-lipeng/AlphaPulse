@@ -11,9 +11,11 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app import __version__
+from app.api.ws import get_ws_hub_stats
 from app.container import get_container
 from app.core.backup import export_encrypted_backup, restore_encrypted_backup
 from app.core.calendar import trading_calendar
+from app.core.net_guard import validate_outbound_url
 from app.core.plugin_manager import PluginCategory
 from app.storage.models import ProviderConfig
 
@@ -51,8 +53,9 @@ class EncryptedBackupRestoreRequest(BaseModel):
 
 @router.get("/health")
 async def system_health() -> dict[str, Any]:
-    """系统综合健康探针（同时供 Docker、前端状态栏与后续 Tauri Sidecar 探测）。"""
+    """系统综合健康探针（O(1) 非阻塞缓存统计，供 Docker、前端状态栏与 Tauri 探测）。"""
     c = get_container()
+    lake_stats = await c.lake.run_async(c.lake.get_stats_cached)
     return {
         "status": "ok",
         "app": c.settings.app_name,
@@ -60,11 +63,60 @@ async def system_health() -> dict[str, Any]:
         "session": trading_calendar.get_session().value,
         "is_trading_day": trading_calendar.is_trading_day(),
         "is_market_live": trading_calendar.is_market_live(),
-        "lake_stats": c.lake.get_stats(),
+        "lake_stats": lake_stats,
         "llm_mode": c.llm_config_mgr.current.gateway_mode,
         "llm_default_model": c.llm_config_mgr.current.default_model,
         "providers": c.data_router.get_health_snapshot(),
     }
+
+
+@router.get("/diagnostics")
+async def system_diagnostics() -> dict[str, Any]:
+    """系统深度运行诊断：缓存命中率、WS 枢纽指标、定时任务状态、AI 日耗预算与插件异常。"""
+    c = get_container()
+    lake_stats = await c.lake.run_async(c.lake.get_stats_cached)
+    jobs = []
+    if c.scheduler.running:
+        for job in c.scheduler.get_jobs():
+            jobs.append(
+                {
+                    "id": job.id,
+                    "next_run_time": job.next_run_time.isoformat() if job.next_run_time else None,
+                    "trigger": str(job.trigger),
+                }
+            )
+    return {
+        "status": "ok",
+        "version": __version__,
+        "session": trading_calendar.get_session().value,
+        "today_cn": trading_calendar.today_cn().isoformat(),
+        "is_trading_day": trading_calendar.is_trading_day(),
+        "cache": c.cache.stats(),
+        "websocket_hub": get_ws_hub_stats(),
+        "llm_usage": c.llm_gateway.get_usage_stats(),
+        "lake_stats": lake_stats,
+        "scheduler_running": c.scheduler.running,
+        "scheduler_jobs": jobs,
+        "plugin_load_errors": c.plugin_manager.get_load_errors(),
+    }
+
+
+@router.post("/shutdown-prepare")
+async def prepare_graceful_shutdown() -> dict[str, Any]:
+    """供桌面客户端退出前触发的轻量刷盘接口，确保 DuckDB CHECKPOINT 落盘无锁残留。"""
+    c = get_container()
+
+    def _checkpoint() -> bool:
+        try:
+            with c.lake._lock:
+                if c.lake._conn is not None:
+                    c.lake._conn.execute("CHECKPOINT")
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    flushed = await c.lake.run_async(_checkpoint)
+    return {"ready": True, "duckdb_checkpoint": flushed}
 
 
 @router.get("/providers")
@@ -93,10 +145,17 @@ async def update_provider_config(
             old_cfg["api_key"] = c.cipher.decrypt(str(old_cfg["api_key"]))
 
         merged_plain = dict(old_cfg)
-        if req.api_key is not None and req.api_key != "":
-            merged_plain["api_key"] = req.api_key.strip()
+        if req.api_key is not None:
+            stripped_key = req.api_key.strip()
+            if stripped_key == "":
+                merged_plain.pop("api_key", None)
+            elif "*" not in stripped_key:
+                merged_plain["api_key"] = stripped_key
         if req.base_url:
-            merged_plain["base_url"] = req.base_url.strip()
+            clean_base = validate_outbound_url(
+                req.base_url, allow_http=True, allow_local=True, field_name="base_url"
+            )
+            merged_plain["base_url"] = clean_base
 
         # 持久化前对敏感 Key 加密
         persisted_cfg = dict(merged_plain)
@@ -138,19 +197,32 @@ async def reset_provider_breaker(provider_id: str) -> dict[str, Any]:
 
 @router.get("/plugins")
 async def list_plugins() -> dict[str, Any]:
-    """返回六大扩展点已注册的全部内置与外部插件清单。"""
+    """返回六大扩展点已注册的全部内置与外部插件清单及加载告警。"""
     c = get_container()
     return {
         "plugins_dir": str(c.settings.plugins_dir),
         "items": c.plugin_manager.list_all(),
+        "load_errors": c.plugin_manager.get_load_errors(),
     }
 
 
 @router.post("/plugins/reload")
 async def reload_plugins() -> dict[str, Any]:
-    """热重载外部插件目录（plugins/），无需重启后端即可生效新增或修改的插件。"""
+    """热重载外部插件目录（释放旧连接、恢复持久化配置与启停态，并暴露加载异常）。"""
     c = get_container()
     stats = c.plugin_manager.reload_external_plugins(c.settings.plugins_dir)
+    old_instances = stats.pop("_old_instances", [])
+    for inst in old_instances:
+        close_fn = getattr(inst, "close", None)
+        if callable(close_fn):
+            try:
+                res = close_fn()
+                if hasattr(res, "__await__"):
+                    await res
+            except Exception:  # noqa: BLE001
+                pass
+    await c._restore_provider_configs()
+    await c.restore_plugin_states()
     return {
         "reloaded": True,
         **stats,
@@ -163,11 +235,12 @@ async def reload_plugins() -> dict[str, Any]:
 async def toggle_plugin(
     category: PluginCategory, plugin_id: str, req: PluginToggleRequest
 ) -> dict[str, Any]:
-    """动态启用或禁用插件。"""
+    """动态启用或禁用插件并持久化至 SQLite，重启自动保持。"""
     c = get_container()
     ok = c.plugin_manager.set_enabled(category, plugin_id, req.enabled)
     if not ok:
         raise HTTPException(status_code=404, detail="插件不存在")
+    await c.persist_plugin_state(category, plugin_id, req.enabled)
     return {"updated": True, "category": category.value, "plugin_id": plugin_id, "enabled": req.enabled}
 
 
@@ -185,7 +258,7 @@ async def trigger_security_sync() -> dict[str, Any]:
 async def get_data_lake_health() -> dict[str, Any]:
     """获取 DuckDB 本地数据湖 12 张核心表的行数、覆盖周期、成熟度比例与断档体检报告。"""
     c = get_container()
-    return c.lake.get_health_dashboard()
+    return await c.lake.run_async(c.lake.get_health_dashboard)
 
 
 @router.post("/lake-hydrate")
@@ -194,7 +267,8 @@ async def trigger_lake_hydrate(batch_size: int = 80) -> dict[str, Any]:
     c = get_container()
     safe_batch = max(10, min(int(batch_size), 200))
     res = await c.market_sync.hydrate_lake_batch(batch_size=safe_batch)
-    return {"ok": True, "result": res, "health": c.lake.get_health_dashboard()}
+    health = await c.lake.run_async(c.lake.get_health_dashboard)
+    return {"ok": True, "result": res, "health": health}
 
 
 @router.post("/lake-sync-eod")
@@ -202,7 +276,8 @@ async def trigger_lake_sync_eod() -> dict[str, Any]:
     """手动一键执行当日全市场 EOD 快照与主力资金批量落湖。"""
     c = get_container()
     res = await c.universe_engine.persist_eod_snapshot_to_lake()
-    return {"ok": True, "result": res, "health": c.lake.get_health_dashboard()}
+    health = await c.lake.run_async(c.lake.get_health_dashboard)
+    return {"ok": True, "result": res, "health": health}
 
 
 @router.post("/backup/export")

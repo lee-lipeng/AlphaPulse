@@ -286,8 +286,8 @@ export function AgentsResearchPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="多角色投研与双向 MCP 生态"
-        meta="4 领域专家并行拆解 → 多头(Bull) vs 空头(Bear) 对抗辩论 → 首席策略风控官终审裁决"
+        title="AI 多视角深度研报"
+        meta="基本面/技术面/资金面/消息面多角度分析 → 多空辩论 → 综合投资建议与风险提示"
       >
         <Segmented<"llm" | "quant">
           size="sm"
@@ -706,7 +706,9 @@ export function AgentsResearchPage() {
                   {...interactiveRowProps(() => void startDebate(ar.symbol))}
                   className="cursor-pointer"
                 >
-                  <td className="num whitespace-nowrap text-xs text-faint">{ar.created_at}</td>
+                  <td className="num whitespace-nowrap text-xs text-faint">
+                    {ar.created_at.length >= 16 ? ar.created_at.slice(5, 19) : ar.created_at}
+                  </td>
                   <td className="whitespace-nowrap">
                     <span className="font-medium text-fg-strong">{ar.name}</span>{" "}
                     <span className="num text-xs text-faint">{ar.symbol}</span>

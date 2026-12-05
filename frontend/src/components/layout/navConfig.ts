@@ -1,5 +1,7 @@
 /**
- * 终端四维交易动线导航配置与 G 序列快捷键映射表。
+ * 终端交易动线导航配置与 G 序列快捷键映射表（v4.0）：
+ * - 默认落地页 `/`（今日驾驶舱）置于首位，修正首页与导航首位错位；
+ * - 支持按交易时段高亮推荐模块；底部系统运维工具收拢至侧栏页脚，降低主列表视觉压迫。
  */
 
 import {
@@ -28,6 +30,10 @@ export interface NavItem {
   keywords: string;
   /** G + 单键序列快捷键字母（大写） */
   chordKey: string;
+  /** 建议在哪些交易阶段展示“当前时段”轻量指示点 */
+  hotSessions?: readonly string[];
+  /** 是否作为底部运维快捷入口展示 */
+  footer?: boolean;
 }
 
 export interface NavGroup {
@@ -38,36 +44,38 @@ export interface NavGroup {
 export function buildNavGroups(lastSymbol: string): NavGroup[] {
   return [
     {
-      groupLabel: "盘中盯盘",
+      groupLabel: "实时看盘",
       items: [
-        {
-          id: "intraday",
-          to: "/intraday",
-          label: "盘中实战策略",
-          icon: Crosshair,
-          keywords: "intraday 盘中 策略 闸门 套利 弱转强 vwap 首阴 尾盘 封单 做t",
-          chordKey: "X",
-        },
         {
           id: "overview",
           to: "/",
-          label: "市场全景",
+          label: "行情首页",
           icon: LayoutDashboard,
-          keywords: "overview 市场 全景 大盘 指数 自选 盯盘",
+          keywords: "overview 首页 行情 市场 全景 大盘 指数 自选 持仓 盯盘",
           chordKey: "O",
+        },
+        {
+          id: "intraday",
+          to: "/intraday",
+          label: "盘中机会",
+          icon: Crosshair,
+          keywords: "intraday 盘中 机会 策略 套利 弱转强 vwap 首阴 尾盘 封单 做t",
+          chordKey: "X",
+          hotSessions: ["morning", "afternoon", "closing_auction"],
         },
         {
           id: "auction",
           to: "/auction",
           label: "集合竞价",
           icon: Activity,
-          keywords: "auction 集合竞价 早盘 弱转强 抢筹 核按钮",
+          keywords: "auction 集合竞价 早盘 弱转强 抢筹 核按钮 盘前",
           chordKey: "A",
+          hotSessions: ["pre_market", "auction_cancel", "auction_locked", "auction_match"],
         },
         {
           id: "anomaly",
           to: "/anomaly",
-          label: "异动与资金",
+          label: "资金异动",
           icon: Flame,
           keywords: "anomaly 异动 主力 资金 流向 火箭 板块共振",
           chordKey: "M",
@@ -75,7 +83,7 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
         {
           id: "sentiment",
           to: "/sentiment",
-          label: "连板与情绪",
+          label: "涨停连板",
           icon: TrendingUp,
           keywords: "sentiment 连板 天梯 涨停 炸板 情绪 龙虎榜",
           chordKey: "S",
@@ -83,67 +91,67 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
       ],
     },
     {
-      groupLabel: "深度投研",
+      groupLabel: "个股与板块",
       items: [
-        {
-          id: "trend",
-          to: "/trend",
-          label: "趋势与左右侧",
-          icon: Compass,
-          keywords: "trend 趋势 左侧 右侧 市场宽度 风格轮动 止损",
-          chordKey: "D",
-        },
-        {
-          id: "national",
-          to: "/national-etf",
-          label: "国家队与宽基",
-          icon: Landmark,
-          keywords: "etf 国家队 汇金 证金 宽基 份额 护盘",
-          chordKey: "E",
-        },
-        {
-          id: "options",
-          to: "/options",
-          label: "期权与机构多空",
-          icon: Scale,
-          keywords: "options 期权 股票期权 多空单 机构 中金所 中信 pcr qvix 痛点 gamma 龙虎榜",
-          chordKey: "Q",
-        },
-        {
-          id: "news",
-          to: "/news",
-          label: "消息与公告",
-          icon: Newspaper,
-          keywords: "news 消息 电报 财联社 金十 扶摇 快讯 催化",
-          chordKey: "N",
-        },
         {
           id: "technical",
           to: `/technical/${encodeURIComponent(lastSymbol)}`,
           label: "个股分析",
           icon: BarChart3,
-          keywords: "technical kline 个股 k线 筹码 技术 诊股",
+          keywords: "technical kline 个股 分析 k线 筹码 技术 诊股 相似走势",
           chordKey: "T",
+        },
+        {
+          id: "trend",
+          to: "/trend",
+          label: "趋势与板块",
+          icon: Compass,
+          keywords: "trend 趋势 板块 左侧 右侧 市场宽度 风格轮动 止损 rrg",
+          chordKey: "D",
+        },
+        {
+          id: "national",
+          to: "/national-etf",
+          label: "ETF与国家队",
+          icon: Landmark,
+          keywords: "etf 国家队 汇金 证金 宽基 份额 护盘 可转债 轮动",
+          chordKey: "E",
+        },
+        {
+          id: "options",
+          to: "/options",
+          label: "期权与期指",
+          icon: Scale,
+          keywords: "options 期权 期指 股票期权 多空单 机构 中金所 中信 pcr qvix 痛点 gamma 龙虎榜",
+          chordKey: "Q",
+        },
+        {
+          id: "news",
+          to: "/news",
+          label: "资讯与公告",
+          icon: Newspaper,
+          keywords: "news 资讯 消息 公告 电报 财联社 金十 快讯",
+          chordKey: "N",
         },
       ],
     },
     {
-      groupLabel: "策略与复盘",
+      groupLabel: "选股与复盘",
       items: [
         {
           id: "screener",
           to: "/screener",
-          label: "策略选股工厂",
+          label: "条件选股",
           icon: SlidersHorizontal,
-          keywords: "screener 选股 策略 因子 dsl 回测 扫描",
+          keywords: "screener 选股 条件 策略 因子 dsl 回测 扫描",
           chordKey: "F",
         },
         {
           id: "agents",
           to: "/agents",
-          label: "多角色投研",
+          label: "AI 深度研报",
           icon: Bot,
-          keywords: "agents 多角色 多空 辩论 智能体 mcp",
+          keywords: "agents ai 研报 多角色 多空 辩论 智能体 mcp",
           chordKey: "I",
         },
         {
@@ -151,29 +159,32 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
           to: "/review",
           label: "每日复盘",
           icon: ClipboardCheck,
-          keywords: "review 复盘 笔记 日志 错题本 飞书简报",
+          keywords: "review 复盘 笔记 日志 错题本 盈亏日历 飞书简报",
           chordKey: "V",
+          hotSessions: ["post_market"],
         },
       ],
     },
     {
-      groupLabel: "终端运维",
+      groupLabel: "系统设置",
       items: [
         {
           id: "notifications",
           to: "/notifications",
-          label: "推送通道",
+          label: "预警与推送",
           icon: Bell,
-          keywords: "notify 推送 通知 飞书 微信 钉钉 邮箱 定时",
+          keywords: "notify 推送 预警 提醒 通知 飞书 微信 钉钉 邮箱 定时",
           chordKey: "P",
+          footer: true,
         },
         {
           id: "settings",
           to: "/settings",
-          label: "系统配置",
+          label: "系统设置",
           icon: Settings,
-          keywords: "settings 系统 配置 magpie litellm 模型 扶摇 插件 密度",
+          keywords: "settings 系统 设置 配置 magpie litellm 模型 扶摇 插件 诊断 密度",
           chordKey: "C",
+          footer: true,
         },
       ],
     },

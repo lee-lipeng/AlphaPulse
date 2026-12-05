@@ -55,6 +55,11 @@ class DiscordNotifier(BaseNotifier):
     channel_type = "discord"
     display_name = "Discord Webhook（插件）"
     description = "将行情预警、早晚简报与每日复盘以富卡片 Embed 推送至 Discord 频道"
+    config_schema = (
+        {"key": "webhook_url", "label": "Discord Webhook URL", "type": "url", "required": True, "secret": True, "placeholder": "https://discord.com/api/webhooks/..."},
+        {"key": "username", "label": "机器人显示名", "type": "text", "required": False, "default": "AlphaPulse", "placeholder": "AlphaPulse"},
+    )
+    secret_fields = frozenset({"webhook_url"})
 
     def validate_config(self, config: dict[str, Any]) -> None:
         url = str(config.get("webhook_url") or "").strip()

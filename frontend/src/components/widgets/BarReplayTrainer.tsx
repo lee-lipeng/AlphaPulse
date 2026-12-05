@@ -23,11 +23,8 @@ import {
   Shuffle,
   X,
 } from "lucide-react";
-import {
-  buildLwChartOptions,
-  getChartTokens,
-  getDynamicChartPalette,
-} from "../../lib/chartTheme";
+import { getChartTokens, getDynamicChartPalette } from "../../lib/chartTokens";
+import { buildLwChartOptions } from "../../lib/lwChartOptions";
 import { formatPct, formatPrice, trendClass } from "../../lib/format";
 import { useSettings } from "../../stores/settings";
 import { toast } from "../../stores/toast";
@@ -66,10 +63,20 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
   const theme = useSettings((s) => s.theme);
   const quoteColorMode = useSettings((s) => s.quoteColorMode);
 
-  const safeBars = useMemo(
-    () => bars.filter((b) => b.open > 0 && b.high > 0 && b.low > 0 && b.close > 0),
-    [bars]
-  );
+  const safeBars = useMemo(() => {
+    const seenDates = new Set<string>();
+    const out: KlineBar[] = [];
+    const sorted = [...bars]
+      .filter((b) => b.open > 0 && b.high > 0 && b.low > 0 && b.close > 0)
+      .sort((a, b) => a.time.localeCompare(b.time));
+    for (const b of sorted) {
+      if (!seenDates.has(b.time)) {
+        seenDates.add(b.time);
+        out.push(b);
+      }
+    }
+    return out;
+  }, [bars]);
   const canTrain = safeBars.length >= WARMUP_BARS + 20;
 
   const pickRandomStart = useCallback(() => {
@@ -147,26 +154,22 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
       : null;
 
   const stepForward = useCallback(() => {
-    setCursorIdx((prev) => {
-      if (prev >= safeBars.length - 1) {
-        setAutoPlay(false);
-        return prev;
-      }
-      const next = prev + 1;
-      setLockedShares(0); // 新交易日解除昨日买入 T+1 冻结
-      const nb = safeBars[next];
-      if (nb) {
-        setPeakEquity((pk) => {
-          const curEq = cash + shares * nb.close;
-          const nextPk = Math.max(pk, curEq);
-          const dd = ((curEq / Math.max(nextPk, 1)) - 1) * 100;
-          setMaxDdPct((oldDd) => Math.min(oldDd, dd));
-          return nextPk;
-        });
-      }
-      return next;
-    });
-  }, [cash, safeBars, shares]);
+    if (cursorIdx >= safeBars.length - 1) {
+      setAutoPlay(false);
+      return;
+    }
+    const next = cursorIdx + 1;
+    setCursorIdx(next);
+    setLockedShares(0); // 新交易日解除昨日买入 T+1 冻结
+    const nb = safeBars[next];
+    if (nb) {
+      const curEq = cash + shares * nb.close;
+      const nextPk = Math.max(peakEquity, curEq);
+      const dd = (curEq / Math.max(nextPk, 1) - 1) * 100;
+      if (nextPk !== peakEquity) setPeakEquity(nextPk);
+      setMaxDdPct((oldDd) => Math.min(oldDd, dd));
+    }
+  }, [cursorIdx, safeBars, cash, shares, peakEquity]);
 
   useEffect(() => {
     if (!autoPlay) return;
@@ -239,12 +242,13 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
     [avgCost, currentBar, cursorIdx, sellableShares, shares]
   );
 
-  // 键盘快捷键：Space/→ 推进下一根，B 半仓买，S 全部清仓
+  // 键盘快捷键：Space/→ 推进下一根，B 半仓买，S 全部清仓（存在顶层模态浮层时自动暂停避免误触发）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"]')) return;
       if (e.code === "Space" || e.code === "ArrowRight") {
         e.preventDefault();
         stepForward();
@@ -325,8 +329,11 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
     const visible = safeBars.slice(Math.max(0, startIdx - WARMUP_BARS), cursorIdx + 1);
     const offset = Math.max(0, startIdx - WARMUP_BARS);
 
+    const hasDuplicateDays = new Set(visible.map((b) => b.time.slice(0, 10))).size < visible.length;
     const toKey = (idx: number, b: KlineBar): Time =>
-      blindMode ? ((idx + 1) as unknown as Time) : (b.time.slice(0, 10) as Time);
+      blindMode || hasDuplicateDays
+        ? ((idx + 1) as unknown as Time)
+        : (b.time.slice(0, 10) as Time);
 
     candleRef.current.setData(
       visible.map((b, i) => ({
@@ -349,15 +356,21 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
     ma5Ref.current.setData(calcMa(5));
     ma20Ref.current.setData(calcMa(20));
 
+    const tokensNow = getChartTokens();
     const markers: SeriesMarker<Time>[] = trades
       .filter((tr) => tr.barIdx >= offset && tr.barIdx <= cursorIdx)
       .map((tr) => ({
         time: toKey(tr.barIdx, safeBars[tr.barIdx]),
-        position: tr.side === "buy" ? "belowBar" : "aboveBar",
-        color: tr.side === "buy" ? "#ef4444" : "#22c55e",
-        shape: tr.side === "buy" ? "arrowUp" : "arrowDown",
+        position: (tr.side === "buy" ? "belowBar" : "aboveBar") as SeriesMarker<Time>["position"],
+        color: tr.side === "buy" ? tokensNow.up : tokensNow.down,
+        shape: (tr.side === "buy" ? "arrowUp" : "arrowDown") as SeriesMarker<Time>["shape"],
         text: tr.side === "buy" ? "B" : tr.pnlPct != null ? `S(${tr.pnlPct >= 0 ? "+" : ""}${tr.pnlPct}%)` : "S",
-      }));
+      }))
+      .sort((a, b) =>
+        typeof a.time === "number" && typeof b.time === "number"
+          ? a.time - b.time
+          : String(a.time).localeCompare(String(b.time))
+      );
     candleRef.current.setMarkers(markers);
     chartApiRef.current?.timeScale().scrollToRealTime();
   }, [canTrain, safeBars, startIdx, cursorIdx, blindMode, trades, precision]);

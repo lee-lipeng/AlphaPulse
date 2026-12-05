@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 
 class Exchange(StrEnum):
@@ -84,8 +86,12 @@ class NormalizedSymbol:
         if self.is_index or self.standard in CORE_INDICES:
             return MarketBoard.INDEX
         if self.exchange == Exchange.BJ:
+            if self.code.startswith("899"):
+                return MarketBoard.INDEX
             return MarketBoard.BSE
         if self.exchange == Exchange.SH:
+            if self.code.startswith("000"):
+                return MarketBoard.INDEX
             if self.code.startswith(("688", "689")):
                 return MarketBoard.STAR
             if self.code.startswith(("51", "56", "58")):
@@ -119,6 +125,57 @@ def infer_exchange(code: str, is_index: bool = False) -> Exchange:
     raise ValueError(f"无法从代码 {code!r} 自动推断交易所，请显式附带 .SH/.SZ/.BJ 后缀")
 
 
+def safe_float(val: Any, default: float = 0.0) -> float:
+    """安全转换为有限浮点数，自动拦截 None、空串、横杠及 NaN/Inf。"""
+    if val in (None, "", "-"):
+        return default
+    try:
+        v = float(val)
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_opt_float(val: Any, *, zero_as_none: bool = False) -> float | None:
+    """安全转换为可选有限浮点数，遇 NaN/Inf 返回 None。"""
+    if val in (None, "", "-"):
+        return None
+    try:
+        v = float(val)
+        if not math.isfinite(v):
+            return None
+        if zero_as_none and v == 0.0:
+            return None
+        return v
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_mv_yi(raw: Any) -> float | None:
+    """将上游可能为『元』(>1e6) 或已为『亿元』的市值统一折算为亿元。"""
+    v = safe_opt_float(raw, zero_as_none=True)
+    if v is None or v <= 0:
+        return None
+    return round(v / 1e8, 2) if v > 1e6 else round(v, 2)
+
+
+def is_index_symbol(raw: str) -> bool:
+    """统一判别证券代码是否属于 A 股宽基/行业指数（覆盖沪市 000xxx.SH、深市 399、北证 899）。"""
+    s = (raw or "").strip().upper()
+    if not s:
+        return False
+    if s in CORE_INDICES or s.startswith(("399", "899", "SH000", "SZ399", "BJ899", "SH.000", "SZ.399", "BJ.899")):
+        return True
+    if m := _STD_RE.match(s):
+        code, exch = m.group(1), m.group(2)
+        return (
+            f"{code}.{exch}" in CORE_INDICES
+            or code.startswith(("399", "899"))
+            or (exch == "SH" and code.startswith("000"))
+        )
+    return False
+
+
 def normalize_symbol(raw: str, is_index: bool = False) -> NormalizedSymbol:
     """将任意常见格式的 A 股代码统一转换为 NormalizedSymbol。"""
     cleaned = raw.strip()
@@ -127,30 +184,58 @@ def normalize_symbol(raw: str, is_index: bool = False) -> NormalizedSymbol:
 
     if m := _STD_RE.match(cleaned):
         code, exch = m.group(1), Exchange(m.group(2).upper())
-        detected_index = is_index or f"{code}.{exch.value}" in CORE_INDICES or code.startswith("399")
+        detected_index = (
+            is_index
+            or f"{code}.{exch.value}" in CORE_INDICES
+            or code.startswith(("399", "899"))
+            or (exch == Exchange.SH and code.startswith("000"))
+        )
         return NormalizedSymbol(code=code, exchange=exch, is_index=detected_index)
 
     if m := _PREFIX_RE.match(cleaned):
         exch, code = Exchange(m.group(1).upper()), m.group(2)
-        detected_index = is_index or f"{code}.{exch.value}" in CORE_INDICES or code.startswith("399")
+        detected_index = (
+            is_index
+            or f"{code}.{exch.value}" in CORE_INDICES
+            or code.startswith(("399", "899"))
+            or (exch == Exchange.SH and code.startswith("000"))
+        )
         return NormalizedSymbol(code=code, exchange=exch, is_index=detected_index)
 
     if m := _DIGITS_RE.match(cleaned):
         code = m.group(1)
-        exch = infer_exchange(code, is_index=is_index)
-        return NormalizedSymbol(code=code, exchange=exch, is_index=is_index)
+        detected_index = is_index or code.startswith(("399", "899"))
+        exch = infer_exchange(code, is_index=detected_index)
+        return NormalizedSymbol(code=code, exchange=exch, is_index=detected_index)
 
     raise ValueError(f"不支持的证券代码格式: {raw!r}")
 
 
+# 科创/创业板及双创主题 20% 涨跌幅 ETF 常见代码集合
+_TWENTY_PCT_ETF_CODES: frozenset[str] = frozenset(
+    {
+        "159915", "159949", "159952", "159977", "159781", "159782", "159783", "159780",
+        "159605", "159675", "159819", "159995", "159775",
+    }
+)
+
+
 def get_limit_pct(symbol: str, name: str = "") -> float:
-    """获取个股当日涨跌幅限制比例（如 0.10 / 0.20 / 0.30 / 0.05）。"""
+    """获取个股或场内 ETF 当日涨跌幅限制比例（如 0.10 / 0.20 / 0.30 / 0.05）。"""
     norm = normalize_symbol(symbol)
     upper_name = name.upper()
     if norm.board == MarketBoard.BSE:
         return 0.30
     if norm.board in (MarketBoard.STAR, MarketBoard.CHINEXT):
         return 0.20
+    if norm.board == MarketBoard.ETF:
+        if (
+            norm.code.startswith(("588", "589"))
+            or norm.code in _TWENTY_PCT_ETF_CODES
+            or any(k in upper_name for k in ("科创", "创业", "双创"))
+        ):
+            return 0.20
+        return 0.10
     if "ST" in upper_name:
         return 0.05
     return 0.10
@@ -158,12 +243,20 @@ def get_limit_pct(symbol: str, name: str = "") -> float:
 
 def calc_limit_prices(prev_close: float, symbol: str, name: str = "") -> tuple[float, float]:
     """按 A 股最小变动价位四舍五入规则精确计算当日涨停价与跌停价（自动跳过 N/C 无涨跌幅限制新股）。"""
-    if prev_close <= 0:
-        return 0.0, 0.0
-    clean_name = name.strip().upper()
-    if clean_name.startswith(("N", "C")) and not clean_name.startswith(("ST", "*ST")):
+    if prev_close <= 0 or not math.isfinite(prev_close):
         return 0.0, 0.0
     norm = normalize_symbol(symbol)
+    if norm.board == MarketBoard.INDEX:
+        return 0.0, 0.0
+    clean_name = name.strip().upper()
+    # 仅针对个股（排除 ETF 如 CS人工智/CS新能车）识别首日 Nxxx / 前五日 Cxxx 无涨跌幅新股
+    if (
+        norm.board != MarketBoard.ETF
+        and len(clean_name) >= 2
+        and clean_name[0] in ("N", "C")
+        and not clean_name[1].isascii()
+    ):
+        return 0.0, 0.0
     digits = 3 if norm.board == MarketBoard.ETF else 2
     pct = get_limit_pct(symbol, name)
     # 加 1e-8 修正 IEEE 754 浮点半数截断（如 10.05 * 1.10 = 11.055 -> 11.06）

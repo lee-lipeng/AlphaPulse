@@ -21,6 +21,23 @@ class WeChatNotifier(BaseNotifier):
     channel_type = "wechat"
     display_name = "微信推送 (企业微信 / PushPlus / Server酱)"
     description = "支持企业微信群机器人 Markdown 及个人微信服务号推送"
+    config_schema = (
+        {
+            "key": "mode",
+            "label": "微信子模式",
+            "type": "select",
+            "required": True,
+            "default": "wecom",
+            "options": [
+                {"value": "wecom", "label": "企业微信群机器人 (wecom)"},
+                {"value": "pushplus", "label": "PushPlus 个人微信 (pushplus)"},
+                {"value": "serverchan", "label": "Server酱 Turbo (serverchan)"},
+            ],
+        },
+        {"key": "webhook_url", "label": "企业微信 Webhook URL", "type": "url", "required": False, "secret": True, "when": {"mode": "wecom"}, "placeholder": "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."},
+        {"key": "token", "label": "PushPlus / Server酱 Token", "type": "password", "required": False, "secret": True, "when": {"mode": ["pushplus", "serverchan"]}, "placeholder": "填入对应平台 Token / SendKey"},
+    )
+    secret_fields = frozenset({"webhook_url", "token"})
 
     def validate_config(self, config: dict[str, Any]) -> None:
         mode = str(config.get("mode") or "wecom").strip().lower()

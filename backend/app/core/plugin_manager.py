@@ -70,9 +70,19 @@ class PluginManager:
         self._registry: dict[PluginCategory, dict[str, PluginDescriptor]] = {
             cat: {} for cat in PluginCategory
         }
+        self._load_errors: list[dict[str, str]] = []
+
+    def get_load_errors(self) -> list[dict[str, str]]:
+        """返回最近一次扫描/热重载外部插件时捕获的加载异常清单。"""
+        return [dict(item) for item in self._load_errors]
 
     def register(self, descriptor: PluginDescriptor) -> None:
-        """注册插件实例（同 ID 覆盖更新以支持热重载）。"""
+        """注册插件实例（阻止外部插件覆盖内置核心插件）。"""
+        existing = self._registry[descriptor.category].get(descriptor.plugin_id)
+        if existing is not None and existing.builtin and not descriptor.builtin:
+            raise ValueError(
+                f"外部插件禁止覆盖内置核心插件 [{descriptor.category.value}:{descriptor.plugin_id}]"
+            )
         self._registry[descriptor.category][descriptor.plugin_id] = descriptor
         logger.info(
             f"插件已注册 [{descriptor.category.value}] {descriptor.plugin_id} "
@@ -109,11 +119,9 @@ class PluginManager:
         return True
 
     def discover_external_plugins(self, plugins_root: Path) -> int:
-        """扫描 `plugins/<category>/*.py` 动态加载外部插件。
-
-        约定：外部插件模块导出 `register(manager: PluginManager) -> None`。
-        """
+        """扫描 `plugins/<category>/*.py` 动态加载外部插件并记录加载异常以便前端排障。"""
         loaded = 0
+        self._load_errors = []
         if not plugins_root.exists():
             return 0
 
@@ -126,7 +134,6 @@ class PluginManager:
                     continue
                 try:
                     module_name = f"alphapulse_ext_{cat.value}_{py_file.stem}"
-                    # 清理同名历史模块缓存以支持热重载读取最新代码
                     sys.modules.pop(module_name, None)
                     spec = importlib.util.spec_from_file_location(module_name, py_file)
                     if spec is None or spec.loader is None:
@@ -141,20 +148,31 @@ class PluginManager:
                         register_fn(self)
                         loaded += 1
                     else:
-                        logger.warning(f"跳过外部插件 {py_file}：未定义 register(manager) 入口")
+                        msg = "未定义 register(manager) 入口函数"
+                        self._load_errors.append(
+                            {"category": cat.value, "file": py_file.name, "error": msg}
+                        )
+                        logger.warning(f"跳过外部插件 {py_file}：{msg}")
                 except Exception as exc:  # noqa: BLE001
-                    logger.error(f"加载外部插件失败 [{py_file}]: {exc}")
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    self._load_errors.append(
+                        {"category": cat.value, "file": py_file.name, "error": err_str}
+                    )
+                    logger.error(f"加载外部插件失败 [{py_file}]: {err_str}")
         return loaded
 
-    def reload_external_plugins(self, plugins_root: Path) -> dict[str, int]:
-        """热重载外部插件目录：保留用户启停状态，移除已删除外部插件并加载新增/更新模块。"""
+    def reload_external_plugins(self, plugins_root: Path) -> dict[str, Any]:
+        """热重载外部插件目录：保留用户启停状态，返回旧外部实例供调用方安全关闭资源。"""
         saved_enabled: dict[tuple[PluginCategory, str], bool] = {}
+        old_instances: list[Any] = []
         removed = 0
         for cat in PluginCategory:
             cat_map = self._registry[cat]
             ext_ids = [pid for pid, desc in cat_map.items() if not desc.builtin]
             for pid in ext_ids:
                 saved_enabled[(cat, pid)] = cat_map[pid].enabled
+                if cat_map[pid].instance is not None:
+                    old_instances.append(cat_map[pid].instance)
                 del cat_map[pid]
                 removed += 1
 
@@ -168,6 +186,8 @@ class PluginManager:
             "loaded": loaded,
             "removed": removed,
             "total": len(self.list_all()),
+            "load_errors": self.get_load_errors(),
+            "_old_instances": old_instances,
         }
 
 

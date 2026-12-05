@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel, Field
 
@@ -61,6 +61,22 @@ class BaseNotifier(ABC):
     channel_type: str = "base"
     display_name: str = "Base Notifier"
     description: str = ""
+    # 声明式配置表单 Schema（供前端动态渲染内置与第三方推送插件表单）
+    config_schema: ClassVar[tuple[dict[str, Any], ...]] = ()
+    # 需要加密脱敏与编辑保留密文的字段名集合
+    secret_fields: ClassVar[frozenset[str]] = frozenset()
+
+    def get_config_schema(self) -> list[dict[str, Any]]:
+        """返回前端可渲染的配置字段清单。"""
+        return [dict(item) for item in self.config_schema]
+
+    def get_secret_fields(self) -> set[str]:
+        """返回需掩码脱敏保护的敏感字段名集合。"""
+        fields = set(self.secret_fields)
+        for item in self.config_schema:
+            if item.get("secret") and item.get("key"):
+                fields.add(str(item["key"]))
+        return fields
 
     @abstractmethod
     def validate_config(self, config: dict[str, Any]) -> None:

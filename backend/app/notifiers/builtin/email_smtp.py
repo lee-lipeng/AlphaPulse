@@ -18,6 +18,14 @@ class EmailSMTPNotifier(BaseNotifier):
     channel_type = "email"
     display_name = "电子邮箱 (SMTP HTML 研报)"
     description = "支持 SSL/TLS SMTP 投递结构化 HTML 投研卡片，适配 QQ/163/企业邮箱/Gmail"
+    config_schema = (
+        {"key": "smtp_host", "label": "SMTP 服务器", "type": "text", "required": True, "placeholder": "smtp.qq.com"},
+        {"key": "smtp_port", "label": "端口", "type": "number", "required": False, "default": 465, "placeholder": "465"},
+        {"key": "username", "label": "发件邮箱账号", "type": "text", "required": True, "placeholder": "trader@qq.com"},
+        {"key": "password", "label": "SMTP 授权码", "type": "password", "required": True, "secret": True, "placeholder": "应用专用授权码"},
+        {"key": "to_addrs", "label": "收件邮箱（逗号分隔）", "type": "text", "required": True, "placeholder": "receiver@example.com"},
+    )
+    secret_fields = frozenset({"password"})
 
     def validate_config(self, config: dict[str, Any]) -> None:
         required = ("smtp_host", "username", "password", "to_addrs")

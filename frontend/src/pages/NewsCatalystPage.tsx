@@ -1,14 +1,15 @@
 /**
- * 消息面与舆情催化剂工作台（NewsCatalystPage, FR-08 · v2.0）：
- * - 按交易时段自适应自动刷新（盘中 30s / 午休 60s / 收盘 120s），浏览中到达新快讯弹出置顶回顶提示；
- * - 支持检索关键词命中片段高亮展示；
- * - 记录当前会话已读快讯，已读项自动弱化文本层级，未读催化剂一目了然。
+ * 资讯与公告工作台（NewsCatalystPage, FR-08 · v5.3 高信噪比版）：
+ * - 四源真实聚合：财联社 7×24 电报 + 金十数据 + 上市公司正式重大公告 + 同花顺热度；
+ * - 全窗口先去重再计数，切换任意数据源时各来源标签数量恒定不跳变；
+ * - 默认屏蔽「人气快速攀升/热股榜」等纯盘面人气噪音，让重要政策、外盘冲击与公司公告直达首屏；
+ * - 顶部 5 项 KPI 卡可直接点击一键筛选，支持关键词高亮与已读层级弱化。
  */
 
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUp, Search, X } from "lucide-react";
+import { ArrowUp, Filter, Search, X } from "lucide-react";
 import {
   AutoRefreshControl,
   Button,
@@ -52,6 +53,19 @@ function highlightMatch(text: string, kw: string): ReactNode {
   );
 }
 
+function formatImportanceLabel(level: "S" | "A" | "B" | "C"): string {
+  switch (level) {
+    case "S":
+      return "S级 重磅";
+    case "A":
+      return "A级 重要";
+    case "B":
+      return "B级 常规";
+    default:
+      return "C级 参考";
+  }
+}
+
 export function NewsCatalystPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -59,15 +73,27 @@ export function NewsCatalystPage() {
   const [importance, setImportance] = useState("ALL");
   const [sentiment, setSentiment] = useState("ALL");
   const [sourceFilter, setSourceFilter] = useState("ALL");
+  const [category, setCategory] = useState("ALL");
+  const [hideNoise, setHideNoise] = useState(true);
   const [keywordInput, setKeywordInput] = useState("");
   const [appliedKeyword, setAppliedKeyword] = useState("");
   const [readIds, setReadIds] = useState<Set<number>>(loadReadIds);
   const [unseenCount, setUnseenCount] = useState(0);
 
   const seenIdsRef = useRef<Set<number> | null>(null);
+  const lastFilterKeyRef = useRef<string>("");
 
   const policy = useRefreshPolicy("news");
-  const queryKey = ["news-feed", importance, sentiment, sourceFilter, appliedKeyword] as const;
+  const filterKey = `${importance}|${sentiment}|${sourceFilter}|${category}|${hideNoise}|${appliedKeyword}`;
+  const queryKey = [
+    "news-feed",
+    importance,
+    sentiment,
+    sourceFilter,
+    category,
+    hideNoise,
+    appliedKeyword,
+  ] as const;
 
   const newsQuery = useQuery({
     queryKey,
@@ -77,6 +103,8 @@ export function NewsCatalystPage() {
           importance,
           sentiment,
           source: sourceFilter,
+          category,
+          hide_noise: hideNoise,
           keyword: appliedKeyword,
           refresh: false,
         },
@@ -88,11 +116,24 @@ export function NewsCatalystPage() {
 
   const data = newsQuery.data;
   const stats = data?.stats;
+  const sc = data?.source_counts;
+  const cc = data?.category_counts;
 
-  // 新快讯检测：若用户已向下滚动主容器，提示有新电报到达
+  // 切换任意筛选条件时立即清零未读提示，防止旧提示残留在新视图
   useEffect(() => {
-    if (!data?.items) return;
+    setUnseenCount(0);
+  }, [filterKey]);
+
+  // 新快讯检测：跳过 isPlaceholderData 过渡帧，仅在同一筛选条件下的真实后台轮询到达新电报时提示
+  useEffect(() => {
+    if (!data?.items || newsQuery.isPlaceholderData) return;
     const nextIds = new Set(data.items.map((x) => x.id));
+    if (lastFilterKeyRef.current !== filterKey) {
+      lastFilterKeyRef.current = filterKey;
+      seenIdsRef.current = nextIds;
+      setUnseenCount(0);
+      return;
+    }
     if (seenIdsRef.current === null) {
       seenIdsRef.current = nextIds;
       return;
@@ -106,7 +147,7 @@ export function NewsCatalystPage() {
     if (added > 0 && mainEl && mainEl.scrollTop > 120) {
       setUnseenCount((prev) => prev + added);
     }
-  }, [data?.items]);
+  }, [data?.items, filterKey, newsQuery.isPlaceholderData]);
 
   const markRead = (id: number) => {
     setReadIds((prev) => {
@@ -131,13 +172,15 @@ export function NewsCatalystPage() {
         importance,
         sentiment,
         source: sourceFilter,
+        category,
+        hide_noise: hideNoise,
         keyword: appliedKeyword,
         refresh: true,
       });
       queryClient.setQueryData(queryKey, fresh);
-      toast.ok("已并发拉取最新三源电报", { durationMs: 1800 });
+      toast.ok("已同步最新财联社、金十与上市公司重大公告", { durationMs: 1800 });
     } catch (err) {
-      toast.error((err as Error).message || "同步电报失败");
+      toast.error((err as Error).message || "同步资讯失败");
     }
   };
 
@@ -150,11 +193,11 @@ export function NewsCatalystPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="消息面与舆情催化剂"
+        title="快讯资讯与公告"
         meta={
           data
-            ? `源端快照 ${data.updated_at} · 财联社电报 + 金十数据 + 同花顺扶摇三源并发聚合去重`
-            : "财联社 7×24 电报、金十数据与同花顺扶摇事件催化剂流"
+            ? `更新于 ${data.updated_at} · 财联社电报 + 金十数据 + 上市公司正式公告去重聚合，自动过滤盘面人气噪音`
+            : "财联社电报、金十数据与沪深北上市公司重大公告流"
         }
       >
         <AutoRefreshControl
@@ -166,14 +209,14 @@ export function NewsCatalystPage() {
       </PageHeader>
 
       {unseenCount > 0 && (
-        <div className="sticky top-0 z-20 flex justify-center">
+        <div className="pointer-events-none sticky top-1 z-20 -mb-7 flex justify-center">
           <button
             type="button"
             onClick={() => {
               document.querySelector("main")?.scrollTo({ top: 0, behavior: "smooth" });
               setUnseenCount(0);
             }}
-            className="overlay-surface inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-accent-strong"
+            className="overlay-surface pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-accent-strong"
           >
             <ArrowUp className="h-3.5 w-3.5" />
             收到 {unseenCount} 条新电报，点击回到顶部
@@ -187,36 +230,76 @@ export function NewsCatalystPage() {
         onRetry={() => void newsQuery.refetch()}
         skeleton={<SkeletonMetrics cols={5} />}
       >
+        {/* 顶部 KPI 概览：严格与当前作用域一致，点击即可一键筛选 */}
         {stats && (
           <section className="panel overflow-hidden">
             <div className="grid grid-cols-2 gap-px bg-line sm:grid-cols-5">
-              <div className="bg-panel px-3.5 py-2.5">
-                <div className="text-xs text-faint">已入库去重资讯</div>
-                <div className="num mt-1 text-lg font-semibold text-fg-strong">
-                  {stats.total} 条
+              <button
+                type="button"
+                onClick={() => {
+                  setImportance("ALL");
+                  setSentiment("ALL");
+                }}
+                className="bg-panel px-3.5 py-2.5 text-left transition-colors hover:bg-raised"
+              >
+                <div className="text-xs text-faint">当前视图去重资讯</div>
+                <div className="num mt-1 flex items-baseline gap-2 whitespace-nowrap">
+                  <span className="text-lg font-semibold text-fg-strong">{stats.total} 条</span>
+                  {stats.matched != null && stats.matched !== stats.total && (
+                    <span className="text-2xs text-accent">命中 {stats.matched}</span>
+                  )}
                 </div>
-              </div>
-              <div className="bg-panel px-3.5 py-2.5">
-                <div className="text-xs text-faint">S级重磅宏观 / 政策</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setImportance((v) => (v === "S" ? "ALL" : "S"))}
+                className={`bg-panel px-3.5 py-2.5 text-left transition-colors hover:bg-raised ${
+                  importance === "S" ? "ring-1 ring-inset ring-[var(--color-accent)]" : ""
+                }`}
+              >
+                <div className="text-xs text-faint">S级 重磅宏观 / 外盘冲击</div>
                 <div className="num mt-1 text-lg font-semibold text-accent">{stats.S} 条</div>
-              </div>
-              <div className="bg-panel px-3.5 py-2.5">
-                <div className="text-xs text-faint">A级产业 / 题材催化</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setImportance((v) => (v === "A" ? "ALL" : "A"))}
+                className={`bg-panel px-3.5 py-2.5 text-left transition-colors hover:bg-raised ${
+                  importance === "A" ? "ring-1 ring-inset ring-[var(--color-accent)]" : ""
+                }`}
+              >
+                <div className="text-xs text-faint">A级 重要公告 / 产业催化</div>
                 <div className="num mt-1 text-lg font-semibold text-fg-strong">{stats.A} 条</div>
-              </div>
-              <div className="bg-panel px-3.5 py-2.5">
-                <div className="text-xs text-faint">偏多利好信号</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSentiment((v) => (v === "bullish" ? "ALL" : "bullish"))}
+                className={`bg-panel px-3.5 py-2.5 text-left transition-colors hover:bg-raised ${
+                  sentiment === "bullish" ? "ring-1 ring-inset ring-[var(--color-up)]" : ""
+                }`}
+              >
+                <div className="text-xs text-faint">实质利好信号</div>
                 <div className="num mt-1 text-lg font-semibold up">{stats.bullish} 条</div>
-              </div>
-              <div className="bg-panel px-3.5 py-2.5">
-                <div className="text-xs text-faint">偏空风险提示</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSentiment((v) => (v === "bearish" ? "ALL" : "bearish"))}
+                className={`bg-panel px-3.5 py-2.5 text-left transition-colors hover:bg-raised ${
+                  sentiment === "bearish" ? "ring-1 ring-inset ring-[var(--color-down)]" : ""
+                }`}
+              >
+                <div className="text-xs text-faint">利空与风险预警</div>
                 <div className="num mt-1 text-lg font-semibold down">{stats.bearish} 条</div>
-              </div>
+              </button>
             </div>
           </section>
         )}
 
         <section className="panel">
+          {/* 筛选栏第 1 行：恒定计数数据源切换 + 关键词检索 */}
           <div className="panel-head flex-wrap gap-2 py-2">
             <div className="flex flex-wrap items-center gap-2">
               <Segmented
@@ -228,41 +311,20 @@ export function NewsCatalystPage() {
                   { value: "ALL", label: "全部来源" },
                   {
                     value: "财联社电报",
-                    label: `财联社 (${data?.source_counts?.["财联社电报"] ?? 0})`,
+                    label: `财联社 (${sc?.["财联社电报"] ?? 0})`,
                   },
                   {
                     value: "金十数据",
-                    label: `金十数据 (${data?.source_counts?.["金十数据"] ?? 0})`,
+                    label: `金十数据 (${sc?.["金十数据"] ?? 0})`,
+                  },
+                  {
+                    value: "上市公司公告",
+                    label: `公司公告 (${sc?.["上市公司公告"] ?? 0})`,
                   },
                   {
                     value: "同花顺扶摇",
-                    label: `同花顺扶摇 (${data?.source_counts?.["同花顺扶摇"] ?? 0})`,
+                    label: `同花顺热度 (${sc?.["同花顺扶摇"] ?? 0})`,
                   },
-                ]}
-              />
-              <Segmented
-                size="sm"
-                ariaLabel="重要级别过滤"
-                value={importance}
-                onChange={setImportance}
-                options={[
-                  { value: "ALL", label: "全部级别" },
-                  { value: "S", label: "S级" },
-                  { value: "A", label: "A级" },
-                  { value: "B", label: "B级" },
-                  { value: "C", label: "C级" },
-                ]}
-              />
-              <Segmented
-                size="sm"
-                ariaLabel="多空情绪过滤"
-                value={sentiment}
-                onChange={setSentiment}
-                options={[
-                  { value: "ALL", label: "全部情绪" },
-                  { value: "bullish", label: "利好" },
-                  { value: "neutral", label: "中性" },
-                  { value: "bearish", label: "利空" },
                 ]}
               />
             </div>
@@ -279,7 +341,7 @@ export function NewsCatalystPage() {
                   controlSize="sm"
                   value={keywordInput}
                   onChange={(e) => setKeywordInput(e.target.value)}
-                  placeholder="关键词 / 题材，如 算力、降准…"
+                  placeholder="关键词 / 题材，如 增持、半导体…"
                   aria-label="快讯关键词检索"
                   className="w-52 pr-6"
                 />
@@ -304,10 +366,86 @@ export function NewsCatalystPage() {
             </form>
           </div>
 
-          <div className="divide-y divide-line">
+          {/* 筛选栏第 2 行：业务分类 + 人气噪音屏蔽开关（独立成行，彻底消除切换时单双行回折跳动） */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-canvas/50 px-3.5 py-1.5">
+            <Segmented
+              size="sm"
+              ariaLabel="业务分类过滤"
+              value={category}
+              onChange={setCategory}
+              options={[
+                { value: "ALL", label: "全部分类" },
+                { value: "宏观政策", label: `宏观政策 (${cc?.["宏观政策"] ?? 0})` },
+                { value: "公司公告", label: `公司公告 (${cc?.["公司公告"] ?? 0})` },
+                { value: "产业题材", label: `产业题材 (${cc?.["产业题材"] ?? 0})` },
+                { value: "外盘映射", label: `外盘映射 (${cc?.["外盘映射"] ?? 0})` },
+                { value: "盘面热度", label: `盘面热度 (${cc?.["盘面热度"] ?? 0})` },
+              ]}
+            />
+
+            <button
+              type="button"
+              onClick={() => setHideNoise((v) => !v)}
+              className={`inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[3px] border px-2 text-xs transition-colors ${
+                hideNoise
+                  ? "border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-accent"
+                  : "border-line bg-panel text-muted hover:text-fg-strong"
+              }`}
+              title="屏蔽「人气快速攀升」「热股榜」等纯盘面人气播报，聚焦实质消息面与正式公告"
+            >
+              <Filter className="h-3 w-3 shrink-0" />
+              <span className="num">
+                {hideNoise
+                  ? `已过滤人气榜噪音${stats?.hidden_noise ? ` (${stats.hidden_noise})` : ""}`
+                  : "显示人气榜播报"}
+              </span>
+            </button>
+          </div>
+
+          {/* 筛选栏第 3 行：重要级别 + 多空情绪 + 稳定展示计数 */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-canvas/30 px-3.5 py-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Segmented
+                size="sm"
+                ariaLabel="重要级别过滤"
+                value={importance}
+                onChange={setImportance}
+                options={[
+                  { value: "ALL", label: "全部级别" },
+                  { value: "S", label: "S重磅" },
+                  { value: "A", label: "A重要" },
+                  { value: "B", label: "B常规" },
+                  { value: "C", label: "C参考" },
+                ]}
+              />
+              <Segmented
+                size="sm"
+                ariaLabel="多空情绪过滤"
+                value={sentiment}
+                onChange={setSentiment}
+                options={[
+                  { value: "ALL", label: "全部情绪" },
+                  { value: "bullish", label: "利好" },
+                  { value: "neutral", label: "中性" },
+                  { value: "bearish", label: "利空" },
+                ]}
+              />
+            </div>
+            {stats && (
+              <span className="num text-2xs text-faint">
+                当前展示 {(data?.items || []).length} / 共 {stats.matched ?? stats.total} 条匹配
+              </span>
+            )}
+          </div>
+
+          <div
+            className={`min-h-[480px] divide-y divide-line transition-opacity duration-150 ${
+              newsQuery.isPlaceholderData ? "opacity-65" : ""
+            }`}
+          >
             {(data?.items || []).length === 0 ? (
               <div className="py-12 text-center text-sm text-faint">
-                当前筛选条件下暂无匹配的消息面快讯
+                当前筛选条件下暂无匹配的消息面快讯或公告
               </div>
             ) : (
               (data?.items || []).map((item) => {
@@ -342,7 +480,7 @@ export function NewsCatalystPage() {
                               item.importance === "S" ? "var(--color-accent)" : undefined,
                           }}
                         >
-                          {item.importance}级
+                          {formatImportanceLabel(item.importance)}
                         </span>
                         <span
                           className="tag"
@@ -362,13 +500,14 @@ export function NewsCatalystPage() {
                           }}
                         >
                           {item.sentiment === "bullish"
-                            ? "利好"
+                            ? `利好 (+${Math.abs(item.sentiment_score).toFixed(2)})`
                             : item.sentiment === "bearish"
-                              ? "利空"
-                              : "中性"}{" "}
-                          ({item.sentiment_score > 0 ? "+" : ""}
-                          {item.sentiment_score.toFixed(2)})
+                              ? `利空 (${item.sentiment_score.toFixed(2)})`
+                              : "中性"}
                         </span>
+                        {item.category && (
+                          <span className="tag border-line text-muted">{item.category}</span>
+                        )}
                         <span className="text-xs text-faint">{item.source}</span>
                       </div>
                       <span className="num text-xs text-faint">{item.published_at}</span>
@@ -385,6 +524,13 @@ export function NewsCatalystPage() {
                       <p className="mt-1 text-sm leading-relaxed text-muted">
                         {highlightMatch(item.content, appliedKeyword)}
                       </p>
+                    )}
+
+                    {item.impact_hint && (
+                      <div className="mt-1.5 rounded-[3px] border border-line bg-canvas/70 px-2.5 py-1 text-xs leading-relaxed text-fg">
+                        <span className="mr-1 font-medium text-accent">A股解读：</span>
+                        {item.impact_hint}
+                      </div>
                     )}
 
                     {(item.themes.length > 0 || item.symbols.length > 0) && (

@@ -42,13 +42,23 @@ _DEFAULT_HOLIDAYS: set[date] = {
     date(2025, 10, 6), date(2025, 10, 7), date(2025, 10, 8),
     date(2026, 1, 1), date(2026, 1, 2),
     date(2026, 2, 16), date(2026, 2, 17), date(2026, 2, 18),
-    date(2026, 2, 19), date(2026, 2, 20),
+    date(2026, 2, 19), date(2026, 2, 20), date(2026, 2, 23),
     date(2026, 4, 6),
     date(2026, 5, 1), date(2026, 5, 4), date(2026, 5, 5),
     date(2026, 6, 19),
     date(2026, 9, 25),
     date(2026, 10, 1), date(2026, 10, 2), date(2026, 10, 5),
     date(2026, 10, 6), date(2026, 10, 7),
+    # 2027 基准法定节假日（运行时可通过 load_exact_trade_days / update_holidays 覆盖）
+    date(2027, 1, 1),
+    date(2027, 2, 5), date(2027, 2, 8), date(2027, 2, 9),
+    date(2027, 2, 10), date(2027, 2, 11),
+    date(2027, 4, 5),
+    date(2027, 5, 3), date(2027, 5, 4), date(2027, 5, 5),
+    date(2027, 6, 9),
+    date(2027, 9, 15),
+    date(2027, 10, 1), date(2027, 10, 4), date(2027, 10, 5),
+    date(2027, 10, 6), date(2027, 10, 7),
 }
 
 
@@ -68,6 +78,19 @@ class TradingCalendar:
         """从免费交易日历接口加载权威交易日集合。"""
         if trade_days:
             self._exact_trade_days = set(trade_days)
+
+    @staticmethod
+    def today_cn(now: datetime | None = None) -> date:
+        """返回北京时间（Asia/Shanghai）当日日期，避免 UTC 容器早间跨日错位。"""
+        dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        return dt.date()
+
+    def is_post_close_of_day(self, now: datetime | None = None) -> bool:
+        """判断当前是否已过当日 15:00 收盘（用于保护午休 11:30-13:00 不误写日 K 线）。"""
+        dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        if not self.is_trading_day(dt.date()):
+            return True
+        return dt.time() >= time(15, 0)
 
     def is_trading_day(self, d: date | None = None) -> bool:
         """判断指定日期是否为 A 股交易日。"""
@@ -157,6 +180,30 @@ class TradingCalendar:
             MarketSession.AFTERNOON,
             MarketSession.CLOSING_AUCTION,
         }
+
+    def elapsed_trading_minutes(self, now: datetime | None = None) -> int:
+        """计算当前交易日已完成的连续竞价分钟数（0~240），休市及收盘后返回 240。"""
+        dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        if not self.is_trading_day(dt.date()):
+            return 240
+        t = dt.time()
+        if t < time(9, 30):
+            return 0
+        if t <= time(11, 30):
+            return max(1, min(120, (t.hour * 60 + t.minute) - 570))
+        if t < time(13, 0):
+            return 120
+        if t < time(15, 0):
+            return 120 + max(1, min(120, (t.hour * 60 + t.minute) - 780))
+        return 240
+
+    def effective_quote_datetime(self, now: datetime | None = None) -> datetime:
+        """返回行情快照的有效交易时刻：盘中返回当前时间，休市/盘后返回有效交易日 15:00 收盘时刻。"""
+        dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        if self.is_market_live(dt):
+            return dt
+        eff_d = self.effective_data_trading_day(dt)
+        return datetime(eff_d.year, eff_d.month, eff_d.day, 15, 0, 0, tzinfo=CN_TZ)
 
 
 trading_calendar = TradingCalendar()

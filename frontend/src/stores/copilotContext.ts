@@ -98,15 +98,27 @@ export function collectLivePageState(
         state.focus_symbol = key[1];
         if (!detectedFocus) detectedFocus = key[1];
       }
-      if (typeof key[2] === "string" && key[2]) state.cffex_var = key[2];
-      if (key[4] != null) state.window_days = Number(key[4]);
+      if (typeof key[2] === "number" || (typeof key[2] === "string" && /^\d+$/.test(key[2]))) {
+        state.window_days = Number(key[2]);
+      } else if (typeof key[2] === "string" && key[2]) {
+        state.cffex_var = key[2];
+      }
+      if (typeof key[3] === "string" && key[3]) state.cffex_var = key[3];
+      if (typeof key[4] === "string" && key[4]) state.focus_broker = key[4];
+      else if (typeof key[4] === "number") state.window_days = key[4];
     } else if (head === "left-right" && key.length >= 2 && typeof key[1] === "string") {
       if (!detectedFocus && key[1]) detectedFocus = key[1];
-    } else if (head === "news-feed" && key.length >= 5) {
+    } else if (head === "news-feed" && key.length >= 4) {
       state.importance = String(key[1] || "ALL");
       state.sentiment = String(key[2] || "ALL");
       state.source = String(key[3] || "ALL");
-      if (key[4]) state.keyword = String(key[4]);
+      if (key.length >= 7) {
+        state.category = String(key[4] || "ALL");
+        state.hide_noise = Boolean(key[5]);
+        if (key[6]) state.keyword = String(key[6]);
+      } else if (key[4] && key[4] !== "ALL") {
+        state.keyword = String(key[4]);
+      }
     } else if (head === "daily-review" && key.length >= 2 && key[1]) {
       state.trade_date = String(key[1]);
     } else if ((head === "intraday-overview" || head === "breadth-distribution") && key.length >= 2) {

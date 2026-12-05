@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from app.ai.gateway import SUPPORTED_PROVIDER_PRESETS
 from app.ai.llm_config import DirectProviderCredential, LLMConfig
 from app.container import get_container
+from app.core.net_guard import validate_outbound_url
 from app.core.symbol import CORE_INDICES, normalize_symbol
 from app.providers.router import AllProvidersFailedError
 
@@ -37,7 +38,7 @@ class LLMConfigUpdateRequest(BaseModel):
     fast_model: str = ""
     reasoning_model: str = ""
     direct_providers: dict[str, DirectProviderUpdate] = Field(default_factory=dict)
-    daily_token_budget: int = 2_000_000
+    daily_token_budget: int | None = Field(default=None, ge=10_000)
 
 
 class MagpieProbeRequest(BaseModel):
@@ -78,22 +79,61 @@ async def update_llm_config(req: LLMConfigUpdateRequest) -> dict[str, Any]:
         )
     for prov_id, upd in req.direct_providers.items():
         prev = merged_providers.get(prov_id)
+        raw_key = (upd.api_key or "").strip() if upd.api_key is not None else None
+        if raw_key and "*" not in raw_key:
+            next_key = raw_key
+        elif raw_key == "":
+            next_key = ""
+        else:
+            next_key = prev.api_key if prev else ""
+
+        if upd.api_base is not None:
+            cleaned_base = upd.api_base.strip()
+            next_base = (
+                validate_outbound_url(
+                    cleaned_base, allow_http=True, allow_local=True, field_name=f"direct_providers.{prov_id}.api_base"
+                )
+                if cleaned_base
+                else None
+            )
+        else:
+            next_base = prev.api_base if prev else None
+
         merged_providers[prov_id] = DirectProviderCredential(
-            api_key=(upd.api_key if upd.api_key else (prev.api_key if prev else "")),
-            api_base=(upd.api_base if upd.api_base is not None else (prev.api_base if prev else None)),
+            api_key=next_key,
+            api_base=next_base,
         )
+
+    clean_api_base = req.api_base.strip()
+    if clean_api_base:
+        clean_api_base = validate_outbound_url(
+            clean_api_base, allow_http=True, allow_local=True, field_name="api_base"
+        )
+    clean_magpie_url = req.magpie_gateway_url.strip()
+    if clean_magpie_url:
+        clean_magpie_url = validate_outbound_url(
+            clean_magpie_url, allow_http=True, allow_local=True, field_name="magpie_gateway_url"
+        )
+
+    top_key = (req.api_key or "").strip() if req.api_key is not None else None
+    if top_key and "*" not in top_key:
+        resolved_top_key = top_key
+    elif top_key == "":
+        resolved_top_key = ""
+    else:
+        resolved_top_key = old.api_key
 
     new_cfg = LLMConfig(
         gateway_mode=req.gateway_mode,
-        api_base=req.api_base.strip(),
-        api_key=req.api_key if req.api_key else old.api_key,
-        magpie_gateway_url=req.magpie_gateway_url.strip(),
+        api_base=clean_api_base,
+        api_key=resolved_top_key,
+        magpie_gateway_url=clean_magpie_url,
         default_model=req.default_model.strip(),
         fast_model=req.fast_model.strip(),
         reasoning_model=req.reasoning_model.strip(),
         direct_providers=merged_providers,
         available_models_snapshot=old.available_models_snapshot,
-        daily_token_budget=req.daily_token_budget,
+        daily_token_budget=req.daily_token_budget if req.daily_token_budget is not None else old.daily_token_budget,
     )
     c.llm_config_mgr.save(new_cfg)
     return {"saved": True, "config": c.llm_config_mgr.to_public_dict()}
@@ -260,7 +300,7 @@ async def stream_stock_diagnosis(req: StockDiagnosisRequest) -> StreamingRespons
         # 首帧推送数据锚定溯源信息，前端可直接渲染为可信数据来源卡片
         meta_event = {
             "type": "meta",
-            "model": c.llm_config_mgr.current.default_model,
+            "model": c.llm_config_mgr.resolve_model(req.tier),
             "gateway_mode": c.llm_config_mgr.current.gateway_mode,
             "provenance": grounded_context["data_provenance"],
         }

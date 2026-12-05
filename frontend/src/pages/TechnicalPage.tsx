@@ -7,22 +7,26 @@
  * - 预警价与以损定仓接入表单级输入校验与全局 Toast 反馈。
  */
 
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bell,
   Bot,
   Calculator,
+  CheckCircle2,
   Columns2,
   Compass,
   ExternalLink,
   Flame,
   Layers,
+  PanelRightClose,
+  PanelRightOpen,
   PlayCircle,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Star,
 } from "lucide-react";
 import { StockDiagnosisDrawer } from "../components/ai/StockDiagnosisDrawer";
@@ -32,7 +36,9 @@ import {
   type SubIndicatorMode,
 } from "../components/charts/CandlestickWorkspace";
 import { ChipProfileChart } from "../components/charts/ChipProfileChart";
-import { BarReplayTrainer } from "../components/widgets/BarReplayTrainer";
+import { ThemeLeaderModal } from "../components/modals/ThemeLeaderModal";
+import { ErrorBoundary } from "../components/ui/ErrorBoundary";
+import { HistoryRhymesCard } from "../components/widgets/HistoryRhymesCard";
 import { PreTradeChecklistCard } from "../components/widgets/PreTradeChecklistCard";
 import { StockDerivativesPanel } from "../components/widgets/StockDerivativesPanel";
 import {
@@ -44,8 +50,15 @@ import {
   Segmented,
   TickCell,
 } from "../components/ui/primitives";
-import { useQuote } from "../hooks/useMarketSocket";
+import { useMarketConnection, useQuote } from "../hooks/useMarketSocket";
+import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
 import { api } from "../lib/api";
+
+const BarReplayTrainer = lazy(() =>
+  import("../components/widgets/BarReplayTrainer").then((m) => ({
+    default: m.BarReplayTrainer,
+  }))
+);
 import { sanitizeExternalUrl } from "../lib/env";
 import {
   boardLabel,
@@ -77,6 +90,12 @@ export function TechnicalPage() {
   const [secondaryPeriod, setSecondaryPeriod] = useState<KlinePeriod>("60m");
   const [replayOpen, setReplayOpen] = useState(false);
   const [tapeTab, setTapeTab] = useState<"orderbook" | "ticks">("orderbook");
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<"rhymes" | "ai">("rhymes");
+  const [themeModalConcept, setThemeModalConcept] = useState("");
+  const [adoptingPlan, setAdoptingPlan] = useState(false);
+  const capitalEditedRef = useRef(false);
+  const sizerEditedRef = useRef(false);
 
   const [alertAbove, setAlertAbove] = useState("");
   const [alertBelow, setAlertBelow] = useState("");
@@ -87,15 +106,23 @@ export function TechnicalPage() {
   const [sizerEntry, setSizerEntry] = useState("");
   const [sizerStop, setSizerStop] = useState("");
   const [sizerTarget, setSizerTarget] = useState("");
+  const [debouncedChecklistParams, setDebouncedChecklistParams] = useState<{
+    entry?: number;
+    stop?: number;
+    target?: number;
+  }>({});
   const [sizerError, setSizerError] = useState<string | null>(null);
   const [sizerBusy, setSizerBusy] = useState(false);
   const [sizerResult, setSizerResult] = useState<PositionSizeResult | null>(null);
+
+  const techRefresh = useRefreshPolicy("technical");
 
   const klineQuery = useQuery({
     queryKey: ["kline", symbol, period, adjust],
     queryFn: ({ signal }) => api.getKline(symbol, adjust, 240, false, period, { signal }),
     placeholderData: keepPreviousData,
     staleTime: 20_000,
+    refetchInterval: techRefresh.intervalMs,
   });
 
   const secondaryKlineQuery = useQuery({
@@ -104,11 +131,13 @@ export function TechnicalPage() {
     enabled: splitView && secondaryPeriod !== period,
     placeholderData: keepPreviousData,
     staleTime: 25_000,
+    refetchInterval: splitView && secondaryPeriod !== period ? techRefresh.intervalMs : false,
   });
 
   const fundQuery = useQuery({
     queryKey: ["fundamentals", symbol],
     queryFn: ({ signal }) => api.getFundamentals(symbol, { signal }),
+    placeholderData: keepPreviousData,
     staleTime: 120_000,
     retry: 0,
   });
@@ -116,6 +145,7 @@ export function TechnicalPage() {
   const resonanceQuery = useQuery({
     queryKey: ["resonance", symbol],
     queryFn: ({ signal }) => api.getResonance(symbol, { signal }),
+    placeholderData: keepPreviousData,
     staleTime: 25_000,
     retry: 0,
   });
@@ -123,15 +153,50 @@ export function TechnicalPage() {
   const ticksQuery = useQuery({
     queryKey: ["intraday-ticks", symbol],
     queryFn: ({ signal }) => api.getIntradayTicks(symbol, 50, { signal }),
-    enabled: tapeTab === "ticks",
+    enabled: Boolean(symbol) && (tapeTab === "ticks" || period === "1m"),
+    placeholderData: keepPreviousData,
     staleTime: 5_000,
-    refetchInterval: tapeTab === "ticks" ? 6_000 : false,
+    refetchInterval:
+      (tapeTab === "ticks" || period === "1m") && techRefresh.intervalMs
+        ? Math.min(8_000, techRefresh.intervalMs)
+        : false,
     retry: 0,
   });
+
+  const portfolioQuery = useQuery({
+    queryKey: ["portfolio"],
+    queryFn: ({ signal }) => api.getPortfolio({ signal }),
+    staleTime: 60_000,
+    retry: 0,
+  });
+
+  // 自动将本地真实账户总本金回填到以损定仓测算器，避免永远默认 50 万
+  useEffect(() => {
+    const cap = portfolioQuery.data?.total_capital;
+    if (cap && cap > 0 && !capitalEditedRef.current) {
+      setSizerCapital(String(Math.round(cap)));
+    }
+  }, [portfolioQuery.data?.total_capital]);
+
+  // 400ms 防抖再触发买前 6 项体检接口，杜绝逐字键入风暴
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const eNum = Number(sizerEntry);
+      const sNum = Number(sizerStop);
+      const tNum = Number(sizerTarget);
+      setDebouncedChecklistParams({
+        entry: Number.isFinite(eNum) && eNum > 0 ? eNum : undefined,
+        stop: Number.isFinite(sNum) && sNum > 0 ? sNum : undefined,
+        target: Number.isFinite(tNum) && tNum > 0 ? tNum : undefined,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [sizerEntry, sizerStop, sizerTarget]);
 
   const tradePlanQuery = useQuery({
     queryKey: ["stock-trade-plan", symbol],
     queryFn: ({ signal }) => api.getStockTradePlan(symbol, { signal }),
+    placeholderData: keepPreviousData,
     staleTime: 30_000,
     retry: 0,
   });
@@ -155,6 +220,7 @@ export function TechnicalPage() {
   const currentSymbol = isCurrentData && data ? data.symbol : normRouteSym;
 
   // 实时行情推送覆盖快照，盯盘时现价与五档实时跳动
+  const wsConn = useMarketConnection();
   const wsQuote = useQuote(currentSymbol);
   const q =
     wsQuote && wsQuote.symbol === currentSymbol
@@ -177,29 +243,46 @@ export function TechnicalPage() {
     setAlertBelow(matchedWatch?.alert_below != null ? String(matchedWatch.alert_below) : "");
   }, [currentSymbol, matchedWatch?.id, matchedWatch?.alert_above, matchedWatch?.alert_below]);
 
-  // 标的切换成功加载后：记录最近访问、回填以损定仓默认参数
+  // 切换证券时重置手动止损/目标位编辑标记
+  useEffect(() => {
+    sizerEditedRef.current = false;
+  }, [currentSymbol]);
+
+  // 标的切换成功加载后：记录最近访问、回填以损定仓默认参数（优先对齐交易作战卡止损/目标位）
   useEffect(() => {
     if (!data || data.symbol !== currentSymbol) return;
     recordSecurity({ symbol: data.symbol, name: data.name, board: data.board });
     setSizerResult(null);
     setSizerError(null);
+    if (sizerEditedRef.current) return;
 
     const px =
       data.quote?.price || (data.bars.length > 0 ? data.bars[data.bars.length - 1].close : 0);
     if (px > 0) {
       const digits = priceDigitsOf(data.symbol, data.board);
+      const matchedPlan =
+        tradePlanQuery.data && tradePlanQuery.data.symbol === data.symbol
+          ? tradePlanQuery.data
+          : null;
       const atrArr = data.indicators.atr14 || [];
       const lastAtr = atrArr.length > 0 ? atrArr[atrArr.length - 1] : null;
-      const autoStop = lastAtr && lastAtr > 0 ? Math.max(0.01, px - 2 * lastAtr) : px * 0.94;
+      const autoStop =
+        matchedPlan && matchedPlan.stop_loss_price > 0
+          ? matchedPlan.stop_loss_price
+          : lastAtr && lastAtr > 0
+            ? Math.max(0.01, px - 2 * lastAtr)
+            : px * 0.94;
       const autoTarget =
-        data.levels?.resistance_60d && data.levels.resistance_60d > px * 1.03
-          ? data.levels.resistance_60d
-          : px * 1.12;
+        matchedPlan && matchedPlan.target_price_1 > 0
+          ? matchedPlan.target_price_1
+          : data.levels?.resistance_60d && data.levels.resistance_60d > px * 1.03
+            ? data.levels.resistance_60d
+            : px * 1.12;
       setSizerEntry(px.toFixed(digits));
       setSizerStop(autoStop.toFixed(digits));
       setSizerTarget(autoTarget.toFixed(digits));
     }
-  }, [data?.symbol, currentSymbol, data, recordSecurity]);
+  }, [data?.symbol, currentSymbol, data, tradePlanQuery.data, recordSecurity]);
 
   // 实时更新窗口标题，Tauri 窗口栏与多标签一目了然
   useEffect(() => {
@@ -354,6 +437,56 @@ export function TechnicalPage() {
     }
   };
 
+  /** 一键采纳完整交易计划：同时写入自选预警价 + 可选模拟持仓 + 复盘次日计划 */
+  const handleAdoptTradePlan = async (opts?: {
+    entry?: number;
+    stop?: number;
+    target?: number | null;
+    shares?: number;
+    addToPortfolio?: boolean;
+    thesis?: string;
+  }) => {
+    const entry = opts?.entry ?? Number(sizerEntry);
+    const stop = opts?.stop ?? Number(sizerStop);
+    const targetRaw = opts?.target !== undefined ? opts.target : Number(sizerTarget);
+    const target = targetRaw && Number.isFinite(targetRaw) && targetRaw > 0 ? targetRaw : null;
+
+    if (!Number.isFinite(entry) || entry <= 0 || !Number.isFinite(stop) || stop <= 0) {
+      toast.error("请先填写有效的计划买入价与硬止损价");
+      return;
+    }
+
+    setAdoptingPlan(true);
+    try {
+      const res = await api.adoptTradePlan({
+        symbol: currentSymbol,
+        entry_price: entry,
+        stop_loss: stop,
+        target_price: target,
+        shares: opts?.shares ?? sizerResult?.suggested_shares ?? 0,
+        thesis: opts?.thesis || tradePlanQuery.data?.verdict_label || "技术结构观察计划",
+        strategy_tag: tradePlanQuery.data?.theme_position || "决策舱计划",
+        add_to_watchlist: true,
+        add_to_portfolio: Boolean(opts?.addToPortfolio && (opts?.shares ?? sizerResult?.suggested_shares ?? 0) > 0),
+        record_journal: true,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["watchlist"] }),
+        queryClient.invalidateQueries({ queryKey: ["portfolio"] }),
+        queryClient.invalidateQueries({ queryKey: ["command-deck"] }),
+        queryClient.invalidateQueries({ queryKey: ["review-calendar"] }),
+        queryClient.invalidateQueries({ queryKey: ["daily-review"] }),
+      ]);
+      toast.ok(`已一键采纳 ${res.name} 交易计划`, {
+        detail: res.actions.join("；"),
+      });
+    } catch (err) {
+      toast.error((err as Error).message || "采纳交易计划失败");
+    } finally {
+      setAdoptingPlan(false);
+    }
+  };
+
   const risk = isCurrentData ? data?.risk_radar : undefined;
   const priceDigits = priceDigitsOf(currentSymbol, isCurrentData ? data?.board : undefined);
   const pctCls = trendClass(q?.pct_chg);
@@ -426,9 +559,9 @@ export function TechnicalPage() {
                     <button
                       key={c}
                       type="button"
-                      onClick={() => navigate(`/sentiment?theme=${encodeURIComponent(c)}`)}
+                      onClick={() => setThemeModalConcept(c)}
                       className="tag border-accent/45 text-accent transition-colors hover:border-accent hover:bg-accent-deep"
-                      title={`点击前往连板情绪页筛选「${c}」题材梯队`}
+                      title={`点击查看「${c}」同板块个股涨跌对比`}
                     >
                       {c}
                     </button>
@@ -453,10 +586,15 @@ export function TechnicalPage() {
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-faint">
                 <span>数据源：{wsQuote?.source || data?.bar_source || "—"}</span>
+                {q?.updated_at && (
+                  <span className="num">
+                    · 行情时间 {q.updated_at.replace("T", " ").slice(0, 16)}
+                  </span>
+                )}
                 {data?.news_events && data.news_events.length > 0 && (
                   <span>· K线叠加 {data.news_events.length} 个催化事件</span>
                 )}
-                <FreshnessBadge updatedAt={klineQuery.dataUpdatedAt} isLive={Boolean(wsQuote)} />
+                <FreshnessBadge updatedAt={klineQuery.dataUpdatedAt} isLive={Boolean(wsConn.isLive)} />
               </div>
             </div>
 
@@ -524,7 +662,7 @@ export function TechnicalPage() {
 
         {/* 标准十维看盘报价条（DATA-COMP-01：今开/最高/最低/均价/涨停/跌停/量比/振幅/总市值/流通市值） */}
         {q && (
-          <div className="grid grid-cols-5 gap-x-3 gap-y-1 bg-canvas/35 px-3.5 py-1.5 text-2xs @[880px]/main:grid-cols-10">
+          <div className="grid grid-cols-5 gap-x-3 gap-y-1 bg-canvas/35 px-3.5 py-1.5 text-2xs [&>div]:whitespace-nowrap @[880px]/main:grid-cols-10">
             <div>
               <span className="text-faint">今开 </span>
               <span className={`num font-medium ${trendClass(q.open - q.prev_close)}`}>
@@ -597,8 +735,8 @@ export function TechnicalPage() {
         )}
 
         {/* 第二行：周期·复权·主副图控制（扩容 EXPMA/BBI/SAR + CCI/OBV/WR/DMI + 筹码峰开关） */}
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 text-xs">
-          <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 text-xs">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
             <Segmented<KlinePeriod>
               size="sm"
               ariaLabel="K线周期"
@@ -643,37 +781,39 @@ export function TechnicalPage() {
                 ]}
               />
             )}
-            <Segmented<SubIndicatorMode>
-              size="sm"
-              ariaLabel="副图指标"
-              value={
-                subChart.startsWith("plugin:") &&
-                !(data?.plugin_indicators || []).some(
-                  (p) => !p.overlay && `plugin:${p.plugin_id}` === subChart
-                )
-                  ? "macd"
-                  : subChart
-              }
-              onChange={setSubChart}
-              options={[
-                { value: "macd", label: "MACD" },
-                { value: "kdj", label: "KDJ" },
-                { value: "rsi", label: "RSI" },
-                { value: "squeeze", label: "Squeeze" },
-                { value: "mfi", label: "MFI" },
-                { value: "rs", label: "RS" },
-                { value: "cci", label: "CCI" },
-                { value: "obv", label: "OBV" },
-                { value: "wr", label: "WR" },
-                { value: "dmi", label: "DMI" },
-                ...(data?.plugin_indicators || [])
-                  .filter((p) => !p.overlay)
-                  .map((p) => ({
-                    value: `plugin:${p.plugin_id}` as SubIndicatorMode,
-                    label: p.name,
-                  })),
-              ]}
-            />
+            <div className="max-w-full overflow-x-auto">
+              <Segmented<SubIndicatorMode>
+                size="sm"
+                ariaLabel="副图指标"
+                value={
+                  subChart.startsWith("plugin:") &&
+                  !(data?.plugin_indicators || []).some(
+                    (p) => !p.overlay && `plugin:${p.plugin_id}` === subChart
+                  )
+                    ? "macd"
+                    : subChart
+                }
+                onChange={setSubChart}
+                options={[
+                  { value: "macd", label: "MACD" },
+                  { value: "kdj", label: "KDJ" },
+                  { value: "rsi", label: "RSI" },
+                  { value: "squeeze", label: "Squeeze" },
+                  { value: "mfi", label: "MFI" },
+                  { value: "rs", label: "RS" },
+                  { value: "cci", label: "CCI" },
+                  { value: "obv", label: "OBV" },
+                  { value: "wr", label: "WR" },
+                  { value: "dmi", label: "DMI" },
+                  ...(data?.plugin_indicators || [])
+                    .filter((p) => !p.overlay)
+                    .map((p) => ({
+                      value: `plugin:${p.plugin_id}` as SubIndicatorMode,
+                      label: p.name,
+                    })),
+                ]}
+              />
+            </div>
             <button
               type="button"
               onClick={() =>
@@ -761,14 +901,21 @@ export function TechnicalPage() {
           <div className="flex flex-wrap items-center gap-3">
             {fundamentals?.valuation && (
               <div className="hidden items-center gap-2.5 xl:flex">
-                <span className="num text-muted">
-                  PE <strong className="text-fg-strong">{fundamentals.valuation.pe_ttm ?? "—"}</strong>
+                <span className="num text-muted" title="滚动市盈率 PE(TTM)">
+                  PE(TTM) <strong className="text-fg-strong">{fundamentals.valuation.pe_ttm ?? "—"}</strong>
                 </span>
-                <span className="num text-muted">
+                <span className="num text-muted" title="市净率 PB">
                   PB <strong className="text-fg-strong">{fundamentals.valuation.pb_mrq ?? "—"}</strong>
                 </span>
                 {fundamentals.financials?.roe != null && (
-                  <span className="num text-muted">
+                  <span
+                    className="num text-muted"
+                    title={
+                      fundamentals.financials.report_period
+                        ? `净资产收益率（报告期 ${fundamentals.financials.report_period}）`
+                        : "净资产收益率"
+                    }
+                  >
                     ROE{" "}
                     <strong className="text-accent">
                       {Number(fundamentals.financials.roe).toFixed(1)}%
@@ -805,6 +952,20 @@ export function TechnicalPage() {
                 设预警
               </Button>
             </form>
+
+            <Button
+              size="sm"
+              variant={inspectorOpen ? "default" : "primary"}
+              onClick={() => setInspectorOpen((v) => !v)}
+              title={inspectorOpen ? "隐藏右侧分析栏，拓宽 K 线视野" : "显示右侧相似走势与 AI 诊股栏"}
+            >
+              {inspectorOpen ? (
+                <PanelRightClose className="h-3.5 w-3.5" />
+              ) : (
+                <PanelRightOpen className="h-3.5 w-3.5" />
+              )}
+              {inspectorOpen ? "隐藏侧栏" : "显示侧栏"}
+            </Button>
           </div>
         </div>
 
@@ -857,8 +1018,12 @@ export function TechnicalPage() {
         )}
       </section>
 
-      <div className="grid grid-cols-1 gap-4 @[1060px]/main:grid-cols-12">
-        <div className="space-y-4 @[1060px]/main:col-span-8">
+      <div className="grid grid-cols-1 gap-4 @[860px]/main:grid-cols-12">
+        <div
+          className={`min-w-0 space-y-4 ${
+            inspectorOpen ? "@[860px]/main:col-span-8" : "@[860px]/main:col-span-12"
+          }`}
+        >
           <DataState
             loading={klineQuery.isLoading && !data}
             error={!data ? klineQuery.error : null}
@@ -874,37 +1039,53 @@ export function TechnicalPage() {
             {data && (
               <div className="space-y-3">
                 {replayOpen && period === "day" && (
-                  <BarReplayTrainer
-                    symbol={currentSymbol}
-                    name={q?.name || data.name}
-                    bars={data.bars}
-                    precision={priceDigits}
-                    onClose={() => setReplayOpen(false)}
-                  />
+                  <Suspense
+                    fallback={
+                      <div className="panel flex h-40 items-center justify-center text-xs text-faint">
+                        正在加载 K 线盲盘重演训练器…
+                      </div>
+                    }
+                  >
+                    <BarReplayTrainer
+                      symbol={currentSymbol}
+                      name={q?.name || data.name}
+                      bars={data.bars}
+                      precision={priceDigits}
+                      onClose={() => setReplayOpen(false)}
+                    />
+                  </Suspense>
                 )}
-              <div className="flex flex-col gap-3 @[820px]/main:flex-row @[820px]/main:items-start">
+              <div
+                className={`flex flex-col gap-3 ${
+                  inspectorOpen
+                    ? "@[1120px]/main:flex-row @[1120px]/main:items-start"
+                    : "@[820px]/main:flex-row @[820px]/main:items-start"
+                }`}
+              >
                 <div className="min-w-0 flex-1">
-                  <CandlestickWorkspace
-                    symbol={currentSymbol}
-                    bars={data.bars}
-                    indicators={data.indicators}
-                    pluginIndicators={data.plugin_indicators || []}
-                    period={period}
-                    overlay={overlay}
-                    subChart={subChart}
-                    subChart2={subChart2}
-                    precision={priceDigits}
-                    prevClose={q?.prev_close || data.quote?.prev_close}
-                    upLimit={data.up_limit}
-                    downLimit={data.down_limit}
-                    events={data.news_events || []}
-                    volFlags={data.vol_flags || []}
-                    candleTags={data.candle_tags || []}
-                    tdSeq={data.td_seq || []}
-                    unfilledGaps={data.unfilled_gaps || []}
-                    divergences={data.divergences || []}
-                    refreshing={klineQuery.isFetching}
-                  />
+                  <ErrorBoundary resetKey={`${currentSymbol}-${period}-${adjust}`}>
+                    <CandlestickWorkspace
+                      symbol={currentSymbol}
+                      bars={data.bars}
+                      indicators={data.indicators}
+                      pluginIndicators={data.plugin_indicators}
+                      period={period}
+                      overlay={overlay}
+                      subChart={subChart}
+                      subChart2={subChart2}
+                      precision={priceDigits}
+                      prevClose={q?.prev_close || data.quote?.prev_close}
+                      upLimit={data.up_limit}
+                      downLimit={data.down_limit}
+                      events={data.news_events}
+                      volFlags={data.vol_flags}
+                      candleTags={data.candle_tags}
+                      tdSeq={data.td_seq}
+                      unfilledGaps={data.unfilled_gaps}
+                      divergences={data.divergences}
+                      refreshing={klineQuery.isFetching}
+                    />
+                  </ErrorBoundary>
                 </div>
                 {period === "1m" && (
                   <aside className="panel w-full shrink-0 overflow-hidden @[860px]/main:w-[208px]">
@@ -1012,7 +1193,10 @@ export function TechnicalPage() {
                               key={`side-tk-${tk.time}-${idx}`}
                               className="flex items-center justify-between py-0.5 text-2xs"
                             >
-                              <span className="num text-faint">{tk.time.slice(0, 5)}</span>
+                              <span className="num text-faint">
+                                {tk.time.slice(0, 5)}
+                                {tk.is_after_hours || tk.time >= "15:05:00" ? "后" : ""}
+                              </span>
                               <span
                                 className={`num font-medium ${
                                   tk.side === "B" ? "up" : tk.side === "S" ? "down" : "text-fg"
@@ -1025,7 +1209,7 @@ export function TechnicalPage() {
                                   tk.side === "B" ? "up" : tk.side === "S" ? "down" : "text-muted"
                                 }`}
                               >
-                                {tk.volume_lots}
+                                {tk.volume_lots}手
                               </span>
                             </div>
                           ))}
@@ -1039,17 +1223,23 @@ export function TechnicalPage() {
                   </aside>
                 )}
                 {period !== "1m" && showChipFlame && !splitView && (
-                  <aside className="panel w-full shrink-0 overflow-hidden @[820px]/main:w-[196px]">
+                  <aside
+                    className={`panel w-full shrink-0 overflow-hidden ${
+                      inspectorOpen ? "@[1120px]/main:w-[196px]" : "@[820px]/main:w-[196px]"
+                    }`}
+                  >
                     <div className="panel-head py-1.5">
                       <span className="panel-title text-xs">筹码 / VPVR</span>
                       <span className="panel-meta">{period === "day" ? "CYQ·VPVR" : "VPVR"}</span>
                     </div>
-                    <ChipProfileChart
-                      chip={period === "day" ? data.chip_summary : null}
-                      bars={data.bars}
-                      precision={priceDigits}
-                      height={370}
-                    />
+                    <ErrorBoundary resetKey={`chip-${currentSymbol}-${period}`}>
+                      <ChipProfileChart
+                        chip={period === "day" ? data.chip_summary : null}
+                        bars={data.bars}
+                        precision={priceDigits}
+                        height={370}
+                      />
+                    </ErrorBoundary>
                   </aside>
                 )}
                 {splitView && (
@@ -1063,7 +1253,7 @@ export function TechnicalPage() {
                         symbol={currentSymbol}
                         bars={secondaryKlineQuery.data.bars}
                         indicators={secondaryKlineQuery.data.indicators}
-                        pluginIndicators={secondaryKlineQuery.data.plugin_indicators || []}
+                        pluginIndicators={secondaryKlineQuery.data.plugin_indicators}
                         period={secondaryPeriod}
                         overlay={overlay}
                         subChart={subChart}
@@ -1072,11 +1262,11 @@ export function TechnicalPage() {
                         prevClose={q?.prev_close || secondaryKlineQuery.data.quote?.prev_close}
                         upLimit={secondaryKlineQuery.data.up_limit}
                         downLimit={secondaryKlineQuery.data.down_limit}
-                        volFlags={secondaryKlineQuery.data.vol_flags || []}
-                        candleTags={secondaryKlineQuery.data.candle_tags || []}
-                        tdSeq={secondaryKlineQuery.data.td_seq || []}
-                        unfilledGaps={secondaryKlineQuery.data.unfilled_gaps || []}
-                        divergences={secondaryKlineQuery.data.divergences || []}
+                        volFlags={secondaryKlineQuery.data.vol_flags}
+                        candleTags={secondaryKlineQuery.data.candle_tags}
+                        tdSeq={secondaryKlineQuery.data.td_seq}
+                        unfilledGaps={secondaryKlineQuery.data.unfilled_gaps}
+                        divergences={secondaryKlineQuery.data.divergences}
                         refreshing={secondaryKlineQuery.isFetching}
                       />
                     ) : (
@@ -1109,7 +1299,7 @@ export function TechnicalPage() {
               >
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-2">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-semibold text-fg-strong">结构化交易作战卡</span>
+                    <span className="text-xs font-semibold text-fg-strong">买卖价位参考</span>
                     <span
                       className="tag font-semibold"
                       style={{ borderColor: verdictBorder, color: verdictBorder }}
@@ -1121,6 +1311,24 @@ export function TechnicalPage() {
                     <span>大盘闸门 {plan.gate_score.toFixed(0)}分</span>
                     <span>·</span>
                     <span>{plan.theme_position}</span>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      loading={adoptingPlan}
+                      onClick={() =>
+                        void handleAdoptTradePlan({
+                          entry: q?.price || plan.pullback_zone[1] || plan.breakout_trigger.price,
+                          stop: plan.stop_loss_price,
+                          target: plan.target_price_1,
+                          addToPortfolio: false,
+                          thesis: `${plan.verdict_label} · ${plan.theme_position}`,
+                        })
+                      }
+                      title="自动加入自选、设置止损与目标预警价并写入今日交易计划日志"
+                    >
+                      {!adoptingPlan && <CheckCircle2 className="h-3 w-3" />}
+                      加入关注并设提醒
+                    </Button>
                   </div>
                 </div>
 
@@ -1264,7 +1472,10 @@ export function TechnicalPage() {
                                     : ""
                               }`}
                             >
-                              <span className="num text-faint">{tk.time}</span>
+                              <span className="num text-faint">
+                                {tk.time}
+                                {tk.is_after_hours || tk.time >= "15:05:00" ? " 后" : ""}
+                              </span>
                               <span
                                 className={`num font-medium ${
                                   tk.side === "B" ? "up" : tk.side === "S" ? "down" : "text-fg"
@@ -1531,13 +1742,13 @@ export function TechnicalPage() {
             </div>
           )}
 
-          {/* 买前 6 项反冲动风控体检 */}
+          {/* 买前 6 项反冲动风控体检（400ms 防抖输入，杜绝键入风暴） */}
           {data && (
             <PreTradeChecklistCard
               symbol={currentSymbol}
-              entryPrice={Number(sizerEntry) > 0 ? Number(sizerEntry) : undefined}
-              stopLoss={Number(sizerStop) > 0 ? Number(sizerStop) : undefined}
-              targetPrice={Number(sizerTarget) > 0 ? Number(sizerTarget) : undefined}
+              entryPrice={debouncedChecklistParams.entry}
+              stopLoss={debouncedChecklistParams.stop}
+              targetPrice={debouncedChecklistParams.target}
               plannedAmount={sizerResult?.position_value}
             />
           )}
@@ -1550,7 +1761,7 @@ export function TechnicalPage() {
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div className="panel">
                 <div className="panel-head">
-                  <span className="panel-title">巨潮正式公告与排雷雷达</span>
+                  <span className="panel-title">最新公告与风险提示</span>
                   <span className="panel-meta" style={{ color: riskSemanticColor }}>
                     {risk?.label || "常态"}
                   </span>
@@ -1624,7 +1835,7 @@ export function TechnicalPage() {
                 <div className="panel-head">
                   <span className="panel-title inline-flex items-center gap-1.5">
                     <Calculator className="h-3.5 w-3.5 text-accent" />
-                    以损定仓测算器
+                    仓位计算器（以损定仓）
                   </span>
                   <span className="panel-meta">含印花税/佣金摩擦</span>
                 </div>
@@ -1637,7 +1848,10 @@ export function TechnicalPage() {
                         step={10000}
                         min={1000}
                         value={sizerCapital}
-                        onChange={setSizerCapital}
+                        onChange={(v) => {
+                          capitalEditedRef.current = true;
+                          setSizerCapital(v);
+                        }}
                       />
                     </label>
                     <label className="space-y-0.5">
@@ -1658,7 +1872,10 @@ export function TechnicalPage() {
                         step={priceDigits === 3 ? 0.005 : 0.1}
                         precision={priceDigits}
                         value={sizerEntry}
-                        onChange={setSizerEntry}
+                        onChange={(v) => {
+                          sizerEditedRef.current = true;
+                          setSizerEntry(v);
+                        }}
                       />
                     </label>
                     <label className="space-y-0.5">
@@ -1668,7 +1885,10 @@ export function TechnicalPage() {
                         step={priceDigits === 3 ? 0.005 : 0.1}
                         precision={priceDigits}
                         value={sizerStop}
-                        onChange={setSizerStop}
+                        onChange={(v) => {
+                          sizerEditedRef.current = true;
+                          setSizerStop(v);
+                        }}
                       />
                     </label>
                   </div>
@@ -1680,7 +1900,10 @@ export function TechnicalPage() {
                         step={priceDigits === 3 ? 0.005 : 0.1}
                         precision={priceDigits}
                         value={sizerTarget}
-                        onChange={setSizerTarget}
+                        onChange={(v) => {
+                          sizerEditedRef.current = true;
+                          setSizerTarget(v);
+                        }}
                       />
                     </label>
                     <Button type="submit" size="sm" variant="primary" loading={sizerBusy}>
@@ -1723,13 +1946,35 @@ export function TechnicalPage() {
                         </div>
                       ))}
                       {sizerResult.suggested_shares > 0 && (
-                        <Button
-                          size="sm"
-                          onClick={() => void handleAddSizerToPortfolio()}
-                          className="mt-1 w-full justify-center"
-                        >
-                          按此方案记入本地模拟持仓
-                        </Button>
+                        <div className="mt-1 grid grid-cols-2 gap-1.5">
+                          <Button
+                            size="sm"
+                            onClick={() => void handleAddSizerToPortfolio()}
+                            className="justify-center"
+                          >
+                            记入模拟持仓
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            loading={adoptingPlan}
+                            onClick={() =>
+                              void handleAdoptTradePlan({
+                                entry: sizerResult.entry_price,
+                                stop: sizerResult.stop_loss_price,
+                                target: sizerResult.target_price,
+                                shares: sizerResult.suggested_shares,
+                                addToPortfolio: true,
+                                thesis: `以损定仓方案 (${sizerResult.suggested_shares}股 · 风险${sizerResult.actual_risk_pct}%)`,
+                              })
+                            }
+                            className="justify-center"
+                            title="一键写入自选预警 + 模拟持仓 + 复盘交易日志"
+                          >
+                            {!adoptingPlan && <Sparkles className="h-3 w-3" />}
+                            一键保存交易计划
+                          </Button>
+                        </div>
                       )}
                     </div>
                   )}
@@ -1739,11 +1984,52 @@ export function TechnicalPage() {
           )}
         </div>
 
-        {/* 右侧 AI 研判面板：容器查询自适应吸顶高度 */}
-        <div className="min-h-[460px] @[1060px]/main:sticky @[1060px]/main:top-0 @[1060px]/main:col-span-4 @[1060px]/main:h-[calc(100vh-7.5rem)]">
-          <StockDiagnosisDrawer symbol={currentSymbol} name={data?.name || symbol} />
-        </div>
+        {/* 右侧可折叠双模决策研判栏：历史相似 K 线量化扇形 + AI 深度诊股 */}
+        {inspectorOpen && (
+          <div className="flex min-h-[480px] min-w-0 flex-col gap-2.5 @[860px]/main:sticky @[860px]/main:top-0 @[860px]/main:col-span-4 @[860px]/main:h-[calc(100vh-7.5rem)]">
+            <div className="flex items-center justify-between gap-2 rounded-[4px] border border-line bg-panel px-2.5 py-1.5">
+              <Segmented<"rhymes" | "ai">
+                size="sm"
+                ariaLabel="右侧研判面板切换"
+                value={inspectorTab}
+                onChange={setInspectorTab}
+                options={[
+                  { value: "rhymes", label: "相似走势" },
+                  { value: "ai", label: "AI 诊股" },
+                ]}
+              />
+              <button
+                type="button"
+                onClick={() => setInspectorOpen(false)}
+                className="text-2xs text-faint transition-colors hover:text-fg-strong"
+                title="收起研判侧栏"
+              >
+                收起
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {inspectorTab === "rhymes" ? (
+                <ErrorBoundary resetKey={`rhymes-${currentSymbol}`}>
+                  <HistoryRhymesCard symbol={currentSymbol} />
+                </ErrorBoundary>
+              ) : (
+                <div className="h-full">
+                  <StockDiagnosisDrawer symbol={currentSymbol} name={data?.name || symbol} />
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* v4.0 同题材四维身位比价浮层（点击任意概念胶囊打开） */}
+      <ThemeLeaderModal
+        open={Boolean(themeModalConcept)}
+        concept={themeModalConcept}
+        focusSymbol={currentSymbol}
+        onClose={() => setThemeModalConcept("")}
+      />
     </div>
   );
 }

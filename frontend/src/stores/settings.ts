@@ -36,9 +36,9 @@ export const THEME_CATALOG: readonly ThemeMeta[] = [
     name: "黑曜精工",
     subtitle: "现代机构旗舰（默认）",
     isLight: false,
-    canvas: "#080a0f",
-    panel: "#0f131c",
-    accent: "#f59e0b",
+    canvas: "#090c12",
+    panel: "#101520",
+    accent: "#e5a93c",
   },
   {
     id: "midnight-cyan",
@@ -72,7 +72,7 @@ export const THEME_CATALOG: readonly ThemeMeta[] = [
     name: "宣纸晴空",
     subtitle: "日间清爽浅色",
     isLight: true,
-    canvas: "#f3f5f9",
+    canvas: "#f5f7fa",
     panel: "#ffffff",
     accent: "#2563eb",
   },
@@ -81,9 +81,9 @@ export const THEME_CATALOG: readonly ThemeMeta[] = [
     name: "雾凇灰蓝",
     subtitle: "柔和多屏常驻",
     isLight: false,
-    canvas: "#181c24",
-    panel: "#202530",
-    accent: "#88c0d0",
+    canvas: "#171c25",
+    panel: "#1f2633",
+    accent: "#7dd3fc",
   },
 ] as const;
 
@@ -160,14 +160,18 @@ export function applyDensity(density: Density) {
   document.documentElement.dataset.density = density;
 }
 
-/** 将主题皮肤与涨跌语义色同步至 <html>，并联动浏览器 theme-color */
+/** 将主题皮肤与涨跌语义色同步至 <html>，联动 theme-color 并广播图表重绘事件（支持悬停预览零撕裂） */
 export function applyTheme(theme: ThemeId, quoteColorMode: QuoteColorMode) {
   const root = document.documentElement;
+  const changed = root.dataset.theme !== theme || root.dataset.quoteMode !== quoteColorMode;
   root.dataset.theme = theme;
   root.dataset.quoteMode = quoteColorMode;
   const meta = THEME_CATALOG.find((t) => t.id === theme) || THEME_CATALOG[0];
   const themeColorMeta = document.querySelector('meta[name="theme-color"]');
   if (themeColorMeta) {
     themeColorMeta.setAttribute("content", meta.canvas);
+  }
+  if (changed && typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("alphapulse:theme-change", { detail: { theme, quoteColorMode } }));
   }
 }

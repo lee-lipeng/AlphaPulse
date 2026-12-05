@@ -61,7 +61,7 @@ _PUSH2EX_HOSTS = [
 _A_SHARE_FS = "m:0 t:6,m:0 t:80,m:1 t:2,m:1 t:23,m:0 t:81 s:2048"
 _SPOT_FIELDS = (
     "f2,f3,f4,f5,f6,f8,f9,f10,f12,f13,f14,f15,f16,f17,f18,"
-    "f20,f21,f23,f31,f32,f33,f34,f35,f38,f62,f100,f441"
+    "f20,f21,f23,f31,f32,f33,f34,f35,f38,f62,f100,f115,f124,f441"
 )
 
 
@@ -127,6 +127,17 @@ class EastmoneyDirectProvider(BaseDataProvider):
         bids = [OrderBookLevel(price=bid1, volume_lots=0.0)] if (not norm.is_index and bid1 > 0) else []
         asks = [OrderBookLevel(price=ask1, volume_lots=0.0)] if (not norm.is_index and ask1 > 0) else []
 
+        quote_dt = now_dt
+        raw_epoch = row.get("f124")
+        if isinstance(raw_epoch, (int, float)) and raw_epoch > 1_000_000_000:
+            try:
+                dt_cand = datetime.fromtimestamp(float(raw_epoch), tz=CN_TZ)
+                if dt_cand.time() > datetime.strptime("15:00:00", "%H:%M:%S").time():
+                    dt_cand = dt_cand.replace(hour=15, minute=0, second=0, microsecond=0)
+                quote_dt = dt_cand
+            except (ValueError, OSError):
+                quote_dt = now_dt
+
         return QuoteSnapshot(
             symbol=norm.standard,
             name=str(row.get("f14") or norm.standard).strip(),
@@ -140,7 +151,7 @@ class EastmoneyDirectProvider(BaseDataProvider):
             volume=volume,
             amount=amount,
             turnover_rate=_em_opt(row.get("f8")),
-            pe_ttm=_em_opt(row.get("f9")),
+            pe_ttm=_em_opt(row.get("f115")) or _em_opt(row.get("f9")),
             volume_ratio=_em_opt(row.get("f10")),
             pb=_em_opt(row.get("f23")),
             total_mv=round(total_mv_yuan / 1e8, 4) if total_mv_yuan else None,
@@ -153,7 +164,7 @@ class EastmoneyDirectProvider(BaseDataProvider):
             bids=bids,
             asks=asks,
             source=self.provider_id,
-            updated_at=now_dt,
+            updated_at=quote_dt,
         )
 
     async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
@@ -215,12 +226,18 @@ class EastmoneyDirectProvider(BaseDataProvider):
                     merged.extend(b)
             return merged
 
-        # 大规模全市场并发分页拉取
+        # 大规模全市场并发分页拉取（优先使用 f13.f12 交易所精准匹配，防止 000001.SH 与 000001.SZ 撞码）
         raw_rows = await self._fetch_full_market_clist_rows(fields=_SPOT_FIELDS)
         results: list[QuoteSnapshot] = []
         for r in raw_rows:
             code = str(r.get("f12") or "").strip().zfill(6)
-            norm = code_map.get(code)
+            mkt = r.get("f13")
+            secid_key = f"{mkt}.{code}" if mkt is not None else ""
+            norm = secid_map.get(secid_key)
+            if norm is None:
+                cand = code_map.get(code)
+                if cand is not None and not cand.is_index:
+                    norm = cand
             if norm is None:
                 continue
             snap = self._row_to_snapshot(r, norm, now_dt)
@@ -395,17 +412,21 @@ class EastmoneyDirectProvider(BaseDataProvider):
             )
             trends = ((payload.get("data") or {}).get("trends")) or []
             out_1m: list[dict[str, Any]] = []
-            for item in trends[-count:]:
+            for item in trends:
                 seg = str(item).split(",")
                 if len(seg) < 8:
+                    continue
+                t_str = seg[0][:16]
+                hhmm = t_str[11:16] if len(t_str) >= 16 else ""
+                if hhmm and not (("09:30" <= hhmm <= "11:30") or ("13:00" <= hhmm <= "15:00")):
                     continue
                 c_p = _em_num(seg[2])
                 if c_p <= 0:
                     continue
-                vwap = _em_num(seg[7]) or c_p
+                vwap = c_p if eff_index else (_em_num(seg[7]) or c_p)
                 out_1m.append(
                     {
-                        "time": seg[0][:16],
+                        "time": t_str,
                         "open": _em_num(seg[1]) or c_p,
                         "high": _em_num(seg[3]) or c_p,
                         "low": _em_num(seg[4]) or c_p,

@@ -20,6 +20,11 @@ class DingTalkNotifier(BaseNotifier):
     channel_type = "dingtalk"
     display_name = "钉钉机器人 (加签安全模式)"
     description = "支持钉钉自定义机器人 HMAC-SHA256 签名验证与 ActionCard 富文本消息"
+    config_schema = (
+        {"key": "webhook_url", "label": "Webhook URL", "type": "url", "required": True, "secret": True, "placeholder": "https://oapi.dingtalk.com/robot/send?access_token=..."},
+        {"key": "secret", "label": "加签密钥 Secret", "type": "password", "required": False, "secret": True, "placeholder": "SEC..."},
+    )
+    secret_fields = frozenset({"webhook_url", "secret"})
 
     def validate_config(self, config: dict[str, Any]) -> None:
         webhook_url = str(config.get("webhook_url") or "").strip()

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -65,6 +66,15 @@ class LLMConfigManager:
     def current(self) -> LLMConfig:
         return self._config
 
+    def resolve_model(self, tier: Literal["default", "fast", "reasoning"] = "default") -> str:
+        """按任务分级返回实际将调用的模型名称。"""
+        cfg = self._config
+        if tier == "fast" and cfg.fast_model:
+            return cfg.fast_model
+        if tier == "reasoning" and cfg.reasoning_model:
+            return cfg.reasoning_model
+        return cfg.default_model
+
     def load(self) -> LLMConfig:
         """从磁盘加载配置；若文件不存在则初始化默认模板并落盘。"""
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -99,7 +109,7 @@ class LLMConfigManager:
             if prov_val.get("api_key"):
                 prov_val["api_key"] = self._cipher.encrypt(str(prov_val["api_key"]))
 
-        tmp_path = self._path.with_suffix(".json.tmp")
+        tmp_path = self._path.with_name(f".{self._path.name}.{uuid.uuid4().hex[:8]}.tmp")
         tmp_path.write_text(
             json.dumps(dump_data, ensure_ascii=False, indent=2),
             encoding="utf-8",

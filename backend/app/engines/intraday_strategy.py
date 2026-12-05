@@ -303,20 +303,22 @@ class IntradayStrategyEngine:
         self._risk = risk_engine
         self._options = options_engine
         self.gate = IntradayRegimeGate()
-        # 首次触发时间戳去重缓存：(trade_date, strategy_id, symbol) -> (HH:MM:SS, epoch_ts)
+        # 当日首次触发时间戳与首次触发价全天锁定缓存：(trade_date, strategy_id, symbol) -> (HH:MM:SS, epoch_ts)
         self._signal_first_ts: dict[tuple[str, str, str], tuple[str, float]] = {}
+        self._signal_first_price: dict[tuple[str, str, str], float] = {}
+        self._hydrated_trigger_dates: set[str] = set()
         self._overview_lock = asyncio.Lock()
 
     def _pin_triggered_at(
         self, td_str: str, strategy_id: str, symbol: str, dt: datetime
     ) -> str:
-        """固定单标的同策略 10 分钟冷却期内首次触发时间戳，防止轮询漂移；休市绝不生成晚间伪实时时间戳（UX-04）。"""
+        """全天锁定单标的同策略当日首次触发时间戳，杜绝轮询漂移；非交易日或收盘后绝不生成伪实时时间戳（UX-04）。"""
         key = (td_str, strategy_id, symbol)
         now_ts = dt.timestamp()
         prev = self._signal_first_ts.get(key)
-        if prev is not None and (now_ts - prev[1]) <= 600.0:
+        if prev is not None:
             return prev[0]
-        if dt.time() > time(15, 0):
+        if not trading_calendar.is_trading_day(dt.date()) or dt.time() > time(15, 0):
             ts_str = "15:00:00"
         elif dt.time() < time(9, 15):
             ts_str = "09:25:00"
@@ -324,6 +326,41 @@ class IntradayStrategyEngine:
             ts_str = dt.strftime("%H:%M:%S")
         self._signal_first_ts[key] = (ts_str, now_ts)
         return ts_str
+
+    async def _hydrate_today_triggers(self, td_str: str) -> None:
+        """从 SQLite 恢复当日已持久化的首次触发时间与触发价，确保进程重启后首触价与触发后涨幅依然精确。"""
+        hydrated_set = getattr(self, "_hydrated_trigger_dates", None)
+        if hydrated_set is None:
+            self._hydrated_trigger_dates = set()
+            hydrated_set = self._hydrated_trigger_dates
+        if td_str in hydrated_set:
+            return
+        self._signal_first_ts = {
+            k: v for k, v in self._signal_first_ts.items() if k[0] == td_str
+        }
+        first_px_map = getattr(self, "_signal_first_price", None)
+        if first_px_map is None:
+            self._signal_first_price = {}
+            first_px_map = self._signal_first_price
+        else:
+            self._signal_first_price = {
+                k: v for k, v in first_px_map.items() if k[0] == td_str
+            }
+            first_px_map = self._signal_first_price
+
+        async with self._db.read_session() as sess:
+            rows = (
+                await sess.execute(
+                    select(IntradaySignalLog).where(IntradaySignalLog.trade_date == td_str)
+                )
+            ).scalars().all()
+        for r in rows:
+            k = (td_str, r.strategy_id, r.symbol)
+            if k not in self._signal_first_ts and r.triggered_at:
+                self._signal_first_ts[k] = (r.triggered_at, 0.0)
+            if k not in first_px_map and r.trigger_price and r.trigger_price > 0:
+                first_px_map[k] = float(r.trigger_price)
+        hydrated_set.add(td_str)
 
     async def _load_red_risk_symbols(self) -> set[str]:
         """从本地公告排雷表极速读取近 30 日红灯标的集合（零额外外部 HTTP）。"""
@@ -563,6 +600,18 @@ class IntradayStrategyEngine:
     ) -> dict[str, Any]:
         """构造严格对齐 Section 6.2 TypeScript IntradayStrategySignal 契约的信号字典。"""
         triggered_at = self._pin_triggered_at(td_str, strategy_id, q.symbol, dt)
+        first_px_map = getattr(self, "_signal_first_price", None)
+        if first_px_map is None:
+            self._signal_first_price = {}
+            first_px_map = self._signal_first_price
+        cur_px = round(q.price, 3)
+        trig_px = first_px_map.setdefault((td_str, strategy_id, q.symbol), cur_px)
+        is_live_now = trading_calendar.is_trading_day(dt.date()) and time(9, 25) <= dt.time() <= time(15, 0)
+        post_pnl = (
+            round((cur_px - trig_px) / trig_px * 100.0, 2)
+            if is_live_now and trig_px > 0 and cur_px > 0
+            else None
+        )
         return {
             "signal_id": f"{td_str}:{strategy_id}:{q.symbol}",
             "strategy_id": strategy_id,
@@ -572,7 +621,9 @@ class IntradayStrategyEngine:
             "symbol": q.symbol,
             "name": q.name,
             "theme": theme,
-            "price": round(q.price, 3),
+            "price": cur_px,
+            "trigger_price": trig_px if is_live_now else None,
+            "post_trigger_pnl_pct": post_pnl,
             "pct_chg": round(q.pct_chg, 2),
             "vwap": round(micro.vwap, 3),
             "dist_vwap_pct": round(micro.dist_vwap_pct, 2),
@@ -630,6 +681,7 @@ class IntradayStrategyEngine:
         dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
         eff_td = trading_calendar.effective_data_trading_day(dt)
         td_str = eff_td.isoformat()
+        await self._hydrate_today_triggers(td_str)
 
         # 1. 并发拉取全市场共享底座（均命中 SWR 热缓存，期指基差走 150ms 极速通道避免被 5 年国债序列阻塞）
         macro_basis_coro = (
@@ -816,14 +868,21 @@ class IntradayStrategyEngine:
             "strat_07_holding_t0": s7_signals,
         }
 
-        # UX-04：盘中实时幂等归档当日各策略触发信号；休市/盘后自动切入「全天信号时间轴回放模式」并核算信号后日内收盘浮盈
+        # UX-04：严格隔离交易日生命周期，杜绝跨日混入旧触发信号或周末伪造实时触发时间
         session_val = str(gate_status.get("session") or "")
+        is_pre_open = session_val in ("pre_market", "auction_cancel", "auction_locked")
         is_post_or_closed = session_val in ("post_market", "closed")
         replay_mode = False
+        eod_review_only = False
         replay_trade_date = td_str
         replay_timeline: list[dict[str, Any]] = []
 
-        if not is_post_or_closed:
+        if is_pre_open:
+            for sid in ALL_INTRADAY_STRATEGIES:
+                by_strategy[sid] = []
+            s7_signals = []
+            seal_decay_alerts = []
+        elif not is_post_or_closed:
             live_to_log = [
                 sig
                 for sid in ALL_INTRADAY_STRATEGIES
@@ -835,17 +894,33 @@ class IntradayStrategyEngine:
                 except Exception:  # noqa: BLE001
                     pass
         else:
-            replay_mode = True
             replay_timeline, replay_trade_date = await self._load_post_market_replay(
                 td_str=td_str, quote_map=quote_map
             )
-            # 休市后不以晚间时间伪造实时封单触发，若本地已归档当日盘中真实信号则回填至各策略明细表
-            for sid in ALL_INTRADAY_STRATEGIES:
-                sid_replayed = [r for r in replay_timeline if r["strategy_id"] == sid]
-                if sid_replayed:
-                    by_strategy[sid] = sid_replayed
-                elif sid == "strat_06_seal_quality":
-                    by_strategy[sid] = []
+            if replay_timeline:
+                replay_mode = True
+                for sid in ALL_INTRADAY_STRATEGIES:
+                    by_strategy[sid] = [r for r in replay_timeline if r["strategy_id"] == sid]
+                s7_signals = by_strategy["strat_07_holding_t0"]
+                seal_decay_alerts = []
+            else:
+                eod_review_only = True
+                by_strategy["strat_02_weak_to_strong"] = []
+                by_strategy["strat_06_seal_quality"] = []
+                by_strategy["strat_07_holding_t0"] = []
+                s7_signals = []
+                seal_decay_alerts = []
+                eod_label = f"{td_str[5:]} 收盘"
+                for sid in (
+                    "strat_01_leader_arb",
+                    "strat_03_vwap_pullback",
+                    "strat_04_first_yin_rebound",
+                    "strat_05_tail_t1",
+                ):
+                    for sig in by_strategy[sid]:
+                        sig["triggered_at"] = eod_label
+                        sig["trigger_price"] = None
+                        sig["post_trigger_pnl_pct"] = None
 
         tail_stats = await self.get_signal_history(strategy_id="strat_05_tail_t1", days=20)
         allowed_set = set(gate_status["allowed_strategies"])
@@ -896,6 +971,7 @@ class IntradayStrategyEngine:
             "source": quote_src,
             "ring_buffer_depth": self._universe.ring_buffer_depth,
             "replay_mode": replay_mode,
+            "eod_review_only": eod_review_only,
             "replay_trade_date": replay_trade_date,
             "replay_timeline": replay_timeline,
             "gate": gate_status,
@@ -916,8 +992,8 @@ class IntradayStrategyEngine:
         td_str: str,
         quote_map: dict[str, QuoteSnapshot],
     ) -> tuple[list[dict[str, Any]], str]:
-        """盘后/休市读取当日（或最近一个已归档交易日）全部盘中真实触发信号，并核算收盘价与触发后日内浮盈%（UX-04）。"""
-        async with self._db.session() as sess:
+        """盘后/休市严格只读取当前有效交易日 (td_str) 当天真实触发信号，绝不跨日拉取旧信号造成涨幅失真（UX-04）。"""
+        async with self._db.read_session() as sess:
             rows = (
                 await sess.execute(
                     select(IntradaySignalLog)
@@ -925,30 +1001,42 @@ class IntradayStrategyEngine:
                     .order_by(IntradaySignalLog.triggered_at.asc(), IntradaySignalLog.id.asc())
                 )
             ).scalars().all()
-            replay_td = td_str
-            if not rows:
-                latest_td = await sess.scalar(
-                    select(IntradaySignalLog.trade_date)
-                    .where(IntradaySignalLog.trade_date <= td_str)
-                    .order_by(desc(IntradaySignalLog.trade_date))
-                    .limit(1)
+
+        if not rows:
+            return [], td_str
+
+        lake_close_by_sym: dict[str, tuple[float, float]] = {}
+        lake_ref = getattr(self, "_lake", None)
+        if lake_ref is not None:
+            try:
+                syms = list({r.symbol for r in rows})
+                bars_map = await lake_ref.run_async(
+                    lambda: lake_ref.get_daily_bars_batch(syms, limit_per_symbol=5, adjust="none")
                 )
-                if latest_td:
-                    replay_td = str(latest_td)
-                    rows = (
-                        await sess.execute(
-                            select(IntradaySignalLog)
-                            .where(IntradaySignalLog.trade_date == replay_td)
-                            .order_by(IntradaySignalLog.triggered_at.asc(), IntradaySignalLog.id.asc())
-                        )
-                    ).scalars().all()
+                for sym, b_df in bars_map.items():
+                    if b_df is None or b_df.is_empty():
+                        continue
+                    for b_row in b_df.to_dicts():
+                        if str(b_row.get("trade_date") or "")[:10] == td_str:
+                            lake_close_by_sym[sym] = (
+                                float(b_row.get("close") or 0.0),
+                                float(b_row.get("pct_chg") or 0.0),
+                            )
+                            break
+            except Exception:  # noqa: BLE001
+                pass
 
         timeline: list[dict[str, Any]] = []
         for r in rows:
             q = quote_map.get(r.symbol)
             trig_px = float(r.trigger_price or 0.0)
-            close_px = round(float(q.price), 3) if (q and q.price > 0) else trig_px
-            close_pct = round(float(q.pct_chg), 2) if q else 0.0
+            lake_hit = lake_close_by_sym.get(r.symbol)
+            if lake_hit and lake_hit[0] > 0:
+                close_px = round(lake_hit[0], 3)
+                close_pct = round(lake_hit[1], 2)
+            else:
+                close_px = round(float(q.price), 3) if (q and q.price > 0) else trig_px
+                close_pct = round(float(q.pct_chg), 2) if q else 0.0
             post_pnl = (
                 round((close_px - trig_px) / trig_px * 100.0, 2)
                 if trig_px > 0 and close_px > 0
@@ -971,6 +1059,7 @@ class IntradayStrategyEngine:
                     "name": r.name or (q.name if q else r.symbol),
                     "theme": r.theme,
                     "price": trig_px,
+                    "trigger_price": trig_px,
                     "close_price": close_px,
                     "post_trigger_pnl_pct": post_pnl,
                     "pct_chg": close_pct,
@@ -989,7 +1078,7 @@ class IntradayStrategyEngine:
                     "reasons": reasons,
                 }
             )
-        return timeline, replay_td
+        return timeline, td_str
 
     # =========================================================================
     # 独立专用接口支持：持仓做 T / 封单防炸雷达 / 信号历史与 T+1 胜率验证
@@ -1090,7 +1179,7 @@ class IntradayStrategyEngine:
                             symbol=sig["symbol"],
                             name=sig["name"],
                             theme=sig["theme"],
-                            trigger_price=float(sig["price"]),
+                            trigger_price=float(sig.get("trigger_price") or sig["price"]),
                             vwap=float(sig["vwap"]),
                             dist_vwap_pct=float(sig["dist_vwap_pct"]),
                             confidence_score=float(sig["confidence_score"]),

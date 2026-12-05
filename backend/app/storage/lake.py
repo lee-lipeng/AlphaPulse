@@ -7,15 +7,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import duckdb
 import polars as pl
 from loguru import logger
+
+_T = TypeVar("_T")
 
 # 允许动态拼接的表名白名单与合法 SQL 标识符正则（防范 SQL 注入与静态审计告警）
 _ALLOWED_LAKE_TABLES: frozenset[str] = frozenset(
@@ -45,6 +51,19 @@ class MarketDataLake:
         self._parquet_dir = parquet_dir
         self._lock = threading.RLock()
         self._conn: duckdb.DuckDBPyConnection | None = None
+        # 专用单线程 DuckDB 执行池：供异步路由安全卸载同步查询，彻底避免主事件循环等锁卡死
+        self._executor: ThreadPoolExecutor | None = None
+        self._stats_cache: tuple[float, dict[str, int]] | None = None
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="duckdb-lake")
+        return self._executor
+
+    async def run_async(self, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+        """在专用工作线程上执行 DuckDB 同步查询/写入，防止阻塞 AsyncIO 主事件循环。"""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._get_executor(), lambda: fn(*args, **kwargs))
 
     def initialize(self) -> None:
         """初始化连接并创建核心量化时序表（含 v2.1 全市场估值、真实资金流与宏观基差表）。"""
@@ -100,8 +119,16 @@ class MarketDataLake:
                     promotion_rate     DOUBLE  NOT NULL,
                     up_ratio           DOUBLE  NOT NULL,
                     total_amount_yi    DOUBLE  NOT NULL,
-                    index_pct_chg      DOUBLE  DEFAULT 0.0
+                    index_pct_chg      DOUBLE  DEFAULT 0.0,
+                    source             VARCHAR DEFAULT 'live'
                 );
+                """
+            )
+            # 历史旧库平滑升级：既有旧行标记为 legacy，便于真实历史校准器清洗与重算
+            self._conn.execute(
+                """
+                ALTER TABLE sentiment_daily
+                ADD COLUMN IF NOT EXISTS source VARCHAR DEFAULT 'legacy'
                 """
             )
             self._conn.execute(
@@ -271,46 +298,66 @@ class MarketDataLake:
                 );
                 """
             )
-            # DATA-FIX-01 & 03 & V3.1 启动自愈清洗：
-            # 1. 修正历史科创板 100 倍成交额/成交量污染（科创板单只单日历史峰值 <350亿，>600亿必为百倍错位）
-            # 2. 修正所有非指数日线「手 vs 股」100 倍成交量量纲混用（确保 close * volume 与 amount 同量级）
             self._conn.execute(
                 """
-                UPDATE daily_bars
-                SET volume = volume / 100.0, amount = amount / 100.0
-                WHERE (symbol LIKE '688%' OR symbol LIKE '689%') AND amount > 60000000000.0
+                CREATE TABLE IF NOT EXISTS lake_meta (
+                    key   VARCHAR PRIMARY KEY,
+                    value VARCHAR NOT NULL
+                );
                 """
             )
-            self._conn.execute(
-                """
-                UPDATE daily_bars
-                SET volume = volume * 100.0
-                WHERE close > 0 AND amount > 0 AND volume > 0
-                  AND ((amount / close) / volume) > 35.0
-                """
-            )
-            self._conn.execute(
-                """
-                UPDATE daily_bars
-                SET volume = volume / 100.0
-                WHERE close > 0 AND amount > 0 AND volume > 0
-                  AND (volume / (amount / close)) > 35.0
-                """
-            )
-            self._conn.execute(
-                """
-                DELETE FROM index_daily_bars
-                WHERE symbol IN ('000001.SH', '399001.SZ') AND (amount IS NULL OR amount <= 0)
-                """
-            )
+            # 仅在首次升级时执行一次性历史脏数据清洗，避免每次冷启动全表扫描 3 次 daily_bars
+            mig_row = self._conn.execute(
+                "SELECT value FROM lake_meta WHERE key = 'migration_v31_volume_clean'"
+            ).fetchone()
+            if mig_row is None:
+                self._conn.execute(
+                    """
+                    UPDATE daily_bars
+                    SET volume = volume / 100.0, amount = amount / 100.0
+                    WHERE (symbol LIKE '688%' OR symbol LIKE '689%') AND amount > 60000000000.0
+                    """
+                )
+                self._conn.execute(
+                    """
+                    UPDATE daily_bars
+                    SET volume = volume * 100.0
+                    WHERE close > 0 AND amount > 0 AND volume > 0
+                      AND ((amount / close) / volume) > 35.0
+                    """
+                )
+                self._conn.execute(
+                    """
+                    UPDATE daily_bars
+                    SET volume = volume / 100.0
+                    WHERE close > 0 AND amount > 0 AND volume > 0
+                      AND (volume / (amount / close)) > 35.0
+                    """
+                )
+                self._conn.execute(
+                    """
+                    DELETE FROM index_daily_bars
+                    WHERE symbol IN ('000001.SH', '399001.SZ') AND (amount IS NULL OR amount <= 0)
+                    """
+                )
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO lake_meta (key, value) VALUES ('migration_v31_volume_clean', 'done')"
+                )
             logger.info(f"DuckDB 量化数据湖初始化完成: {self._db_path}")
 
     def close(self) -> None:
-        """关闭数据库连接。"""
+        """关闭数据库连接并回收专用工作线程池。"""
         with self._lock:
             if self._conn is not None:
+                try:
+                    self._conn.execute("CHECKPOINT")
+                except Exception:  # noqa: BLE001
+                    pass
                 self._conn.close()
                 self._conn = None
+        if self._executor is not None:
+            self._executor.shutdown(wait=False)
+            self._executor = None
 
     @property
     def conn(self) -> duckdb.DuckDBPyConnection:
@@ -344,8 +391,12 @@ class MarketDataLake:
                         flat_params,
                     )
                 self.conn.execute("COMMIT")
+                self._stats_cache = None
             except Exception:
-                self.conn.execute("ROLLBACK")
+                try:
+                    self.conn.execute("ROLLBACK")
+                except Exception:  # noqa: BLE001
+                    pass
                 raise
 
     def upsert_daily_bars(self, rows: list[dict[str, Any]], is_index: bool = False) -> int:
@@ -572,6 +623,113 @@ class MarketDataLake:
             ).fetchall()
         return [str(r[0]) for r in rows if r and r[0]]
 
+    def list_stale_active_symbols(
+        self, target_date: date, min_bars: int = 60, limit: int = 60
+    ) -> list[str]:
+        """优先返回历史不足 min_bars 根、或最近 10 个交易日存在断档/未更新至 target_date 的活跃标的。"""
+        under = self.list_underhydrated_symbols(min_bars=min_bars, limit=limit)
+        if len(under) >= limit:
+            return under[:limit]
+
+        remain = limit - len(under)
+        seen = set(under)
+        with self._lock:
+            # 取近 10 个真实指数交易日作为连续性窗口基准
+            idx_rows = self.conn.execute(
+                """
+                SELECT trade_date FROM index_daily_bars
+                WHERE symbol = '000001.SH' AND trade_date <= ?
+                ORDER BY trade_date DESC
+                LIMIT 10
+                """,
+                [target_date],
+            ).fetchall()
+            if len(idx_rows) < 2:
+                return under
+            window_start = idx_rows[-1][0]
+            expected_days = len(idx_rows)
+            rows = self.conn.execute(
+                """
+                SELECT symbol,
+                       MAX(trade_date) AS max_dt,
+                       SUM(CASE WHEN trade_date >= ? AND trade_date <= ? THEN 1 ELSE 0 END) AS recent_cnt,
+                       MAX(amount) AS max_amt
+                FROM daily_bars
+                GROUP BY symbol
+                HAVING MAX(trade_date) < ?
+                    OR SUM(CASE WHEN trade_date >= ? AND trade_date <= ? THEN 1 ELSE 0 END) < ?
+                ORDER BY max_amt DESC NULLS LAST
+                LIMIT ?
+                """,
+                [window_start, target_date, target_date, window_start, target_date, expected_days, remain + 20],
+            ).fetchall()
+        out = list(under)
+        for r in rows:
+            sym = str(r[0]) if r and r[0] else ""
+            if sym and sym not in seen:
+                seen.add(sym)
+                out.append(sym)
+                if len(out) >= limit:
+                    break
+        return out
+
+    def get_lake_freshness_summary(self, target_date: date) -> dict[str, Any]:
+        """单次轻量扫描各核心行情表的最新覆盖日期，供自动入库编排器决定需要补齐的环节。"""
+        with self._lock:
+            idx_dt = self.conn.execute(
+                "SELECT MAX(trade_date) FROM index_daily_bars WHERE symbol = '000001.SH'"
+            ).fetchone()
+            full_bars_dt = self.conn.execute(
+                """
+                SELECT MAX(trade_date) FROM (
+                    SELECT trade_date FROM daily_bars
+                    GROUP BY trade_date
+                    HAVING COUNT(DISTINCT symbol) >= 3500
+                ) sub
+                """
+            ).fetchone()
+            target_bars_cnt = self.conn.execute(
+                "SELECT COUNT(DISTINCT symbol) FROM daily_bars WHERE trade_date = ?",
+                [target_date],
+            ).fetchone()
+            breadth_dt = self.conn.execute(
+                "SELECT MAX(trade_date) FROM market_breadth_daily"
+            ).fetchone()
+            sent_dt = self.conn.execute(
+                """
+                SELECT MAX(trade_date) FROM sentiment_daily
+                WHERE NOT (limit_up_count = 0 AND limit_down_count = 0 AND max_continuous = 0)
+                  AND NOT (COALESCE(source, 'legacy') = 'legacy' AND total_amount_yi > 500000)
+                """
+            ).fetchone()
+            etf_dt = self.conn.execute(
+                """
+                SELECT MAX(trade_date) FROM etf_share_daily
+                WHERE COALESCE(source, 'legacy') != 'legacy'
+                """
+            ).fetchone()
+            opt_dt = self.conn.execute(
+                "SELECT MAX(trade_date) FROM option_daily_stats"
+            ).fetchone()
+            macro_dt = self.conn.execute(
+                "SELECT MAX(trade_date) FROM macro_market_daily"
+            ).fetchone()
+
+        def _fmt(row: Any) -> str:
+            return str(row[0])[:10] if row and row[0] is not None else ""
+
+        return {
+            "target_date": target_date.isoformat(),
+            "indices_date": _fmt(idx_dt),
+            "daily_bars_full_date": _fmt(full_bars_dt),
+            "daily_bars_target_count": int(target_bars_cnt[0]) if target_bars_cnt and target_bars_cnt[0] else 0,
+            "breadth_date": _fmt(breadth_dt),
+            "sentiment_date": _fmt(sent_dt),
+            "etf_date": _fmt(etf_dt),
+            "options_date": _fmt(opt_dt),
+            "macro_date": _fmt(macro_dt),
+        }
+
     def export_parquet_snapshot(self) -> Path:
         """将日 K 表以 ZSTD 高压缩比导出为 Parquet 归档。"""
         out_path = self._parquet_dir / "daily_bars.parquet"
@@ -590,17 +748,25 @@ class MarketDataLake:
                 "SELECT COUNT(DISTINCT symbol) FROM daily_bars"
             ).fetchone()
             idx_count = self.conn.execute("SELECT COUNT(*) FROM index_daily_bars").fetchone()
-        return {
+        stats = {
             "daily_bar_rows": int(bar_count[0]) if bar_count else 0,
             "covered_symbols": int(symbol_count[0]) if symbol_count else 0,
             "index_bar_rows": int(idx_count[0]) if idx_count else 0,
         }
+        self._stats_cache = (time.monotonic() + 15.0, stats)
+        return stats
+
+    def get_stats_cached(self) -> dict[str, int]:
+        """供 /health 高频探针使用的 15s 内存缓存统计，避免重复全表聚合扫描。"""
+        if self._stats_cache is not None and time.monotonic() < self._stats_cache[0]:
+            return dict(self._stats_cache[1])
+        return self.get_stats()
 
     def list_covered_symbols(self, limit: int = 6000) -> list[str]:
         """列出本地 DuckDB 日 K 数据湖中已入库的所有股票/ETF 代码（OPT-01 放开至全市场容量）。"""
         with self._lock:
             rows = self.conn.execute(
-                "SELECT DISTINCT symbol FROM daily_bars WHERE symbol NOT LIKE '%.BJ' OR 1=1 ORDER BY symbol ASC LIMIT ?",
+                "SELECT DISTINCT symbol FROM daily_bars ORDER BY symbol ASC LIMIT ?",
                 [limit],
             ).fetchall()
         return [str(r[0]) for r in rows if r and r[0]]
@@ -661,15 +827,14 @@ class MarketDataLake:
             return {}
         with self._lock:
             if symbols:
-                ph = ", ".join(["?"] * len(symbols))
                 cur = self.conn.execute(
-                    f"""
+                    """
                     SELECT symbol, trade_date, pe_ttm, pb, total_mv, circ_mv, turnover_rate, is_st
                     FROM daily_valuation_snapshot
-                    WHERE symbol IN ({ph})
+                    WHERE symbol IN (SELECT UNNEST(?))
                     QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) = 1
                     """,
-                    list(symbols),
+                    [list(symbols)],
                 )
             else:
                 cur = self.conn.execute(
@@ -730,58 +895,43 @@ class MarketDataLake:
         """利用 DuckDB 窗口函数单次查询批量拉取多标的近 N 日前复权日线（全市场宽度秒级计算）。"""
         if not symbols:
             return {}
+        unique_syms = list(dict.fromkeys(symbols))
         with self._lock:
-            # 当标的数超过 500 时直接全表窗口扫描再过滤，避免超长占位符
-            if len(symbols) <= 400:
-                ph = ", ".join(["?"] * len(symbols))
-                cur = self.conn.execute(
-                    f"""
-                    SELECT symbol, trade_date, open, high, low, close, volume, amount, pct_chg, turnover_rate, adj_factor
-                    FROM (
-                        SELECT * FROM daily_bars
-                        WHERE symbol IN ({ph})
-                        QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) <= ?
-                    ) sub
-                    ORDER BY symbol ASC, trade_date ASC
-                    """,
-                    [*symbols, limit_per_symbol],
-                )
-            else:
-                cur = self.conn.execute(
-                    """
-                    SELECT symbol, trade_date, open, high, low, close, volume, amount, pct_chg, turnover_rate, adj_factor
-                    FROM (
-                        SELECT * FROM daily_bars
-                        QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) <= ?
-                    ) sub
-                    ORDER BY symbol ASC, trade_date ASC
-                    """,
-                    [limit_per_symbol],
-                )
+            # 统一使用 DuckDB 原生 UNNEST(?) 集合下推过滤，避免拼接海量占位符或 >400 标的时误扫全市场 5300+ 表
+            cur = self.conn.execute(
+                """
+                SELECT symbol, trade_date, open, high, low, close, volume, amount, pct_chg, turnover_rate, adj_factor
+                FROM (
+                    SELECT * FROM daily_bars
+                    WHERE symbol IN (SELECT UNNEST(?))
+                    QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) <= ?
+                ) sub
+                ORDER BY symbol ASC, trade_date ASC
+                """,
+                [unique_syms, limit_per_symbol],
+            )
             cols = [d[0] for d in cur.description] if cur.description else []
             rows = cur.fetchall()
 
         if not rows or not cols:
             return {}
 
-        sym_set = set(symbols)
         typed_schema: dict[str, pl.DataType] = {
             c: (pl.String if c == "symbol" else (pl.Date if c == "trade_date" else pl.Float64))
             for c in cols
         }
         df_all = pl.DataFrame(rows, schema=typed_schema, orient="row")
-        if len(symbols) > 400:
-            df_all = df_all.filter(pl.col("symbol").is_in(list(sym_set)))
         if df_all.is_empty():
             return {}
 
-        # 按标的分组计算前复权价格
+        # 按标的分组计算前复权价格（只要任意历史行复权因子与最新因子不同即执行复权，修复最新为 1.0 时漏算）
         out: dict[str, pl.DataFrame] = {}
         for part in df_all.partition_by("symbol", maintain_order=True):
             sym = str(part["symbol"][0])
             factors = part["adj_factor"].fill_null(1.0)
             latest_f = float(factors[-1]) if len(factors) > 0 and float(factors[-1]) > 0 else 1.0
-            if abs(latest_f - 1.0) > 1e-6:
+            has_factor_diff = bool(((factors - latest_f).abs() > 1e-6).any())
+            if has_factor_diff:
                 ratio = pl.col("adj_factor").fill_null(1.0) / latest_f
                 part = part.with_columns(
                     [
@@ -824,7 +974,7 @@ class MarketDataLake:
         return len(params_list)
 
     def upsert_sentiment_daily(self, rows: list[dict[str, Any]]) -> int:
-        """写入或更新每日情绪周期量化记录。"""
+        """写入或更新每日情绪周期量化记录（带来源标记，防空池/旧假数据污染）。"""
         if not rows:
             return 0
         params_list = [
@@ -841,6 +991,7 @@ class MarketDataLake:
                 float(r["up_ratio"]),
                 float(r["total_amount_yi"]),
                 float(r.get("index_pct_chg") or 0.0),
+                str(r.get("source") or "live"),
             )
             for r in rows
         ]
@@ -849,11 +1000,44 @@ class MarketDataLake:
             [
                 "trade_date", "score", "stage", "limit_up_count", "limit_down_count",
                 "broken_board_rate", "max_continuous", "prev_zt_premium",
-                "promotion_rate", "up_ratio", "total_amount_yi", "index_pct_chg",
+                "promotion_rate", "up_ratio", "total_amount_yi", "index_pct_chg", "source",
             ],
             params_list,
         )
         return len(params_list)
+
+    def get_sentiment_by_date(self, trade_date: date) -> dict[str, Any] | None:
+        """按单个交易日查询情绪记录。"""
+        with self._lock:
+            cur = self.conn.execute(
+                "SELECT * FROM sentiment_daily WHERE trade_date = ?", [trade_date]
+            )
+            cols = [d[0] for d in cur.description] if cur.description else []
+            row = cur.fetchone()
+        if not row:
+            return None
+        item = dict(zip(cols, row, strict=False))
+        item["trade_date"] = str(item["trade_date"])
+        return item
+
+    def purge_corrupt_sentiment_rows(self) -> int:
+        """清除明确失真的历史脏行：旧版指数倒推遗留脏行（legacy 且 total_amount_yi > 500000）与空池全零行。"""
+        with self._lock:
+            cnt_row = self.conn.execute(
+                """
+                SELECT COUNT(*) FROM sentiment_daily
+                WHERE (COALESCE(source, 'legacy') = 'legacy' AND total_amount_yi > 500000)
+                   OR (limit_up_count = 0 AND limit_down_count = 0 AND max_continuous = 0)
+                """
+            ).fetchone()
+            self.conn.execute(
+                """
+                DELETE FROM sentiment_daily
+                WHERE (COALESCE(source, 'legacy') = 'legacy' AND total_amount_yi > 500000)
+                   OR (limit_up_count = 0 AND limit_down_count = 0 AND max_continuous = 0)
+                """
+            )
+        return int(cnt_row[0]) if cnt_row else 0
 
     def get_sentiment_history(self, limit: int = 60) -> list[dict[str, Any]]:
         """获取按日期升序排列的历史情绪周期序列。"""
@@ -1534,9 +1718,8 @@ class MarketDataLake:
         if not symbols:
             return {}
         with self._lock:
-            placeholders = ", ".join(["?"] * len(symbols))
             cur = self.conn.execute(
-                f"""
+                """
                 WITH ranked AS (
                     SELECT
                         symbol,
@@ -1544,7 +1727,7 @@ class MarketDataLake:
                         main_net_ratio,
                         ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
                     FROM capital_flow_daily
-                    WHERE symbol IN ({placeholders})
+                    WHERE symbol IN (SELECT UNNEST(?))
                 )
                 SELECT
                     symbol,
@@ -1554,7 +1737,7 @@ class MarketDataLake:
                 WHERE rn <= ?
                 GROUP BY symbol
                 """,
-                [*symbols, max(1, int(days))],
+                [list(symbols), max(1, int(days))],
             )
             rows = cur.fetchall()
         return {
@@ -1572,8 +1755,7 @@ class MarketDataLake:
         if not symbols:
             return {}
         with self._lock:
-            params: list[Any] = list(symbols)
-            ph = ", ".join(["?"] * len(symbols))
+            params: list[Any] = [list(symbols)]
             date_clause = ""
             if start_date:
                 date_clause = " AND trade_date >= ?"
@@ -1582,7 +1764,7 @@ class MarketDataLake:
                 f"""
                 SELECT symbol, trade_date, pe_ttm, pb, total_mv, circ_mv, is_st
                 FROM daily_valuation_snapshot
-                WHERE symbol IN ({ph}){date_clause}
+                WHERE symbol IN (SELECT UNNEST(?)){date_clause}
                 ORDER BY symbol ASC, trade_date ASC
                 """,
                 params,
@@ -1618,8 +1800,7 @@ class MarketDataLake:
         if not symbols:
             return {}
         with self._lock:
-            params: list[Any] = list(symbols)
-            ph = ", ".join(["?"] * len(symbols))
+            params: list[Any] = [list(symbols)]
             date_clause = ""
             if start_date:
                 date_clause = " AND trade_date >= ?"
@@ -1628,7 +1809,7 @@ class MarketDataLake:
                 f"""
                 SELECT symbol, trade_date, main_net, main_net_ratio
                 FROM capital_flow_daily
-                WHERE symbol IN ({ph}){date_clause}
+                WHERE symbol IN (SELECT UNNEST(?)){date_clause}
                 ORDER BY symbol ASC, trade_date ASC
                 """,
                 params,
@@ -1648,13 +1829,13 @@ class MarketDataLake:
         if not symbols:
             return {}
         with self._lock:
-            ph = ", ".join(["?"] * len(symbols))
+            sym_list = list(symbols)
             cur = self.conn.execute(
-                f"""
+                """
                 WITH latest_adj AS (
                     SELECT symbol, adj_factor AS latest_factor
                     FROM daily_bars
-                    WHERE symbol IN ({ph})
+                    WHERE symbol IN (SELECT UNNEST(?))
                     QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) = 1
                 )
                 SELECT
@@ -1667,10 +1848,10 @@ class MarketDataLake:
                     END AS qfq_close
                 FROM daily_bars b
                 LEFT JOIN latest_adj l ON b.symbol = l.symbol
-                WHERE b.symbol IN ({ph}) AND b.trade_date >= ?
+                WHERE b.symbol IN (SELECT UNNEST(?)) AND b.trade_date >= ?
                 ORDER BY b.symbol ASC, b.trade_date ASC
                 """,
-                [*symbols, *symbols, start_date],
+                [sym_list, sym_list, start_date],
             )
             rows = cur.fetchall()
         out: dict[str, list[tuple[str, float]]] = {}

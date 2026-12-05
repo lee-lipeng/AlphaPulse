@@ -9,6 +9,8 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ChevronDown, ChevronUp } from "lucide-react";
+import { ErrorBoundary } from "../components/ui/ErrorBoundary";
+import { MarketDeepInsightCard } from "../components/widgets/MarketDeepInsightCard";
 import {
   AutoRefreshControl,
   DataState,
@@ -256,10 +258,10 @@ export function SentimentLadderPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="连板天梯与情绪周期"
+        title="涨停连板与市场情绪"
         meta={
           data
-            ? `时段：${formatSessionLabel(data.session)} · 数据源：${data.source} · 0–100 多因子情绪状态机`
+            ? `${data.trade_date ? `交易日：${data.trade_date} · ` : ""}时段：${formatSessionLabel(data.session)} · 数据源：${data.source} · 0–100 多因子情绪状态机`
             : "短线连板晋级生态与市场情绪周期坐标"
         }
       >
@@ -415,6 +417,11 @@ export function SentimentLadderPage() {
             )}
           </section>
         )}
+
+        {/* v5.0 跨日大盘与连板情绪周期深度研判（自动识别指数情绪背离、连板断层与5日真主线） */}
+        <ErrorBoundary resetKey="sentiment-deep-insight">
+          <MarketDeepInsightCard hideChart />
+        </ErrorBoundary>
 
         {/* ADVICE-03：主线题材生命周期五阶段时钟与高低切导航 */}
         {data?.theme_lifecycles && data.theme_lifecycles.length > 0 && (

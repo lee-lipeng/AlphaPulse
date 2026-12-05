@@ -18,7 +18,7 @@ from loguru import logger
 from sqlalchemy import select
 
 from app.core.crypto import SecretCipher
-from app.core.event_bus import EventBus
+from app.core.event_bus import DomainEvent, EventBus, event_bus
 from app.core.plugin_manager import PluginCategory, PluginManager
 from app.notifiers.base import (
     PRIORITY_ORDER,
@@ -51,9 +51,9 @@ class NotifierDispatcher:
             return desc.instance
         return None
 
-    def list_supported_channel_types(self) -> list[dict[str, str]]:
-        """列出全部已注册的推送渠道类型元数据。"""
-        items: list[dict[str, str]] = []
+    def list_supported_channel_types(self) -> list[dict[str, Any]]:
+        """列出全部已注册的推送渠道类型元数据及声明式配置表单 Schema。"""
+        items: list[dict[str, Any]] = []
         for desc in self._plugin_mgr.list_by_category(PluginCategory.NOTIFIER, enabled_only=True):
             inst = desc.instance
             if isinstance(inst, BaseNotifier):
@@ -62,6 +62,9 @@ class NotifierDispatcher:
                         "channel_type": inst.channel_type,
                         "display_name": inst.display_name,
                         "description": inst.description,
+                        "builtin": desc.builtin,
+                        "config_schema": inst.get_config_schema(),
+                        "secret_fields": sorted(inst.get_secret_fields()),
                     }
                 )
         return items
@@ -77,15 +80,28 @@ class NotifierDispatcher:
         return self._cipher.encrypt(json.dumps(config, ensure_ascii=False))
 
     def _is_in_cooldown(self, channel_id: int, payload: NotificationPayload) -> bool:
+        """检查是否仍处于冷却窗口内（仅检查不提前占位，防止发送失败锁死重试窗口）。"""
         if not payload.dedup_key or payload.cooldown_seconds <= 0:
             return False
         key = f"{channel_id}:{payload.dedup_key}"
         now = time.monotonic()
         until = self._cooldown_cache.get(key, 0.0)
-        if now < until:
-            return True
+        return now < until
+
+    def _mark_cooldown(self, channel_id: int, payload: NotificationPayload) -> None:
+        """发送成功后记录冷却窗口并惰性清理过期键，防止长驻内存无限增长。"""
+        if not payload.dedup_key or payload.cooldown_seconds <= 0:
+            return
+        now = time.monotonic()
+        if len(self._cooldown_cache) > 2000:
+            expired = [k for k, ts in self._cooldown_cache.items() if ts <= now]
+            for k in expired:
+                self._cooldown_cache.pop(k, None)
+            if len(self._cooldown_cache) > 2000:
+                for k in list(self._cooldown_cache.keys())[:500]:
+                    self._cooldown_cache.pop(k, None)
+        key = f"{channel_id}:{payload.dedup_key}"
         self._cooldown_cache[key] = now + payload.cooldown_seconds
-        return False
 
     async def send_to_channel(
         self,
@@ -110,6 +126,8 @@ class NotifierDispatcher:
         for attempt in range(1, max_retries + 1):
             try:
                 await notifier.send(config, payload)
+                if not bypass_cooldown:
+                    self._mark_cooldown(channel.id, payload)
                 await self._record_log(channel, payload, "success", "")
                 logger.info(
                     f"推送发送成功 [channel={channel.name}({channel.channel_type}), topic={payload.topic}]"
@@ -136,7 +154,10 @@ class NotifierDispatcher:
         matched: list[NotifyChannel] = []
         payload_rank = PRIORITY_ORDER.get(payload.priority, 2)
         for ch in rows:
-            min_rank = PRIORITY_ORDER.get(NotifyPriority(ch.min_priority), 2)
+            try:
+                min_rank = PRIORITY_ORDER.get(NotifyPriority(ch.min_priority), 2)
+            except ValueError:
+                min_rank = 2
             if payload_rank > min_rank:
                 continue
             try:
@@ -145,6 +166,26 @@ class NotifierDispatcher:
                 topics = ["*"]
             if any(EventBus._matches(pat, payload.topic) for pat in topics):
                 matched.append(ch)
+
+        # 同步向站内 EventBus 广播实时告警事件（供 WebSocket 顶栏通知铃铛即时展示）
+        try:
+            await event_bus.publish(
+                DomainEvent(
+                    topic="alert.triggered",
+                    source="notifier_dispatcher",
+                    payload={
+                        "topic": payload.topic,
+                        "priority": payload.priority.value,
+                        "title": payload.title,
+                        "summary": payload.summary,
+                        "tags": payload.tags,
+                        "action_url": payload.action_url,
+                        "created_at": payload.created_at.isoformat(),
+                    },
+                )
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
         if not matched:
             return []

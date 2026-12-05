@@ -16,7 +16,7 @@ import polars as pl
 from loguru import logger
 
 from app.core.plugin_manager import PluginCategory, PluginManager
-from app.core.symbol import CORE_INDICES, calc_limit_prices
+from app.core.symbol import CORE_INDICES, calc_limit_prices, is_index_symbol
 
 
 class BaseIndicator(ABC):
@@ -271,8 +271,8 @@ class TechnicalEngine:
                             }
                         )
 
-        # 若为 1m 分时数据且包含真实累计均价线 VWAP，注入 indicators 供前端主图叠加（OPT-13）
-        if "vwap" in df.columns:
+        # 若为 1m 分时数据且包含真实累计均价线 VWAP（指数无股数/成交额 VWAP，不注入以免扭曲纵轴），注入 indicators 供前端主图叠加
+        if "vwap" in df.columns and not (symbol and is_index_symbol(symbol)):
             vwap_arr = df["vwap"].fill_null(np.nan).to_numpy().astype(np.float64)
             indicators["vwap"] = _to_json_series(vwap_arr, digits=4)
 
@@ -754,6 +754,7 @@ class TechnicalEngine:
 
         _check_series("macd", dif, 0.01, "MACD")
         _check_series("rsi", rsi6, 3.0, "RSI")
+        results.sort(key=lambda r: str(r.get("end_time") or ""))
         return results
 
     @staticmethod

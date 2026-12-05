@@ -3,11 +3,40 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#0b0c0e" />
+    <meta name="theme-color" content="#090c12" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
     <link rel="apple-touch-icon" href="/logo.png" />
     <title>AlphaPulse</title>
+    <script>
+      // 首屏零闪烁主题与密度同步（在 React 与样式首绘前同步注入）
+      (function () {
+        try {
+          var raw = window.localStorage.getItem("alphapulse.settings");
+          if (!raw) return;
+          var parsed = JSON.parse(raw);
+          var s = parsed && parsed.state ? parsed.state : parsed;
+          if (!s) return;
+          var root = document.documentElement;
+          if (s.theme) root.dataset.theme = s.theme;
+          if (s.quoteColorMode) root.dataset.quoteMode = s.quoteColorMode;
+          if (s.density) root.dataset.density = s.density;
+          var bgMap = {
+            "obsidian-pro": "#090c12",
+            "midnight-cyan": "#070d17",
+            "bloomberg-amber": "#050505",
+            "vermilion-dragon": "#0c090a",
+            "daylight-ivory": "#f5f7fa",
+            "nordic-slate": "#171c25"
+          };
+          var c = bgMap[s.theme];
+          if (c) {
+            var m = document.querySelector('meta[name="theme-color"]');
+            if (m) m.setAttribute("content", c);
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

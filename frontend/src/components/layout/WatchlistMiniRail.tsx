@@ -1,17 +1,18 @@
 /**
- * 全局可收起「自选与持仓盯盘窄边栏（WatchlistMiniRail · UX-03）」：
- * - 宽度 240px，支持在任意页面常驻盯盘自选股与本地模拟持仓的实时红绿跳动与止损距离；
- * - 接入全局单连接 WebSocket 与 TickCell 跳动闪烁，点击条目秒切完整 K 线或速览浮窗。
+ * 全局可收起「自选与持仓交互盯盘窄边栏（WatchlistMiniRail · v4.0）」：
+ * - 快捷键 `]` 秒开/收起，内置行内「+ 快捷添加自选」，无需跳转全景页即可维护观察池；
+ * - 完整键盘可聚焦与触控可见速览按钮，持仓条目实时展示止损距离红灯警告。
  */
 
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { Eye, ShieldAlert, X } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Eye, Plus, ShieldAlert, X } from "lucide-react";
 import { useMarketSocket } from "../../hooks/useMarketSocket";
 import { api } from "../../lib/api";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { useQuickPeek } from "../../stores/quickPeek";
+import { toast } from "../../stores/toast";
 import { Segmented, TickCell } from "../ui/primitives";
 
 interface Props {
@@ -21,8 +22,11 @@ interface Props {
 
 export function WatchlistMiniRail({ open, onClose }: Props) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const openPeek = useQuickPeek((s) => s.openPeek);
   const [tab, setTab] = useState<"watch" | "portfolio">("watch");
+  const [quickCode, setQuickCode] = useState("");
+  const [adding, setAdding] = useState(false);
 
   const watchQuery = useQuery({
     queryKey: ["watchlist"],
@@ -56,10 +60,27 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
   const peekWatchList = watchItems.map((w) => ({ symbol: w.symbol, name: w.name }));
   const peekPfList = positions.map((p) => ({ symbol: p.symbol, name: p.name }));
 
+  const handleQuickAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = quickCode.trim();
+    if (!code || adding) return;
+    setAdding(true);
+    try {
+      await api.addWatchlist({ symbol: code, group_name: "核心观察" });
+      setQuickCode("");
+      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      toast.ok(`已添加 ${code.toUpperCase()} 至自选`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "添加自选失败");
+    } finally {
+      setAdding(false);
+    }
+  };
+
   return (
     <aside
       aria-label="自选与持仓盯盘窄边栏"
-      className="flex h-full w-[240px] shrink-0 flex-col border-l border-line bg-panel"
+      className="flex h-full w-[252px] shrink-0 flex-col border-l border-line bg-panel"
     >
       <div className="flex items-center justify-between gap-1.5 border-b border-line px-2.5 py-2">
         <Segmented<"watch" | "portfolio">
@@ -76,18 +97,40 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
           type="button"
           onClick={onClose}
           className="rounded p-1 text-faint hover:bg-raised hover:text-fg-strong"
-          title="收起盯盘窄栏"
+          title="收起盯盘窄栏 (])"
           aria-label="收起盯盘窄栏"
         >
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-line">
+      {/* 自选快捷行内录入 */}
+      {tab === "watch" && (
+        <form onSubmit={handleQuickAdd} className="flex items-center gap-1.5 border-b border-line px-2.5 py-2">
+          <input
+            type="text"
+            value={quickCode}
+            onChange={(e) => setQuickCode(e.target.value)}
+            placeholder="输入代码如 600519 快速加入…"
+            className="input input-sm flex-1"
+          />
+          <button
+            type="submit"
+            disabled={adding || !quickCode.trim()}
+            className="btn btn-sm btn-primary btn-icon shrink-0"
+            title="加入自选"
+            aria-label="加入自选"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+        </form>
+      )}
+
+      <div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
         {tab === "watch" ? (
           watchItems.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-faint">
-              暂无自选股，可在全景页或个股页添加
+              暂无自选股，可在上方输入框直接键入代码添加
             </div>
           ) : (
             watchItems.map((w) => {
@@ -101,10 +144,13 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
               return (
                 <div
                   key={w.id}
-                  onClick={() => navigate(`/technical/${encodeURIComponent(w.symbol)}`)}
-                  className="group flex cursor-pointer items-center justify-between gap-2 px-2.5 py-2 transition-colors hover:bg-raised"
+                  className="group flex items-center justify-between gap-1.5 px-2.5 py-2 transition-colors hover:bg-raised"
                 >
-                  <div className="min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/technical/${encodeURIComponent(w.symbol)}`)}
+                    className="min-w-0 flex-1 text-left"
+                  >
                     <div className="flex items-center gap-1">
                       <span className="truncate text-xs font-medium text-fg-strong">
                         {w.name || w.symbol}
@@ -117,8 +163,8 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
                       )}
                     </div>
                     <div className="num text-2xs text-faint">{w.symbol}</div>
-                  </div>
-                  <div className="flex items-center gap-1.5">
+                  </button>
+                  <div className="flex shrink-0 items-center gap-1.5">
                     <div className="text-right">
                       <TickCell
                         value={q?.price}
@@ -132,14 +178,12 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
                     </div>
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openPeek(w.symbol, w.name, peekWatchList);
-                      }}
-                      className="rounded p-1 text-faint opacity-0 transition-opacity hover:bg-canvas hover:text-accent group-hover:opacity-100"
-                      title="速览分时与日K"
+                      onClick={() => openPeek(w.symbol, w.name, peekWatchList)}
+                      className="rounded p-1 text-faint transition-colors hover:bg-canvas hover:text-accent"
+                      title="速览分时与日 K"
+                      aria-label={`速览 ${w.name || w.symbol}`}
                     >
-                      <Eye className="h-3 w-3" />
+                      <Eye className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
@@ -148,7 +192,7 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
           )
         ) : positions.length === 0 ? (
           <div className="px-3 py-8 text-center text-xs text-faint">
-            暂无模拟持仓，可在全景页或定仓工具录入
+            暂无模拟持仓，可在个股决策舱点击「一键采纳计划」登记
           </div>
         ) : (
           positions.map((pos) => {
@@ -158,27 +202,28 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
               pos.avg_cost > 0 ? ((px - pos.avg_cost) / pos.avg_cost) * 100 : pos.unrealized_pnl_pct;
             const digits = priceDigitsOf(pos.symbol);
             const distStop =
-              pos.stop_loss != null && px > 0
-                ? ((px - pos.stop_loss) / px) * 100
-                : null;
+              pos.stop_loss != null && px > 0 ? ((px - pos.stop_loss) / px) * 100 : null;
             const stopDanger = distStop !== null && distStop <= 2.0;
 
             return (
               <div
                 key={pos.symbol}
-                onClick={() => navigate(`/technical/${encodeURIComponent(pos.symbol)}`)}
-                className="group cursor-pointer px-2.5 py-2 transition-colors hover:bg-raised"
+                className="group px-2.5 py-2 transition-colors hover:bg-raised"
               >
                 <div className="flex items-center justify-between gap-1.5">
-                  <div className="min-w-0 flex-1">
+                  <button
+                    type="button"
+                    onClick={() => navigate(`/technical/${encodeURIComponent(pos.symbol)}`)}
+                    className="min-w-0 flex-1 text-left"
+                  >
                     <div className="truncate text-xs font-medium text-fg-strong">
                       {pos.name || pos.symbol}
                     </div>
                     <div className="num text-2xs text-faint">
                       成本 {formatPrice(pos.avg_cost, digits)} · {pos.weight_pct.toFixed(0)}%仓
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1">
+                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
                     <div className="text-right">
                       <TickCell
                         value={px}
@@ -192,21 +237,19 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
                     </div>
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openPeek(pos.symbol, pos.name, peekPfList);
-                      }}
-                      className="rounded p-1 text-faint opacity-0 transition-opacity hover:bg-canvas hover:text-accent group-hover:opacity-100"
-                      title="速览分时与日K"
+                      onClick={() => openPeek(pos.symbol, pos.name, peekPfList)}
+                      className="rounded p-1 text-faint transition-colors hover:bg-canvas hover:text-accent"
+                      title="速览分时与日 K"
+                      aria-label={`速览 ${pos.name || pos.symbol}`}
                     >
-                      <Eye className="h-3 w-3" />
+                      <Eye className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
                 {distStop !== null && (
                   <div
                     className={`num mt-1 flex items-center justify-between text-2xs ${
-                      stopDanger ? "font-medium text-danger" : "text-faint"
+                      stopDanger ? "font-semibold text-danger" : "text-faint"
                     }`}
                   >
                     <span>止损 {formatPrice(pos.stop_loss, digits)}</span>

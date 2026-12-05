@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -160,33 +161,36 @@ class AutomationAlertEngine:
         self._options = options_engine
         self._trade_advisor = trade_advisor
         self._last_runs: dict[str, str] = {}
-        # OPT-26：追踪持仓股连续有效跌破 VWAP -1.5% 的起始时刻（>= 10 分钟才触发）
+        # OPT-26：追踪持仓股连续有效跌破 VWAP -1.5% 的起始时刻（>= 10 分钟才触发，跨日自动清空）
         self._below_vwap_since: dict[str, datetime] = {}
+        self._below_vwap_date: str = ""
+        self._builtin_rules_seeded: bool = False
+        self._intraday_poll_lock = asyncio.Lock()
 
     async def _ensure_builtin_alert_rules(self) -> list[AlertRule]:
-        """初始化并返回四类零配置盘中动态结构预警规则（SQLite alert_rules，OPT-26）。"""
+        """初始化并返回零配置盘中动态结构预警规则（首次种子后直接读取，避免 60s 轮询 N+1 查询）。"""
         async with self._db.session() as sess:
-            for item in BUILTIN_STRUCTURAL_RULES:
-                exists = await sess.scalar(
-                    select(AlertRule).where(
-                        AlertRule.symbol == item["symbol"],
-                        AlertRule.rule_type == item["rule_type"],
-                    )
-                )
-                if exists is None:
-                    sess.add(
-                        AlertRule(
-                            symbol=item["symbol"],
-                            rule_type=item["rule_type"],
-                            threshold=float(item["threshold"]),
-                            enabled=True,
-                            cooldown_minutes=int(item["cooldown_minutes"]),
-                            note=str(item["note"]),
-                            created_at=datetime.now(UTC),
-                            updated_at=datetime.now(UTC),
+            if not self._builtin_rules_seeded:
+                existing_pairs = {
+                    (r.symbol, r.rule_type)
+                    for r in (await sess.execute(select(AlertRule))).scalars().all()
+                }
+                for item in BUILTIN_STRUCTURAL_RULES:
+                    if (item["symbol"], item["rule_type"]) not in existing_pairs:
+                        sess.add(
+                            AlertRule(
+                                symbol=item["symbol"],
+                                rule_type=item["rule_type"],
+                                threshold=float(item["threshold"]),
+                                enabled=True,
+                                cooldown_minutes=int(item["cooldown_minutes"]),
+                                note=str(item["note"]),
+                                created_at=datetime.now(UTC),
+                                updated_at=datetime.now(UTC),
+                            )
                         )
-                    )
-            await sess.flush()
+                await sess.flush()
+                self._builtin_rules_seeded = True
             rows = (
                 await sess.execute(select(AlertRule).order_by(AlertRule.id.asc()))
             ).scalars().all()
@@ -357,9 +361,13 @@ class AutomationAlertEngine:
     ) -> dict[str, Any]:
         """新增或更新一条复合结构预警规则（支持修改阈值、启停开关与冷却时间）。"""
         await self._ensure_builtin_alert_rules()
-        clean_sym = "*" if symbol.strip() in ("", "*", "MARKET") else normalize_symbol(symbol)
-        if symbol.strip().upper() == "MARKET":
+        raw_sym = symbol.strip()
+        if raw_sym in ("", "*"):
+            clean_sym = "*"
+        elif raw_sym.upper() == "MARKET":
             clean_sym = "MARKET"
+        else:
+            clean_sym = normalize_symbol(raw_sym).standard
         now_dt = datetime.now(UTC)
         async with self._db.session() as sess:
             row = await sess.scalar(
@@ -468,10 +476,22 @@ class AutomationAlertEngine:
     async def run_intraday_alerts(
         self, force: bool = False, now: datetime | None = None
     ) -> dict[str, Any]:
-        """检测自选价格、护盘脉冲与 OPT-26 四类零配置动态结构预警（30 分钟冷却去重）。"""
+        """检测自选价格、护盘脉冲与 OPT-26 零配置动态结构预警（互斥防重叠 + 跨日清理 + 30 分钟冷却去重）。"""
+        if not force and self._intraday_poll_lock.locked():
+            return {"skipped": True, "reason": "上一轮盘中巡检尚未结束，已自动跳过重叠执行"}
+        async with self._intraday_poll_lock:
+            return await self._run_intraday_alerts_impl(force=force, now=now)
+
+    async def _run_intraday_alerts_impl(
+        self, force: bool = False, now: datetime | None = None
+    ) -> dict[str, Any]:
         cfg = await self.get_config()
         dt_cn = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
         dt_utc = dt_cn.astimezone(UTC)
+        today_key = dt_cn.strftime("%Y-%m-%d")
+        if today_key != self._below_vwap_date:
+            self._below_vwap_since.clear()
+            self._below_vwap_date = today_key
         if not force and (
             not cfg.get("intraday_alert_enabled")
             or not trading_calendar.is_market_live(dt_cn)
@@ -535,6 +555,8 @@ class AutomationAlertEngine:
                 tags=["价格预警", hit_type],
                 action_url=f"{self._web_base}/technical/{w.symbol}",
                 action_label="查看个股 K 线",
+                dedup_key=f"price:{w.symbol}:{hit_type}",
+                cooldown_seconds=1800,
             )
             res = await self._notifier.dispatch(payload)
             triggered.append({"type": "price_alert", "symbol": w.symbol, "event": hit_type, "results": res})
@@ -558,6 +580,8 @@ class AutomationAlertEngine:
                     tags=["宽基ETF", "疑似护盘"],
                     action_url=f"{self._web_base}/national-etf",
                     action_label="查看国家队与宽基 ETF",
+                    dedup_key="national:intervention",
+                    cooldown_seconds=1800,
                 )
                 res = await self._notifier.dispatch(payload)
                 triggered.append({"type": "national_intervention", "score": mon["overall_score"], "results": res})
@@ -894,7 +918,7 @@ class AutomationAlertEngine:
 
                 # 7b. supertrend_break：昨日处于 SuperTrend 多头且现价跌破 SuperTrend(10,3) 生命线
                 try:
-                    st_line, st_dir = TechnicalEngine._calc_supertrend(h_arr, l_arr, c_arr, period=10, multiplier=3.0)
+                    st_line, st_dir = TechnicalEngine._calc_supertrend(h_arr, l_arr, c_arr, period=10, mult=3.0)
                     last_st = st_line[-1]
                     prev_dir = st_dir[-2] if len(st_dir) >= 2 else st_dir[-1]
                     if (

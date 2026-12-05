@@ -123,6 +123,10 @@ class DataRouter:
         validator: Callable[[T], bool] | None,
         timeout_sec: float,
     ) -> tuple[T, str]:
+        cb = self._get_cap_breaker(provider.provider_id, capability)
+        was_half_open = cb.state == CircuitState.HALF_OPEN
+        if was_half_open and not cb.allow_request():
+            raise ProviderUnsupportedError(f"{provider.provider_id} 半开探测进行中，暂让渡次选源")
         start = time.perf_counter()
         try:
             result = await asyncio.wait_for(call(provider), timeout=timeout_sec)
@@ -132,8 +136,12 @@ class DataRouter:
             self._record_provider_success(provider.provider_id, capability, latency_ms)
             return result, provider.provider_id
         except ProviderUnsupportedError:
+            if was_half_open:
+                cb.release_half_open_probe()
             raise
         except asyncio.CancelledError:
+            if was_half_open:
+                cb.release_half_open_probe()
             raise
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
@@ -164,7 +172,7 @@ class DataRouter:
         active_chain = [
             p
             for p in candidates
-            if self._get_cap_breaker(p.provider_id, capability).allow_request()
+            if self._get_cap_breaker(p.provider_id, capability).can_attempt()
         ]
         if not active_chain:
             active_chain = candidates
@@ -175,52 +183,61 @@ class DataRouter:
 
         while idx < n:
             primary = active_chain[idx]
-            # 若存在次选健康源且配置了对冲延迟阈值，采用 Hedged Speculative Execution
+            # 若存在次选健康源且配置了对冲延迟阈值，采用 Hedged Speculative Execution（含取消清理防孤儿任务）
             if hedge_after_sec is not None and hedge_after_sec > 0 and (idx + 1) < n:
                 t_primary = asyncio.create_task(
                     self._invoke_single(primary, capability, call, validator, timeout_sec)
                 )
-                done, _ = await asyncio.wait({t_primary}, timeout=hedge_after_sec)
-                if done:
-                    try:
-                        return t_primary.result()
-                    except ProviderUnsupportedError:
-                        idx += 1
-                        continue
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append(f"{primary.provider_id}({type(exc).__name__}: {exc})")
-                        idx += 1
-                        continue
-
-                # 首选源超过 hedge_after_sec 仍未返回，立即并发唤醒下一顺位异构备源竞速！
-                secondary = active_chain[idx + 1]
-                t_secondary = asyncio.create_task(
-                    self._invoke_single(secondary, capability, call, validator, timeout_sec)
-                )
-                race_pending: set[asyncio.Task[tuple[T, str]]] = {t_primary, t_secondary}
-                winner_res: tuple[T, str] | None = None
-
-                while race_pending and winner_res is None:
-                    finished, race_pending = await asyncio.wait(
-                        race_pending, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    for fut in finished:
+                race_pending: set[asyncio.Task[tuple[T, str]]] = {t_primary}
+                try:
+                    done, _ = await asyncio.wait({t_primary}, timeout=hedge_after_sec)
+                    if done:
+                        race_pending.discard(t_primary)
                         try:
-                            winner_res = fut.result()
-                            break
+                            return t_primary.result()
                         except ProviderUnsupportedError:
-                            pass
+                            idx += 1
+                            continue
                         except Exception as exc:  # noqa: BLE001
-                            pid = primary.provider_id if fut is t_primary else secondary.provider_id
-                            errors.append(f"{pid}({type(exc).__name__}: {exc})")
+                            errors.append(f"{primary.provider_id}({type(exc).__name__}: {exc})")
+                            idx += 1
+                            continue
 
-                for leftover in race_pending:
-                    leftover.cancel()
-                if race_pending:
-                    await asyncio.gather(*race_pending, return_exceptions=True)
+                    # 首选源超过 hedge_after_sec 仍未返回，立即并发唤醒下一顺位异构备源竞速
+                    secondary = active_chain[idx + 1]
+                    t_secondary = asyncio.create_task(
+                        self._invoke_single(secondary, capability, call, validator, timeout_sec)
+                    )
+                    race_pending.add(t_secondary)
+                    winner_res: tuple[T, str] | None = None
 
-                if winner_res is not None:
-                    return winner_res
+                    while race_pending and winner_res is None:
+                        finished, race_pending = await asyncio.wait(
+                            race_pending, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        for fut in finished:
+                            try:
+                                res_item = fut.result()
+                                if winner_res is None:
+                                    winner_res = res_item
+                            except ProviderUnsupportedError:
+                                pass
+                            except Exception as exc:  # noqa: BLE001
+                                pid = (
+                                    primary.provider_id
+                                    if fut is t_primary
+                                    else secondary.provider_id
+                                )
+                                errors.append(f"{pid}({type(exc).__name__}: {exc})")
+
+                    if winner_res is not None:
+                        return winner_res
+                finally:
+                    for leftover in race_pending:
+                        if not leftover.done():
+                            leftover.cancel()
+                    if race_pending:
+                        await asyncio.gather(*race_pending, return_exceptions=True)
 
                 idx += 2
                 continue
@@ -287,7 +304,9 @@ class DataRouter:
         if len(symbols) > 200:
             return await self.fetch_full_market_snapshot(symbols)
 
-        dedup_key = ",".join(symbols)
+        # 规范化排序去重键，确保不同调用方传入乱序/重复代码列表时真正合并单飞请求
+        canonical_syms = list(dict.fromkeys(symbols))
+        dedup_key = ",".join(sorted(canonical_syms))
         inflight = self._spot_inflight.get(dedup_key)
         if inflight is not None and not inflight.done():
             return await asyncio.shield(inflight)
@@ -296,7 +315,7 @@ class DataRouter:
             try:
                 quotes, src = await self._execute_with_failover(
                     DataCapability.SPOT_QUOTE,
-                    lambda p: p.fetch_spot_quotes(symbols),
+                    lambda p: p.fetch_spot_quotes(canonical_syms),
                     validator=lambda res: len(res) > 0,
                     timeout_sec=4.5,
                     hedge_after_sec=1.1,

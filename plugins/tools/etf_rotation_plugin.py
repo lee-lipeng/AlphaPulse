@@ -1,7 +1,7 @@
 """官方数据工具插件：全天候多资产 ETF 动量轮动与跨境溢价风险雷达。
 
 核心量化逻辑（100% 免费行情源 + 本地 DuckDB，绝不伪造数据）：
-1. 覆盖 16 只高流动性全天候代表性 ETF（宽基 / 红利低波 / 核心行业 / 黄金 / 国债 / 跨境全球）；
+1. 覆盖 17 只高流动性全天候代表性 ETF（宽基 / 红利低波 / 核心行业 / 黄金 / 国债 / 跨境全球）；
 2. 计算经典对数收盘价 OLS 年化斜率 × R² 动量综合分（有效过滤高波毛刺），并辅以 20 日均线与简化 RSRS 斜率择时闸门；
 3. 对跨境 ETF（纳指/标普/恒生互联）实时比对场内市价与公开最新单位净值/估值，计算折溢价率并标红高溢价风险。
 """
@@ -261,15 +261,18 @@ class EtfMomentumRotationTool(BaseDataTool):
             except Exception:  # noqa: BLE001
                 bars_map = {}
 
-        # 统一提取 (closes, highs, lows) 序列，兼容本地 DuckDB DataFrame 与实时补拉 list[DailyBar]
-        ohlc_map: dict[str, tuple[list[float], list[float], list[float]]] = {}
+        # 统一提取 (closes, highs, lows, last_date) 序列，兼容本地 DuckDB DataFrame 与实时补拉 list[DailyBar]
+        ohlc_map: dict[str, tuple[list[float], list[float], list[float], str]] = {}
         for sym, df in bars_map.items():
             if df is not None and not df.is_empty():
-                rows = df.select(["close", "high", "low"]).to_dicts()
+                cols_pick = ["close", "high", "low", "trade_date"] if "trade_date" in df.columns else ["close", "high", "low"]
+                rows = df.select(cols_pick).to_dicts()
+                last_dt = str(rows[-1].get("trade_date") or "")[:10] if rows else ""
                 ohlc_map[sym] = (
                     [float(r["close"]) for r in rows],
                     [float(r["high"]) for r in rows],
                     [float(r["low"]) for r in rows],
+                    last_dt,
                 )
 
         # 对本地 DuckDB 样本不足的 ETF，限量并发补拉最近 150 自然日免费前复权日线
@@ -296,6 +299,7 @@ class EtfMomentumRotationTool(BaseDataTool):
                                 [float(b.close) for b in ordered],
                                 [float(b.high) for b in ordered],
                                 [float(b.low) for b in ordered],
+                                ordered[-1].trade_date.isoformat(),
                             )
                     except Exception:  # noqa: BLE001
                         pass
@@ -337,15 +341,17 @@ class EtfMomentumRotationTool(BaseDataTool):
             for (sym, _), res in zip(missing_nav, nav_results, strict=False):
                 nav_map[sym] = res
 
+        today_str = datetime.now(CN_TZ).date().isoformat()
         items: list[dict[str, Any]] = []
         for sym, name, asset_class, is_cross_border in ALL_WEATHER_ETFS:
-            closes, highs, lows = ohlc_map.get(sym, ([], [], []))
+            closes, highs, lows, last_dt = ohlc_map.get(sym, ([], [], [], ""))
 
             spot = spot_map.get(sym)
             live_price = float(spot.price) if (spot and getattr(spot, "price", 0) > 0) else None
             live_pct = float(spot.pct_chg) if (spot and getattr(spot, "pct_chg", None) is not None) else None
             if live_price and closes and abs(live_price - closes[-1]) / max(closes[-1], 1e-6) < 0.25:
-                closes_eval = [*closes[:-1], live_price]
+                # 仅当序列尾日已是当日时替换收盘价，否则追加当日实时价避免覆盖昨收导致窗口错位
+                closes_eval = [*closes[:-1], live_price] if last_dt == today_str else [*closes, live_price]
             else:
                 closes_eval = closes
 
@@ -451,7 +457,7 @@ class EtfMomentumRotationTool(BaseDataTool):
             ],
             "items": ranked,
         }
-        if cache_obj is not None:
+        if cache_obj is not None and regime != "数据暂不可用":
             await cache_obj.set(cache_key, result, ttl_seconds=180.0)
         return result
 

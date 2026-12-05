@@ -14,7 +14,7 @@ import asyncio
 from datetime import date, datetime
 from typing import Any
 
-from app.core.calendar import CN_TZ
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.http import create_direct_async_client
 from app.core.symbol import CORE_INDICES, NormalizedSymbol, normalize_symbol
 from app.providers.base import (
@@ -121,6 +121,17 @@ class SinaQuoteProvider(BaseDataProvider):
             change = round(price - prev_close, 4) if prev_close > 0 else 0.0
             pct_chg = round(change / prev_close * 100.0, 2) if prev_close > 0 else 0.0
 
+            quote_dt = trading_calendar.effective_quote_datetime(now_dt)
+            if len(fields) > 31 and len(fields[30].strip()) == 10 and len(fields[31].strip()) >= 8:
+                try:
+                    d_str = fields[30].strip()
+                    t_str = fields[31].strip()[:8]
+                    if t_str > "15:00:00":
+                        t_str = "15:00:00"
+                    quote_dt = datetime.fromisoformat(f"{d_str}T{t_str}").replace(tzinfo=CN_TZ)
+                except ValueError:
+                    pass
+
             out.append(
                 QuoteSnapshot(
                     symbol=norm.standard,
@@ -140,7 +151,7 @@ class SinaQuoteProvider(BaseDataProvider):
                     bids=bids,
                     asks=asks,
                     source=self.provider_id,
-                    updated_at=now_dt,
+                    updated_at=quote_dt,
                 )
             )
         return out
@@ -418,7 +429,10 @@ class SinaQuoteProvider(BaseDataProvider):
 
         sector_flows: list[dict[str, Any]] = []
         if not isinstance(bk_r, BaseException) and bk_r.status_code == 200:
-            rows_bk = bk_r.json()
+            try:
+                rows_bk = bk_r.json()
+            except ValueError:
+                rows_bk = None
             if isinstance(rows_bk, list):
                 for r in rows_bk:
                     if not isinstance(r, dict):
@@ -446,7 +460,10 @@ class SinaQuoteProvider(BaseDataProvider):
         for resp in (in_r, out_r):
             if isinstance(resp, BaseException) or resp.status_code != 200:
                 continue
-            rows_gg = resp.json()
+            try:
+                rows_gg = resp.json()
+            except ValueError:
+                continue
             if not isinstance(rows_gg, list):
                 continue
             for r in rows_gg:

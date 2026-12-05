@@ -4,6 +4,8 @@
 //! - 支持托盘一键唤醒、快速直达核心工作台、重启本地后端与彻底退出（优雅回收子进程）。
 
 use serde::Serialize;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -21,6 +23,14 @@ const BACKEND_PORT: u16 = 18000;
 struct BackendState {
     child: Mutex<Option<Child>>,
     allow_exit: AtomicBool,
+    restarting: AtomicBool,
+}
+
+struct AtomicResetGuard<'a>(&'a AtomicBool);
+impl Drop for AtomicResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 #[derive(Serialize)]
@@ -34,8 +44,44 @@ fn backend_addr() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], BACKEND_PORT))
 }
 
+/// 零外部依赖原生 HTTP/1.1 本地环回探测（严格受限于 127.0.0.1 且带读写超时）
+fn http_local_request(method: &str, path: &str, timeout: Duration) -> Option<String> {
+    let mut stream = TcpStream::connect_timeout(&backend_addr(), timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {BACKEND_HOST}:{BACKEND_PORT}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 512];
+    while buf.len() < 4096 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// 真实校验 127.0.0.1:18000 是否为 AlphaPulse 健康后端，防止被其它占用同端口进程误判
 fn is_backend_alive() -> bool {
-    TcpStream::connect_timeout(&backend_addr(), Duration::from_millis(300)).is_ok()
+    let Some(resp) = http_local_request("GET", "/api/v1/system/health", Duration::from_millis(500))
+    else {
+        return false;
+    };
+    let ok_status = resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200");
+    ok_status && (resp.contains("\"status\"") || resp.contains("AlphaPulse"))
+}
+
+/// 退出前先请求后端执行 DuckDB CHECKPOINT 刷盘，最大程度避免 WAL 损坏
+fn request_backend_shutdown_prepare() {
+    let _ = http_local_request(
+        "POST",
+        "/api/v1/system/shutdown-prepare",
+        Duration::from_millis(1200),
+    );
 }
 
 fn wait_backend_ready(timeout: Duration) -> bool {
@@ -49,10 +95,29 @@ fn wait_backend_ready(timeout: Duration) -> bool {
     is_backend_alive()
 }
 
+/// 将受管后端 stdout/stderr 重定向至 ~/.alphapulse/logs/backend.log，便于用户排障
+fn open_backend_log_stdio() -> (Stdio, Stdio) {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    let Some(home_dir) = home else {
+        return (Stdio::null(), Stdio::null());
+    };
+    let log_dir = PathBuf::from(home_dir).join(".alphapulse").join("logs");
+    if fs::create_dir_all(&log_dir).is_err() {
+        return (Stdio::null(), Stdio::null());
+    }
+    let log_path = log_dir.join("backend.log");
+    match OpenOptions::new().create(true).append(true).open(log_path) {
+        Ok(out_file) => match out_file.try_clone() {
+            Ok(err_file) => (Stdio::from(out_file), Stdio::from(err_file)),
+            Err(_) => (Stdio::from(out_file), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    }
+}
+
 fn configure_hidden_window(cmd: &mut Command) {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let (stdout, stderr) = open_backend_log_stdio();
+    cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -162,11 +227,13 @@ fn spawn_local_backend() -> Option<Child> {
 
 fn stop_managed_backend(app: &AppHandle) {
     if let Some(state) = app.try_state::<BackendState>() {
-        if let Ok(mut guard) = state.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+        let managed_child = state.child.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(mut child) = managed_child {
+            // 先通知 FastAPI 优雅落盘 DuckDB CHECKPOINT，再结束子进程
+            request_backend_shutdown_prepare();
+            thread::sleep(Duration::from_millis(120));
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -179,15 +246,16 @@ fn show_and_focus_main_window(app: &AppHandle) {
     }
 }
 
+/// 通过 CustomEvent 交由前端 React Router 导航，彻底消除字符串拼接注入并保留未保存手记拦截（useBlocker）
 fn navigate_main_window(app: &AppHandle, route: &str) {
     show_and_focus_main_window(app);
     if let Some(win) = app.get_webview_window("main") {
-        let safe_route = route.replace('\'', "");
-        let script = format!(
-            "if (window.location.pathname !== '{r}') {{ window.history.pushState({{}}, '', '{r}'); window.dispatchEvent(new PopStateEvent('popstate')); }}",
-            r = safe_route
-        );
-        let _ = win.eval(&script);
+        if let Ok(path_json) = serde_json::to_string(route) {
+            let script = format!(
+                "window.dispatchEvent(new CustomEvent('alphapulse:navigate', {{ detail: {{ path: {path_json} }} }}));"
+            );
+            let _ = win.eval(&script);
+        }
     }
 }
 
@@ -207,16 +275,37 @@ fn backend_status(state: tauri::State<'_, BackendState>) -> BackendStatus {
 
 #[tauri::command]
 fn restart_backend(app: AppHandle) -> BackendStatus {
+    let Some(state) = app.try_state::<BackendState>() else {
+        return BackendStatus {
+            alive: is_backend_alive(),
+            managed: false,
+            endpoint: format!("http://{BACKEND_HOST}:{BACKEND_PORT}"),
+        };
+    };
+
+    // 并发防重入锁：避免用户快速连点托盘「重启后端」拉起多个冲突进程
+    if state
+        .restarting
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        let managed = state.child.lock().map(|g| g.is_some()).unwrap_or(false);
+        return BackendStatus {
+            alive: is_backend_alive(),
+            managed,
+            endpoint: format!("http://{BACKEND_HOST}:{BACKEND_PORT}"),
+        };
+    }
+    let _reset_guard = AtomicResetGuard(&state.restarting);
+
     stop_managed_backend(&app);
     thread::sleep(Duration::from_millis(300));
     let next_child = spawn_local_backend();
     let managed = next_child.is_some();
-    if let Some(state) = app.try_state::<BackendState>() {
-        if let Ok(mut guard) = state.child.lock() {
-            *guard = next_child;
-        }
+    if let Ok(mut guard) = state.child.lock() {
+        *guard = next_child;
     }
-    let alive = wait_backend_ready(Duration::from_secs(4));
+    let alive = wait_backend_ready(Duration::from_secs(5));
     BackendStatus {
         alive,
         managed,
@@ -235,9 +324,9 @@ fn quit_app(app: AppHandle) {
 
 fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let item_show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-    let item_intraday = MenuItem::with_id(app, "nav_intraday", "盘中实战策略台", true, None::<&str>)?;
-    let item_overview = MenuItem::with_id(app, "nav_overview", "市场全景", true, None::<&str>)?;
-    let item_auction = MenuItem::with_id(app, "nav_auction", "集合竞价与盘前作战", true, None::<&str>)?;
+    let item_overview = MenuItem::with_id(app, "nav_overview", "行情首页", true, None::<&str>)?;
+    let item_intraday = MenuItem::with_id(app, "nav_intraday", "盘中机会", true, None::<&str>)?;
+    let item_auction = MenuItem::with_id(app, "nav_auction", "集合竞价", true, None::<&str>)?;
     let item_review = MenuItem::with_id(app, "nav_review", "每日复盘", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let item_restart = MenuItem::with_id(app, "restart_backend", "重启本地后端服务", true, None::<&str>)?;
@@ -309,6 +398,7 @@ pub fn run() {
         .manage(BackendState {
             child: Mutex::new(backend_child),
             allow_exit: AtomicBool::new(false),
+            restarting: AtomicBool::new(false),
         })
         .invoke_handler(tauri::generate_handler![
             backend_status,

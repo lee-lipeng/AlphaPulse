@@ -197,7 +197,7 @@ class TrendAndSidesEngine:
         hyd = self._lake.get_hydration_stats(min_bars=30)
         cov = max(hyd["covered_count"], hyd["mature_count"], 1)
         result = {
-            "as_of": trading_calendar.last_trading_day().isoformat(),
+            "as_of": trading_calendar.effective_data_trading_day().isoformat(),
             "market_regime": market_regime,
             "leading_style": leading_style,
             "sh_phase": sh_trend["phase"] if sh_trend else "震荡整理期",
@@ -484,6 +484,11 @@ class TrendAndSidesEngine:
             name = raw_spot_name
         theme = UNIVERSE_THEME_MAP.get(symbol, "指数/ETF" if (is_idx or is_etf) else "A股标的")
 
+        if spot and spot.price > 0 and hasattr(self._market_sync, "fuse_live_quote_into_df"):
+            df = self._market_sync.fuse_live_quote_into_df(
+                df, spot, is_index=is_idx, persist_post_market=False
+            )
+
         if df.is_empty() or len(df) < 25:
             raise ValueError(f"标的 {symbol} 可用历史 K 线不足（需至少 25 根），暂无法执行左右侧分析")
 
@@ -538,10 +543,17 @@ class TrendAndSidesEngine:
                 bench_ret20 = (b_closes[-1] / b_closes[-21] - 1.0) * 100.0
         rel_strength_20d = round(ret_20d - bench_ret20, 2)
 
-        # 量能结构
-        vol_ma20 = sum(vols[-20:]) / max(1, len(vols[-20:]))
+        # 量能结构：盘中连续竞价按已交易分钟数线性折算全日预计量，与历史 20 日均量同量纲对比
+        hist_vols_20 = vols[:-1][-20:] if len(vols) > 1 else vols[-20:]
+        vol_ma20 = sum(hist_vols_20) / max(1, len(hist_vols_20))
         vol_ma5 = sum(vols[-5:]) / max(1, len(vols[-5:]))
-        vol_ratio_today = round(vols[-1] / vol_ma20, 2) if vol_ma20 > 0 else 1.0
+        elapsed_min = trading_calendar.elapsed_trading_minutes()
+        proj_today_vol = (
+            vols[-1] * (240.0 / max(5, elapsed_min))
+            if 0 < elapsed_min < 240 and spot is not None and spot.volume > 0
+            else vols[-1]
+        )
+        vol_ratio_today = round(proj_today_vol / vol_ma20, 2) if vol_ma20 > 0 else 1.0
         vol_shrink_ratio = round(vol_ma5 / vol_ma20, 2) if vol_ma20 > 0 else 1.0
 
         # MA20 斜率（近5日变化%）

@@ -94,7 +94,7 @@ export function Panel({
       )}
       {!collapsed && (
         <div
-          className={`${fill ? "min-h-0 flex-1 overflow-y-auto" : ""} ${bodyClassName}`.trim()}
+          className={`${fill ? "panel-scroll-stable min-h-0 flex-1 overflow-y-auto" : ""} ${bodyClassName}`.trim()}
         >
           {children}
         </div>

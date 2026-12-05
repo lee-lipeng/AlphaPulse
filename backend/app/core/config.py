@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     # 国内行情源直连网络策略：默认不继承系统 HTTP_PROXY/HTTPS_PROXY，防止代理劫持国内财经/券商节点引发超时或 403
     http_trust_env: bool = False
 
+    # 是否在后端启动与盘后自动静默执行全市场行情/宽度/情绪/ETF/期权数据入库（测试环境自动抑制）
+    auto_sync_enabled: bool = True
+
     # 可选：对外开放 MCP (/api/v1/mcp/rpc) 与 Open Tool Gateway (/api/v1/tools/*) 的访问密钥
     # 留空时默认允许本机无感直连；配置后外部调用需携带 Authorization: Bearer <key> 或 X-API-Key: <key>
     external_api_key: str | None = None

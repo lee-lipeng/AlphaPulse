@@ -12,13 +12,31 @@ from sqlalchemy import delete, select
 
 from app.container import get_container
 from app.core.crypto import SecretCipher
-from app.notifiers.base import MetricItem, NotificationPayload, NotifyPriority
+from app.core.net_guard import validate_outbound_url
+from app.notifiers.base import BaseNotifier, MetricItem, NotificationPayload, NotifyPriority
 from app.storage.models import NotifyChannel, NotifyLog
 
 router = APIRouter(prefix="/notify", tags=["社交推送中心"])
 
-# 需做前端脱敏掩码展示的渠道敏感配置字段
-_SENSITIVE_FIELDS = {"webhook_url", "secret", "token", "password"}
+# 需做前端脱敏掩码展示的基础敏感字段（并与各推送插件声明的 secret_fields 合并）
+_SENSITIVE_FIELDS: frozenset[str] = frozenset(
+    {"webhook_url", "secret", "token", "password", "bot_token", "device_key", "api_key", "auth_token"}
+)
+_URL_FIELDS: frozenset[str] = frozenset({"webhook_url", "api_base", "server_url"})
+
+
+def _collect_secret_fields(notifier: BaseNotifier | None) -> set[str]:
+    fields = set(_SENSITIVE_FIELDS)
+    if notifier is not None:
+        fields.update(notifier.get_secret_fields())
+    return fields
+
+
+def _validate_channel_urls(config: dict[str, Any]) -> None:
+    for field in _URL_FIELDS:
+        val = str(config.get(field) or "").strip()
+        if val:
+            validate_outbound_url(val, allow_http=(field != "webhook_url"), allow_local=False, field_name=field)
 
 
 class NotifyChannelUpsertRequest(BaseModel):
@@ -32,10 +50,11 @@ class NotifyChannelUpsertRequest(BaseModel):
     min_priority: NotifyPriority = NotifyPriority.P2
 
 
-def _mask_channel_config(raw: dict[str, Any]) -> dict[str, Any]:
+def _mask_channel_config(raw: dict[str, Any], secret_fields: set[str] | None = None) -> dict[str, Any]:
+    sensitive = secret_fields or set(_SENSITIVE_FIELDS)
     out: dict[str, Any] = {}
     for k, v in raw.items():
-        if k in _SENSITIVE_FIELDS and isinstance(v, str) and v:
+        if k in sensitive and isinstance(v, str) and v:
             out[k] = SecretCipher.mask(v)
             out[f"has_{k}"] = True
         else:
@@ -60,13 +79,14 @@ async def list_channels() -> dict[str, Any]:
     items = []
     for r in rows:
         decrypted = json.loads(c.cipher.decrypt(r.encrypted_config) or "{}") if r.encrypted_config else {}
+        notifier = c.notifier_dispatcher.get_notifier(r.channel_type)
         items.append(
             {
                 "id": r.id,
                 "name": r.name,
                 "channel_type": r.channel_type,
                 "enabled": r.enabled,
-                "config": _mask_channel_config(decrypted),
+                "config": _mask_channel_config(decrypted, _collect_secret_fields(notifier)),
                 "topics": json.loads(r.topics_json or '["*"]'),
                 "min_priority": r.min_priority,
                 "updated_at": r.updated_at.isoformat(),
@@ -84,15 +104,17 @@ async def create_channel(req: NotifyChannelUpsertRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"不支持的推送渠道类型: {req.channel_type}")
     try:
         notifier.validate_config(req.config)
+        _validate_channel_urls(req.config)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    clean_name = req.name.strip()
     async with c.db.session() as sess:
-        exists = await sess.scalar(select(NotifyChannel).where(NotifyChannel.name == req.name))
+        exists = await sess.scalar(select(NotifyChannel).where(NotifyChannel.name == clean_name))
         if exists:
-            raise HTTPException(status_code=409, detail=f"渠道名称 [{req.name}] 已存在")
+            raise HTTPException(status_code=409, detail=f"渠道名称 [{clean_name}] 已存在")
         ch = NotifyChannel(
-            name=req.name.strip(),
+            name=clean_name,
             channel_type=req.channel_type,
             enabled=req.enabled,
             encrypted_config=c.notifier_dispatcher.encrypt_config(req.config),
@@ -113,24 +135,35 @@ async def update_channel(channel_id: int, req: NotifyChannelUpsertRequest) -> di
     if notifier is None:
         raise HTTPException(status_code=400, detail=f"不支持的推送渠道类型: {req.channel_type}")
 
+    secret_fields = _collect_secret_fields(notifier)
+    clean_name = req.name.strip()
     async with c.db.session() as sess:
         ch = await sess.scalar(select(NotifyChannel).where(NotifyChannel.id == channel_id))
         if ch is None:
             raise HTTPException(status_code=404, detail="推送渠道不存在")
 
+        dup = await sess.scalar(
+            select(NotifyChannel).where(
+                NotifyChannel.name == clean_name, NotifyChannel.id != channel_id
+            )
+        )
+        if dup is not None:
+            raise HTTPException(status_code=409, detail=f"渠道名称 [{clean_name}] 已存在")
+
         old_cfg = json.loads(c.cipher.decrypt(ch.encrypted_config) or "{}") if ch.encrypted_config else {}
         merged = dict(old_cfg)
         for k, v in req.config.items():
-            if k in _SENSITIVE_FIELDS and (v is None or v == "" or "***" in str(v)):
+            if k in secret_fields and (v is None or v == "" or "***" in str(v)):
                 continue
             merged[k] = v
 
         try:
             notifier.validate_config(merged)
+            _validate_channel_urls(merged)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        ch.name = req.name.strip()
+        ch.name = clean_name
         ch.channel_type = req.channel_type
         ch.enabled = req.enabled
         ch.encrypted_config = c.notifier_dispatcher.encrypt_config(merged)

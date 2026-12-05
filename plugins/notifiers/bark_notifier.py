@@ -52,6 +52,13 @@ class BarkNotifier(BaseNotifier):
     channel_type = "bark"
     display_name = "Bark iOS 推送（插件）"
     description = "通过 Bark 服务向 iPhone/iPad 发送低延迟盘中预警弹窗，P0 紧急预警自动启用时效提醒"
+    config_schema = (
+        {"key": "device_key", "label": "Bark Device Key", "type": "password", "required": True, "secret": True, "placeholder": "从 iOS Bark App 复制设备 Key"},
+        {"key": "server_url", "label": "服务地址（可选自建）", "type": "url", "required": False, "default": "https://api.day.app", "placeholder": "https://api.day.app"},
+        {"key": "group", "label": "消息分组", "type": "text", "required": False, "default": "AlphaPulse", "placeholder": "AlphaPulse"},
+        {"key": "sound", "label": "推送铃声（可选）", "type": "text", "required": False, "placeholder": "如 alarm / bell"},
+    )
+    secret_fields = frozenset({"device_key"})
 
     def validate_config(self, config: dict[str, Any]) -> None:
         key = str(config.get("device_key") or "").strip()

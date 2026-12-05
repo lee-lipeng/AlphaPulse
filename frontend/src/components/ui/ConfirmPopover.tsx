@@ -1,10 +1,11 @@
 /**
- * 锚定触发器的轻量二次确认浮层（ConfirmPopover）：
- * - 用于不可撤销的破坏性操作（删除推送通道、自定义策略、复盘笔记等），避免全屏遮罩打断视线；
+ * 锚定触发器的轻量二次确认浮层（ConfirmPopover · Portal 版）：
+ * - 通过 createPortal 渲染到 document.body，防止表格/面板 overflow-hidden 裁切；
  * - 注册到全局浮层栈，支持 Enter 立即确认、Esc 取消、点击外部自动收起与焦点归还。
  */
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { AlertTriangle } from "lucide-react";
 import { useFocusTrap, useOverlayDismiss } from "../../stores/overlayStack";
 import { Button } from "./Button";
@@ -33,6 +34,7 @@ export function ConfirmPopover({
 }: ConfirmPopoverProps) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
   const id = useId();
@@ -42,16 +44,44 @@ export function ConfirmPopover({
   });
   useFocusTrap(popRef, open);
 
+  const updatePos = useCallback(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const popW = 264;
+    const pad = 10;
+    let left = align === "right" ? rect.right - popW : rect.left;
+    left = Math.max(pad, Math.min(window.innerWidth - popW - pad, left));
+    const belowSpace = window.innerHeight - rect.bottom;
+    const top = belowSpace > 150 ? rect.bottom + 6 : Math.max(pad, rect.top - 132);
+    setPos({ top, left });
+  }, [align]);
+
   useEffect(() => {
     if (!open) return;
+    updatePos();
     const onPointerDown = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node) && !busy) {
+      const t = e.target as Node;
+      if (
+        !busy &&
+        wrapRef.current &&
+        !wrapRef.current.contains(t) &&
+        popRef.current &&
+        !popRef.current.contains(t)
+      ) {
         setOpen(false);
       }
     };
+    const onReposition = () => updatePos();
     document.addEventListener("mousedown", onPointerDown);
-    return () => document.removeEventListener("mousedown", onPointerDown);
-  }, [open, busy]);
+    window.addEventListener("scroll", onReposition, true);
+    window.addEventListener("resize", onReposition);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("scroll", onReposition, true);
+      window.removeEventListener("resize", onReposition);
+    };
+  }, [open, busy, updatePos]);
 
   const handleConfirm = async () => {
     if (busy) return;
@@ -67,59 +97,70 @@ export function ConfirmPopover({
   return (
     <div ref={wrapRef} className="relative inline-flex" onClick={(e) => e.stopPropagation()}>
       {children({
-        onClick: () => setOpen((v) => !v),
+        onClick: () => {
+          if (!open) updatePos();
+          setOpen((v) => !v);
+        },
         "aria-expanded": open,
       })}
 
-      {open && (
-        <div
-          ref={popRef}
-          role="alertdialog"
-          aria-labelledby={`${id}-title`}
-          style={{ zIndex: "var(--z-dropdown)" }}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.target as HTMLElement).tagName !== "BUTTON") {
-              e.preventDefault();
-              void handleConfirm();
-            }
-          }}
-          className={`overlay-surface animate-overlay-in absolute top-full mt-1.5 w-64 p-3 text-left ${
-            align === "right" ? "right-0" : "left-0"
-          }`}
-        >
-          <div className="flex items-start gap-2">
-            <AlertTriangle
-              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn"
-              aria-hidden="true"
-            />
-            <div className="min-w-0 flex-1">
-              <div id={`${id}-title`} className="text-sm font-medium text-fg-strong">
-                {title}
-              </div>
-              {description && (
-                <div className="mt-1 whitespace-normal text-xs leading-relaxed text-muted">
-                  {description}
+      {open &&
+        pos &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={popRef}
+            role="alertdialog"
+            aria-labelledby={`${id}-title`}
+            style={{
+              zIndex: "var(--z-modal)",
+              position: "fixed",
+              top: `${pos.top}px`,
+              left: `${pos.left}px`,
+            }}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && (e.target as HTMLElement).tagName !== "BUTTON") {
+                e.preventDefault();
+                void handleConfirm();
+              }
+            }}
+            className="overlay-surface animate-overlay-in w-[264px] p-3 text-left"
+          >
+            <div className="flex items-start gap-2">
+              <AlertTriangle
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 flex-1">
+                <div id={`${id}-title`} className="text-sm font-medium text-fg-strong">
+                  {title}
                 </div>
-              )}
+                {description && (
+                  <div className="mt-1 whitespace-normal text-xs leading-relaxed text-muted">
+                    {description}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
 
-          <div className="mt-3 flex items-center justify-end gap-1.5">
-            <Button size="sm" disabled={busy} onClick={() => setOpen(false)}>
-              {cancelLabel}
-            </Button>
-            <Button
-              size="sm"
-              variant="danger"
-              loading={busy}
-              autoFocus
-              onClick={() => void handleConfirm()}
-            >
-              {confirmLabel}
-            </Button>
-          </div>
-        </div>
-      )}
+            <div className="mt-3 flex items-center justify-end gap-1.5">
+              <Button size="sm" disabled={busy} onClick={() => setOpen(false)}>
+                {cancelLabel}
+              </Button>
+              <Button
+                size="sm"
+                variant="danger"
+                loading={busy}
+                autoFocus
+                onClick={() => void handleConfirm()}
+              >
+                {confirmLabel}
+              </Button>
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

@@ -1,197 +1,130 @@
-# AlphaPulse 系统概要架构设计与 Phase 1 实施蓝图 (HLD v1.0)
+# AlphaPulse 系统概要架构设计 (HLD v2.0)
 
-> **对应需求基线**：[SRS.md v1.1.0](file:///d:/GitHub/AlphaPulse/docs/SRS.md)（ADR-001 ~ ADR-005 已锁定）  
-> **目标范围**：全局系统架构蓝图 + 核心扩展契约 + Phase 1 MVP 详细实施方案与验证计划
+> **对应需求基线**：[SRS.md](SRS.md)  
+> **目标范围**：全周期智能投研与交易决策工作台的全局架构、分层存储、零付费多源路由、数据真实性防线、AI/MCP 开放生态与原生桌面集成
 
 ---
 
-## 1. 工程仓库结构设计 (Monorepo)
+## 1. 工程仓库结构 (Monorepo)
 
-采用清晰的职责分层目录结构，天然支持微内核插件热加载、Magpie 官方生态插件分发以及 Phase 4 的 Tauri 2.x 桌面端平滑封装：
+采用职责清晰的四层 Monorepo 结构，统一支撑 Web 终端、Tauri 2.x 跨平台桌面端、六大热插拔插件扩展点与双向 MCP / Open Tool Gateway 开放生态：
 
 ```text
 AlphaPulse/
-├── docs/                                  # 需求与设计文档 (SRS.md, HLD.md)
-├── backend/                               # Python 3.12+ 后端与量化计算引擎 (uv 管理)
-│   ├── pyproject.toml                     # Python 3.12 依赖定义 (FastAPI, DuckDB, Polars, LiteLLM...)
+├── docs/                                  # 需求规范、架构蓝图与部署运维文档 (SRS.md, HLD.md, DEPLOYMENT.md)
+├── backend/                               # Python 3.12 后端微内核与量化引擎 (uv 管理)
+│   ├── pyproject.toml                     # 依赖与构建定义 (FastAPI, DuckDB, Polars, LiteLLM, Cryptography...)
 │   ├── app/
-│   │   ├── main.py                        # FastAPI 入口、生命周期、热加载器与调度器启动
-│   │   ├── core/                          # 微内核基础设施
-│   │   │   ├── config.py                  # 应用配置与路径 (~/.alphapulse/)
-│   │   │   ├── crypto.py                  # AES-256-GCM 敏感凭据加密存储
+│   │   ├── main.py                        # FastAPI 入口、生命周期、安全头与静态 SPA 防穿越托管
+│   │   ├── container.py                   # 实例级依赖注入容器 (AppContainer，单测与运行态完全隔离)
+│   │   ├── core/                          # 微内核基础设施与安全基线
+│   │   │   ├── config.py                  # 环境变量与目录配置 (~/.alphapulse/ & ./data/)
+│   │   │   ├── crypto.py                  # PBKDF2 / AES-256-GCM 凭据加密与 .master.key 损坏保护
+│   │   │   ├── backup.py                  # 本地隐私数据端到端加密导出与幂等合并还原 (.apbak)
+│   │   │   ├── net_guard.py               # 出站 URL SSRF 防护校验（拦截回环/私网/云元数据地址）
 │   │   │   ├── event_bus.py               # 异步领域事件总线 (Pub/Sub)
-│   │   │   ├── plugin_manager.py          # 五大插件自动发现、校验与注册中心
-│   │   │   ├── symbol.py                  # A股代码标准化 (000001.SZ / sz000001 / 000001)
-│   │   │   └── calendar.py                # 中国 A 股交易日历与时段状态机
-│   │   ├── storage/                       # 分层存储 (Local-First)
-│   │   │   ├── cache.py                   # L1 抽象缓存 (默认内存 TTL，可切 Redis)
-│   │   │   ├── lake.py                    # L2 DuckDB + Parquet 量化分析型数据湖
-│   │   │   ├── db.py                      # L3 SQLAlchemy 异步库 (默认 SQLite，可切 PostgreSQL)
-│   │   │   └── models.py                  # 核心业务 ORM 表定义
-│   │   ├── providers/                     # 零付费多源数据接入与熔断路由
-│   │   │   ├── base.py                    # BaseDataProvider 抽象契约与 Capability 枚举
-│   │   │   ├── circuit_breaker.py         # 熔断器 (CLOSED / OPEN / HALF_OPEN) + 令牌桶限流
-│   │   │   ├── router.py                  # DataRouter 优先级调度、降级与健康统计
-│   │   │   └── builtin/                   # 内置零付费适配器
-│   │   │       ├── fuyao.py               # 同花顺扶摇 REST API 优先适配器 (免费 Key)
-│   │   │       ├── tencent.py             # 腾讯直连实时行情快照 (免密高并发底座)
-│   │   │       ├── mootdx_provider.py     # 通达信免费行情服务器直连 (行情/K线)
-│   │   │       ├── akshare_provider.py    # AKShare 综合源 (涨停/异动/ETF份额/股东/财联社)
-│   │   │       └── baostock_provider.py   # Baostock 稳定历史复权 K 线备源
-│   │   ├── engines/                       # 量化分析领域引擎 (按 Phase 渐进扩展)
-│   │   │   ├── technical.py               # Phase 1: 向量化指标 (MA/EMA/MACD/KDJ/RSI/BOLL/VOL/RPS)
-│   │   │   ├── market_sync.py             # Phase 1: 全市场标的与历史日K增量落湖管道
-│   │   │   ├── auction.py                 # Phase 2: 两阶段集合竞价雷达
-│   │   │   ├── anomaly.py                 # Phase 2: 盘中异动与板块共振引擎
-│   │   │   ├── sentiment.py               # Phase 2: 情绪周期 0-100 状态机与连板天梯
-│   │   │   ├── trend_sides.py             # Phase 3: 趋势周期/市场宽度 + 左侧右侧双视角引擎
-│   │   │   ├── etf_national.py            # Phase 3: 宽基ETF净申购与国家队双维追踪
-│   │   │   └── screener.py                # Phase 3: 多策略选股管道与轻量化胜率验证
-│   │   ├── ai/                            # AI 模型网关与多智能体框架
-│   │   │   ├── llm_config.py              # ~/.alphapulse/llm.json 契约定义与文件监听热重载
-│   │   │   ├── gateway.py                 # LiteLLM 统一路由 + Magpie 本地网关探测器
-│   │   │   ├── prompts/                   # 结构化防幻觉 Prompt 模板
-│   │   │   └── agents/                    # Phase 4: 多智能体协作与多空辩论 DAG 引擎
-│   │   ├── notifiers/                     # 社交推送中心 (飞书优先)
-│   │   │   ├── base.py                    # BaseNotifier & NotificationPayload 标准模型
-│   │   │   ├── dispatcher.py              # 主题路由、冷却去重、重试退避与静默时段控制
-│   │   │   └── builtin/
-│   │   │       ├── feishu.py              # 首选：飞书 Card JSON 2.0 富交互卡片与加签
-│   │   │       ├── wechat.py              # 企业微信机器人 + PushPlus/Server酱 个人微信
-│   │   │       ├── dingtalk.py            # 钉钉 HMAC-SHA256 加签 Markdown/ActionCard
-│   │   │       └── email_smtp.py          # SMTP 响应式 HTML 研报推送
-│   │   └── api/                           # RESTful API + WebSocket
-│   │       ├── v1/                        # 分域路由 (market, quotes, watchlist, ai, notify, system)
-│   │       └── ws.py                      # WebSocket 实时主题订阅与推送网关
-│   └── tests/                             # Pytest 自动化测试集
-├── frontend/                              # React 19 + TypeScript + Vite 现代化金融 Web 看板
-│   ├── package.json
-│   ├── src/
-│   │   ├── lib/
-│   │   │   ├── env.ts                     # Tauri-Ready API/WS 端点隔离层
-│   │   │   └── api.ts                     # 强类型 HTTP/WS 客户端
-│   │   ├── stores/                        # Zustand 全局状态 (主题/自选/连接状态/工作区)
-│   │   ├── components/
-│   │   │   ├── layout/                    # 暗黑金融终端外壳、侧边导航、Ctrl+K 全局搜索
-│   │   │   ├── charts/                    # TradingView K线组件 + ECharts 通用封装
-│   │   │   └── widgets/                   # 标准化可插拔 Widget 组件注册表
-│   │   └── pages/                         # 九大工作区页面 (Phase 1 首批上线核心页面)
-├── integrations/
-│   └── magpie-plugin-alphapulse/          # 官方 Magpie 生态 Agent 插件 (符合 yetone/magpie 规范)
-│       ├── package.json                   # 声明 "magpie": { "agent": "./agent.js" }
-│       ├── agent.js                       # 导出 agent 元数据与 connect() 钩子
-│       └── README.md                      # 安装与使用说明
-├── plugins/                               # 用户外部自定义热插拔目录 (不污染主代码)
-│   ├── providers/
-│   ├── strategies/
-│   ├── indicators/
-│   ├── notifiers/
-│   └── agents/
-├── scripts/                               # 一键本地开发启动脚本 (dev.ps1 / dev.sh)
-└── docker-compose.yml                     # Docker 一键部署编排
+│   │   │   ├── plugin_manager.py          # 六大插件扩展点发现、启停、热重载与异常采集中心
+│   │   │   ├── symbol.py                  # A 股/指数/ETF 代码标准化、分板块涨跌停与双量纲安全转换
+│   │   │   └── calendar.py                # 中国 A 股交易日历、有效数据交易日与连续竞价分钟数状态机
+│   │   ├── storage/                       # 本地优先分层存储 (Local-First)
+│   │   │   ├── cache.py                   # 实例级内存 TTL + SWR 软过期异步缓存 (MemoryTTLCache)
+│   │   │   ├── lake.py                    # DuckDB + Parquet 分析型数据湖 (日线/指数/估值/宽度/ETF份额/期权)
+│   │   │   ├── db.py                      # SQLAlchemy Async 业务库 (默认 SQLite WAL，可平滑切 PostgreSQL)
+│   │   │   └── models.py                  # 自选、模拟持仓、流水、复盘、盘中信号、资讯与通知 ORM 模型
+│   │   ├── providers/                     # 零付费多源数据接入与自适应熔断路由
+│   │   │   ├── base.py                    # BaseDataProvider 抽象契约与 DataCapability 能力矩阵
+│   │   │   ├── circuit_breaker.py         # 自适应半开探针熔断器 + 异步令牌桶限流
+│   │   │   ├── router.py                  # DataRouter 优先级调度、故障无感降级与实时健康统计
+│   │   │   └── builtin/                   # 七大内置零付费适配器
+│   │   │       ├── tdx.py                 # 通达信 2026 新版二进制 TCP 7709 直连与桌面级仿射复权
+│   │   │       ├── tencent.py             # 腾讯直连高并发五档快照、241 槽位分时与逐笔成交
+│   │   │       ├── sina.py                # 新浪极速五档快照、多周期分钟线与场内/外基金估值
+│   │   │       ├── eastmoney.py           # 东方财富横截面、官方四池、分时与财务 F10 通道
+│   │   │       ├── fuyao.py               # 同花顺「扶摇」官方免费 REST/MCP 优先增强源 (可选 Key)
+│   │   │       ├── akshare_provider.py    # AKShare 综合数据备源
+│   │   │       └── baostock_provider.py   # Baostock 历史复权日线稳健备源
+│   │   ├── engines/                       # 核心量化与投研业务引擎
+│   │   │   ├── universe.py                # 全市场 5,300+ 横截面快照、24 帧内存微结构与涨跌分布引擎
+│   │   │   ├── market_sync.py             # 历史复权日线增量落湖、多周期重采样与实时快照无缝融合
+│   │   │   ├── auto_sync.py               # 启动自检与盘后静默全市场数据湖自动追赶服务
+│   │   │   ├── sentiment_reconciler.py    # 权威涨跌停四池与历史情绪序列对账回填引擎
+│   │   │   ├── technical.py               # 向量化技术指标、CYQ 筹码近似、VCP/威科夫/背离/九转识别
+│   │   │   ├── intraday_strategy.py       # 大盘红绿灯总闸门 + 七大 T+1 盘中策略 + 单交易日信号隔离
+│   │   │   ├── short_term.py              # 集合竞价三阶段雷达、盘前作战图、资金异动、连板情绪与复盘
+│   │   │   ├── trend_sides.py             # 市场宽度、风格轮动、行业 RRG 四象限与个股左右侧双视角评测
+│   │   │   ├── market_insight.py          # 多日市场深度洞察（指数-宽度-情绪背离诊断与多空剧本）
+│   │   │   ├── etf_national.py            # 18 大宽基 ETF 官方份额净申赎、实时 IOPV 与国家队季报穿透
+│   │   │   ├── options_derivatives.py     # 沪深 9 大 ETF 期权 Greeks/GEX/QVIX 与中金所机构多空持仓
+│   │   │   ├── news_catalyst.py           # 四源去重资讯与上市公司正式公告聚合及金融语义分级引擎
+│   │   │   ├── risk_radar.py              # 巨潮公告与结构性排雷、以损定仓及组合 VaR/相关性风控
+│   │   │   ├── trade_advisor.py           # 个股一站式量化买卖价位作战卡与买前反冲动风控清单
+│   │   │   ├── workbench_hub.py           # 智能驾驶舱、历史相似 K 线检索、同题材身位比价与复盘日历 BFF
+│   │   │   ├── screener.py                # 自然语言转透明 DSL、多因子复合打分与策略插件选股引擎
+│   │   │   ├── backtest.py                # 严格 T+1 组合级回测、二维参数热力图与 Walk-Forward 盲测
+│   │   │   └── automation.py              # 交易日历感知定时任务与盘中 60 秒动态风控预警调度器
+│   │   ├── tools/                         # 统一数据工具层 (AI Function Calling + MCP + REST Gateway)
+│   │   │   ├── base.py                    # BaseDataTool 契约
+│   │   │   ├── registry.py                # 内置与插件工具动态注册表及 OpenAI/MCP Schema 导出
+│   │   │   ├── facade.py                  # 高复用领域查询门面（K线/共振/基本面/逐笔）
+│   │   │   └── builtin.py                 # 36+ 内置量化与市场工具实现
+│   │   ├── ai/                            # 多模型 AI 网关与多角色对抗投研框架
+│   │   │   ├── llm_config.py              # ~/.alphapulse/llm.json 加密存储与 watchfiles 热重载
+│   │   │   ├── gateway.py                 # LiteLLM 直连 / 本地 Magpie 网关路由与多轮工具调用副驾驶
+│   │   │   └── agents/                    # 7+N 节点多空对抗辩论 DAG、反思记忆与复权胜率回填
+│   │   ├── notifiers/                     # 多渠道社交推送与防刷屏调度中心
+│   │   │   ├── base.py                    # BaseNotifier、声明式 config_schema 与 NotificationPayload
+│   │   │   ├── dispatcher.py              # 主题订阅、冷却去重、重试退避与审计日志
+│   │   │   └── builtin/                   # 飞书 Card 2.0、企业微信/PushPlus、钉钉加签、SMTP HTML
+│   │   └── api/                           # FastAPI 路由层 + WebSocket 实时推送网关
+│   └── tests/                             # 100+ 项自动化单元与端到端回归测试套件
+├── frontend/                              # React 19 + TypeScript + Vite 6 + Tailwind v4 专业交易终端
+│   └── src/
+│       ├── lib/                           # API/SSE/WS 客户端、格式化、Lightweight Charts & ECharts 主题
+│       ├── stores/                        # Zustand 状态管理 (实时行情流/设置/最近访问/副驾驶上下文)
+│       ├── components/                    # 终端布局、K 线工作区、盲测回放器、驾驶舱与业务组件
+│       └── pages/                         # 14 个核心投研与运维工作台页面
+├── desktop/                               # Tauri 2.x (Rust) 原生跨平台桌面客户端（托盘常驻与子进程守护）
+├── plugins/                               # 六大热插拔插件目录（内置 13 个开箱即用官方插件）
+│   ├── providers/ · indicators/ · strategies/ · notifiers/ · agents/ · tools/
+├── integrations/magpie-plugin-alphapulse/ # Magpie 网关生态协同插件
+├── scripts/                               # 本地一键开发与跨平台桌面打包脚本
+└── docker-compose.yml                     # 生产级双容器编排配置
 ```
 
 ---
 
-## 2. 核心架构与扩展契约设计
+## 2. 核心架构机制与工程约束
 
-### 2.1 零付费多源数据路由与熔断器 (`DataRouter`)
-- **能力矩阵（Capability Matrix）**：每个 `BaseDataProvider` 声明自身支持的能力集合（`SPOT_QUOTE`、`DAILY_BAR`、`MINUTE_BAR`、`AUCTION`、`ANOMALY`、`LIMIT_UP_POOL`、`CAPITAL_FLOW`、`DRAGON_TIGER`、`ETF_SHARE`、`TOP10_HOLDERS`、`NEWS`）与优先级权重。
-- **扶摇（`fuyao.aicubes.cn`）优先 + 免密开源兜底**：
-  - 若用户在设置中配置了免费申请的 `FUYAO_API_KEY`，`FuyaoProvider` 自动激活为对应能力的高优先级候选源；
-  - 若未配置 Key、免费额度耗尽或请求连续失败 3 次，熔断器将 `FuyaoProvider` 该端点置为 `OPEN`（冷却 5 分钟），路由层在毫秒级无感切至 `mootdx` / 腾讯 / `AKShare` / `Baostock` 等免密开源备源；
-  - 所有路由调用均记录延迟、成功率与当前活跃源，在前端「系统健康中心」实时可视化。
+### 2.1 零付费多源数据路由与自适应熔断 (`DataRouter`)
+- **能力矩阵调度**：每个 `BaseDataProvider` 声明支持的 `DataCapability` 集合与静态优先级；`DataRouter` 按能力筛选可用源，结合实时成功率与平均延迟动态排序。
+- **半开探针安全恢复**：`CircuitBreaker` 在连续失败达到阈值后进入 `OPEN` 冷却；冷却期满进入 `HALF_OPEN` 时仅放行单路探针，若探针因不支持该标的或协程取消而中断，自动调用 `release_half_open_probe()` 归还探针槽位，杜绝熔断器永久卡死。
+- **通达信 TCP 直连 + 多路 HTTP CDN 互备**：默认免密集成通达信二进制协议（含 `0x000F` 除权除息桌面级仿射复权）、腾讯、新浪、东方财富、沪深交易所与中金所官方公开接口；配置同花顺「扶摇」免费 Key 后自动提权增强。
 
-### 2.2 全模型接入 (`LiteLLM`) 与 Magpie 网关生态插件设计
+### 2.2 全链路金融数据真实性与交易日历对齐
+- **交易日历双锚点状态机（`TradingCalendar`）**：
+  - `effective_data_trading_day()`：交易日 `09:25` 集合竞价定盘前返回上一交易日，`>=09:25` 返回当日，周末/法定节假日返回最近交易日；
+  - `latest_completed_trading_day()`：交易日 `15:00` 收盘前返回上一交易日，防止盘中半日量价污染日线落湖或 T-1 份额对齐；
+  - `effective_quote_datetime()`：盘中返回实时交易所时间戳，休市/盘后统一归口有效交易日 `15:00:00`，彻底消除周末拉取挂钟时间冒充行情时间的歧义。
+- **分时 241 槽位与多板块量纲校准**：
+  - 个股 `1m` 分时严格映射至 `09:30–11:30`（121 点）+ `13:01–15:00`（120 点）共 241 个标准槽位，剔除 `>15:00` 盘后结算脏行且禁止 `.tail(240)` 截断早盘；
+  - 科创板（`688`）分时与逐笔自动完成股→手（`/100`）校准，`>=15:05` 盘后固定价格交易显式标注 `后`；指数分时独立剥离股数 VWAP 均价线以免扭曲纵轴。
+- **单交易日信号隔离与防伪兑现**：
+  - 盘中机会（`/intraday`）严格限定读取当前有效交易日信号，绝不跨日拉取旧归档伪算触发后涨幅；休市无当日实时归档时显式进入日终截面复盘模式；
+  - 盘前作战图对上一交易日复盘观察池仅在进入后续真实交易日 `>=09:25` 后才核算竞价与盘中胜率，周末明确标注「待下个交易日竞价确认」。
 
-#### A. 声明式配置文件 (`~/.alphapulse/llm.json`)
-AlphaPulse 统一从 `~/.alphapulse/llm.json`（可通过环境变量 `ALPHAPULSE_HOME` 覆写）读取 LLM 路由配置，后端通过文件监听实现**毫秒级热重载**：
+### 2.3 本地分层存储与静默追赶同步
+- **L1 内存热缓存 (`MemoryTTLCache`)**：支持 `stale-while-revalidate` 软过期读取与单飞锁，盘中高频接口亚秒级响应。
+- **L2 分析型数据湖 (`MarketDataLake` · DuckDB + Parquet)**：存储全市场复权日线、核心指数、日度估值横截面、市场宽度演进、18 大宽基 ETF 官方份额与沪深/中金所衍生品历史序列；`AutoLakeSyncService` 在启动与每日收盘后静默增量追赶补齐。
+- **L3 异步业务库 (`DatabaseManager` · SQLite WAL / PostgreSQL)**：持久化用户自选、模拟持仓、交割流水、复盘手记、盘中信号归档、AI 研报与加密通知凭据。
 
-```json
-{
-  "gateway_mode": "magpie",
-  "api_base": "http://127.0.0.1:3425/v1",
-  "api_key": "magpie-local-token",
-  "default_model": "openai/deepseek-chat",
-  "fast_model": "openai/qwen-turbo",
-  "reasoning_model": "openai/deepseek-reasoner",
-  "direct_providers": {
-    "deepseek": { "api_key_encrypted": "..." },
-    "ollama": { "api_base": "http://127.0.0.1:11434" }
-  },
-  "daily_token_budget": 2000000
-}
-```
+### 2.4 统一工具网关、全工具感知 AI 与双向 MCP
+- **单一事实源工具注册表 (`ToolRegistry`)**：内置 36+ 项与 `plugins/tools/` 外置工具一次定义，同时自动导出为：
+  1. 右侧 AI 副驾驶（`Ctrl+J`）的 OpenAI Function Calling Schema（支持多轮并行工具调用与不支持 `tools` 模型的预取注入降级）；
+  2. 标准 HTTP MCP（`POST /api/v1/mcp/rpc`）与 Stdio MCP（`uv run alphapulse mcp-stdio`）三大原语（Tools / Resources / Prompts）；
+  3. Open REST Tool Gateway（`/api/v1/tools/*`）。
+- **双模 LLM 路由**：支持 LiteLLM 直连主流国内外模型与本地 Ollama，以及一键接入本地 Magpie 网关并实时热监听 `~/.alphapulse/llm.json`。
 
-#### B. 官方 Magpie 生态插件 (`integrations/magpie-plugin-alphapulse/`)
-严格遵循 `yetone/magpie` 与 `magpie-community/plugins` 规范：
-- `package.json`：声明 `"magpie": { "agent": "./agent.js" }`；
-- `agent.js`：
-  - `id: "alphapulse"`、`name: "AlphaPulse"`、`config: "~/.alphapulse/llm.json"`、`model: "default_model"`、`prefix: "openai/"`、`ua: ["alphapulse", "litellm"]`；
-  - `connect({ gateway, model, models })`：将 Magpie 本地代理地址 `gateway.v1` 与 `gateway.key` 原子写入 `~/.alphapulse/llm.json`，同时自动将 `gateway_mode` 切为 `"magpie"`。
-- **双模式无缝切换**：
-  - **Magpie 网关模式**：用户在 Magpie 客户端/菜单栏切换模型或路由组时，`~/.alphapulse/llm.json` 自动更新 → AlphaPulse 立即热加载生效；前端设置页亦提供「一键探测本地 Magpie (`127.0.0.1:3425`)」并拉取模型列表；
-  - **LiteLLM 直连模式**：不启动 Magpie 时，用户同样可通过前端配置任意 LiteLLM 支持的 100+ 供应商模型（DeepSeek / Claude / Gemini / OpenAI / Qwen / GLM / Kimi / Ollama 等）。
-
-### 2.3 飞书优先的多渠道推送架构 (`NotifierDispatcher`)
-- **统一载荷模型 (`NotificationPayload`)**：包含 `topic`（主题）、`priority`（`P0/P1/P2/P3`）、`title`、`summary`、`metrics`（结构化键值对，自动标记红涨绿跌色彩语义）、`markdown_body`、`image_bytes`（可选图表长图）、`action_url`（跳转 Web 看板链接）、`dedup_key`（去重键）。
-- **飞书优先深度适配 (`FeishuNotifier`)**：
-  - 自动将 `NotificationPayload` 渲染为 **飞书交互卡片（Card JSON 2.0）**：按告警级别/涨跌情绪自动切换卡片头色带（红/绿/蓝/橙）、双列核心指标矩阵、折叠区展示详细明细、底部内嵌免责声明与「前往 AlphaPulse 查看详情」交互按钮；
-  - 支持 Webhook 加签校验（HMAC-SHA256）及可选飞书自建应用凭证上传图片 `img_key`。
-- **首批同步支持渠道**：`WeChatNotifier`（企业微信机器人 + PushPlus / Server酱个人微信）、`DingTalkNotifier`（加签 ActionCard/Markdown）、`EmailNotifier`（响应式暗/亮色兼容 HTML 投研简报）。
-
-### 2.4 Tauri 2.x 平滑演进约束
-- 前端所有请求与 WebSocket 统一经 `src/lib/env.ts` 读取运行时配置，避免依赖相对路径 `/` 代理假设；
-- 所有图表组件自适应容器尺寸变化（ResizeObserver），兼容桌面多窗口分屏；
-- 后端提供清晰的 `GET /api/v1/system/health` 探针与可配置绑定端口，便于 Phase 4 直接作为 Tauri Sidecar 或独立本地服务拉起。
-
----
-
-## 3. Phase 1 MVP 详细交付范围与数据库设计
-
-### 3.1 Phase 1 核心存储 Schema
-
-- **DuckDB 量化湖 (`data/lake/alphapulse.duckdb`)**：
-  - `daily_bars(symbol, trade_date, open, high, low, close, volume, amount, pct_chg, turnover_rate, adj_factor)` —— 联合主键 `(symbol, trade_date)`，自动导出年度 Parquet 归档；
-  - `index_daily_bars(symbol, trade_date, open, high, low, close, volume, amount, pct_chg)` —— 核心大盘与宽基指数日线。
-- **SQLite 业务库 (`data/alphapulse.db`)**：
-  - `securities`：全市场 A 股与核心 ETF 基础元数据（代码、名称、拼音首字母、交易所、板块、是否 ST、上市日期）；
-  - `watchlist_items`：自选股与分组、备注、目标提醒价；
-  - `notify_channels` / `notify_rules` / `notify_logs`：推送渠道配置（加密凭据）、主题订阅规则与发送审计日志；
-  - `provider_configs` / `system_settings`：数据源 Key（含扶摇免费 Key 加密存储）与系统参数。
-
-### 3.2 Phase 1 具体工程交付清单
-
-1. **后端基座（Python 3.12 + uv + FastAPI）**
-   - 初始化 `backend/` 项目、核心微内核（配置、AES 凭据加密、EventBus、PluginManager、交易日历、Symbol 标准化器）；
-   - 实现 DuckDB 数据湖与 SQLite 业务库初始化及自动建表；
-   - 实现 `DataRouter` + 熔断降级机制 + 4 大内置零付费数据适配器：`FuyaoProvider`（扶摇免费 API）、`TencentQuoteProvider`（实时盘口免密底座）、`AkShareProvider`（标的目录/日K/指数/资金基础）、`BaostockProvider`（稳定历史复权备源）；
-   - 实现向量化技术指标引擎（MA/EMA/BOLL/MACD/KDJ/RSI/VOL/ATR/筹码近似基础版）；
-   - 实现 `LiteLLM` 统一网关客户端 + `~/.alphapulse/llm.json` 文件热监听 + 本地 Magpie 自动探测与对话连通测试接口；
-   - 实现通知调度中心 + **飞书 Card 2.0 优先适配器** + 企业微信/PushPlus + 钉钉 + 邮箱 SMTP 适配器；
-   - 提供完整 REST v1 API 与 WebSocket 实时行情推送通道。
-2. **官方 Magpie 生态插件**
-   - 创建 `integrations/magpie-plugin-alphapulse/`（`package.json`、`agent.js`、`README.md`），开箱即可被 `yetone/magpie` 加载识别。
-3. **前端现代化金融 Web 看板（React 19 + TypeScript + Vite）**
-   - 搭建暗黑金融终端主框架（红涨绿跌、侧边九大工作区导航、全局 `Ctrl+K` 证券与命令快搜、顶部数据源健康与 WebSocket 实时状态条）；
-   - **「市场全景 & 自选盯盘」工作台**：核心大盘指数实时卡片 + 自选股实时行情列表（WebSocket 增量刷新、涨跌闪烁、分组管理）+ 快捷跳转到 K 线诊断；
-   - **「专业技术分析 K 线」工作台**：集成 **TradingView Lightweight Charts**（主图 K 线/均线/BOLL + 成交量 + MACD/KDJ/RSI 副图切换 + 前/后/不复权切换）与 **ECharts** 辅助分析视图；
-   - **「AI 网关与快速诊股」面板**：支持配置 LiteLLM 多模型或一键连接本地 Magpie 网关，直接对当前标的发起基于真实本地数据的流式 AI 技术面速评（验证防幻觉数据注入链路）；
-   - **「推送中心 & 系统设置」工作台**：扶摇 API Key 配置与数据源健康/熔断实时看板、飞书/微信/钉钉/邮箱渠道可视化配置与一键测试发送。
-4. **工程化与一键启动**
-   - 提供 `scripts/dev.ps1`（Windows 一键拉起前后端）与 `docker-compose.yml`。
-
----
-
-## 4. Phase 1 自动化测试与验收计划
-
-1. **后端单元测试 (`pytest`)**：
-   - 证券代码标准化器、中国 A 股交易日历边界测试；
-   - `DataRouter` 优先级路由与熔断降级测试（模拟扶摇 Key 未配置或超时，验证自动切换备源且熔断状态正确流转）；
-   - 向量化技术指标计算精度校验（MA/MACD/RSI/BOLL）；
-   - `LLMGatewayManager` 对 `~/.alphapulse/llm.json` 热重载及 Magpie 探测 Mock 测试；
-   - `FeishuNotifier` Card JSON 2.0 载荷构建、加签算法及 `NotifierDispatcher` 冷却去重测试。
-2. **前端工程验证**：
-   - `tsc --noEmit` 零类型错误、`vite build` 生产构建零错误。
-3. **端到端联调验收**：
-   - 启动本地 FastAPI + Vite，拉取真实免费 A 股指数/个股行情与日 K 线入库 DuckDB，验证前端 K 线图表渲染、自选股实时刷新、数据源健康监控展示，以及 `magpie-plugin-alphapulse` 插件格式校验。
+### 2.5 安全防线与桌面端生命周期守护
+- **SSRF 出站校验 (`net_guard.py`)**：对所有自定义通知 Webhook、第三方反代地址执行协议、DNS 解析与私网/回环/云元数据网段拦截。
+- **凭据加密与鉴权边界**：敏感凭据经 `SecretCipher`（AES-256-GCM）落库，接口回传恒定掩码且编辑保留原密文；系统变更接口与外部工具网关具备回环校验及 `ALPHAPULSE_EXTERNAL_API_KEY` 常量时间比对保护；静态 SPA 托管严格校验 `Path.resolve().is_relative_to()` 阻断路径穿越。
+- **桌面端优雅停机**：Tauri 2.x 客户端支持系统托盘常驻，退出前先调用 `POST /api/v1/system/shutdown-prepare` 完成数据库 `CHECKPOINT` 刷盘再回收托管子进程。

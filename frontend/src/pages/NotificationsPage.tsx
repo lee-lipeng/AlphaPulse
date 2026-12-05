@@ -5,7 +5,7 @@
  * - 通道测试按钮支持独立 loading 状态并输出全局 Toast；推送日志错误色切换为语义 danger 色。
  */
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Eye, Play, Send, ShieldAlert, Trash2 } from "lucide-react";
 import { MarkdownLite } from "../components/ui/MarkdownLite";
@@ -23,7 +23,7 @@ import {
 import { api } from "../lib/api";
 import { formatLocalTime } from "../lib/format";
 import { toast } from "../stores/toast";
-import type { NotifyChannelItem } from "../types/market";
+import type { NotifierConfigFieldSchema, NotifyChannelItem } from "../types/market";
 
 const PLACEHOLDER_BY_TYPE: Record<string, string> = {
   feishu: "例如：飞书盘中预警群",
@@ -35,6 +35,32 @@ const PLACEHOLDER_BY_TYPE: Record<string, string> = {
   bark: "例如：iPhone Bark 极速弹窗",
 };
 
+/** 检查 Schema 字段的条件显隐规则（when: { field: value | value[] }） */
+function isSchemaFieldVisible(
+  field: NotifierConfigFieldSchema,
+  values: Record<string, string>
+): boolean {
+  if (!field.when) return true;
+  return Object.entries(field.when).every(([depKey, expected]) => {
+    const cur = values[depKey] ?? "";
+    return Array.isArray(expected) ? expected.includes(cur) : cur === expected;
+  });
+}
+
+function buildDefaultConfigValues(schema: NotifierConfigFieldSchema[]): Record<string, string> {
+  const init: Record<string, string> = {};
+  for (const field of schema) {
+    if (field.default !== undefined && field.default !== null) {
+      init[field.key] = String(field.default);
+    } else if (field.type === "select" && field.options && field.options.length > 0) {
+      init[field.key] = field.options[0].value;
+    } else {
+      init[field.key] = "";
+    }
+  }
+  return init;
+}
+
 export function NotificationsPage() {
   const queryClient = useQueryClient();
 
@@ -44,21 +70,7 @@ export function NotificationsPage() {
 
   const [name, setName] = useState("");
   const [channelType, setChannelType] = useState("feishu");
-  const [webhookUrl, setWebhookUrl] = useState("");
-  const [secret, setSecret] = useState("");
-  const [wechatMode, setWechatMode] = useState("wecom");
-  const [wechatToken, setWechatToken] = useState("");
-  const [smtpHost, setSmtpHost] = useState("smtp.qq.com");
-  const [smtpPort, setSmtpPort] = useState("465");
-  const [smtpUser, setSmtpUser] = useState("");
-  const [smtpPass, setSmtpPass] = useState("");
-  const [smtpTo, setSmtpTo] = useState("");
-  const [tgBotToken, setTgBotToken] = useState("");
-  const [tgChatId, setTgChatId] = useState("");
-  const [tgApiBase, setTgApiBase] = useState("https://api.telegram.org");
-  const [barkDeviceKey, setBarkDeviceKey] = useState("");
-  const [barkServerUrl, setBarkServerUrl] = useState("https://api.day.app");
-  const [barkGroup, setBarkGroup] = useState("AlphaPulse");
+  const [configValues, setConfigValues] = useState<Record<string, string>>({});
   const [topics, setTopics] = useState("*");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
@@ -101,6 +113,26 @@ export function NotificationsPage() {
   const logs = logsQuery.data?.items || [];
   const automation = autoQuery.data ?? null;
   const alertRules = rulesQuery.data?.items || [];
+
+  const activeTypeMeta = useMemo(
+    () => types.find((t) => t.channel_type === channelType) || types[0] || null,
+    [types, channelType]
+  );
+  const activeSchema = useMemo<NotifierConfigFieldSchema[]>(
+    () => activeTypeMeta?.config_schema || [],
+    [activeTypeMeta]
+  );
+
+  // 渠道类型切换或首次拿到后端 Schema 时，自动初始化各字段默认值（零硬编码兼容第三方推送插件）
+  useEffect(() => {
+    if (!activeTypeMeta) return;
+    if (activeTypeMeta.channel_type !== channelType && types.length > 0) {
+      setChannelType(activeTypeMeta.channel_type);
+      return;
+    }
+    setConfigValues(buildDefaultConfigValues(activeTypeMeta.config_schema || []));
+    setFieldErrors({});
+  }, [activeTypeMeta, channelType, types.length]);
 
   const refreshNotifyData = async () => {
     await Promise.all([
@@ -170,32 +202,19 @@ export function NotificationsPage() {
     const errs: Record<string, string> = {};
     if (!name.trim()) errs.name = "请输入渠道别名";
 
-    if (channelType === "feishu" || channelType === "dingtalk") {
-      if (!webhookUrl.trim().startsWith("https://")) {
-        errs.webhookUrl = "Webhook URL 须以 https:// 开头";
+    for (const field of activeSchema) {
+      if (!isSchemaFieldVisible(field, configValues)) continue;
+      const raw = (configValues[field.key] ?? "").trim();
+      if (field.required && !raw) {
+        errs[field.key] = `请填写${field.label}`;
+        continue;
       }
-    } else if (channelType === "wechat") {
-      if (wechatMode === "wecom") {
-        if (!webhookUrl.trim().startsWith("https://")) {
-          errs.webhookUrl = "企业微信 Webhook 须以 https:// 开头";
-        }
-      } else if (!wechatToken.trim()) {
-        errs.wechatToken = "请填写推送 Token 或 SendKey";
+      if (raw && field.type === "url" && !/^https?:\/\//i.test(raw)) {
+        errs[field.key] = `${field.label}须以 https:// 或 http:// 开头`;
       }
-    } else if (channelType === "email") {
-      if (!smtpHost.trim()) errs.smtpHost = "请填写 SMTP 服务器地址";
-      if (!smtpUser.trim()) errs.smtpUser = "请填写发件人邮箱账号";
-      if (!smtpPass) errs.smtpPass = "请填写 SMTP 授权码";
-      if (!smtpTo.trim()) errs.smtpTo = "请填写至少一个收件人地址";
-    } else if (channelType === "telegram") {
-      if (!tgBotToken.trim().includes(":")) errs.tgBotToken = "Bot Token 格式须包含冒号";
-      if (!tgChatId.trim()) errs.tgChatId = "请填写目标 Chat ID";
-    } else if (channelType === "discord") {
-      if (!webhookUrl.trim().startsWith("https://")) {
-        errs.webhookUrl = "Discord Webhook URL 须以 https:// 开头";
+      if (raw && field.type === "number" && !Number.isFinite(Number(raw))) {
+        errs[field.key] = `${field.label}须为有效数字`;
       }
-    } else if (channelType === "bark") {
-      if (barkDeviceKey.trim().length < 6) errs.barkDeviceKey = "请填写有效的 Bark Device Key";
     }
     return errs;
   };
@@ -206,40 +225,19 @@ export function NotificationsPage() {
     setFieldErrors(errs);
     if (Object.keys(errs).length > 0) return;
 
-    let config: Record<string, unknown> = {};
-    if (channelType === "feishu" || channelType === "dingtalk") {
-      config = { webhook_url: webhookUrl.trim(), secret: secret.trim() };
-    } else if (channelType === "wechat") {
-      config =
-        wechatMode === "wecom"
-          ? { mode: "wecom", webhook_url: webhookUrl.trim() }
-          : { mode: wechatMode, token: wechatToken.trim() };
-    } else if (channelType === "email") {
-      config = {
-        smtp_host: smtpHost.trim(),
-        smtp_port: Number(smtpPort) || 465,
-        use_ssl: true,
-        username: smtpUser.trim(),
-        password: smtpPass,
-        to_addrs: smtpTo.trim(),
-      };
-    } else if (channelType === "telegram") {
-      config = {
-        bot_token: tgBotToken.trim(),
-        chat_id: tgChatId.trim(),
-        api_base: tgApiBase.trim() || "https://api.telegram.org",
-      };
-    } else if (channelType === "discord") {
-      config = {
-        webhook_url: webhookUrl.trim(),
-        username: name.trim() || "AlphaPulse",
-      };
-    } else if (channelType === "bark") {
-      config = {
-        device_key: barkDeviceKey.trim(),
-        server_url: barkServerUrl.trim() || "https://api.day.app",
-        group: barkGroup.trim() || "AlphaPulse",
-      };
+    const config: Record<string, unknown> = {};
+    for (const field of activeSchema) {
+      if (!isSchemaFieldVisible(field, configValues)) continue;
+      const raw = (configValues[field.key] ?? "").trim();
+      if (!raw && !field.required && field.default === undefined) continue;
+      if (field.type === "number") {
+        config[field.key] = Number(raw || field.default || 0);
+      } else {
+        config[field.key] = raw;
+      }
+    }
+    if (channelType === "email") {
+      config.use_ssl = Number(config.smtp_port || 465) === 465;
     }
 
     setCreating(true);
@@ -256,13 +254,7 @@ export function NotificationsPage() {
         min_priority: "P2",
       });
       setName("");
-      setWebhookUrl("");
-      setSecret("");
-      setWechatToken("");
-      setSmtpPass("");
-      setTgBotToken("");
-      setTgChatId("");
-      setBarkDeviceKey("");
+      setConfigValues(buildDefaultConfigValues(activeSchema));
       setFieldErrors({});
       await refreshNotifyData();
       toast.ok("推送渠道已保存，敏感凭据已本地加密落库");
@@ -321,8 +313,8 @@ export function NotificationsPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="推送通道"
-        meta="支持飞书 Card 2.0、微信（企微 / PushPlus / Server酱）、钉钉加签与 SMTP 邮箱"
+        title="预警与消息推送"
+        meta="支持飞书、微信（企微 / PushPlus / Server酱）、钉钉、Telegram、Discord、Bark 与邮箱提醒"
       />
 
       {/* 定时自动推送与盘中预警调度中心 */}
@@ -498,14 +490,14 @@ export function NotificationsPage() {
       )}
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <form onSubmit={(e) => void handleCreate(e)} className="panel lg:col-span-5">
+        <form onSubmit={(e) => void handleCreate(e)} className="@container panel lg:col-span-5">
           <div className="panel-head">
             <span className="panel-title">新增渠道</span>
             <span className="panel-meta">敏感凭据掩码输入 · 本地加密存储</span>
           </div>
 
           <div className="space-y-3 p-4">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 @[460px]:grid-cols-2">
               <Field label="渠道类型">
                 <Select
                   value={channelType}
@@ -531,192 +523,65 @@ export function NotificationsPage() {
               </Field>
             </div>
 
-            {(channelType === "feishu" || channelType === "dingtalk") && (
-              <>
-                <Field label="Webhook URL" error={fieldErrors.webhookUrl}>
-                  <SecretInput
-                    invalid={Boolean(fieldErrors.webhookUrl)}
-                    value={webhookUrl}
-                    onChange={(e) => setWebhookUrl(e.target.value)}
-                    placeholder={
-                      channelType === "feishu"
-                        ? "https://open.feishu.cn/open-apis/bot/v2/hook/…"
-                        : "https://oapi.dingtalk.com/robot/send?access_token=…"
+            {activeTypeMeta?.description && (
+              <p className="rounded-[3px] border border-line bg-canvas/60 px-2.5 py-1.5 text-2xs text-muted">
+                {activeTypeMeta.description}
+              </p>
+            )}
+
+            {/* 声明式 Schema 动态表单：原生兼容所有内置通道与未来社区推送插件 */}
+            <div className="space-y-2.5">
+              {activeSchema
+                .filter((field) => isSchemaFieldVisible(field, configValues))
+                .map((field) => {
+                  const val = configValues[field.key] ?? "";
+                  const err = fieldErrors[field.key];
+                  const isSecretField = Boolean(field.secret || field.type === "password");
+                  const updateField = (next: string) => {
+                    setConfigValues((prev) => ({ ...prev, [field.key]: next }));
+                    if (err) {
+                      setFieldErrors((prev) => {
+                        const copy = { ...prev };
+                        delete copy[field.key];
+                        return copy;
+                      });
                     }
-                    toggleLabel="切换 Webhook URL 可见性"
-                  />
-                </Field>
-                <Field label="签名密钥 Secret（可选）">
-                  <SecretInput
-                    value={secret}
-                    onChange={(e) => setSecret(e.target.value)}
-                    placeholder="机器人安全设置中的加签密钥"
-                    toggleLabel="切换签名密钥可见性"
-                  />
-                </Field>
-              </>
-            )}
-
-            {channelType === "discord" && (
-              <Field label="Discord Webhook URL" error={fieldErrors.webhookUrl}>
-                <SecretInput
-                  invalid={Boolean(fieldErrors.webhookUrl)}
-                  value={webhookUrl}
-                  onChange={(e) => setWebhookUrl(e.target.value)}
-                  placeholder="https://discord.com/api/webhooks/…"
-                  toggleLabel="切换 Discord Webhook 可见性"
-                />
-              </Field>
-            )}
-
-            {channelType === "telegram" && (
-              <div className="space-y-2.5">
-                <Field label="Telegram Bot Token" error={fieldErrors.tgBotToken}>
-                  <SecretInput
-                    invalid={Boolean(fieldErrors.tgBotToken)}
-                    value={tgBotToken}
-                    onChange={(e) => setTgBotToken(e.target.value)}
-                    placeholder="123456789:AAH…"
-                    toggleLabel="切换 Bot Token 可见性"
-                  />
-                </Field>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <Field label="目标 Chat ID" error={fieldErrors.tgChatId}>
-                    <Input
-                      mono
-                      invalid={Boolean(fieldErrors.tgChatId)}
-                      value={tgChatId}
-                      onChange={(e) => setTgChatId(e.target.value)}
-                      placeholder="例如 123456789 或 -100..."
-                    />
-                  </Field>
-                  <Field label="API Base / 自建反代">
-                    <Input
-                      mono
-                      value={tgApiBase}
-                      onChange={(e) => setTgApiBase(e.target.value)}
-                      placeholder="https://api.telegram.org"
-                    />
-                  </Field>
-                </div>
-              </div>
-            )}
-
-            {channelType === "bark" && (
-              <div className="space-y-2.5">
-                <Field label="Bark Device Key" error={fieldErrors.barkDeviceKey}>
-                  <SecretInput
-                    invalid={Boolean(fieldErrors.barkDeviceKey)}
-                    value={barkDeviceKey}
-                    onChange={(e) => setBarkDeviceKey(e.target.value)}
-                    placeholder="从 iOS Bark App 复制设备 Key"
-                    toggleLabel="切换 Bark Key 可见性"
-                  />
-                </Field>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <Field label="Bark 服务端地址">
-                    <Input
-                      mono
-                      value={barkServerUrl}
-                      onChange={(e) => setBarkServerUrl(e.target.value)}
-                      placeholder="https://api.day.app"
-                    />
-                  </Field>
-                  <Field label="推送分组">
-                    <Input
-                      value={barkGroup}
-                      onChange={(e) => setBarkGroup(e.target.value)}
-                      placeholder="AlphaPulse"
-                    />
-                  </Field>
-                </div>
-              </div>
-            )}
-
-            {channelType === "wechat" && (
-              <>
-                <Field label="推送方式">
-                  <Select
-                    value={wechatMode}
-                    onChange={(e) => {
-                      setWechatMode(e.target.value);
-                      setFieldErrors({});
-                    }}
-                  >
-                    <option value="wecom">企业微信群机器人 Webhook</option>
-                    <option value="pushplus">个人微信 PushPlus</option>
-                    <option value="serverchan">个人微信 Server酱 Turbo</option>
-                  </Select>
-                </Field>
-                {wechatMode === "wecom" ? (
-                  <Field label="企业微信 Webhook URL" error={fieldErrors.webhookUrl}>
-                    <SecretInput
-                      invalid={Boolean(fieldErrors.webhookUrl)}
-                      value={webhookUrl}
-                      onChange={(e) => setWebhookUrl(e.target.value)}
-                      placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=…"
-                    />
-                  </Field>
-                ) : (
-                  <Field label="Token / SendKey" error={fieldErrors.wechatToken}>
-                    <SecretInput
-                      invalid={Boolean(fieldErrors.wechatToken)}
-                      value={wechatToken}
-                      onChange={(e) => setWechatToken(e.target.value)}
-                    />
-                  </Field>
-                )}
-              </>
-            )}
-
-            {channelType === "email" && (
-              <div className="grid grid-cols-2 gap-2.5">
-                <Field label="SMTP 服务器" error={fieldErrors.smtpHost}>
-                  <Input
-                    mono
-                    invalid={Boolean(fieldErrors.smtpHost)}
-                    value={smtpHost}
-                    onChange={(e) => setSmtpHost(e.target.value)}
-                    placeholder="smtp.qq.com"
-                  />
-                </Field>
-                <Field label="SSL 端口">
-                  <Input
-                    mono
-                    value={smtpPort}
-                    onChange={(e) => setSmtpPort(e.target.value)}
-                    placeholder="465"
-                  />
-                </Field>
-                <Field label="发件人账号" error={fieldErrors.smtpUser}>
-                  <Input
-                    invalid={Boolean(fieldErrors.smtpUser)}
-                    value={smtpUser}
-                    onChange={(e) => setSmtpUser(e.target.value)}
-                    placeholder="user@example.com"
-                  />
-                </Field>
-                <Field label="SMTP 授权码" error={fieldErrors.smtpPass}>
-                  <SecretInput
-                    invalid={Boolean(fieldErrors.smtpPass)}
-                    value={smtpPass}
-                    onChange={(e) => setSmtpPass(e.target.value)}
-                  />
-                </Field>
-                <Field
-                  label="收件人（多个逗号分隔）"
-                  error={fieldErrors.smtpTo}
-                  className="col-span-2"
-                >
-                  <Input
-                    invalid={Boolean(fieldErrors.smtpTo)}
-                    value={smtpTo}
-                    onChange={(e) => setSmtpTo(e.target.value)}
-                    placeholder="a@example.com, b@example.com"
-                  />
-                </Field>
-              </div>
-            )}
+                  };
+                  return (
+                    <Field
+                      key={`${channelType}-${field.key}`}
+                      label={`${field.label}${field.required ? "" : "（可选）"}`}
+                      error={err}
+                    >
+                      {field.type === "select" && field.options ? (
+                        <Select value={val} onChange={(e) => updateField(e.target.value)}>
+                          {field.options.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </Select>
+                      ) : isSecretField ? (
+                        <SecretInput
+                          invalid={Boolean(err)}
+                          value={val}
+                          onChange={(e) => updateField(e.target.value)}
+                          placeholder={field.placeholder}
+                          toggleLabel={`切换${field.label}可见性`}
+                        />
+                      ) : (
+                        <Input
+                          mono={field.type === "url" || field.type === "number"}
+                          invalid={Boolean(err)}
+                          value={val}
+                          onChange={(e) => updateField(e.target.value)}
+                          placeholder={field.placeholder}
+                        />
+                      )}
+                    </Field>
+                  );
+                })}
+            </div>
 
             <Field label="订阅主题（逗号分隔，* 表示全部）">
               <Input

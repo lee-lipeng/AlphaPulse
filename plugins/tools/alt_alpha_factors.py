@@ -327,7 +327,7 @@ class AltAlphaFactorsTool(BaseDataTool):
                 else "unavailable"
             ),
         }
-        if cache_obj is not None:
+        if cache_obj is not None and result["data_status"] == "ok":
             await cache_obj.set(cache_key, result, ttl_seconds=21600.0)
         return result
 

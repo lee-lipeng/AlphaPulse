@@ -18,6 +18,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.container import get_container
+from app.engines.market_insight import build_deep_market_insight
 from app.providers.router import AllProvidersFailedError
 
 router = APIRouter(prefix="/short-term", tags=["短线盘中与情绪复盘"])
@@ -138,7 +139,14 @@ async def stream_ai_daily_review(req: ReviewAIStreamRequest) -> StreamingRespons
     except AllProvidersFailedError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    grounded_review = {
+    try:
+        deep_insight = await build_deep_market_insight(
+            c, trade_date=review_data["trade_date"], lookback_days=20
+        )
+    except Exception:  # noqa: BLE001
+        deep_insight = None
+
+    grounded_review: dict[str, Any] = {
         "trade_date": review_data["trade_date"],
         "indices": [
             {"name": i["name"], "price": i["price"], "pct_chg": i["pct_chg"], "amount": i["amount"]}
@@ -153,20 +161,39 @@ async def stream_ai_daily_review(req: ReviewAIStreamRequest) -> StreamingRespons
         ],
         "next_day_watch_pool": review_data["next_day_watch_pool"],
     }
+    if isinstance(deep_insight, dict):
+        grounded_review["multi_day_deep_insight"] = {
+            "stance_tag": deep_insight.get("stance_tag"),
+            "quant_headline": deep_insight.get("headline"),
+            "divergence": deep_insight.get("divergence"),
+            "index_trend": deep_insight.get("index_trend"),
+            "sentiment_cycle": deep_insight.get("sentiment_cycle"),
+            "theme_continuity_5d": deep_insight.get("theme_continuity"),
+            "smart_money_5d": deep_insight.get("smart_money"),
+            "recent_10d_series": (deep_insight.get("series") or [])[-10:],
+            "quant_playbook": deep_insight.get("playbook"),
+        }
 
     async def _event_stream():
         meta_evt = {
             "type": "meta",
-            "model": c.llm_config_mgr.current.default_model,
+            "model": c.llm_config_mgr.resolve_model(req.tier),
             "gateway_mode": c.llm_config_mgr.current.gateway_mode,
             "trade_date": review_data["trade_date"],
         }
         yield f"data: {json.dumps(meta_evt, ensure_ascii=False)}\n\n"
         collected: list[str] = []
         question = (
-            "请基于以上当日市场指数、量能、0-100情绪周期、连板梯队、主线板块资金流向与次日锚定观察池，"
-            "撰写一份结构清晰、拒绝套话的《A股每日深度复盘报告》（包含：一、大盘量价与情绪定位；"
-            "二、主线题材与连板梯队拆解；三、次日竞价锚定与操作策略）。"
+            "请务必结合以上【当日结构化数据】与【multi_day_deep_insight 跨日多周期历史脉络】，"
+            "撰写一份有锋芒、有独到见解的《A股跨日深度复盘报告》。\n"
+            "核心要求（严禁写成千篇一律的当日涨跌数字流水账）：\n"
+            "1. **大盘真实强弱与量价脉络**：不要只报今日点位，必须结合近 5/10/20 日涨跌、20日均线位置、成交额较 5日/20日均量变化"
+            "以及中证1000 vs 沪深300风格切换，直指当下是真突破、放量滞涨、无量反抽还是洗盘蓄势；\n"
+            "2. **连板梯队与情绪周期推演**：结合 recent_10d_series 情绪温度轨迹、30日分位、连板高度是扩张还是断层，"
+            "重点剖析「指数 vs 情绪」是否存在顶/底背离，给出情绪所处真实阶段（冰点反转/主升/分歧钝化/退潮）；\n"
+            "3. **真主线 vs 快速轮动鉴别**：基于 theme_continuity_5d（近5日持续霸榜 vs 新发酵 vs 退潮）和大资金/市场宽度暗线，"
+            "直言哪些方向值得分歧低吸、哪些只是电风扇一日游陷阱；\n"
+            "4. **明日条件推演剧本**：必须拆分为「转强确认剧本」与「走弱防守剧本」，明确写出明日早盘量能/关键均线/连板高标反馈的量化触发条件与仓位应对。"
         )
         try:
             async for delta in c.llm_gateway.stream_stock_diagnosis(
@@ -178,9 +205,10 @@ async def stream_ai_daily_review(req: ReviewAIStreamRequest) -> StreamingRespons
                 yield f"data: {json.dumps({'type': 'delta', 'content': delta}, ensure_ascii=False)}\n\n"
             full_text = "".join(collected).strip()
             if full_text:
+                # 仅回写 ai_summary，不传入 user_note，彻底避免覆盖用户流式等待期间编辑保存的笔记
                 await c.short_term_engine.save_review_note(
                     review_data["trade_date"],
-                    review_data["user_note"],
+                    user_note=None,
                     ai_summary=full_text,
                 )
             yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"

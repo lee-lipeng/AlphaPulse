@@ -54,6 +54,7 @@ class CircuitBreaker:
         self._current_timeout = recovery_timeout_sec
         self._state = CircuitState.CLOSED
         self._opened_at: float = 0.0
+        self._half_open_probe_inflight: bool = False
         self.metrics = ProviderMetrics()
 
     @property
@@ -62,11 +63,34 @@ class CircuitBreaker:
         if self._state == CircuitState.OPEN:
             if time.monotonic() - self._opened_at >= self._current_timeout:
                 self._state = CircuitState.HALF_OPEN
+                self._half_open_probe_inflight = False
         return self._state
 
+    def can_attempt(self) -> bool:
+        """只读判断当前熔断器是否可作为候选（不抢占 HALF_OPEN 探针槽位）。"""
+        st = self.state
+        if st == CircuitState.OPEN:
+            return False
+        if st == CircuitState.HALF_OPEN and self._half_open_probe_inflight:
+            return False
+        return True
+
     def allow_request(self) -> bool:
-        """判断是否允许本次请求通过。"""
-        return self.state != CircuitState.OPEN
+        """判断是否允许本次请求通过（HALF_OPEN 态仅放行单一探针，防恢复瞬间惊群击穿）。"""
+        st = self.state
+        if st == CircuitState.OPEN:
+            return False
+        if st == CircuitState.HALF_OPEN:
+            if self._half_open_probe_inflight:
+                return False
+            self._half_open_probe_inflight = True
+            return True
+        return True
+
+    def release_half_open_probe(self) -> None:
+        """当半开探针因对冲竞速被取消或能力不支持而未完成判定时，安全归还探针槽位。"""
+        if self._state == CircuitState.HALF_OPEN:
+            self._half_open_probe_inflight = False
 
     def record_success(self, latency_ms: float) -> None:
         """记录成功调用并重置连续失败与阶梯退避。"""
@@ -75,12 +99,14 @@ class CircuitBreaker:
         m.success_calls += 1
         m.consecutive_failures = 0
         m.trip_count = 0
+        m.last_error = ""
         m.last_success_ts = time.time()
         m.avg_latency_ms = (
             latency_ms if m.avg_latency_ms == 0 else m.avg_latency_ms * 0.7 + latency_ms * 0.3
         )
         self._current_timeout = self._base_recovery_timeout
         self._state = CircuitState.CLOSED
+        self._half_open_probe_inflight = False
 
     def record_failure(self, error: str) -> None:
         """记录失败调用，达到阈值或半开探测失败后触发阶梯熔断。"""
@@ -91,6 +117,7 @@ class CircuitBreaker:
         m.consecutive_failures += 1
         m.last_error = error[:300]
         m.last_failure_ts = time.time()
+        self._half_open_probe_inflight = False
         if was_half_open or m.consecutive_failures >= self._failure_threshold:
             m.trip_count += 1
             self._current_timeout = min(
@@ -103,6 +130,7 @@ class CircuitBreaker:
     def reset(self) -> None:
         """手动重置熔断器（例如用户更新 API Key 或点击重置按钮后立即恢复探测）。"""
         self._state = CircuitState.CLOSED
+        self._half_open_probe_inflight = False
         self._current_timeout = self._base_recovery_timeout
         self.metrics.consecutive_failures = 0
         self.metrics.trip_count = 0

@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
+from sqlalchemy.exc import IntegrityError
 
 from app import __version__
 from app.api.v1 import (
@@ -30,6 +31,8 @@ from app.api.v1 import (
 from app.api.ws import router as ws_router
 from app.container import get_container
 from app.core.config import get_settings
+from app.core.net_guard import check_external_api_key
+from app.providers.router import AllProvidersFailedError
 
 
 @asynccontextmanager
@@ -65,12 +68,40 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    # 配置 ALPHAPULSE_EXTERNAL_API_KEY 时，受保护的高危管理与外部集成路由前缀
+    _PROTECTED_PREFIXES = (
+        "/api/v1/tools",
+        "/api/v1/mcp",
+        "/api/v1/system/plugins",
+        "/api/v1/system/backup",
+        "/api/v1/system/providers",
+        "/api/v1/ai/config",
+        "/api/v1/ai/magpie",
+        "/api/v1/notify/channels",
+        "/api/v1/notify/automation",
+        "/api/v1/notify/alert-rules",
+    )
+
     @app.middleware("http")
     async def security_headers_middleware(
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        """为所有 HTTP 响应注入生产级安全响应头，防止 MIME 嗅探与点击劫持。"""
+        """统一执行可选外部 API Key 鉴权边界，并为所有响应注入生产级安全头。"""
+        expected_key = (settings.external_api_key or "").strip()
+        if expected_key and request.method != "OPTIONS":
+            path = request.url.path
+            if any(path.startswith(p) for p in _PROTECTED_PREFIXES):
+                if not check_external_api_key(
+                    expected_key,
+                    authorization=request.headers.get("authorization"),
+                    x_api_key=request.headers.get("x-api-key"),
+                ):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "未授权访问：请携带有效的 Authorization: Bearer 或 X-API-Key"},
+                    )
+
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
@@ -79,6 +110,29 @@ def create_app() -> FastAPI:
             "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
         )
         return response
+
+    @app.exception_handler(AllProvidersFailedError)
+    async def providers_failed_handler(
+        request: Request, exc: AllProvidersFailedError
+    ) -> JSONResponse:
+        """数据源全链路降级失败时统一返回 503，避免暴露 500 内部错误。"""
+        logger.warning(f"上游数据源全部不可用 [{request.method} {request.url.path}]: {exc}")
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+    @app.exception_handler(ValueError)
+    async def value_error_handler(request: Request, exc: ValueError) -> JSONResponse:
+        """参数校验或证券代码格式非法时统一返回 400（排除 JSON NaN/Inf 内部序列化错误）。"""
+        if "Out of range float" in str(exc):
+            logger.exception(f"JSON 浮点序列化异常 [{request.method} {request.url.path}]: {exc}")
+            detail = str(exc) if (settings.debug or settings.env != "production") else "服务内部数值序列化错误"
+            return JSONResponse(status_code=500, content={"detail": detail})
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    @app.exception_handler(IntegrityError)
+    async def integrity_error_handler(request: Request, exc: IntegrityError) -> JSONResponse:
+        """数据库唯一约束冲突时统一返回 409。"""
+        logger.warning(f"数据唯一性冲突 [{request.method} {request.url.path}]: {exc}")
+        return JSONResponse(status_code=409, content={"detail": "目标记录已存在或违反唯一性约束"})
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -119,7 +173,7 @@ def create_app() -> FastAPI:
                 if (
                     full_path
                     and candidate.is_file()
-                    and str(candidate).startswith(str(static_root))
+                    and candidate.is_relative_to(static_root)
                 ):
                     return FileResponse(candidate)
                 return FileResponse(index_html)

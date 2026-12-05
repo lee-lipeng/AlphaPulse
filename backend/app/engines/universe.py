@@ -213,9 +213,7 @@ def compute_adaptive_vwap(
         if lo_bound <= cand <= hi_bound:
             return round(cand, 4)
 
-    # 极端单点竞价边界保底夹逼至当日真实 [low, high] 区间
-    if hi_ref > 0 and lo_ref > 0:
-        return round(min(hi_ref, max(lo_ref, raw_vwap)), 4)
+    # 极端异常偏离时绝不强行钳位到当日最低价/最高价冒充均价（防止共振条出现 +7% 假 VWAP 偏离），回退为现价避免失真
     return round(price, 4)
 
 
@@ -628,6 +626,7 @@ class MarketUniverseEngine:
                 "flat_count": 0,
                 "down_count": 0,
                 "up_ratio": 0.0,
+                "total_amount_yi": 0.0,
                 "median_pct": 0.0,
                 "median_pct_chg": 0.0,
                 "equal_weight_pct": 0.0,
@@ -835,13 +834,18 @@ class MarketUniverseEngine:
         payload = {
             "data_status": "live" if is_live else "cached",
             "source": source,
-            "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "as_of": (
+                datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+                if is_live
+                else f"{trading_calendar.effective_data_trading_day().isoformat()} 收盘"
+            ),
             "sample_count": n_total,
             "suspended_count": suspended_count,
             "up_count": up_cnt,
             "flat_count": flat_cnt,
             "down_count": down_cnt,
             "up_ratio": up_ratio,
+            "total_amount_yi": round(total_amt / 1e8, 2),
             "median_pct": median_pct,
             "median_pct_chg": median_pct,
             "equal_weight_pct": eq_pct,
@@ -873,8 +877,17 @@ class MarketUniverseEngine:
         await self._cache.set(cache_key, payload, ttl_seconds=ttl)
         return payload
 
-    async def persist_eod_snapshot_to_lake(self) -> dict[str, Any]:
+    async def persist_eod_snapshot_to_lake(self, *, allow_intraday: bool = True) -> dict[str, Any]:
         """每日收盘后将全市场 5300+ 股票当日真实快照一次性增量写入 DuckDB 数据湖（OPT-01）。"""
+        if not allow_intraday and not trading_calendar.is_post_close_of_day():
+            return {
+                "trade_date": str(trading_calendar.previous_trading_day(trading_calendar.today_cn())),
+                "synced_bars": 0,
+                "synced_valuations": 0,
+                "persisted_bars": 0,
+                "persisted_valuations": 0,
+                "source": "skipped_intraday",
+            }
         quotes, source = await self.get_market_snapshot(force_refresh=True)
         if not quotes:
             return {

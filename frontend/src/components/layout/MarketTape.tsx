@@ -25,14 +25,15 @@ const TAPE_SHORT_NAMES: Record<string, string> = {
 export function MarketTape() {
   const navigate = useNavigate();
 
+  const ws = useMarketSocket(TAPE_SYMBOLS);
+
   const { data: indicesRes } = useQuery({
     queryKey: ["core-indices"],
     queryFn: ({ signal }) => api.getCoreIndices({ signal }),
-    staleTime: 20_000,
-    refetchInterval: 30_000,
+    staleTime: 30_000,
+    // WebSocket 在线推流时无需额外 HTTP 轮询，仅在断开且开盘时兜底拉取
+    refetchInterval: ws.connected ? false : ws.isLive ? 25_000 : false,
   });
-
-  const ws = useMarketSocket(TAPE_SYMBOLS);
 
   const liveTape = useMemo(() => {
     const baseItems = indicesRes?.items || [];
@@ -43,11 +44,19 @@ export function MarketTape() {
   }, [indicesRes?.items, ws.quotes]);
 
   return (
-    <div className="hidden min-w-0 flex-1 items-center justify-start gap-0.5 overflow-hidden px-1 lg:flex 2xl:justify-center 2xl:gap-1.5">
+    <div className="hidden min-w-0 flex-1 items-center justify-start gap-0.5 overflow-hidden px-1 xl:flex 2xl:justify-center 2xl:gap-1.5">
       {liveTape.map((idx, idxPos) => {
         const cls = trendClass(idx.pct_chg);
         const shortName = TAPE_SHORT_NAMES[idx.symbol] || idx.name;
-        const visibilityCls = idxPos >= 3 ? "hidden 2xl:flex" : "flex";
+        // 渐进式响应展示：避免 1440px 桌面视口中部磁带与右侧控制组挤压裁切
+        const visibilityCls =
+          idxPos === 0
+            ? "flex"
+            : idxPos === 1
+              ? "hidden xl:flex"
+              : idxPos === 2
+                ? "hidden 2xl:flex"
+                : "hidden min-[1720px]:flex";
         return (
           <button
             key={idx.symbol}

@@ -301,10 +301,27 @@ class NationalEtfEngine:
                 )
             )
 
+            eff_td_iso = trading_calendar.effective_data_trading_day().isoformat()
+            hist_amts = (
+                [
+                    float(r["amount"])
+                    for r in df.tail(22).to_dicts()
+                    if str(r.get("trade_date", ""))[:10] < eff_td_iso and float(r.get("amount") or 0.0) > 0
+                ][-20:]
+                if not df.is_empty()
+                else []
+            )
             bar_amts = [float(x) for x in df["amount"].tail(20).to_list()] if not df.is_empty() else []
-            avg_amt_20d = sum(bar_amts) / len(bar_amts) if bar_amts else 1.0
+            base_amts = hist_amts or bar_amts
+            avg_amt_20d = sum(base_amts) / len(base_amts) if base_amts else 1.0
             today_amt = q.amount if (q and q.amount > 0) else (bar_amts[-1] if bar_amts else 0.0)
-            vol_multiple = round(today_amt / max(1.0, avg_amt_20d), 2) if avg_amt_20d > 1.0 else 1.0
+            elapsed_min = trading_calendar.elapsed_trading_minutes()
+            proj_today_amt = (
+                today_amt * (240.0 / max(5, elapsed_min))
+                if 0 < elapsed_min < 240 and q is not None and q.amount > 0
+                else today_amt
+            )
+            vol_multiple = round(proj_today_amt / max(1.0, avg_amt_20d), 2) if avg_amt_20d > 1.0 else 1.0
             today_price = q.price if (q and q.price > 0) else (float(latest["close"]) if latest else 0.0)
             today_pct = q.pct_chg if q else (float(latest["pct_chg"]) if latest else 0.0)
             latest_nav = float(latest["nav"]) if (latest and float(latest.get("nav") or 0.0) > 0) else today_price

@@ -14,6 +14,16 @@ interface StackEntry {
 const stack: StackEntry[] = [];
 let listenerBound = false;
 
+/** 判断是否存在任意已激活的全局模态/浮层（供局部快捷键判定避免抢占） */
+export function hasActiveOverlay(): boolean {
+  return stack.length > 0;
+}
+
+/** 判断指定 id 是否位于当前浮层栈顶 */
+export function isTopOverlay(id: string): boolean {
+  return stack.length > 0 && stack[stack.length - 1]?.id === id;
+}
+
 function ensureGlobalEscListener() {
   if (listenerBound || typeof window === "undefined") return;
   listenerBound = true;

@@ -5,7 +5,7 @@
  */
 
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { AlertTriangle, CheckCircle2, RefreshCw, ShieldAlert, ShieldCheck, XCircle } from "lucide-react";
 import { api } from "../../lib/api";
 
@@ -39,6 +39,7 @@ export function PreTradeChecklistCard({
         },
         { signal }
       ),
+    placeholderData: keepPreviousData,
     staleTime: 25_000,
     retry: 0,
   });
@@ -63,12 +64,12 @@ export function PreTradeChecklistCard({
           ) : (
             <ShieldCheck className="h-3.5 w-3.5 text-ok" />
           )}
-          买前 {d ? d.checks.length : 6} 项反冲动风控体检
+          买入前风险检查（{d ? d.checks.length : 6} 项）
         </span>
         <div className="flex items-center gap-2">
           {d && (
             <span className="num text-2xs font-semibold text-fg-strong">
-              就绪度 {d.readiness_score.toFixed(0)} 分
+              综合评分 {d.readiness_score.toFixed(0)} 分
             </span>
           )}
           <button

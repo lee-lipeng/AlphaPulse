@@ -17,6 +17,7 @@ node_modules/
 frontend/dist/
 frontend/.vite/
 frontend/.eslintcache
+*.tsbuildinfo
 desktop/node_modules/
 desktop/src-tauri/target/
 *.local

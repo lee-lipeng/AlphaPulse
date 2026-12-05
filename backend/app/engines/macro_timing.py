@@ -922,7 +922,11 @@ class MacroTimingEngine:
             regime_code, regime_label, pos_advice = "overheated_top", "右侧过热顶背离风险区", "建议 ≤25% 防御控仓，防范系统性退潮与踩踏"
 
         payload = {
-            "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "as_of": (
+                datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+                if trading_calendar.is_market_live()
+                else f"{trading_calendar.effective_data_trading_day().isoformat()} 收盘"
+            ),
             "temperature_score": temperature,
             "regime_code": regime_code,
             "regime_label": regime_label,

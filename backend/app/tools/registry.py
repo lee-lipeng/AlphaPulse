@@ -30,6 +30,7 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
         "route": "/",
         "tools": [
             "get_market_overview",
+            "get_deep_market_insight",
             "get_macro_timing",
             "get_market_cycle_resonance",
             "get_watchlist",
@@ -63,14 +64,14 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
         "page_id": "sentiment",
         "label": "连板与情绪",
         "route": "/sentiment",
-        "tools": ["get_sentiment_cycle"],
+        "tools": ["get_sentiment_cycle", "get_deep_market_insight"],
         "description": "0-100情绪周期状态机、完整连板天梯与分层晋级率、涨停/炸板/跌停/昨涨停四池明细、主线生命周期、监管红线与龙虎榜",
     },
     "trend": {
         "page_id": "trend",
         "label": "趋势与左右侧",
         "route": "/trend",
-        "tools": ["get_trend_and_rotation", "get_macro_timing", "get_market_cycle_resonance", "analyze_left_right"],
+        "tools": ["get_trend_and_rotation", "get_deep_market_insight", "get_macro_timing", "get_market_cycle_resonance", "analyze_left_right"],
         "description": "多指数趋势周期、市场宽度曲线、五维顶底共振温度计、大小盘/成长价值风格轮动、申万行业RRG象限与个股左右侧评测",
     },
     "national": {
@@ -130,6 +131,7 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
         "route": "/review",
         "tools": [
             "get_daily_review",
+            "get_deep_market_insight",
             "get_portfolio_performance_analytics",
             "get_sentiment_cycle",
             "get_anomaly_and_capital",

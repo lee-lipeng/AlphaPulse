@@ -3,17 +3,24 @@
  */
 
 import { buildApiUrl } from "./env";
+import { consumeSSEStream } from "./sse";
 import type {
   AgentReportEvent,
   AnomalyCapitalResponse,
   ArchivedResearchReportItem,
   AuctionAnalysisResponse,
+  AutoSyncStatusResponse,
   AutomationStatusResponse,
+  BacktestHeatmapResponse,
+  BacktestWalkForwardResponse,
   CffexInstitutionsResponse,
+  CommandDeckResponse,
   DailyReviewResponse,
   DataLakeHealthResponse,
   DebateDossierMeta,
+  DeepMarketInsightResponse,
   FuyaoMcpProbeResponse,
+  HistoryRhymesResponse,
   IntradayOverviewResponse,
   IntradaySignalHistoryResponse,
   IntradayStrategySignal,
@@ -40,6 +47,7 @@ import type {
   OptionsOverviewResponse,
   PersonalBriefResponse,
   PluginItem,
+  PluginLoadError,
   PortfolioAnalyticsResponse,
   PositionSizeResult,
   PreMarketPlanResponse,
@@ -47,6 +55,7 @@ import type {
   ProviderHealthItem,
   QuoteSnapshot,
   ResearchCalibrationStats,
+  ReviewCalendarResponse,
   ScreenerRunResponse,
   ScreenerStrategiesResponse,
   SecuritySearchItem,
@@ -56,14 +65,16 @@ import type {
   StockFundamentalsResponse,
   StockRiskRadar,
   StockTradePlanResponse,
-  BacktestHeatmapResponse,
-  BacktestWalkForwardResponse,
+  StockWorkspaceResponse,
   StrategyBacktestResponse,
   StrategyDsl,
   StructuralAlertRuleItem,
+  SystemDiagnosticsResponse,
   SystemHealth,
+  ThemeLeadersResponse,
   TradeExecutionImportResponse,
   TradeExecutionItem,
+  TradePlanAdoptResponse,
   TrendOverviewResponse,
   WatchlistEntry,
   WatchlistImportResponse,
@@ -291,7 +302,7 @@ export const api = {
   getWatchlistExportUrl: (fmt: "ebk" | "ths" | "csv" = "ebk", groupName?: string) => {
     const qs = new URLSearchParams({ fmt });
     if (groupName && groupName !== "ALL") qs.set("group_name", groupName);
-    return `/api/v1/watchlist/export?${qs.toString()}`;
+    return buildApiUrl(`/api/v1/watchlist/export?${qs.toString()}`);
   },
 
   // === AI 网关（LiteLLM + Magpie） ===
@@ -365,7 +376,10 @@ export const api = {
       { method: "POST" }
     ),
   getPlugins: (opts?: RequestOptions) =>
-    requestJson<{ plugins_dir: string; items: PluginItem[] }>("/api/v1/system/plugins", opts),
+    requestJson<{ plugins_dir: string; items: PluginItem[]; load_errors?: PluginLoadError[] }>(
+      "/api/v1/system/plugins",
+      opts
+    ),
   togglePlugin: (category: string, pluginId: string, enabled: boolean) =>
     requestJson<{ updated: boolean }>(
       `/api/v1/system/plugins/${encodeURIComponent(category)}/${encodeURIComponent(pluginId)}`,
@@ -379,6 +393,7 @@ export const api = {
       total: number;
       plugins_dir: string;
       items: PluginItem[];
+      load_errors?: PluginLoadError[];
     }>("/api/v1/system/plugins/reload", { method: "POST" }),
   syncSecurities: () =>
     requestJson<{ synced: number; source: string }>("/api/v1/system/sync/securities", {
@@ -432,11 +447,14 @@ export const api = {
   getAnomalyCapital: (opts?: RequestOptions) =>
     requestJson<AnomalyCapitalResponse>("/api/v1/short-term/anomaly-capital", opts),
 
-  getSentimentLadder: (opts?: RequestOptions) =>
-    requestJson<SentimentLadderResponse>("/api/v1/short-term/sentiment-ladder", {
-      timeoutMs: 30_000,
-      ...opts,
-    }),
+  getSentimentLadder: (opts?: RequestOptions, excludeSt?: boolean) =>
+    requestJson<SentimentLadderResponse>(
+      `/api/v1/short-term/sentiment-ladder${excludeSt !== undefined ? `?exclude_st=${excludeSt}` : ""}`,
+      {
+        timeoutMs: 30_000,
+        ...opts,
+      }
+    ),
 
   getDailyReview: (tradeDate?: string, opts?: RequestOptions) =>
     requestJson<DailyReviewResponse>(
@@ -513,6 +531,8 @@ export const api = {
       importance?: string;
       sentiment?: string;
       source?: string;
+      category?: string;
+      hide_noise?: boolean;
       keyword?: string;
       symbol?: string;
       refresh?: boolean;
@@ -523,6 +543,8 @@ export const api = {
     if (params?.importance) qs.set("importance", params.importance);
     if (params?.sentiment) qs.set("sentiment", params.sentiment);
     if (params?.source) qs.set("source", params.source);
+    if (params?.category) qs.set("category", params.category);
+    if (params?.hide_noise !== undefined) qs.set("hide_noise", String(params.hide_noise));
     if (params?.keyword) qs.set("keyword", params.keyword);
     if (params?.symbol) qs.set("symbol", params.symbol);
     if (params?.refresh) qs.set("refresh", "true");
@@ -662,7 +684,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getTradeExecutionsExportUrl: () => "/api/v1/research/portfolio/executions/export",
+  getTradeExecutionsExportUrl: () => buildApiUrl("/api/v1/research/portfolio/executions/export"),
 
   getPortfolioAnalytics: (windowDays = 180, opts?: RequestOptions) =>
     requestJson<PortfolioAnalyticsResponse>(
@@ -988,10 +1010,117 @@ export const api = {
       body: JSON.stringify({ backfill_days: backfillDays, products: products ?? null }),
       timeoutMs: 60_000,
     }),
+
+  // === v4.0 高价值聚合与实战新功能接口 ===
+  getCommandDeck: (opts?: RequestOptions) =>
+    requestJson<CommandDeckResponse>("/api/v1/market/command-deck", opts),
+
+  getDeepMarketInsight: (
+    params?: { trade_date?: string; lookback_days?: number },
+    opts?: RequestOptions
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.trade_date) q.set("trade_date", params.trade_date);
+    if (params?.lookback_days) q.set("lookback_days", String(params.lookback_days));
+    const qs = q.toString();
+    return requestJson<DeepMarketInsightResponse>(
+      `/api/v1/market/deep-insight${qs ? `?${qs}` : ""}`,
+      opts
+    );
+  },
+
+  reconcileSentimentHistory: (force = true, lookbackDays = 45, opts?: RequestOptions) =>
+    requestJson<{
+      purged_corrupt: number;
+      reconciled_official: number;
+      reconciled_lake: number;
+      total_verified: number;
+      latest_date: string;
+    }>(
+      `/api/v1/market/reconcile-sentiment?force=${force}&lookback_days=${lookbackDays}`,
+      { method: "POST", timeoutMs: 45_000, ...opts }
+    ),
+
+  getAutoSyncStatus: (opts?: RequestOptions) =>
+    requestJson<AutoSyncStatusResponse>("/api/v1/market/auto-sync-status", opts),
+
+  triggerAutoSyncNow: (force = false, opts?: RequestOptions) =>
+    requestJson<AutoSyncStatusResponse>(`/api/v1/market/auto-sync-now?force=${force}`, {
+      method: "POST",
+      timeoutMs: 60_000,
+      ...opts,
+    }),
+
+  getStockWorkspace: (
+    symbol: string,
+    period: KlinePeriod = "day",
+    limit = 240,
+    adjust: "qfq" | "hfq" | "none" = "qfq",
+    forceRefresh = false,
+    opts?: RequestOptions
+  ) =>
+    requestJson<StockWorkspaceResponse>(
+      `/api/v1/market/stock-workspace/${encodeURIComponent(symbol)}?period=${encodeURIComponent(period)}&limit=${limit}&adjust=${adjust}&force_refresh=${forceRefresh}`,
+      opts
+    ),
+
+  getHistoryRhymes: (
+    symbol: string,
+    window = 20,
+    forwardDays = 10,
+    topK = 5,
+    opts?: RequestOptions
+  ) =>
+    requestJson<HistoryRhymesResponse>(
+      `/api/v1/market/history-rhymes/${encodeURIComponent(symbol)}?window=${window}&forward_days=${forwardDays}&top_k=${topK}`,
+      opts
+    ),
+
+  getThemeLeaders: (
+    params: { concept?: string; symbol?: string; limit?: number },
+    opts?: RequestOptions
+  ) => {
+    const q = new URLSearchParams();
+    if (params.concept) q.set("concept", params.concept);
+    if (params.symbol) q.set("symbol", params.symbol);
+    if (params.limit) q.set("limit", String(params.limit));
+    return requestJson<ThemeLeadersResponse>(`/api/v1/market/theme-leaders?${q.toString()}`, opts);
+  },
+
+  adoptTradePlan: (payload: {
+    symbol: string;
+    entry_price: number;
+    stop_loss: number;
+    target_price?: number | null;
+    shares?: number;
+    thesis?: string;
+    strategy_tag?: string;
+    add_to_watchlist?: boolean;
+    add_to_portfolio?: boolean;
+    record_journal?: boolean;
+  }) =>
+    requestJson<TradePlanAdoptResponse>("/api/v1/research/trade-plan/adopt", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getReviewCalendar: (year?: number, month?: number, opts?: RequestOptions) => {
+    const q = new URLSearchParams();
+    if (year) q.set("year", String(year));
+    if (month) q.set("month", String(month));
+    const qs = q.toString();
+    return requestJson<ReviewCalendarResponse>(
+      `/api/v1/research/review/calendar${qs ? `?${qs}` : ""}`,
+      opts
+    );
+  },
+
+  getSystemDiagnostics: (opts?: RequestOptions) =>
+    requestJson<SystemDiagnosticsResponse>("/api/v1/system/diagnostics", opts),
 };
 
 /**
- * 消费 SSE 流式 AI 个股诊股事件。
+ * 消费 SSE 流式 AI 个股诊股事件（统一健壮 consumeSSEStream）。
  */
 export async function streamStockDiagnosis(
   params: { symbol: string; question?: string; tier?: "default" | "fast" | "reasoning" },
@@ -1003,67 +1132,29 @@ export async function streamStockDiagnosis(
   },
   signal?: AbortSignal
 ): Promise<void> {
-  const resp = await fetch(buildApiUrl("/api/v1/ai/diagnose/stream"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
+  await consumeSSEStream({
+    path: "/api/v1/ai/diagnose/stream",
+    body: params,
     signal,
-  });
-  if (!resp.ok || !resp.body) {
-    let errMsg = `HTTP ${resp.status}`;
-    try {
-      const body = (await resp.json()) as { detail?: string };
-      if (body.detail) errMsg = body.detail;
-    } catch {
-      // ignore
-    }
-    handlers.onError(errMsg);
-    return;
-  }
-
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      const jsonStr = trimmed.slice(5).trim();
-      if (!jsonStr) continue;
-      try {
-        const evt = JSON.parse(jsonStr) as {
-          type: string;
-          content?: string;
-          message?: string;
-          model?: string;
-          gateway_mode?: string;
-          provenance?: Record<string, string>;
-        };
-        if (evt.type === "meta" && handlers.onMeta) {
-          handlers.onMeta({
-            model: evt.model || "",
-            gateway_mode: evt.gateway_mode || "",
-            provenance: evt.provenance || {},
-          });
-        } else if (evt.type === "delta" && evt.content) {
-          handlers.onDelta(evt.content);
-        } else if (evt.type === "error") {
-          handlers.onError(evt.message || "AI 分析流中断");
-        } else if (evt.type === "done" && handlers.onDone) {
-          handlers.onDone();
-        }
-      } catch {
-        // 忽略不完整行
+    onError: handlers.onError,
+    onUnexpectedClose: () => handlers.onError("AI 诊股流意外断开，输出可能未完整"),
+    onEvent: (evt) => {
+      const t = String(evt.type || "");
+      if (t === "meta" && handlers.onMeta) {
+        handlers.onMeta({
+          model: String(evt.model || ""),
+          gateway_mode: String(evt.gateway_mode || ""),
+          provenance: (evt.provenance as Record<string, string>) || {},
+        });
+      } else if (t === "delta" && evt.content) {
+        handlers.onDelta(String(evt.content));
+      } else if (t === "error") {
+        handlers.onError(String(evt.message || "AI 分析流中断"));
+      } else if (t === "done" && handlers.onDone) {
+        handlers.onDone();
       }
-    }
-  }
+    },
+  });
 }
 
 /**
@@ -1079,67 +1170,29 @@ export async function streamDailyReviewAI(
   },
   signal?: AbortSignal
 ): Promise<void> {
-  const resp = await fetch(buildApiUrl("/api/v1/short-term/review/ai-stream"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
+  await consumeSSEStream({
+    path: "/api/v1/short-term/review/ai-stream",
+    body: params,
     signal,
-  });
-  if (!resp.ok || !resp.body) {
-    let errMsg = `HTTP ${resp.status}`;
-    try {
-      const body = (await resp.json()) as { detail?: string };
-      if (body.detail) errMsg = body.detail;
-    } catch {
-      // ignore
-    }
-    handlers.onError(errMsg);
-    return;
-  }
-
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      const jsonStr = trimmed.slice(5).trim();
-      if (!jsonStr) continue;
-      try {
-        const evt = JSON.parse(jsonStr) as {
-          type: string;
-          content?: string;
-          message?: string;
-          model?: string;
-          gateway_mode?: string;
-          trade_date?: string;
-        };
-        if (evt.type === "meta" && handlers.onMeta) {
-          handlers.onMeta({
-            model: evt.model || "",
-            gateway_mode: evt.gateway_mode || "",
-            trade_date: evt.trade_date || "",
-          });
-        } else if (evt.type === "delta" && evt.content) {
-          handlers.onDelta(evt.content);
-        } else if (evt.type === "error") {
-          handlers.onError(evt.message || "AI 复盘流中断");
-        } else if (evt.type === "done" && handlers.onDone) {
-          handlers.onDone();
-        }
-      } catch {
-        // ignore
+    onError: handlers.onError,
+    onUnexpectedClose: () => handlers.onError("AI 复盘流意外断开，输出可能未完整"),
+    onEvent: (evt) => {
+      const t = String(evt.type || "");
+      if (t === "meta" && handlers.onMeta) {
+        handlers.onMeta({
+          model: String(evt.model || ""),
+          gateway_mode: String(evt.gateway_mode || ""),
+          trade_date: String(evt.trade_date || ""),
+        });
+      } else if (t === "delta" && evt.content) {
+        handlers.onDelta(String(evt.content));
+      } else if (t === "error") {
+        handlers.onError(String(evt.message || "AI 复盘流中断"));
+      } else if (t === "done" && handlers.onDone) {
+        handlers.onDone();
       }
-    }
-  }
+    },
+  });
 }
 
 /**
@@ -1156,51 +1209,27 @@ export async function streamMultiAgentDebate(
   },
   signal?: AbortSignal
 ): Promise<void> {
-  const resp = await fetch(buildApiUrl("/api/v1/agents/debate/stream"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
+  await consumeSSEStream({
+    path: "/api/v1/agents/debate/stream",
+    body: params,
     signal,
-  });
-  if (!resp.ok || !resp.body) {
-    handlers.onError(`HTTP ${resp.status}`);
-    return;
-  }
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      const jsonStr = trimmed.slice(5).trim();
-      if (!jsonStr) continue;
-      try {
-        const evt = JSON.parse(jsonStr) as Record<string, unknown>;
-        const t = String(evt.type || "");
-        if (t === "stage" && handlers.onStage) {
-          handlers.onStage(String(evt.stage || ""), String(evt.message || ""));
-        } else if (t === "dossier" && handlers.onDossier) {
-          handlers.onDossier(evt as unknown as DebateDossierMeta);
-        } else if (t === "agent_report") {
-          handlers.onReport(evt as unknown as AgentReportEvent);
-        } else if (t === "error") {
-          handlers.onError(String(evt.message || "多角色辩论流中断"));
-        } else if (t === "done" && handlers.onDone) {
-          handlers.onDone(String(evt.engine_mode || "quant"));
-        }
-      } catch {
-        // ignore
+    onError: handlers.onError,
+    onUnexpectedClose: () => handlers.onError("多角色辩论流意外断开，部分节点报告未完成"),
+    onEvent: (evt) => {
+      const t = String(evt.type || "");
+      if (t === "stage" && handlers.onStage) {
+        handlers.onStage(String(evt.stage || ""), String(evt.message || ""));
+      } else if (t === "dossier" && handlers.onDossier) {
+        handlers.onDossier(evt as unknown as DebateDossierMeta);
+      } else if (t === "agent_report") {
+        handlers.onReport(evt as unknown as AgentReportEvent);
+      } else if (t === "error") {
+        handlers.onError(String(evt.message || "多角色辩论流中断"));
+      } else if (t === "done" && handlers.onDone) {
+        handlers.onDone(String(evt.engine_mode || "quant"));
       }
-    }
-  }
+    },
+  });
 }
 
 /**
@@ -1246,76 +1275,52 @@ export async function streamCopilotChat(
   },
   signal?: AbortSignal
 ): Promise<void> {
-  const resp = await fetch(buildApiUrl("/api/v1/agents/copilot/stream"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(params),
+  await consumeSSEStream({
+    path: "/api/v1/agents/copilot/stream",
+    body: params,
     signal,
-  });
-  if (!resp.ok || !resp.body) {
-    handlers.onError(`HTTP ${resp.status}`);
-    return;
-  }
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      const jsonStr = trimmed.slice(5).trim();
-      if (!jsonStr) continue;
-      try {
-        const evt = JSON.parse(jsonStr) as Record<string, unknown>;
-        const t = String(evt.type || "");
-        if (t === "meta" && handlers.onMeta) {
-          handlers.onMeta({
-            model: String(evt.model || ""),
-            gateway_mode: String(evt.gateway_mode || ""),
-            tool_mode: String(evt.tool_mode || "function_call"),
-            available_tools: Number(evt.available_tools || 0),
-            page_id: String(evt.page_id || ""),
-            page_label: String(evt.page_label || ""),
-          });
-        } else if (t === "tool_start" && handlers.onToolStart) {
-          handlers.onToolStart({
-            call_id: String(evt.call_id || ""),
-            tool: String(evt.tool || ""),
-            label: String(evt.label || evt.tool || ""),
-            arguments: (evt.arguments as Record<string, unknown>) || {},
-          });
-        } else if (t === "tool_result" && handlers.onToolResult) {
-          handlers.onToolResult({
-            call_id: String(evt.call_id || ""),
-            tool: String(evt.tool || ""),
-            label: String(evt.label || evt.tool || ""),
-            ok: Boolean(evt.ok),
-            duration_ms: Number(evt.duration_ms || 0),
-            summary: evt.summary ? String(evt.summary) : undefined,
-            error: evt.error ? String(evt.error) : undefined,
-          });
-        } else if (t === "delta" && evt.content) {
-          handlers.onDelta(String(evt.content));
-        } else if (t === "error") {
-          handlers.onError(String(evt.message || "Copilot 响应中断"));
-        } else if (t === "done" && handlers.onDone) {
-          handlers.onDone({
-            mode: evt.mode ? String(evt.mode) : undefined,
-            tool_calls_count:
-              evt.tool_calls_count != null ? Number(evt.tool_calls_count) : undefined,
-            used_tools: Array.isArray(evt.used_tools) ? (evt.used_tools as string[]) : undefined,
-          });
-        }
-      } catch {
-        // ignore
+    onError: handlers.onError,
+    onUnexpectedClose: () => handlers.onError("Copilot 流式连接意外中断"),
+    onEvent: (evt) => {
+      const t = String(evt.type || "");
+      if (t === "meta" && handlers.onMeta) {
+        handlers.onMeta({
+          model: String(evt.model || ""),
+          gateway_mode: String(evt.gateway_mode || ""),
+          tool_mode: String(evt.tool_mode || "function_call"),
+          available_tools: Number(evt.available_tools || 0),
+          page_id: String(evt.page_id || ""),
+          page_label: String(evt.page_label || ""),
+        });
+      } else if (t === "tool_start" && handlers.onToolStart) {
+        handlers.onToolStart({
+          call_id: String(evt.call_id || ""),
+          tool: String(evt.tool || ""),
+          label: String(evt.label || evt.tool || ""),
+          arguments: (evt.arguments as Record<string, unknown>) || {},
+        });
+      } else if (t === "tool_result" && handlers.onToolResult) {
+        handlers.onToolResult({
+          call_id: String(evt.call_id || ""),
+          tool: String(evt.tool || ""),
+          label: String(evt.label || evt.tool || ""),
+          ok: Boolean(evt.ok),
+          duration_ms: Number(evt.duration_ms || 0),
+          summary: evt.summary ? String(evt.summary) : undefined,
+          error: evt.error ? String(evt.error) : undefined,
+        });
+      } else if (t === "delta" && evt.content) {
+        handlers.onDelta(String(evt.content));
+      } else if (t === "error") {
+        handlers.onError(String(evt.message || "Copilot 响应中断"));
+      } else if (t === "done" && handlers.onDone) {
+        handlers.onDone({
+          mode: evt.mode ? String(evt.mode) : undefined,
+          tool_calls_count:
+            evt.tool_calls_count != null ? Number(evt.tool_calls_count) : undefined,
+          used_tools: Array.isArray(evt.used_tools) ? (evt.used_tools as string[]) : undefined,
+        });
       }
-    }
-  }
+    },
+  });
 }

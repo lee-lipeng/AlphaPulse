@@ -569,9 +569,9 @@ export function OptionsDerivativesPage() {
 
   const policy = useRefreshPolicy("options");
 
-  // V4 局部独立查询：中金所品种/席位切换与期权到期月切换不再重拉整页 overview
+  // V4 局部独立查询：确保品种、席位与回溯窗口完整纳入 queryKey，彻底消除闭包旧缓存失配
   const overviewQuery = useQuery({
-    queryKey: ["options-overview", focusUnderlying, Number(windowDays)],
+    queryKey: ["options-overview", focusUnderlying, Number(windowDays), cffexVar, focusBroker],
     queryFn: ({ signal }) =>
       api.getOptionsOverview(
         {
@@ -638,24 +638,32 @@ export function OptionsDerivativesPage() {
   const inst = useDedicatedInst ? (instQuery.data ?? data?.cffex_institutions) : data?.cffex_institutions;
   const mkt = data?.market_summary;
 
-  const etfSort = useTableSort<EtfOptionDailyStatItem, EtfSortKey>(
-    data?.etf_daily_stats ?? [],
-    {
+  const etfExtractors = useMemo<
+    Record<EtfSortKey, (r: EtfOptionDailyStatItem) => number | null | undefined>
+  >(
+    () => ({
       total_volume: (r) => r.total_volume,
       total_oi: (r) => r.total_oi,
       volume_pcr: (r) => r.volume_pcr,
       oi_pcr: (r) => r.oi_pcr,
       qvix: (r) => r.qvix ?? -1,
       spot_pct_chg: (r) => r.spot_pct_chg ?? -999,
-    },
+    }),
+    []
+  );
+
+  const etfSort = useTableSort<EtfOptionDailyStatItem, EtfSortKey>(
+    data?.etf_daily_stats ?? [],
+    etfExtractors,
     "total_oi",
     "desc",
     "options-etf-sort"
   );
 
-  const brokerSort = useTableSort<CffexBrokerPositionItem, BrokerSortKey>(
-    inst?.brokers ?? [],
-    {
+  const brokerExtractors = useMemo<
+    Record<BrokerSortKey, (r: CffexBrokerPositionItem) => number | null | undefined>
+  >(
+    () => ({
       long_oi: (r) => r.long_oi,
       long_chg: (r) => r.long_chg,
       short_oi: (r) => r.short_oi,
@@ -663,7 +671,13 @@ export function OptionsDerivativesPage() {
       net_oi: (r) => r.net_oi,
       net_chg: (r) => r.net_chg,
       volume: (r) => r.volume,
-    },
+    }),
+    []
+  );
+
+  const brokerSort = useTableSort<CffexBrokerPositionItem, BrokerSortKey>(
+    inst?.brokers ?? [],
+    brokerExtractors,
     "net_chg",
     "desc",
     "options-broker-sort"
@@ -700,7 +714,7 @@ export function OptionsDerivativesPage() {
         title={
           <span className="inline-flex items-center gap-2">
             <Scale className="h-4 w-4 text-accent" />
-            每日股票期权与机构多空雷达
+            期权与期指多空数据
           </span>
         }
         meta={

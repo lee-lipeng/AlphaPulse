@@ -7,11 +7,14 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useBlocker, useNavigate } from "react-router-dom";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Download, Play, Plus, RefreshCw, Save, Send, Square, Trash2 } from "lucide-react";
+import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import { MarkdownLite } from "../components/ui/MarkdownLite";
+import { MarketDeepInsightCard } from "../components/widgets/MarketDeepInsightCard";
 import { PortfolioAnalyticsPanel } from "../components/widgets/PortfolioAnalyticsPanel";
 import { PreMarketBattlePlanPanel } from "../components/widgets/PreMarketBattlePlanPanel";
+import { ReviewCalendarCard } from "../components/widgets/ReviewCalendarCard";
 import {
   Button,
   ConfirmPopover,
@@ -47,6 +50,7 @@ const MISTAKE_TAGS = [
 
 export function DailyReviewPage() {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [selectedDate, setSelectedDate] = useState<string>("");
   const [note, setNote] = useState("");
   const [cleanNote, setCleanNote] = useState("");
@@ -81,18 +85,25 @@ export function DailyReviewPage() {
     return () => abortRef.current?.abort();
   }, []);
 
-  // 当加载到新的复盘交易日时同步本地编辑态
+  // 切换交易日时立即中止未完成的旧 AI 流，杜绝跨日串写
+  useEffect(() => {
+    abortRef.current?.abort();
+    setStreaming(false);
+  }, [selectedDate]);
+
+  // 当加载到新的复盘交易日时同步本地编辑态（并将空键结果写入精确日期缓存避免重复二次拉取）
   useEffect(() => {
     if (!data) return;
     if (syncedDateRef.current !== data.trade_date) {
       syncedDateRef.current = data.trade_date;
+      queryClient.setQueryData(["daily-review", data.trade_date], data);
       setSelectedDate(data.trade_date);
       setNote(data.user_note || "");
       setCleanNote(data.user_note || "");
       setAiText(data.ai_summary || "");
       setSavedAt("");
     }
-  }, [data]);
+  }, [data, queryClient]);
 
   const isDirty = Boolean(data && note !== cleanNote);
 
@@ -117,6 +128,7 @@ export function DailyReviewPage() {
         user_note: note,
         ai_summary: aiText || undefined,
       });
+      void queryClient.invalidateQueries({ queryKey: ["review-calendar"] });
       const nowStr = new Date().toLocaleTimeString("zh-CN", { hour12: false });
       setCleanNote(note);
       setSavedAt(nowStr);
@@ -221,6 +233,7 @@ export function DailyReviewPage() {
       setJReflection("");
       setJPlan("");
       await reviewQuery.refetch();
+      void queryClient.invalidateQueries({ queryKey: ["review-calendar"] });
       toast.ok("已记入交易错题本");
     } catch (err) {
       toast.error((err as Error).message || "新增日志失败");
@@ -231,6 +244,7 @@ export function DailyReviewPage() {
     try {
       await api.deleteJournalEntry(id);
       await reviewQuery.refetch();
+      void queryClient.invalidateQueries({ queryKey: ["review-calendar"] });
       toast.ok("交易日志记录已删除");
     } catch (err) {
       toast.error((err as Error).message || "删除日志失败");
@@ -357,6 +371,22 @@ export function DailyReviewPage() {
           </div>
         </div>
       )}
+
+      {/* v4.0 月度交易盈亏日历热力图与纪律体检：点击任意日期即可时空穿梭 */}
+      <ErrorBoundary resetKey="review-calendar">
+        <ReviewCalendarCard
+          selectedDate={selectedDate}
+          onSelectDate={(dt) => {
+            syncedDateRef.current = "";
+            setSelectedDate(dt);
+          }}
+        />
+      </ErrorBoundary>
+
+      {/* v5.0 跨日大盘走势、情绪周期背离与明日双情境推演剧本（跟随所选历史日时空回放） */}
+      <ErrorBoundary resetKey={`deep-insight-${selectedDate}`}>
+        <MarketDeepInsightCard tradeDate={selectedDate || undefined} />
+      </ErrorBoundary>
 
       {/* OPT-25：盘前作战图一屏聚合面板（08:30–09:30 自动展开，其余时段一键切换） */}
       <PreMarketBattlePlanPanel tradeDate={selectedDate || undefined} />
@@ -659,7 +689,7 @@ export function DailyReviewPage() {
 
           <form
             onSubmit={(e) => void handleAddJournal(e)}
-            className="grid grid-cols-1 gap-2.5 border-b border-line p-3.5 sm:grid-cols-6"
+            className="grid grid-cols-1 gap-2.5 border-b border-line p-3.5 sm:grid-cols-2 lg:grid-cols-6"
           >
             <Input
               mono
@@ -702,7 +732,7 @@ export function DailyReviewPage() {
               aria-label="交易复盘反思"
               className="sm:col-span-2"
             />
-            <div className="flex items-center justify-between gap-2 sm:col-span-6">
+            <div className="flex items-center justify-between gap-2 sm:col-span-2 lg:col-span-6">
               <Input
                 value={jPlan}
                 onChange={(e) => setJPlan(e.target.value)}

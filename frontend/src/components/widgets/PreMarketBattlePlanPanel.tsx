@@ -149,7 +149,9 @@ export function PreMarketBattlePlanPanel({
                       )}
                       今日开盘策略基调
                     </span>
-                    <span className="num text-2xs text-faint">截至 {plan.as_of.slice(11)}</span>
+                    <span className="num text-2xs text-faint">
+                      截至 {plan.as_of.includes("收盘") ? plan.as_of : plan.as_of.slice(11)}
+                    </span>
                   </div>
                   <p className="mt-1.5 text-xs leading-relaxed font-medium text-fg">
                     {plan.opening_tone.headline}

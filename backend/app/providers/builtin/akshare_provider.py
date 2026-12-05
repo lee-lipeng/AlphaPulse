@@ -98,6 +98,14 @@ class AkShareProvider(BaseDataProvider):
             def _sync_index() -> Any:
                 import akshare as ak
 
+                fn = getattr(ak, "index_zh_daily_em", None)
+                if callable(fn):
+                    return fn(
+                        symbol=norm.code,
+                        period="daily",
+                        start_date=start_str,
+                        end_date=end_str,
+                    )
                 return ak.stock_zh_index_daily_em(
                     symbol=norm.tencent_code,
                     start_date=start_str,
@@ -138,7 +146,15 @@ class AkShareProvider(BaseDataProvider):
     async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
         """作为腾讯/扶摇之外的实时快照兜底（东财全市场快照过滤目标代码）。"""
         await self._bucket.acquire()
-        target_codes = {normalize_symbol(s).code: normalize_symbol(s) for s in symbols}
+        # stock_zh_a_spot_em 仅返回 A 股个股，显式过滤指数标的防止 000001.SH(上证指数) 与 000001.SZ(平安银行) 撞码
+        target_codes: dict[str, Any] = {}
+        for s in symbols:
+            n = normalize_symbol(s)
+            if n.is_index or n.board.value == "index":
+                continue
+            target_codes[n.code] = n
+        if not target_codes:
+            return []
 
         def _sync_spot() -> Any:
             import akshare as ak

@@ -11,7 +11,13 @@ from app.container import AppContainer
 from app.core.config import Settings
 from app.core.plugin_manager import PluginCategory, PluginDescriptor
 from app.main import create_app
-from app.providers.base import BaseDataProvider, DailyBar, DataCapability, QuoteSnapshot
+from app.providers.base import (
+    BaseDataProvider,
+    DailyBar,
+    DataCapability,
+    QuoteSnapshot,
+    SecurityInfo,
+)
 
 
 class _MockShortTermQuoteProvider(BaseDataProvider):
@@ -24,7 +30,27 @@ class _MockShortTermQuoteProvider(BaseDataProvider):
         DataCapability.SPOT_QUOTE,
         DataCapability.DAILY_BAR,
         DataCapability.INDEX_DAILY_BAR,
+        DataCapability.SECURITY_LIST,
     }
+
+    async def fetch_security_list(self) -> list[SecurityInfo]:
+        themes = ["半导体/芯片", "人工智能", "人形机器人"]
+        out: list[SecurityInfo] = []
+        for idx in range(520):
+            code = f"{600000 + idx:06d}"
+            out.append(
+                SecurityInfo(
+                    symbol=f"{code}.SH",
+                    code=code,
+                    name=f"测试{idx:03d}",
+                    exchange="SH",
+                    board="main",
+                    industry=themes[idx % len(themes)],
+                    is_st=False,
+                    is_index=False,
+                )
+            )
+        return out
 
     async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
         out: list[QuoteSnapshot] = []

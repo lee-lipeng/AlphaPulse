@@ -43,6 +43,11 @@ class FeishuNotifier(BaseNotifier):
     channel_type = "feishu"
     display_name = "飞书机器人 (Card 2.0 首选)"
     description = "支持飞书群机器人加签校验与高信息密度交互卡片（红涨绿跌指标网格 + 一键跳转）"
+    config_schema = (
+        {"key": "webhook_url", "label": "Webhook URL", "type": "url", "required": True, "secret": True, "placeholder": "https://open.feishu.cn/open-apis/bot/v2/hook/..."},
+        {"key": "secret", "label": "签名密钥 Secret", "type": "password", "required": False, "secret": True, "placeholder": "可选，开启签名校验时填写"},
+    )
+    secret_fields = frozenset({"webhook_url", "secret"})
 
     def validate_config(self, config: dict[str, Any]) -> None:
         webhook_url = str(config.get("webhook_url") or "").strip()

@@ -15,9 +15,15 @@ from typing import Any
 
 import httpx
 
-from app.core.calendar import CN_TZ
-from app.core.http import create_direct_async_client
-from app.core.symbol import CORE_INDICES, NormalizedSymbol, normalize_symbol
+from app.core.calendar import CN_TZ, trading_calendar
+from app.core.http import MultiHostRotator, create_direct_async_client, get_json_with_host_failover
+from app.core.symbol import (
+    CORE_INDICES,
+    NormalizedSymbol,
+    normalize_symbol,
+    safe_float,
+    safe_opt_float,
+)
 from app.providers.base import (
     BaseDataProvider,
     DailyBar,
@@ -45,6 +51,15 @@ class TencentQuoteProvider(BaseDataProvider):
 
     def __init__(self) -> None:
         self._bucket = AsyncTokenBucket(rate_per_sec=24.0, capacity=48, jitter_sec=0.005)
+        # 多节点健康轮换：ifzq.gtimg.cn 无 web.ifzq 501 JS 拦截，sqt.gtimg.cn 作为 qt 镜像备援
+        self._spot_rotator = MultiHostRotator(
+            ["https://qt.gtimg.cn", "https://sqt.gtimg.cn"],
+            cooldown_sec=60.0,
+        )
+        self._ifzq_rotator = MultiHostRotator(
+            ["https://ifzq.gtimg.cn", "https://web.ifzq.gtimg.cn"],
+            cooldown_sec=180.0,
+        )
         self._client = create_direct_async_client(
             timeout_sec=4.5,
             connect_timeout_sec=1.8,
@@ -52,6 +67,31 @@ class TencentQuoteProvider(BaseDataProvider):
             max_keepalive_connections=20,
             headers={"Referer": "https://gu.qq.com/"},
         )
+
+    async def _fetch_spot_chunk_text(
+        self, chunk_codes: list[str], *, timeout_sec: float = 3.2
+    ) -> str:
+        """在 qt.gtimg.cn 与 sqt.gtimg.cn 之间自动故障转移拉取腾讯盘口原文。"""
+        query_path = f"/q={','.join(chunk_codes)}"
+        last_exc: Exception | None = None
+        for idx, host in enumerate(self._spot_rotator.ordered_hosts()):
+            try:
+                resp = await self._client.get(
+                    f"{host}{query_path}",
+                    timeout=httpx.Timeout(timeout_sec, connect=1.5),
+                )
+                resp.raise_for_status()
+                text = resp.content.decode("gbk", errors="ignore")
+                if "=" not in text:
+                    raise ValueError(f"腾讯盘口返回空或非法正文 ({host})")
+                self._spot_rotator.mark_success(host)
+                return text
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                self._spot_rotator.mark_failure(host)
+                if idx == 0:
+                    await asyncio.sleep(0.06)
+        raise last_exc or RuntimeError("腾讯实时行情全部镜像节点不可用")
 
     def _parse_quote_chunk(
         self, text: str, norm_map: dict[str, NormalizedSymbol]
@@ -124,6 +164,32 @@ class TencentQuoteProvider(BaseDataProvider):
                 else (round((price - prev_close) / prev_close * 100.0, 2) if prev_close > 0 else 0.0)
             )
 
+            quote_dt = trading_calendar.effective_quote_datetime(now_dt)
+            if len(parts) > 30:
+                raw_ts = parts[30].strip()
+                digits_ts = "".join(ch for ch in raw_ts if ch.isdigit())
+                if len(digits_ts) >= 14:
+                    try:
+                        y_i = int(digits_ts[:4])
+                        m_i = int(digits_ts[4:6])
+                        d_i = int(digits_ts[6:8])
+                        hh_s = digits_ts[8:10]
+                        mm_s = digits_ts[10:12]
+                        ss_s = digits_ts[12:14]
+                        if f"{hh_s}{mm_s}{ss_s}" > "150000":
+                            hh_s, mm_s, ss_s = "15", "00", "00"
+                        quote_dt = datetime(
+                            y_i, m_i, d_i, int(hh_s), int(mm_s), int(ss_s), tzinfo=CN_TZ
+                        )
+                    except ValueError:
+                        pass
+
+            # Tencent qt.gtimg.cn 字段规范：parts[39] 为滚动市盈率 PE(TTM)，与同花顺扶摇 pe_ttm 一致
+            pe_val = (
+                (_to_opt_float(parts[39]) if len(parts) > 39 else None)
+                or (_to_opt_float(parts[52]) if len(parts) > 52 else None)
+            )
+
             snapshots.append(
                 QuoteSnapshot(
                     symbol=norm.standard,
@@ -138,7 +204,7 @@ class TencentQuoteProvider(BaseDataProvider):
                     volume=volume,
                     amount=amount,
                     turnover_rate=_to_opt_float(parts[38]) if len(parts) > 38 else None,
-                    pe_ttm=_to_opt_float(parts[39]) if len(parts) > 39 else None,
+                    pe_ttm=pe_val,
                     circ_mv=_to_opt_float(parts[44]) if len(parts) > 44 else None,
                     total_mv=_to_opt_float(parts[45]) if len(parts) > 45 else None,
                     pb=_to_opt_float(parts[46]) if len(parts) > 46 else None,
@@ -151,7 +217,7 @@ class TencentQuoteProvider(BaseDataProvider):
                     bids=bids,
                     asks=asks,
                     source=self.provider_id,
-                    updated_at=now_dt,
+                    updated_at=quote_dt,
                 )
             )
         return snapshots
@@ -173,36 +239,24 @@ class TencentQuoteProvider(BaseDataProvider):
 
         chunks = [t_codes[i : i + 80] for i in range(0, len(t_codes), 80)]
 
-        # 小批量走轻量串行限流；大批量（如全市场 5300+ 股票）走受控并发信号量 + 单分片快速超时重试保护
+        # 小批量走多节点健康容灾；大批量（如全市场 5300+ 股票）走受控并发信号量 + 双镜像自动故障转移
         if len(chunks) <= 3:
             results: list[QuoteSnapshot] = []
             for ch in chunks:
                 await self._bucket.acquire()
-                resp = await self._client.get(f"https://qt.gtimg.cn/q={','.join(ch)}")
-                resp.raise_for_status()
-                results.extend(self._parse_quote_chunk(resp.content.decode("gbk", errors="ignore"), norm_map))
+                text = await self._fetch_spot_chunk_text(ch, timeout_sec=3.5)
+                results.extend(self._parse_quote_chunk(text, norm_map))
             return results
 
-        sem = asyncio.Semaphore(14)
+        sem = asyncio.Semaphore(10)
 
         async def _pull_one(ch: list[str]) -> list[QuoteSnapshot]:
-            url = f"https://qt.gtimg.cn/q={','.join(ch)}"
             async with sem:
-                for attempt in range(2):
-                    try:
-                        resp = await self._client.get(
-                            url,
-                            timeout=httpx.Timeout(2.8 if attempt == 0 else 3.5, connect=1.5),
-                        )
-                        resp.raise_for_status()
-                        return self._parse_quote_chunk(
-                            resp.content.decode("gbk", errors="ignore"), norm_map
-                        )
-                    except Exception:  # noqa: BLE001
-                        if attempt == 0:
-                            continue
-                        return []
-            return []
+                try:
+                    text = await self._fetch_spot_chunk_text(ch, timeout_sec=3.0)
+                    return self._parse_quote_chunk(text, norm_map)
+                except Exception:  # noqa: BLE001
+                    return []
 
         batch_lists = await asyncio.gather(*[_pull_one(c) for c in chunks], return_exceptions=True)
         merged: list[QuoteSnapshot] = []
@@ -227,11 +281,15 @@ class TencentQuoteProvider(BaseDataProvider):
 
         await self._bucket.acquire()
         adjust_mode = "" if (is_index or adjust == "none") else adjust
-        url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
         params = {"param": f"{t_code},day,{start_date.isoformat()},{end_date.isoformat()},{count},{adjust_mode}"}
-        resp = await self._client.get(url, params=params)
-        resp.raise_for_status()
-        payload: dict[str, Any] = resp.json()
+        payload = await get_json_with_host_failover(
+            self._client,
+            self._ifzq_rotator,
+            "/appstock/app/fqkline/get",
+            params=params,
+            per_try_timeout=3.8,
+            max_attempts=2,
+        )
 
         stock_node = (payload.get("data") or {}).get(t_code) or {}
         key_pref = f"{adjust_mode}day" if adjust_mode else "day"
@@ -251,19 +309,24 @@ class TencentQuoteProvider(BaseDataProvider):
         t_code = norm.tencent_code
         await self._bucket.acquire()
 
-        # 1. 当日分时 + 真实累计 VWAP 均价线
+        # 1. 当日分时 + 真实累计 VWAP 均价线（优先走 ifzq.gtimg.cn 避开 web.ifzq 501 JS 拦截）
         if period == "1m":
-            url = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
-            resp = await self._client.get(url, params={"code": t_code})
-            resp.raise_for_status()
-            payload = resp.json()
+            payload = await get_json_with_host_failover(
+                self._client,
+                self._ifzq_rotator,
+                "/appstock/app/minute/query",
+                params={"code": t_code},
+                per_try_timeout=3.5,
+                max_attempts=2,
+            )
             node = (payload.get("data") or {}).get(t_code) or {}
             min_data = (node.get("data") or {}).get("data") or []
-            trade_dt = str((node.get("data") or {}).get("date") or date.today().strftime("%Y%m%d"))
+            today_cn = trading_calendar.effective_data_trading_day()
+            trade_dt = str((node.get("data") or {}).get("date") or today_cn.strftime("%Y%m%d"))
             fmt_dt = (
                 f"{trade_dt[:4]}-{trade_dt[4:6]}-{trade_dt[6:8]}"
                 if len(trade_dt) == 8
-                else date.today().isoformat()
+                else today_cn.isoformat()
             )
 
             out: list[dict[str, Any]] = []
@@ -277,12 +340,14 @@ class TencentQuoteProvider(BaseDataProvider):
                 if len(seg) < 3:
                     continue
                 hhmm = seg[0].zfill(4)
+                if not (("0930" <= hhmm <= "1130") or ("1300" <= hhmm <= "1500")):
+                    continue
                 px = _to_float(seg[1])
                 cum_raw = _to_float(seg[2])
                 if px <= 0:
                     continue
                 vol_mult = 1.0 if is_star_sym else 100.0
-                if len(seg) >= 4 and _to_float(seg[3]) > 0 and cum_raw > 0:
+                if not norm.is_index and len(seg) >= 4 and _to_float(seg[3]) > 0 and cum_raw > 0:
                     cum_amt = _to_float(seg[3])
                     cand_shares_vwap = cum_amt / cum_raw
                     cand_lots_vwap = cum_amt / (cum_raw * 100.0)
@@ -291,30 +356,33 @@ class TencentQuoteProvider(BaseDataProvider):
                         if abs(cand_shares_vwap / px - 1.0) < abs(cand_lots_vwap / px - 1.0)
                         else 100.0
                     )
+                elif len(seg) >= 4 and _to_float(seg[3]) > 0:
+                    cum_amt = _to_float(seg[3])
                 else:
-                    cum_amt = cum_raw * vol_mult * px
+                    cum_amt = 0.0 if norm.is_index else (cum_raw * vol_mult * px)
                 cum_shares = cum_raw * vol_mult
                 delta_vol = max(0.0, cum_shares - prev_cum_shares)
                 delta_amt = max(0.0, cum_amt - prev_cum_amt)
-                raw_vwap = (
-                    cum_amt / cum_shares
-                    if cum_shares > 0 and cum_amt > 0
-                    else px
-                )
-                vwap = round(raw_vwap if (0.5 * px <= raw_vwap <= 1.5 * px) else px, 4)
                 o_px = prev_px if prev_px is not None else px
-                out.append(
-                    {
-                        "time": f"{fmt_dt} {hhmm[:2]}:{hhmm[2:]}",
-                        "open": o_px,
-                        "high": max(o_px, px),
-                        "low": min(o_px, px),
-                        "close": px,
-                        "volume": delta_vol,
-                        "amount": delta_amt,
-                        "vwap": vwap,
-                    }
-                )
+                row_item: dict[str, Any] = {
+                    "time": f"{fmt_dt} {hhmm[:2]}:{hhmm[2:]}",
+                    "open": o_px,
+                    "high": max(o_px, px),
+                    "low": min(o_px, px),
+                    "close": px,
+                    "volume": delta_vol,
+                    "amount": delta_amt,
+                }
+                if not norm.is_index:
+                    raw_vwap = (
+                        cum_amt / cum_shares
+                        if cum_shares > 0 and cum_amt > 0
+                        else px
+                    )
+                    row_item["vwap"] = round(
+                        raw_vwap if (0.70 * px <= raw_vwap <= 1.30 * px) else px, 4
+                    )
+                out.append(row_item)
                 prev_cum_shares = cum_shares
                 prev_cum_amt = cum_amt
                 prev_px = px
@@ -368,10 +436,14 @@ class TencentQuoteProvider(BaseDataProvider):
                 pass
 
             m_code = f"m{scale_num}"
-            url = "https://web.ifzq.gtimg.cn/appstock/app/kline/mkline"
-            resp = await self._client.get(url, params={"param": f"{t_code},{m_code},,{min(count, 320)}"})
-            resp.raise_for_status()
-            payload = resp.json()
+            payload = await get_json_with_host_failover(
+                self._client,
+                self._ifzq_rotator,
+                "/appstock/app/kline/mkline",
+                params={"param": f"{t_code},{m_code},,{min(count, 320)}"},
+                per_try_timeout=3.5,
+                max_attempts=2,
+            )
             node = (payload.get("data") or {}).get(t_code) or {}
             rows = node.get(m_code) or []
             out_min: list[dict[str, Any]] = []
@@ -405,13 +477,14 @@ class TencentQuoteProvider(BaseDataProvider):
         # 3. 周线 / 月线 (week / month)
         if period in ("week", "month"):
             adjust_mode = "" if (is_index or adjust == "none") else adjust
-            url = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-            resp = await self._client.get(
-                url,
+            payload = await get_json_with_host_failover(
+                self._client,
+                self._ifzq_rotator,
+                "/appstock/app/fqkline/get",
                 params={"param": f"{t_code},{period},,,{min(count, 260)},{adjust_mode}"},
+                per_try_timeout=3.8,
+                max_attempts=2,
             )
-            resp.raise_for_status()
-            payload = resp.json()
             node = (payload.get("data") or {}).get(t_code) or {}
             key_pref = f"{adjust_mode}{period}" if adjust_mode else period
             raw_rows = node.get(key_pref) or node.get(period) or []
@@ -530,16 +603,23 @@ class TencentQuoteProvider(BaseDataProvider):
                 data_node = resp.json().get("data") or {}
                 raw_list = data_node.get("data") or []
                 ticks: list[dict[str, Any]] = []
+                is_star_board = norm.standard.startswith(("688", "689"))
                 for row in raw_list[:limit]:
                     t_raw = str(row.get("t") or "").zfill(6)
                     t_fmt = f"{t_raw[:2]}:{t_raw[2:4]}:{t_raw[4:6]}" if len(t_raw) >= 6 else t_raw
                     px = _to_float(row.get("p")) / 1000.0
-                    vol_lots = int(_to_float(row.get("v")))
+                    raw_v = _to_float(row.get("v"))
                     bs_code = int(row.get("bs") or 4)
                     side = "B" if bs_code == 2 else ("S" if bs_code == 1 else "N")
-                    if px <= 0 or vol_lots <= 0:
+                    if px <= 0 or raw_v <= 0:
                         continue
-                    amt = round(px * vol_lots * 100.0, 2)
+                    # 东财 getStockFenShi 对科创板 688 返回股数，其余板块返回手数
+                    if is_star_board:
+                        vol_lots = max(1, int(round(raw_v / 100.0)))
+                        amt = round(px * raw_v, 2)
+                    else:
+                        vol_lots = int(round(raw_v))
+                        amt = round(px * raw_v * 100.0, 2)
                     ticks.append(
                         {
                             "time": t_fmt,
@@ -547,6 +627,7 @@ class TencentQuoteProvider(BaseDataProvider):
                             "volume_lots": vol_lots,
                             "amount": amt,
                             "side": side,
+                            "is_after_hours": t_fmt >= "15:01:00",
                             "is_large": amt >= 1_000_000.0,
                             "is_super_large": amt >= 5_000_000.0,
                         }
@@ -607,15 +688,8 @@ class TencentQuoteProvider(BaseDataProvider):
 
 
 def _to_float(val: Any) -> float:
-    try:
-        return float(val) if val not in (None, "", "-") else 0.0
-    except (TypeError, ValueError):
-        return 0.0
+    return safe_float(val, 0.0)
 
 
 def _to_opt_float(val: Any) -> float | None:
-    try:
-        v = float(val)
-        return v if v != 0.0 else None
-    except (TypeError, ValueError):
-        return None
+    return safe_opt_float(val, zero_as_none=True)

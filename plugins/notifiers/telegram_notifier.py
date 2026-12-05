@@ -52,6 +52,12 @@ class TelegramNotifier(BaseNotifier):
     channel_type = "telegram"
     display_name = "Telegram 机器人（插件）"
     description = "通过 Telegram Bot API 发送加密预警与复盘消息，支持自定义反代地址"
+    config_schema = (
+        {"key": "bot_token", "label": "Bot Token", "type": "password", "required": True, "secret": True, "placeholder": "123456:ABC-DEF..."},
+        {"key": "chat_id", "label": "Chat ID", "type": "text", "required": True, "placeholder": "个人/群组/频道 ID（如 -1001234567890）"},
+        {"key": "api_base", "label": "API 根地址（可选反代）", "type": "url", "required": False, "default": "https://api.telegram.org", "placeholder": "https://api.telegram.org"},
+    )
+    secret_fields = frozenset({"bot_token"})
 
     def validate_config(self, config: dict[str, Any]) -> None:
         token = str(config.get("bot_token") or "").strip()

@@ -5,10 +5,19 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
+from loguru import logger
 
 from app.container import get_container
 from app.core.calendar import trading_calendar
 from app.core.symbol import normalize_symbol
+from app.engines.market_insight import build_deep_market_insight
+from app.engines.sentiment_reconciler import reconcile_sentiment_history
+from app.engines.workbench_hub import (
+    build_command_deck,
+    build_stock_workspace,
+    get_theme_leaders,
+    match_history_rhymes,
+)
 from app.providers.router import AllProvidersFailedError
 from app.tools.facade import (
     query_core_indices,
@@ -46,9 +55,33 @@ async def get_market_breadth_distribution(
 
 @router.post("/sync-eod")
 async def trigger_eod_lake_sync() -> dict[str, Any]:
-    """手动触发全市场 5300+ A 股当日 OHLCV 与估值市值批量落湖（OPT-01）。"""
+    """手动触发全市场 5300+ A 股当日 OHLCV 与估值市值批量落湖，并联动刷新宽度与情绪周期（OPT-01）。"""
     c = get_container()
-    return await c.universe_engine.persist_eod_snapshot_to_lake()
+    res = await c.universe_engine.persist_eod_snapshot_to_lake(allow_intraday=True)
+    # 联动刷新市场宽度与历史情绪缓存，避免同步后宽度仍滞后
+    try:
+        from app.engines.auto_sync import compute_market_breadth_from_lake
+
+        await c.lake.run_async(lambda: compute_market_breadth_from_lake(c, lookback_days=35))
+        await c.cache.invalidate_prefix("market:deep_insight:")
+        await c.cache.invalidate_prefix("trend:")
+    except Exception:  # noqa: BLE001
+        pass
+    return res
+
+
+@router.get("/auto-sync-status")
+async def get_auto_sync_status() -> dict[str, Any]:
+    """查询全链路行情自动入库运行状态及各核心表的最新覆盖日期。"""
+    return await get_container().auto_sync.get_status()
+
+
+@router.post("/auto-sync-now")
+async def trigger_auto_sync_now(
+    force: bool = Query(False, description="是否强制重新核验全部环节"),
+) -> dict[str, Any]:
+    """可选手动触发一次后台全链路自动入库追平（默认系统已于启动、盘后与每30分钟自动执行）。"""
+    return await get_container().auto_sync.run_catchup_cycle(force=force, reason="manual")
 
 
 @router.get("/risk-radar/{symbol}")
@@ -125,7 +158,10 @@ async def get_kline_with_indicators(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AllProvidersFailedError:
+        raise
     except Exception as exc:
+        logger.exception(f"K 线计算或获取异常 [{symbol} {period}]: {exc}")
         raise HTTPException(status_code=503, detail=f"K 线数据获取失败 ({period}): {exc}") from exc
 
 
@@ -192,3 +228,93 @@ async def get_stock_fundamentals(symbol: str) -> dict[str, Any]:
         return await query_stock_fundamentals(c, symbol=symbol)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/command-deck")
+async def get_command_deck() -> dict[str, Any]:
+    """首页交易时钟智能驾驶舱聚合接口（按盘前/竞价/盘中/尾盘/盘后动态切换作战焦点）。"""
+    return await build_command_deck(get_container())
+
+
+@router.get("/stock-workspace/{symbol}")
+async def get_stock_workspace(
+    symbol: str,
+    period: str = Query("day", pattern="^(1m|5m|15m|30m|60m|day|week|month)$"),
+    limit: int = Query(240, ge=30, le=1000),
+    adjust: str = Query("qfq", pattern="^(qfq|hfq|none)$"),
+    force_refresh: bool = Query(False),
+) -> dict[str, Any]:
+    """个股一站式决策舱聚合接口（单次返回 K线+基本面+五周期共振+作战卡+账户本金）。"""
+    try:
+        return await build_stock_workspace(
+            get_container(),
+            symbol=symbol,
+            period=period,
+            limit=limit,
+            adjust=adjust,
+            force_refresh=force_refresh,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/history-rhymes/{symbol}")
+async def get_history_rhymes(
+    symbol: str,
+    window: int = Query(20, ge=10, le=40, description="用于相似形态匹配的回看 K 线窗口（交易日）"),
+    forward_days: int = Query(10, ge=5, le=20, description="匹配样本后续走势观察窗口（交易日）"),
+    top_k: int = Query(5, ge=3, le=8, description="返回最相似历史样本条数"),
+) -> dict[str, Any]:
+    """本地 DuckDB 历史相似 K 线与量价形态匹配器（纯 NumPy 毫秒级 T+3/5/10 真实收益扇形）。"""
+    try:
+        return await match_history_rhymes(
+            get_container(),
+            raw_symbol=symbol,
+            window=window,
+            forward_days=forward_days,
+            top_k=top_k,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/theme-leaders")
+async def get_same_theme_leaders(
+    concept: str = Query("", description="题材/行业名称（留空时根据 symbol 自动推断主题材）"),
+    symbol: str = Query("", description="参考焦点个股代码（用于标注当前标的身位与龙头差距）"),
+    limit: int = Query(16, ge=5, le=40),
+) -> dict[str, Any]:
+    """同题材四维身位比价雷达（涨停前排 / 20cm 弹性先锋 / 容量中军 / 后排跟随）。"""
+    try:
+        return await get_theme_leaders(
+            get_container(),
+            concept=concept,
+            symbol=symbol,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/deep-insight")
+async def get_deep_market_insight(
+    trade_date: str | None = Query(default=None, description="可选指定历史交易日 YYYY-MM-DD，留空默认最新"),
+    lookback_days: int = Query(25, ge=10, le=60, description="历史走势回看交易日数"),
+) -> dict[str, Any]:
+    """跨日行情深度研判（融合近5/10/20/60日指数趋势量价、情绪周期演化、指数与情绪背离、5日题材延续性与大资金动向）。"""
+    return await build_deep_market_insight(
+        get_container(),
+        trade_date=trade_date,
+        lookback_days=lookback_days,
+    )
+
+
+@router.post("/reconcile-sentiment")
+async def trigger_reconcile_sentiment(
+    force: bool = Query(True, description="是否强制重新核验最近官方四池与全市场日线情绪数据"),
+    lookback_days: int = Query(45, ge=15, le=90, description="校准回看交易日数"),
+) -> dict[str, Any]:
+    """手动触发历史情绪周期零虚构校准（清洗脏行 + 官方四池核验 + 本地 5300 股日线精算）。"""
+    c = get_container()
+    await c.cache.delete("sentiment_reconciler:checked")
+    return await reconcile_sentiment_history(c, lookback_days=lookback_days, force=force)

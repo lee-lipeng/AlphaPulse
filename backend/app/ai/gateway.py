@@ -52,17 +52,79 @@ class LLMGatewayService:
     def __init__(self, config_mgr: LLMConfigManager) -> None:
         self._cfg_mgr = config_mgr
         self._ua = f"alphapulse/{__version__} litellm"
+        self._usage_date: str = ""
+        self._daily_tokens_used: int = 0
+        self._daily_requests: int = 0
+
+    def _record_usage(self, tokens: int) -> None:
+        from app.core.calendar import trading_calendar
+
+        today = trading_calendar.today_cn().isoformat()
+        if today != self._usage_date:
+            self._usage_date = today
+            self._daily_tokens_used = 0
+            self._daily_requests = 0
+        self._daily_requests += 1
+        if tokens > 0:
+            self._daily_tokens_used += int(tokens)
+
+    def _check_budget(self) -> None:
+        from app.core.calendar import trading_calendar
+
+        today = trading_calendar.today_cn().isoformat()
+        if today != self._usage_date:
+            self._usage_date = today
+            self._daily_tokens_used = 0
+            self._daily_requests = 0
+        budget = int(self._cfg_mgr.current.daily_token_budget or 0)
+        if budget > 0 and self._daily_tokens_used >= budget:
+            raise RuntimeError(
+                f"当日 AI Token 预算已用尽 ({self._daily_tokens_used:,}/{budget:,})，可在系统配置调高预算或明日自动重置"
+            )
+
+    def get_usage_stats(self) -> dict[str, Any]:
+        """返回当日 AI Token 实际消耗与预算状态，供系统诊断面板展示。"""
+        from app.core.calendar import trading_calendar
+
+        today = trading_calendar.today_cn().isoformat()
+        used = self._daily_tokens_used if today == self._usage_date else 0
+        reqs = self._daily_requests if today == self._usage_date else 0
+        budget = int(self._cfg_mgr.current.daily_token_budget or 0)
+        return {
+            "date": today,
+            "tokens_used": used,
+            "requests": reqs,
+            "daily_token_budget": budget,
+            "utilization_pct": round(used / budget * 100.0, 2) if budget > 0 else 0.0,
+        }
 
     async def probe_magpie(self, gateway_url: str | None = None) -> dict[str, Any]:
         """探测本地 Magpie 网关存活状态并拉取其 `/v1/models` 模型池列表。"""
+        from app.core.net_guard import validate_outbound_url
+
         base = (gateway_url or self._cfg_mgr.current.magpie_gateway_url or "http://127.0.0.1:3425").rstrip("/")
+        try:
+            base = validate_outbound_url(
+                base, allow_http=True, allow_local=True, field_name="magpie_gateway_url"
+            ).rstrip("/")
+        except ValueError as exc:
+            return {
+                "online": False,
+                "gateway_url": base,
+                "v1_url": f"{base}/v1",
+                "models": [],
+                "message": str(exc),
+            }
         v1_url = base if base.endswith("/v1") else f"{base}/v1"
         headers = {"User-Agent": self._ua}
         if self._cfg_mgr.current.api_key:
             headers["Authorization"] = f"Bearer {self._cfg_mgr.current.api_key}"
 
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(3.5, connect=2.0)) as client:
+            # 显式关闭 trust_env，防止本机系统代理劫持 127.0.0.1:3425 本地 Magpie 探测请求
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(3.5, connect=2.0), trust_env=False
+            ) as client:
                 resp = await client.get(f"{v1_url}/models", headers=headers)
                 resp.raise_for_status()
                 payload = resp.json()
@@ -140,6 +202,7 @@ class LLMGatewayService:
         temperature: float = 0.3,
     ) -> dict[str, Any]:
         """执行一次非流式文本补全，返回正文与用量统计。"""
+        self._check_budget()
         litellm = _get_litellm()
         kwargs = self._resolve_call_kwargs(tier=tier, model_override=model_override)
         resp = await litellm.acompletion(
@@ -150,14 +213,19 @@ class LLMGatewayService:
         )
         content = resp.choices[0].message.content or ""
         usage = getattr(resp, "usage", None)
+        p_tok = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
+        c_tok = int(getattr(usage, "completion_tokens", 0) or 0) if usage else 0
+        t_tok = int(getattr(usage, "total_tokens", 0) or 0) if usage else 0
+        est_tok = t_tok or (p_tok + c_tok) or max(1, (sum(len(str(m.get("content") or "")) for m in messages) + len(content)) // 3)
+        self._record_usage(est_tok)
         return {
             "model": kwargs["model"],
             "gateway_mode": self._cfg_mgr.current.gateway_mode,
             "content": content,
             "usage": {
-                "prompt_tokens": getattr(usage, "prompt_tokens", 0) if usage else 0,
-                "completion_tokens": getattr(usage, "completion_tokens", 0) if usage else 0,
-                "total_tokens": getattr(usage, "total_tokens", 0) if usage else 0,
+                "prompt_tokens": p_tok,
+                "completion_tokens": c_tok,
+                "total_tokens": t_tok or est_tok,
             },
         }
 
@@ -179,6 +247,7 @@ class LLMGatewayService:
         question = user_question.strip() if user_question else "请基于上述实时行情、均线/MACD/KDJ/RSI/布林带、筹码分布近似与支撑压力位，给出客观的深度技术面诊断。"
         user_prompt = f"【确定性事实数据包】\n```json\n{context_json}\n```\n\n【分析指令】\n{question}"
 
+        self._check_budget()
         litellm = _get_litellm()
         kwargs = self._resolve_call_kwargs(tier=tier)
         logger.info(
@@ -193,11 +262,14 @@ class LLMGatewayService:
             stream=True,
             **kwargs,
         )
+        char_acc = len(user_prompt) // 3
         async for chunk in stream_resp:
             delta = chunk.choices[0].delta if chunk.choices else None
             text = getattr(delta, "content", None) if delta else None
             if text:
+                char_acc += max(1, len(text) // 2)
                 yield text
+        self._record_usage(char_acc)
 
     async def stream_chat_round(
         self,
@@ -214,6 +286,7 @@ class LLMGatewayService:
         - `{"type": "text", "content": "..."}`：实时增量正文 Token；
         - `{"type": "round_end", "content": "...", "tool_calls": [...], "model": "..."}`：本轮结束汇总。
         """
+        self._check_budget()
         litellm = _get_litellm()
         kwargs = self._resolve_call_kwargs(tier=tier, model_override=model_override)
         call_kwargs: dict[str, Any] = {
@@ -286,9 +359,14 @@ class LLMGatewayService:
                 item["id"] = f"call_{idx}"
             tool_calls_out.append(item)
 
+        full_text = "".join(text_parts)
+        prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
+        tc_chars = sum(len(it["function"]["arguments"]) for it in tool_calls_out)
+        self._record_usage(max(1, (prompt_chars + len(full_text) + tc_chars) // 3))
+
         yield {
             "type": "round_end",
-            "content": "".join(text_parts),
+            "content": full_text,
             "tool_calls": tool_calls_out,
             "model": kwargs["model"],
         }

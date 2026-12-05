@@ -14,7 +14,10 @@ import {
 import { AlertCircle, RefreshCw } from "lucide-react";
 import { TerminalLayout } from "./components/layout/TerminalLayout";
 import { ErrorBoundary, SkeletonMetrics, SkeletonTable } from "./components/ui/primitives";
-import { OverviewPage } from "./pages/OverviewPage";
+
+const OverviewPage = lazy(() =>
+  import("./pages/OverviewPage").then((m) => ({ default: m.OverviewPage }))
+);
 
 const IntradayStrategyPage = lazy(() =>
   import("./pages/IntradayStrategyPage").then((m) => ({ default: m.IntradayStrategyPage }))
@@ -125,7 +128,7 @@ const router = createBrowserRouter([
     element: <TerminalLayout />,
     errorElement: <RouteErrorFallback />,
     children: [
-      { path: "/", element: <OverviewPage /> },
+      { path: "/", element: <LazyBoundary><OverviewPage /></LazyBoundary> },
       { path: "/intraday", element: <LazyBoundary><IntradayStrategyPage /></LazyBoundary> },
       { path: "/auction", element: <LazyBoundary><AuctionPage /></LazyBoundary> },
       { path: "/anomaly", element: <LazyBoundary><AnomalyCapitalPage /></LazyBoundary> },

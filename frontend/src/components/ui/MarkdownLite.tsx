@@ -1,10 +1,36 @@
 /**
- * 轻量 Markdown 渲染器（不依赖第三方库、不使用 innerHTML）。
- *
- * 覆盖大模型输出常见语法：标题、粗体、行内代码、无序/有序列表、引用、分隔线与简单表格。
+ * 轻量交互式 Markdown 渲染器（不依赖第三方库、不使用 innerHTML）：
+ * - 覆盖标题、粗体、行内代码、多行 fenced 代码块、表格、引用、分隔线与列表；
+ * - 自动识别正文中的 A 股标准代码（如 600519.SH / 300750.SZ / 510300.SH），
+ *   渲染为可点击标的胶囊，点击即呼出个股速览浮窗，让 AI 回答成为可执行的交易副驾驶。
  */
 
 import { Fragment, type ReactNode } from "react";
+import { useQuickPeek } from "../../stores/quickPeek";
+
+const TICKER_INLINE_RE = /\b((?:00|30|60|68|51|56|58|15|16|39|43|83|87|88|89|92)\d{4}\.(?:SH|SZ|BJ))\b/gi;
+
+function renderTextWithTickers(text: string, keyBase: string): ReactNode[] {
+  const parts = text.split(TICKER_INLINE_RE);
+  if (parts.length === 1) return [text];
+  return parts.map((part, idx) => {
+    if (idx % 2 === 1) {
+      const std = part.toUpperCase();
+      return (
+        <button
+          key={`${keyBase}-tk-${idx}`}
+          type="button"
+          onClick={() => useQuickPeek.getState().openPeek(std)}
+          title={`点击速览 ${std} 分时与日 K`}
+          className="num mx-0.5 inline-flex items-center rounded-[var(--radius-xs)] border border-accent/40 bg-accent-deep/70 px-1.5 py-0 text-xs font-medium text-accent-strong transition-colors hover:border-accent hover:bg-accent-soft"
+        >
+          {std}
+        </button>
+      );
+    }
+    return part ? <Fragment key={`${keyBase}-tx-${idx}`}>{part}</Fragment> : null;
+  });
+}
 
 function renderInline(text: string, keyBase: string): ReactNode[] {
   return text
@@ -15,18 +41,33 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
       if (seg.length > 4 && seg.startsWith("**") && seg.endsWith("**")) {
         return (
           <strong key={key} className="font-semibold text-fg-strong">
-            {seg.slice(2, -2)}
+            {renderTextWithTickers(seg.slice(2, -2), key)}
           </strong>
         );
       }
       if (seg.length > 2 && seg.startsWith("`") && seg.endsWith("`")) {
+        const inner = seg.slice(1, -1);
+        if (/^(?:00|30|60|68|51|56|58|15|16|39|43|83|87|88|89|92)\d{4}\.(?:SH|SZ|BJ)$/i.test(inner)) {
+          const std = inner.toUpperCase();
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={() => useQuickPeek.getState().openPeek(std)}
+              title={`点击速览 ${std} 分时与日 K`}
+              className="num mx-0.5 inline-flex items-center rounded-[var(--radius-xs)] border border-accent/40 bg-accent-deep/70 px-1.5 py-0 text-xs font-medium text-accent-strong transition-colors hover:border-accent hover:bg-accent-soft"
+            >
+              {std}
+            </button>
+          );
+        }
         return (
-          <code key={key} className="num rounded-[2px] bg-raised px-1 text-xs text-fg-strong">
-            {seg.slice(1, -1)}
+          <code key={key} className="num rounded-[var(--radius-xs)] bg-surface px-1.5 py-0.5 text-xs text-fg-strong">
+            {inner}
           </code>
         );
       }
-      return <Fragment key={key}>{seg}</Fragment>;
+      return <Fragment key={key}>{renderTextWithTickers(seg, key)}</Fragment>;
     });
 }
 
@@ -54,6 +95,34 @@ export function MarkdownLite({ text }: { text: string }) {
       continue;
     }
 
+    // Fenced 代码块支持
+    if (trimmed.startsWith("```")) {
+      const lang = trimmed.slice(3).trim();
+      const codeLines: string[] = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      blocks.push(
+        <div
+          key={key}
+          className="my-2 overflow-x-auto rounded-[var(--radius-sm)] border border-line bg-canvas"
+        >
+          {lang && (
+            <div className="border-b border-line bg-surface/60 px-2.5 py-1 text-2xs text-faint">
+              {lang}
+            </div>
+          )}
+          <pre className="num p-2.5 text-xs leading-relaxed text-fg">
+            <code>{codeLines.join("\n")}</code>
+          </pre>
+        </div>
+      );
+      continue;
+    }
+
     if (trimmed.startsWith("|")) {
       const rows: string[][] = [];
       while (i < lines.length && lines[i].trim().startsWith("|")) {
@@ -71,7 +140,7 @@ export function MarkdownLite({ text }: { text: string }) {
                   {head.map((c, ci) => (
                     <th
                       key={ci}
-                      className="border-b border-line-strong px-2 py-1 text-left font-normal whitespace-nowrap text-muted"
+                      className="border-b border-line-strong px-2 py-1 text-left font-medium whitespace-nowrap text-muted"
                     >
                       {renderInline(c, `${key}h${ci}`)}
                     </th>

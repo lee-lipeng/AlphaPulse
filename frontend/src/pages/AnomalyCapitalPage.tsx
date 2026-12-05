@@ -9,6 +9,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ArrowUp } from "lucide-react";
+import { ThemeLeaderModal } from "../components/modals/ThemeLeaderModal";
 import {
   AutoRefreshControl,
   DataState,
@@ -36,6 +37,7 @@ export function AnomalyCapitalPage() {
   const [dirFilter, setDirFilter] = useState<AnomalyDirFilter>("ALL");
   const [flowTab, setFlowTab] = useState<"inflow" | "outflow">("inflow");
   const [unseenCount, setUnseenCount] = useState(0);
+  const [themeModal, setThemeModal] = useState<{ concept: string; symbol: string } | null>(null);
 
   const streamScrollRef = useRef<HTMLDivElement | null>(null);
   const seenKeysRef = useRef<Set<string> | null>(null);
@@ -48,9 +50,9 @@ export function AnomalyCapitalPage() {
     placeholderData: keepPreviousData,
   });
 
-  // OPT-23：复用盘中策略引擎的细分概念五维共振矩阵
+  // OPT-23：与盘中实战策略页共享 ["intraday-overview", true] 缓存，消除重复轮询请求
   const themeMatrixQuery = useQuery({
-    queryKey: ["intraday-theme-matrix"],
+    queryKey: ["intraday-overview", true],
     queryFn: ({ signal }) => api.getIntradayOverview(undefined, true, { signal }),
     refetchInterval: policy.intervalMs,
     placeholderData: keepPreviousData,
@@ -116,7 +118,7 @@ export function AnomalyCapitalPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="盘中异动与主力资金"
+        title="主力资金与盘中异动"
         meta={
           data
             ? `时段：${formatSessionLabel(data.session)} · 行情源：${data.source} · 资金源：${
@@ -231,7 +233,19 @@ export function AnomalyCapitalPage() {
                   {themeMatrix.slice(0, 6).map((tm) => (
                     <tr key={tm.theme}>
                       <td className="whitespace-nowrap">
-                        <span className="font-semibold text-fg-strong">{tm.theme}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setThemeModal({
+                              concept: tm.theme,
+                              symbol: tm.space_leader.symbol,
+                            })
+                          }
+                          className="font-semibold text-fg-strong underline-offset-2 hover:text-accent hover:underline"
+                          title="点击查看同题材龙头身位梯队"
+                        >
+                          {tm.theme}
+                        </button>
                         <span className="tag num ml-1.5 text-2xs">涨停 {tm.limit_up_count}</span>
                       </td>
                       <td className="num whitespace-nowrap text-right text-xs">
@@ -363,7 +377,11 @@ export function AnomalyCapitalPage() {
                 size="sm"
                 ariaLabel="异动方向过滤"
                 value={dirFilter}
-                onChange={setDirFilter}
+                onChange={(next) => {
+                  setDirFilter(next);
+                  setUnseenCount(0);
+                  if (streamScrollRef.current) streamScrollRef.current.scrollTop = 0;
+                }}
                 options={[
                   { value: "ALL", label: "全部" },
                   { value: "bullish", label: "多头脉冲" },
@@ -394,7 +412,7 @@ export function AnomalyCapitalPage() {
                   setUnseenCount(0);
                 }
               }}
-              className="min-h-0 flex-1 overflow-y-auto"
+              className="panel-scroll-stable min-h-0 flex-1 overflow-y-auto"
             >
               <table className="dt">
                 <thead>
@@ -610,6 +628,12 @@ export function AnomalyCapitalPage() {
           </div>
         </div>
       </DataState>
+      <ThemeLeaderModal
+        open={Boolean(themeModal)}
+        concept={themeModal?.concept || ""}
+        focusSymbol={themeModal?.symbol || ""}
+        onClose={() => setThemeModal(null)}
+      />
     </div>
   );
 }

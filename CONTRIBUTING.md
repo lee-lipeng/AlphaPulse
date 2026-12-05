@@ -6,14 +6,18 @@
 
 ## 1. 工程红线（必读）
 
-1. **零伪造数据原则（Zero-Fake）**：
+1. **零伪造数据与交易日历严密对齐原则（Zero-Fake & Calendar-Exact）**：
    - 严禁使用涨跌幅线性伪造主力资金、使用盘中成交额反推 `09:25` 集合竞价成交额、或用静态模板伪造龙虎榜与历史情绪序列；
+   - 个股 `1m` 分时必须严格限定于 `09:30–11:30` 与 `13:00–15:00` 标准 241 分钟槽位（禁止 `.tail(240)` 截断早盘，指数禁止绘制股数 VWAP 均价线，科创板 `688` 须完成股/手量纲校准）；
+   - 盘中机会信号与复盘次日观察池必须严格按 `trading_calendar.effective_data_trading_day()` 单交易日隔离，非交易时段严禁将拉取挂钟时间伪造为行情时间或信号触发时间；
    - 上游数据源暂不可用时，必须如实返回 `data_status="unavailable"` 或 `"partial"` 与清晰说明，绝不编造假数。
 2. **零付费数据源与反封禁原则**：
    - 默认核心能力必须 100% 基于免费公开渠道可运行；
-   - 严禁对 5,000+ 只股票并发循环请求外部逐票分钟 K 线或详情接口，全市场分析必须复用 `MarketUniverseEngine` 的批量横截面与 24 帧内存环形队列。
+   - 严禁对 5,000+ 只股票并发循环请求外部逐票分钟 K 线或详情接口，全市场分析必须复用 `MarketUniverseEngine` 的批量横截面与 24 帧内存环形队列；
+   - `AppContainer` 必须保持实例级 `PluginManager` 与 `MemoryTTLCache` 隔离，禁止模块级全局可变单例污染并发测试。
 3. **合规与安全边界**：
    - 本项目严格定位为本地投研与风险控制辅助工具，**不接受任何接入实盘券商自动交易/自动下单的 PR**；
+   - 所有用户可配置的外部 URL（Webhook、自定义 API Base 等）必须调用 `app.core.net_guard.validate_outbound_url()` 执行 SSRF 防护校验；
    - 严禁在代码中硬编码 API Key、Webhook URL、本地个人路径或敏感数据。
 4. **前端一致性规范**：
    - 界面组件统一复用 `frontend/src/components/ui/primitives.tsx` 与 `frontend/src/lib/chartTheme.ts`（`useEChart`）；

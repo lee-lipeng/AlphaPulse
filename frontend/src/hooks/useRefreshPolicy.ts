@@ -54,6 +54,8 @@ export function computeDefaultInterval(page: RefreshPageKey, session: string): n
       if (inContinuous) return 30_000;
       return false;
     case "technical":
+      if (inAuction || inContinuous) return 15_000;
+      return false;
     case "review":
     default:
       return false;

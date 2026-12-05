@@ -29,7 +29,7 @@ from sqlalchemy import delete, desc, select
 
 from app.core.calendar import CN_TZ
 from app.core.http import shared_http_pool
-from app.core.symbol import MarketBoard, normalize_symbol
+from app.core.symbol import MarketBoard, normalize_mv_yi, normalize_symbol
 from app.providers.base import QuoteSnapshot
 from app.providers.router import DataRouter
 from app.storage.cache import MemoryTTLCache
@@ -639,27 +639,29 @@ class RiskRadarEngine:
             except Exception:  # noqa: BLE001
                 spot = None
 
-        async with self._db.session() as sess:
+        async with self._db.read_session() as sess:
             sec = await sess.get(Security, symbol)
 
         name = (spot.name if spot and spot.name else "") or (sec.name if sec else "") or symbol
         is_st = bool((sec and sec.is_st) or ("ST" in name.upper()) or ("退" in name))
         price = float(spot.price) if (spot and spot.price > 0) else 0.0
 
-        # 读取行情快照或 DuckDB 估值快照中的真实 PE(TTM) / PB / 总市值
+        # 读取行情快照或 DuckDB 估值快照中的真实 PE(TTM) / PB / 总市值（自适应元/亿元折算）
         pe_ttm = spot.pe_ttm if (spot and spot.pe_ttm is not None) else None
         pb = spot.pb if (spot and spot.pb is not None) else None
-        total_mv_yi = round(spot.total_mv / 1e8, 2) if (spot and spot.total_mv) else None
+        total_mv_yi = normalize_mv_yi(spot.total_mv) if spot else None
 
         if pe_ttm is None and not is_idx and not is_etf:
             try:
-                val_map = self._lake.get_latest_valuations([symbol])
+                val_map = await self._lake.run_async(
+                    lambda: self._lake.get_latest_valuations([symbol])
+                )
                 if symbol in val_map:
                     v = val_map[symbol]
                     pe_ttm = v.get("pe_ttm")
                     pb = pb if pb is not None else v.get("pb")
-                    if total_mv_yi is None and v.get("total_mv"):
-                        total_mv_yi = round(float(v["total_mv"]) / 1e8, 2)
+                    if total_mv_yi is None and v.get("total_mv") is not None:
+                        total_mv_yi = normalize_mv_yi(v["total_mv"])
             except Exception:  # noqa: BLE001
                 pass
 
@@ -691,9 +693,9 @@ class RiskRadarEngine:
                     yellow_flags.append(f"[{ann['publish_date']} {ann['category']}] {ann['title']}")
 
             if pe_ttm is not None and pe_ttm < 0:
-                yellow_flags.append("盈利警示：动态市盈率 PE(TTM) 为负，最近滚动四季度处于亏损状态")
+                yellow_flags.append("盈利警示：滚动市盈率 PE(TTM) 为负，最近滚动四季度处于亏损状态")
             elif pe_ttm is not None and pe_ttm > 160:
-                yellow_flags.append(f"高估值波动关注：当前动态 PE(TTM) 达 {pe_ttm:.1f} 倍，业绩兑现敏感度高")
+                yellow_flags.append(f"高估值波动关注：当前滚动 PE(TTM) 达 {pe_ttm:.1f} 倍，业绩兑现敏感度高")
 
             if spot and spot.pct_chg <= -7.0 and spot.turnover_rate >= 12.0:
                 yellow_flags.append(

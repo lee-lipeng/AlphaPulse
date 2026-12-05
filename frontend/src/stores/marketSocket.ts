@@ -1,14 +1,25 @@
 /**
- * 全局共享实时行情 WebSocket（单连接 + 引用计数订阅）：
- * - 全应用只维护一条 /ws/market 连接，避免多组件各自建连导致后端重复轮询行情源；
- * - 组件通过 retain/release 登记关注的标的，合并后一次性发送全量 subscribe（后端语义为全量替换，上限 100）；
- * - 指数退避重连（1s → 30s，带抖动）、20s 心跳 + 45s 假死检测、页面不可见时暂停重连；
- * - 行情消息按 requestAnimationFrame 合并后写入 store，降低高频推送下的渲染压力。
+ * 全局共享实时行情与站内实时告警 WebSocket（v4.0 单连接 + 引用计数 + 后台保活）：
+ * - 修复后台标签页 rAF 冻结引发的 45s 误杀：实时更新 lastRawMessageAt 并在后台跳过假死切断；
+ * - 切回前台时若已断开立即重连，若已连接立即发送轻量 ping 校验活性；
+ * - 惰性淘汰未订阅标的报价（上限 320 条），杜绝全天盯盘内存无限增长；
+ * - 实时接收后端 MarketBroadcastHub 转发的 `type: "alert"` 推送并更新顶栏告警铃铛。
  */
 
 import { create } from "zustand";
 import { buildWsUrl } from "../lib/env";
 import type { QuoteSnapshot } from "../types/market";
+
+export interface LiveAlertEvent {
+  id: string;
+  topic: string;
+  priority: string;
+  title: string;
+  summary: string;
+  tags?: string[];
+  action_url?: string;
+  created_at: string;
+}
 
 interface MarketSocketState {
   connected: boolean;
@@ -18,9 +29,13 @@ interface MarketSocketState {
   warning: string;
   lastMessageAt: number;
   quotes: Record<string, QuoteSnapshot>;
+  alerts: LiveAlertEvent[];
+  unreadAlerts: number;
+  markAlertsRead: () => void;
+  clearAlerts: () => void;
 }
 
-export const useMarketSocketStore = create<MarketSocketState>(() => ({
+export const useMarketSocketStore = create<MarketSocketState>((set) => ({
   connected: false,
   source: "",
   session: "closed",
@@ -28,11 +43,17 @@ export const useMarketSocketStore = create<MarketSocketState>(() => ({
   warning: "",
   lastMessageAt: 0,
   quotes: {},
+  alerts: [],
+  unreadAlerts: 0,
+  markAlertsRead: () => set({ unreadAlerts: 0 }),
+  clearAlerts: () => set({ alerts: [], unreadAlerts: 0 }),
 }));
 
 const MAX_SUBSCRIPTIONS = 100;
+const MAX_CACHED_QUOTES = 320;
+const MAX_ALERTS_KEPT = 30;
 const HEARTBEAT_MS = 20_000;
-const STALE_MS = 45_000;
+const STALE_MS = 50_000;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 30_000;
 
@@ -43,7 +64,9 @@ let heartbeatTimer: number | undefined;
 let subscribeTimer: number | undefined;
 let attempt = 0;
 let lastSentKey = "";
+let lastRawMessageAt = 0;
 let pendingQuotes: QuoteSnapshot[] = [];
+let pendingAlerts: LiveAlertEvent[] = [];
 let pendingMeta: Partial<MarketSocketState> = {};
 let rafId: number | undefined;
 
@@ -54,18 +77,79 @@ function activeSymbols(): string[] {
 function flushPending() {
   rafId = undefined;
   const quotes = pendingQuotes;
+  const newAlerts = pendingAlerts;
   const meta = pendingMeta;
   pendingQuotes = [];
+  pendingAlerts = [];
   pendingMeta = {};
   useMarketSocketStore.setState((prev) => {
-    if (quotes.length === 0) return { ...prev, ...meta };
-    const next = { ...prev.quotes };
-    for (const q of quotes) next[q.symbol] = q;
-    return { ...prev, ...meta, quotes: next };
+    let nextQuotes = prev.quotes;
+    if (quotes.length > 0) {
+      let changed = false;
+      const merged: Record<string, QuoteSnapshot> = { ...prev.quotes };
+      for (const q of quotes) {
+        const old = merged[q.symbol];
+        if (
+          !old ||
+          old.price !== q.price ||
+          old.pct_chg !== q.pct_chg ||
+          old.amount !== q.amount ||
+          old.volume !== q.volume
+        ) {
+          merged[q.symbol] = q;
+          changed = true;
+        }
+      }
+      if (changed) {
+        nextQuotes = merged;
+        const keys = Object.keys(nextQuotes);
+        if (keys.length > MAX_CACHED_QUOTES) {
+          const trimmed: Record<string, QuoteSnapshot> = {};
+          for (const k of keys) {
+            if (refCounts.has(k)) trimmed[k] = nextQuotes[k];
+          }
+          // 保留最近写入的未订阅标的直至 200 条缓冲
+          const recentNonSub = keys.filter((k) => !refCounts.has(k)).slice(-120);
+          for (const k of recentNonSub) trimmed[k] = nextQuotes[k];
+          nextQuotes = trimmed;
+        }
+      }
+    }
+    const nextAlerts =
+      newAlerts.length > 0
+        ? [...newAlerts.reverse(), ...prev.alerts].slice(0, MAX_ALERTS_KEPT)
+        : prev.alerts;
+    const nextUnread =
+      newAlerts.length > 0 ? prev.unreadAlerts + newAlerts.length : prev.unreadAlerts;
+
+    return {
+      ...prev,
+      ...meta,
+      quotes: nextQuotes,
+      alerts: nextAlerts,
+      unreadAlerts: nextUnread,
+    };
   });
 }
 
 function scheduleFlush() {
+  if (document.hidden) {
+    // 后台标签页直接更新连接态与交易时段，并对积压队列限长裁剪
+    if (Object.keys(pendingMeta).length > 0) {
+      const meta = pendingMeta;
+      pendingMeta = {};
+      useMarketSocketStore.setState((prev) => ({ ...prev, ...meta }));
+    }
+    if (pendingQuotes.length > 120) {
+      const latestMap = new Map<string, QuoteSnapshot>();
+      for (const q of pendingQuotes) latestMap.set(q.symbol, q);
+      pendingQuotes = Array.from(latestMap.values());
+    }
+    if (pendingAlerts.length > MAX_ALERTS_KEPT) {
+      pendingAlerts = pendingAlerts.slice(-MAX_ALERTS_KEPT);
+    }
+    return;
+  }
   if (rafId === undefined) rafId = window.requestAnimationFrame(flushPending);
 }
 
@@ -78,7 +162,6 @@ function sendSubscribe(force = false) {
   ws.send(JSON.stringify({ action: "subscribe", symbols }));
 }
 
-/** 订阅变化做 50ms 合并，避免同一渲染周期内多个组件挂载触发多次发送 */
 function scheduleSubscribe() {
   window.clearTimeout(subscribeTimer);
   subscribeTimer = window.setTimeout(() => {
@@ -91,9 +174,17 @@ function startHeartbeat() {
   window.clearInterval(heartbeatTimer);
   heartbeatTimer = window.setInterval(() => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    const silentFor = Date.now() - useMarketSocketStore.getState().lastMessageAt;
-    if (silentFor > STALE_MS) {
-      // 长时间无任何消息判定为假死，主动关闭触发重连
+    if (document.hidden) {
+      // 后台标签页仅发保活 ping，不因浏览器限频而误杀连接
+      try {
+        ws.send(JSON.stringify({ action: "ping" }));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const silentFor = Date.now() - lastRawMessageAt;
+    if (lastRawMessageAt > 0 && silentFor > STALE_MS) {
       ws.close();
       return;
     }
@@ -104,7 +195,7 @@ function startHeartbeat() {
 function scheduleReconnect() {
   window.clearTimeout(reconnectTimer);
   if (refCounts.size === 0) return;
-  if (document.hidden) return; // 可见时由 visibilitychange 立即重连
+  if (document.hidden) return;
   const delay = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** attempt);
   const jitter = delay * (0.8 + Math.random() * 0.4);
   attempt += 1;
@@ -121,7 +212,8 @@ function connect() {
 
   socket.onopen = () => {
     attempt = 0;
-    useMarketSocketStore.setState({ connected: true, warning: "", lastMessageAt: Date.now() });
+    lastRawMessageAt = Date.now();
+    useMarketSocketStore.setState({ connected: true, warning: "", lastMessageAt: lastRawMessageAt });
     sendSubscribe(true);
     startHeartbeat();
   };
@@ -129,18 +221,31 @@ function connect() {
   socket.onmessage = (event) => {
     let data: {
       type: string;
+      topic?: string;
       source?: string;
       session?: string;
       is_live?: boolean;
       message?: string;
       items?: QuoteSnapshot[];
+      data?: {
+        topic?: string;
+        priority?: string;
+        title?: string;
+        summary?: string;
+        tags?: string[];
+        action_url?: string;
+        created_at?: string;
+      };
     };
     try {
       data = JSON.parse(event.data as string);
     } catch {
       return;
     }
-    pendingMeta.lastMessageAt = Date.now();
+    // 同步记录底层消息到达时间戳（独立于 rAF 批量刷新，杜绝后台误判假死）
+    lastRawMessageAt = Date.now();
+    pendingMeta.lastMessageAt = lastRawMessageAt;
+
     if (data.type === "quotes" && Array.isArray(data.items)) {
       pendingQuotes.push(...data.items);
       if (data.source) pendingMeta.source = data.source;
@@ -149,6 +254,17 @@ function connect() {
       pendingMeta.warning = "";
     } else if (data.type === "warning") {
       pendingMeta.warning = data.message || "行情源暂时不可用";
+    } else if (data.type === "alert" && data.data) {
+      pendingAlerts.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        topic: data.data.topic || data.topic || "alert",
+        priority: data.data.priority || "P2",
+        title: data.data.title || "盘中实时预警",
+        summary: data.data.summary || "",
+        tags: data.data.tags,
+        action_url: data.data.action_url,
+        created_at: data.data.created_at || new Date().toISOString(),
+      });
     }
     scheduleFlush();
   };
@@ -161,13 +277,17 @@ function connect() {
   };
 
   socket.onerror = () => {
-    // 错误后浏览器会触发 onclose，统一在 onclose 中处理重连
+    // 统一在 onclose 处理退避重连
   };
 }
 
 function disconnect() {
   window.clearTimeout(reconnectTimer);
   window.clearInterval(heartbeatTimer);
+  if (rafId !== undefined) {
+    window.cancelAnimationFrame(rafId);
+    rafId = undefined;
+  }
   const socket = ws;
   ws = null;
   socket?.close();
@@ -176,9 +296,22 @@ function disconnect() {
 
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && refCounts.size > 0 && !ws) {
-      attempt = 0;
-      connect();
+    if (!document.hidden) {
+      if (pendingQuotes.length > 0 || pendingAlerts.length > 0 || Object.keys(pendingMeta).length > 0) {
+        flushPending();
+      }
+      if (refCounts.size > 0) {
+        if (!ws) {
+          attempt = 0;
+          connect();
+        } else if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ action: "ping" }));
+          } catch {
+            // ignore
+          }
+        }
+      }
     }
   });
 }

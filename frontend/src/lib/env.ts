@@ -25,11 +25,8 @@ function resolveApiBaseUrl(): string {
   if (configured) {
     return configured.replace(/\/+$/, "");
   }
-  // Tauri 生产打包态运行于 tauri://localhost 或 http(s)://tauri.localhost，需直连本地后端端口
-  if (
-    typeof window !== "undefined" &&
-    (window.location.protocol === "tauri:" || window.location.hostname === "tauri.localhost")
-  ) {
+  // Tauri 桌面端 WebView 宿主需直连本地后端端口
+  if (isTauriRuntime()) {
     return DEFAULT_DESKTOP_API_BASE;
   }
   return "";

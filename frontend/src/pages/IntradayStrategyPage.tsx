@@ -106,6 +106,7 @@ export function IntradayStrategyPage() {
   const historyQuery = useQuery({
     queryKey: ["intraday-signal-history"],
     queryFn: ({ signal }) => api.getIntradaySignalHistory(undefined, 20, { signal }),
+    placeholderData: keepPreviousData,
     staleTime: 60_000,
   });
 
@@ -214,11 +215,11 @@ export function IntradayStrategyPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="盘中实战策略台"
+        title="盘中买卖机会"
         meta={
           data
-            ? `时段：${formatSessionLabel(data.gate.session)} · 环形微结构 ${data.ring_buffer_depth} 帧 · 截至 ${data.as_of}（仅作本地投研风控辅助，不接入自动下单）`
-            : "大盘红绿灯总闸门（GATE-01）+ 七大 A 股 T+1 实时微结构策略矩阵"
+            ? `交易日：${data.trade_date} · 时段：${formatSessionLabel(data.gate.session)} · 刷新于 ${data.as_of.slice(11, 19)}（仅供参考，不自动下单）`
+            : "大盘环境提示 + 七类 A 股盘中异动与低吸突破机会监测"
         }
       >
         <label className="inline-flex cursor-pointer items-center gap-1 text-xs text-muted">
@@ -272,21 +273,37 @@ export function IntradayStrategyPage() {
         onRetry={() => void overviewQuery.refetch()}
         skeleton={<SkeletonMetrics cols={6} />}
       >
-        {/* UX-04：盘后/休市全天真实触发信号时间轴回放横幅 */}
+        {/* UX-04：盘后/休市当日真实触发信号回放横幅 vs 未挂机收盘形态复盘说明 */}
         {data?.replay_mode && (
           <section
             className="panel flex flex-wrap items-center justify-between gap-2 border-l-2 px-3.5 py-2 text-xs"
             style={{ borderLeftColor: "var(--color-accent)" }}
           >
             <div className="flex flex-wrap items-center gap-2">
-              <span className="tag border-accent text-accent">盘后信号复盘回放</span>
+              <span className="tag border-accent text-accent">当日盘后回放</span>
               <span className="font-medium text-fg-strong">
-                已收盘 · 正在回放 {data.replay_trade_date || data.trade_date} 盘中真实触发信号全记录（共{" "}
+                已收盘 · 仅展示 {data.trade_date} 当天盘中真实触发信号（共{" "}
                 {data.replay_timeline?.length ?? 0} 条）
               </span>
             </div>
             <span className="text-2xs text-faint">
-              休市期间已禁止生成晚间伪实时信号，下表额外展示「收盘价」与「触发后日内浮盈%」
+              严格剔除跨日历史信号，下表核算「当日首触价 → 当日收盘价」真实日内涨跌
+            </span>
+          </section>
+        )}
+        {data?.eod_review_only && (
+          <section
+            className="panel flex flex-wrap items-center justify-between gap-2 border-l-2 px-3.5 py-2 text-xs"
+            style={{ borderLeftColor: "var(--color-muted)" }}
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="tag text-muted">收盘截面复盘</span>
+              <span className="font-medium text-fg-strong">
+                当前休市（最近交易日 {data.trade_date}）· 本机在 {data.trade_date} 盘中未运行实时归档
+              </span>
+            </div>
+            <span className="text-2xs text-faint">
+              下方展示 {data.trade_date} 收盘形态候选（无盘中触发时间与触发后涨幅）；过往交易日记录见底部「历史信号 T+1 兑现追踪」
             </span>
           </section>
         )}
@@ -482,13 +499,17 @@ export function IntradayStrategyPage() {
             </section>
 
             {/* 策略实时信号明细表 */}
-            <section className="panel">
+            <section className="panel min-h-[320px]">
               <div className="panel-head">
                 <span className="panel-title">
                   {activeTabMeta?.name || "策略实时信号"}
                 </span>
                 <span className="num panel-meta">
-                  实时命中 {activeSignals.length} 只
+                  {data?.eod_review_only
+                    ? `${data.trade_date} 收盘候选 ${activeSignals.length} 只`
+                    : data?.replay_mode
+                      ? `${data.trade_date} 当日触发 ${activeSignals.length} 只`
+                      : `当日实时命中 ${activeSignals.length} 只`}
                   {activeStrategy === "strat_05_tail_t1" && data?.tail_t1_stats
                     ? ` · 近20日 T+1 收盘胜率 ${data.tail_t1_stats.t1_close_win_rate.toFixed(1)}% / 冲高均值 ${formatPct(data.tail_t1_stats.avg_t1_high_ret_pct)}`
                     : ""}
@@ -529,7 +550,7 @@ export function IntradayStrategyPage() {
                         direction={sortDir}
                         onToggle={toggleSort}
                       />
-                      <th className="sticky right-0 z-10 bg-panel text-right shadow-[-6px_0_10px_-6px_rgba(0,0,0,0.45)]">
+                      <th className="sticky right-0 z-10 border-l border-line bg-panel text-right">
                         风控联动
                       </th>
                     </tr>
@@ -593,23 +614,35 @@ export function IntradayStrategyPage() {
                             </td>
                             <td className="num whitespace-nowrap text-right">
                               <div className="text-fg">
-                                {formatPrice(sig.price, digits)}
-                                {data?.replay_mode && sig.close_price != null && (
-                                  <span className="ml-1 text-2xs text-faint">
-                                    → 收 {formatPrice(sig.close_price, digits)}
-                                  </span>
+                                {data?.replay_mode && sig.close_price != null ? (
+                                  <>
+                                    <span className="text-2xs text-muted" title="当日首次触发价">
+                                      触 {formatPrice(sig.trigger_price ?? sig.price, digits)}
+                                    </span>
+                                    <span className="mx-1 text-2xs text-faint">→</span>
+                                    <span>收 {formatPrice(sig.close_price, digits)}</span>
+                                  </>
+                                ) : sig.trigger_price != null && sig.trigger_price !== sig.price ? (
+                                  <>
+                                    <span>{formatPrice(sig.price, digits)}</span>
+                                    <span className="ml-1 text-2xs text-faint" title="当日首次触发价">
+                                      (触 {formatPrice(sig.trigger_price, digits)})
+                                    </span>
+                                  </>
+                                ) : (
+                                  formatPrice(sig.price, digits)
                                 )}
                               </div>
                               <div
                                 className={`text-2xs font-medium ${trendClass(
-                                  data?.replay_mode && sig.post_trigger_pnl_pct != null
+                                  sig.post_trigger_pnl_pct != null
                                     ? sig.post_trigger_pnl_pct
                                     : sig.pct_chg
                                 )}`}
                               >
-                                {data?.replay_mode && sig.post_trigger_pnl_pct != null
-                                  ? `触发后 ${formatPct(sig.post_trigger_pnl_pct)}`
-                                  : formatPct(sig.pct_chg)}
+                                {sig.post_trigger_pnl_pct != null
+                                  ? `触发后 ${formatPct(sig.post_trigger_pnl_pct)} (日 ${formatPct(sig.pct_chg)})`
+                                  : `当日 ${formatPct(sig.pct_chg)}`}
                               </div>
                             </td>
                             <td className="num whitespace-nowrap text-right">
@@ -642,7 +675,7 @@ export function IntradayStrategyPage() {
                               </MicroBar>
                             </td>
                             <td
-                              className="sticky right-0 z-10 whitespace-nowrap bg-panel text-right shadow-[-6px_0_10px_-6px_rgba(0,0,0,0.45)] group-hover:bg-raised"
+                              className="sticky right-0 z-10 border-l border-line whitespace-nowrap bg-panel text-right group-hover:bg-raised"
                               onClick={(e) => e.stopPropagation()}
                             >
                               <div className="inline-flex items-center justify-end gap-1">

@@ -59,14 +59,26 @@ class FuyaoMcpClient:
             "params": {"name": tool_name, "arguments": arguments or {}},
         }
         client = shared_http_pool.get_client()
-        resp = await client.post(
-            url,
-            json=body,
-            headers=headers,
-            timeout=httpx.Timeout(timeout, connect=2.0),
-        )
-        resp.raise_for_status()
-        payload = resp.json()
+        payload: dict[str, Any] = {}
+        for attempt in range(2):
+            try:
+                resp = await client.post(
+                    url,
+                    json=body,
+                    headers=headers,
+                    timeout=httpx.Timeout(timeout, connect=2.0),
+                )
+                if getattr(resp, "status_code", 200) in (429, 502, 503, 504) and attempt == 0:
+                    await asyncio.sleep(0.25)
+                    continue
+                resp.raise_for_status()
+                payload = resp.json()
+                break
+            except (httpx.TimeoutException, httpx.TransportError):
+                if attempt == 0:
+                    await asyncio.sleep(0.22)
+                    continue
+                raise
         if "error" in payload:
             raise RuntimeError(str(payload["error"]))
         res = payload.get("result") or {}

@@ -406,7 +406,7 @@ export function TrendSidesPage() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="趋势周期与左右侧交易分析"
+        title="大盘趋势与行业板块"
         meta={
           trend
             ? `截至 ${trend.as_of} · 多指数趋势周期与宽度${

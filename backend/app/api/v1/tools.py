@@ -10,13 +10,13 @@
 
 from __future__ import annotations
 
-import secrets
 from typing import Any
 
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.container import get_container
+from app.core.net_guard import check_external_api_key
 
 router = APIRouter(prefix="/tools", tags=["统一数据工具开放网关"])
 
@@ -28,14 +28,7 @@ def verify_external_api_key(
     """若配置了 `ALPHAPULSE_EXTERNAL_API_KEY`，校验外部调用方凭据（默认留空不拦截本机使用）。"""
     c = get_container()
     expected = (c.settings.external_api_key or "").strip() if getattr(c, "settings", None) else ""
-    if not expected:
-        return
-    token = ""
-    if x_api_key and x_api_key.strip():
-        token = x_api_key.strip()
-    elif authorization and authorization.lower().startswith("bearer "):
-        token = authorization[7:].strip()
-    if not token or not secrets.compare_digest(token, expected):
+    if not check_external_api_key(expected, authorization=authorization, x_api_key=x_api_key):
         raise HTTPException(
             status_code=401,
             detail="未授权访问：请通过 Authorization: Bearer <key> 或 X-API-Key 提供有效密钥",

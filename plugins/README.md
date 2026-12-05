@@ -112,25 +112,29 @@ def register(manager: PluginManager) -> None:
 from typing import Any
 import httpx
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
-from app.notifiers.base import BaseNotifier, NotificationPayload, SendResult
+from app.notifiers.base import BaseNotifier, NotificationPayload
 
 class CustomWebhookNotifier(BaseNotifier):
     channel_type = "custom_webhook"
     display_name = "自定义 Webhook 通道"
     description = "将金融预警消息以标准 JSON 推送至任意自定义 HTTP 接口"
+    config_schema = (
+        {"key": "webhook_url", "label": "Webhook URL", "type": "url", "required": True, "secret": True, "placeholder": "https://example.com/hook"},
+    )
+    secret_fields = frozenset({"webhook_url"})
 
     def validate_config(self, config: dict[str, Any]) -> None:
-        if not str(config.get("webhook_url") or "").startswith(("http://", "https://")):
-            raise ValueError("请提供合法的 http/https webhook_url")
+        from app.core.net_guard import validate_outbound_url
+        validate_outbound_url(str(config.get("webhook_url") or ""), require_https=True)
 
-    async def send(self, config: dict[str, Any], payload: NotificationPayload) -> SendResult:
+    async def send(self, config: dict[str, Any], payload: NotificationPayload) -> None:
         async with httpx.AsyncClient(timeout=6.0) as client:
             resp = await client.post(
                 config["webhook_url"],
                 json={"title": payload.title, "summary": payload.summary, "body": payload.markdown_body},
             )
-            ok = 200 <= resp.status_code < 300
-            return SendResult(success=ok, status_code=resp.status_code, detail=resp.text[:200])
+            if not (200 <= resp.status_code < 300):
+                raise RuntimeError(f"Webhook HTTP {resp.status_code}: {resp.text[:200]}")
 
 def register(manager: PluginManager) -> None:
     notifier = CustomWebhookNotifier()

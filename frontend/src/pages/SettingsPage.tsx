@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Database, Download, Lock, RefreshCw, RotateCcw, Save, Upload } from "lucide-react";
+import { Activity, AlertTriangle, Database, Download, Lock, RefreshCw, RotateCcw, Save, Upload } from "lucide-react";
 import {
   Button,
   Field,
@@ -62,6 +62,9 @@ export function SettingsPage() {
   const [hydratedLlm, setHydratedLlm] = useState(false);
 
   const [busyAction, setBusyAction] = useState<string>("");
+  const [settingsTab, setSettingsTab] = useState<"appearance" | "llm" | "data" | "plugins">(
+    "appearance"
+  );
   const [backupPass, setBackupPass] = useState("");
   const [restorePass, setRestorePass] = useState("");
   const [restoreMode, setRestoreMode] = useState<"merge" | "replace">("merge");
@@ -88,7 +91,15 @@ export function SettingsPage() {
     staleTime: 30_000,
   });
 
+  const diagnosticsQuery = useQuery({
+    queryKey: ["system-diagnostics"],
+    queryFn: ({ signal }) => api.getSystemDiagnostics({ signal }),
+    staleTime: 15_000,
+    enabled: settingsTab === "plugins" || settingsTab === "llm",
+  });
+
   const lakeHealth = lakeHealthQuery.data;
+  const diagnostics = diagnosticsQuery.data;
 
   const handleLakeAction = async (kind: "hydrate" | "eod" | "options") => {
     setBusyAction(`lake-${kind}`);
@@ -127,6 +138,11 @@ export function SettingsPage() {
     setFastModel(cfg.fast_model);
     setReasoningModel(cfg.reasoning_model);
     setMagpieModels(cfg.available_models_snapshot || []);
+    const initPrefix = cfg.default_model.includes("/") ? cfg.default_model.split("/")[0] : "openai";
+    const savedBase = cfg.direct_providers?.[initPrefix]?.api_base;
+    if (savedBase) {
+      setDirectBase(savedBase);
+    }
 
     if (
       cfg.gateway_mode === "magpie" &&
@@ -152,15 +168,16 @@ export function SettingsPage() {
     try {
       const providerPrefix = defaultModel.includes("/") ? defaultModel.split("/")[0] : "openai";
       const directProviders =
-        gatewayMode === "litellm_direct" && (directKey.trim() || directBase.trim())
+        gatewayMode === "litellm_direct"
           ? {
               [providerPrefix]: {
                 ...(directKey.trim() ? { api_key: directKey.trim() } : {}),
-                ...(directBase.trim() ? { api_base: directBase.trim() } : {}),
+                api_base: directBase.trim(),
               },
             }
           : {};
 
+      const existingBudget = llmQuery.data?.config.daily_token_budget;
       const res = await api.updateLLMConfig({
         gateway_mode: gatewayMode,
         magpie_gateway_url: magpieUrl.trim(),
@@ -169,6 +186,7 @@ export function SettingsPage() {
         fast_model: fastModel.trim(),
         reasoning_model: reasoningModel.trim(),
         direct_providers: directProviders,
+        ...(existingBudget ? { daily_token_budget: existingBudget } : {}),
       });
       setDirectKey("");
       await Promise.all([
@@ -183,17 +201,18 @@ export function SettingsPage() {
     }
   }, [defaultModel, gatewayMode, directKey, directBase, magpieUrl, fastModel, reasoningModel, queryClient]);
 
-  // 支持 Ctrl+S 保存模型配置
+  // 仅在模型网关页签已水合完成时支持 Ctrl+S 保存模型配置
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        if (settingsTab !== "llm" || !hydratedLlm) return;
         e.preventDefault();
         void saveLLMConfig();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [saveLLMConfig]);
+  }, [saveLLMConfig, settingsTab, hydratedLlm]);
 
   const handleSaveFuyao = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -276,14 +295,30 @@ export function SettingsPage() {
   const presets = llmQuery.data?.presets || [];
   const [reloadingPlugins, setReloadingPlugins] = useState(false);
   const plugins = pluginsQuery.data?.items || [];
+  const pluginLoadErrors = pluginsQuery.data?.load_errors || diagnostics?.plugin_load_errors || [];
   const pluginsDir = pluginsQuery.data?.plugins_dir || "";
+
+  const invalidateAfterPluginChange = async () => {
+    await Promise.all([
+      pluginsQuery.refetch(),
+      queryClient.invalidateQueries({ queryKey: ["notify-types"] }),
+      queryClient.invalidateQueries({ queryKey: ["system-health"] }),
+      queryClient.invalidateQueries({ queryKey: ["screener-strategies"] }),
+      queryClient.invalidateQueries({ queryKey: ["system-diagnostics"] }),
+    ]);
+  };
 
   const handleReloadPlugins = async () => {
     setReloadingPlugins(true);
     try {
       const res = await api.reloadPlugins();
-      await pluginsQuery.refetch();
-      toast.ok(`插件热重载完成：加载 ${res.loaded} 个外部插件（共 ${res.total} 项）`);
+      await invalidateAfterPluginChange();
+      const errCnt = res.load_errors?.length || 0;
+      if (errCnt > 0) {
+        toast.warn(`插件重载完成：加载 ${res.loaded} 个外部插件，${errCnt} 个文件加载失败`);
+      } else {
+        toast.ok(`插件热重载完成：加载 ${res.loaded} 个外部插件（共 ${res.total} 项）`);
+      }
     } catch (err) {
       toast.error((err as Error).message || "插件热重载失败");
     } finally {
@@ -294,9 +329,29 @@ export function SettingsPage() {
 
   return (
     <div className="space-y-4">
-      <PageHeader title="系统配置" meta="界面与实时交互偏好、模型网关、零付费多源路由与插件治理" />
+      <PageHeader title="系统设置" meta="主题外观、AI 模型接口、行情数据源管理、本地备份与插件运行状态">
+        <Segmented<"appearance" | "llm" | "data" | "plugins">
+          size="sm"
+          ariaLabel="系统设置分组"
+          value={settingsTab}
+          onChange={setSettingsTab}
+          options={[
+            { value: "appearance", label: "外观与交互" },
+            { value: "llm", label: "AI 模型设置" },
+            { value: "data", label: "数据源与本地数据" },
+            {
+              value: "plugins",
+              label:
+                pluginLoadErrors.length > 0
+                  ? `插件与状态 (${pluginLoadErrors.length}异常)`
+                  : "插件与运行状态",
+            },
+          ]}
+        />
+      </PageHeader>
 
       {/* 1. 终端皮肤、涨跌语义色与实时交互偏好 */}
+      {settingsTab === "appearance" && (
       <Panel
         title="外观皮肤与实时交互偏好"
         meta="6 套金融级深浅皮肤 · 切换后全站与图表零闪烁热重载并持久化至本地"
@@ -411,8 +466,50 @@ export function SettingsPage() {
           </div>
         </div>
       </Panel>
+      )}
 
       {/* 2. 模型网关 */}
+      {settingsTab === "llm" && (
+      <>
+      {diagnostics && (
+        <section className="panel flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="font-medium text-fg-strong">当日 LLM Token 预算</span>
+            <span className="num text-muted">
+              已消耗{" "}
+              <strong className="text-fg-strong">
+                {diagnostics.llm_usage.tokens_used.toLocaleString("zh-CN")}
+              </strong>{" "}
+              /{" "}
+              {diagnostics.llm_usage.daily_token_budget > 0
+                ? diagnostics.llm_usage.daily_token_budget.toLocaleString("zh-CN")
+                : "不限"}
+            </span>
+            <span className="num text-faint">调用 {diagnostics.llm_usage.requests} 次</span>
+          </div>
+          {diagnostics.llm_usage.daily_token_budget > 0 && (
+            <div className="flex items-center gap-2">
+              <div className="h-1.5 w-32 overflow-hidden rounded-full bg-canvas">
+                <div
+                  className="h-full rounded-full transition-all"
+                  style={{
+                    width: `${Math.min(100, diagnostics.llm_usage.utilization_pct)}%`,
+                    background:
+                      diagnostics.llm_usage.utilization_pct >= 85
+                        ? "var(--color-danger)"
+                        : diagnostics.llm_usage.utilization_pct >= 60
+                          ? "var(--color-warn)"
+                          : "var(--color-accent)",
+                  }}
+                />
+              </div>
+              <span className="num text-2xs text-muted">
+                {diagnostics.llm_usage.utilization_pct.toFixed(1)}%
+              </span>
+            </div>
+          )}
+        </section>
+      )}
       <section className="panel">
         <div className="panel-head flex-wrap py-1.5">
           <div className="flex items-center gap-3">
@@ -659,8 +756,11 @@ export function SettingsPage() {
           </div>
         </form>
       </section>
+      </>
+      )}
 
       {/* 3. 数据源路由与健康表格 */}
+      {settingsTab === "data" && (
       <section className="panel">
         <div className="panel-head flex-wrap py-1.5">
           <span className="panel-title">零付费数据源路由</span>
@@ -671,7 +771,7 @@ export function SettingsPage() {
                 value={fuyaoKey}
                 onChange={(e) => setFuyaoKey(e.target.value)}
                 placeholder="fuyao.aicubes.cn 免费 API Key"
-                className="w-56"
+                className="w-64"
               />
               <Button
                 type="submit"
@@ -797,11 +897,14 @@ export function SettingsPage() {
           </table>
         </div>
       </section>
+      )}
 
-      {/* 4. 插件管理 */}
+      {/* 4. 插件管理与实时运行态诊断 */}
+      {settingsTab === "plugins" && (
+      <>
       <Panel
         title="已注册插件"
-        meta={`${plugins.length} 项`}
+        meta={`${plugins.length} 项 · 覆盖数据源 / 策略 / 推送 / 指标 / 工具`}
         actions={
           <div className="flex items-center gap-2">
             <span className="num panel-meta hidden truncate sm:inline">外部目录：{pluginsDir}</span>
@@ -817,19 +920,45 @@ export function SettingsPage() {
           </div>
         }
       >
-        <div className="grid grid-cols-1 gap-px bg-line @[560px]/main:grid-cols-2 @[980px]/main:grid-cols-4">
+        {pluginLoadErrors.length > 0 && (
+          <div className="space-y-1.5 border-b border-line bg-danger/5 px-3.5 py-2.5 text-xs">
+            <div className="flex items-center gap-1.5 font-medium text-danger">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              检测到 {pluginLoadErrors.length} 个外部插件加载失败（已自动隔离，不影响主服务）
+            </div>
+            {pluginLoadErrors.map((err, idx) => (
+              <div key={`${err.category}-${err.file}-${idx}`} className="num text-2xs text-muted">
+                [{err.category}] {err.file}：{err.error}
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="grid grid-cols-1 gap-px bg-line @[560px]/main:grid-cols-2 @[1020px]/main:grid-cols-3">
           {plugins.map((plg) => (
             <div
               key={`${plg.category}-${plg.plugin_id}`}
-              className="flex items-center justify-between gap-3 bg-panel px-3.5 py-2.5"
+              className="flex items-start justify-between gap-3 bg-panel px-3.5 py-2.5"
             >
               <div className="min-w-0">
-                <div className="truncate text-sm font-medium text-fg-strong">{plg.name}</div>
-                <div className="mt-0.5 flex items-center gap-2 text-xs text-faint">
-                  <span className="num">{plg.category}</span>
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-sm font-medium text-fg-strong">{plg.name}</span>
+                  <span className="tag num shrink-0">{plg.category}</span>
+                </div>
+                {plg.description && (
+                  <p className="mt-1 line-clamp-2 text-2xs leading-relaxed text-muted">
+                    {plg.description}
+                  </p>
+                )}
+                <div className="mt-1 flex items-center gap-2 text-2xs text-faint">
+                  <span>{plg.builtin ? "内置" : "外部插件"}</span>
                   <span>·</span>
-                  <span>{plg.builtin ? "内置" : "外部"}</span>
                   <span className="num">v{plg.version}</span>
+                  {plg.author && (
+                    <>
+                      <span>·</span>
+                      <span className="truncate">{plg.author}</span>
+                    </>
+                  )}
                 </div>
               </div>
               <Switch
@@ -837,9 +966,9 @@ export function SettingsPage() {
                 onChange={() => {
                   api
                     .togglePlugin(plg.category, plg.plugin_id, !plg.enabled)
-                    .then(() => {
-                      void pluginsQuery.refetch();
-                      toast.ok(`插件「${plg.name}」已${!plg.enabled ? "启用" : "停用"}`, {
+                    .then(async () => {
+                      await invalidateAfterPluginChange();
+                      toast.ok(`插件「${plg.name}」已${!plg.enabled ? "启用" : "停用"}并持久化`, {
                         durationMs: 1800,
                       });
                     })
@@ -854,7 +983,115 @@ export function SettingsPage() {
         </div>
       </Panel>
 
+      {/* 运行态性能与资源诊断面板 */}
+      <Panel
+        title={
+          <span className="inline-flex items-center gap-1.5">
+            <Activity className="h-3.5 w-3.5 text-accent" />
+            系统运行状态
+          </span>
+        }
+        meta={
+          diagnostics
+            ? `v${diagnostics.version} · ${diagnostics.today_cn} · ${diagnostics.is_trading_day ? "交易日" : "休市日"}`
+            : "加载中..."
+        }
+        actions={
+          <Button
+            size="sm"
+            onClick={() => void diagnosticsQuery.refetch()}
+            loading={diagnosticsQuery.isFetching}
+          >
+            {!diagnosticsQuery.isFetching && <RefreshCw className="h-3 w-3" />}
+            刷新诊断
+          </Button>
+        }
+      >
+        {diagnostics ? (
+          <div className="space-y-3 p-3.5 text-xs">
+            <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
+              <div className="rounded-[3px] border border-line bg-canvas px-3 py-2">
+                <div className="text-2xs text-faint">L1 内存缓存命中率</div>
+                <div className="num mt-1 text-base font-semibold text-fg-strong">
+                  {diagnostics.cache.hit_rate_pct.toFixed(1)}%
+                </div>
+                <div className="num mt-0.5 text-2xs text-muted">
+                  键 {diagnostics.cache.entries}/{diagnostics.cache.max_items} · 并发{" "}
+                  {diagnostics.cache.inflight}
+                </div>
+              </div>
+              <div className="rounded-[3px] border border-line bg-canvas px-3 py-2">
+                <div className="text-2xs text-faint">WebSocket 广播枢纽</div>
+                <div className="num mt-1 text-base font-semibold text-fg-strong">
+                  {diagnostics.websocket_hub.active_connections} 连接
+                </div>
+                <div className="num mt-0.5 text-2xs text-muted">
+                  合集 {diagnostics.websocket_hub.unique_subscribed_symbols} 标的 · 推送{" "}
+                  {diagnostics.websocket_hub.broadcast_ticks} 帧
+                </div>
+              </div>
+              <div className="rounded-[3px] border border-line bg-canvas px-3 py-2">
+                <div className="text-2xs text-faint">当日 LLM Token 消耗</div>
+                <div className="num mt-1 text-base font-semibold text-fg-strong">
+                  {diagnostics.llm_usage.tokens_used.toLocaleString("zh-CN")}
+                </div>
+                <div className="num mt-0.5 text-2xs text-muted">
+                  {diagnostics.llm_usage.requests} 次请求 · 占比{" "}
+                  {diagnostics.llm_usage.utilization_pct.toFixed(1)}%
+                </div>
+              </div>
+              <div className="rounded-[3px] border border-line bg-canvas px-3 py-2">
+                <div className="text-2xs text-faint">DuckDB 数据湖快照</div>
+                <div className="num mt-1 text-base font-semibold text-fg-strong">
+                  {diagnostics.lake_stats.covered_symbols.toLocaleString("zh-CN")} 标的
+                </div>
+                <div className="num mt-0.5 text-2xs text-muted">
+                  日线 {diagnostics.lake_stats.daily_bar_rows.toLocaleString("zh-CN")} 行
+                </div>
+              </div>
+            </div>
+
+            {diagnostics.scheduler_jobs.length > 0 && (
+              <div>
+                <div className="mb-1.5 text-2xs font-medium text-muted">
+                  后台定时调度器 ({diagnostics.scheduler_running ? "运行中" : "未启动"} ·{" "}
+                  {diagnostics.scheduler_jobs.length} 项作业)
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="dt w-full text-2xs">
+                    <thead>
+                      <tr>
+                        <th>作业 ID</th>
+                        <th>触发器</th>
+                        <th className="text-right">下次触发时间</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {diagnostics.scheduler_jobs.map((job) => (
+                        <tr key={job.id}>
+                          <td className="num font-medium text-fg-strong">{job.id}</td>
+                          <td className="num text-muted">{job.trigger}</td>
+                          <td className="num text-right text-faint">
+                            {job.next_run_time || "—"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="p-4 text-xs text-faint">正在采集引擎缓存、WS 枢纽与调度器指标…</div>
+        )}
+      </Panel>
+      </>
+      )}
+
       {/* 5. V4 本地 DuckDB 数据湖 12 表健康体检与一键补齐 */}
+      {settingsTab === "data" && (
+      <>
       <Panel
         title={
           <span className="inline-flex items-center gap-1.5">
@@ -1090,6 +1327,8 @@ export function SettingsPage() {
           </div>
         </div>
       </Panel>
+      </>
+      )}
     </div>
   );
 }

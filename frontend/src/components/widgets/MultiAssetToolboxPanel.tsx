@@ -7,7 +7,7 @@
 
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Compass, Layers, RefreshCw, Search, ShieldAlert, Star } from "lucide-react";
 import { api } from "../../lib/api";
 import { formatPct, trendClass } from "../../lib/format";
@@ -137,6 +137,7 @@ export function MultiAssetToolboxPanel() {
   const etfQuery = useQuery({
     queryKey: ["plugin-etf-rotation", lookback],
     enabled: subTool === "etf",
+    placeholderData: keepPreviousData,
     staleTime: 120_000,
     queryFn: async ({ signal }) => {
       const res = await api.invokeDataTool(
@@ -152,6 +153,7 @@ export function MultiAssetToolboxPanel() {
   const cbQuery = useQuery({
     queryKey: ["plugin-cb-radar", maxDl],
     enabled: subTool === "cb",
+    placeholderData: keepPreviousData,
     staleTime: 180_000,
     queryFn: async ({ signal }) => {
       const res = await api.invokeDataTool(

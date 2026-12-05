@@ -183,7 +183,7 @@ export const SecretInput = forwardRef<HTMLInputElement, SecretInputProps>(functi
         mono
         controlSize={controlSize}
         type={revealed ? "text" : "password"}
-        className={`pr-7 ${className}`}
+        className={`pr-8 ${className}`}
         {...rest}
       />
       <button

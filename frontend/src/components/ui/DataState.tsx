@@ -41,9 +41,9 @@ export function FreshnessBadge({
       className={`num inline-flex items-center gap-1 text-xs ${
         isStale ? "text-warn" : "text-faint"
       }`}
-      title={isStale ? "盘中数据超过预期刷新窗口，可能存在延迟" : "最近一次数据同步时刻"}
+      title={isStale ? "盘中数据超过预期刷新窗口，可能存在延迟" : "本地最后一次拉取同步时刻"}
     >
-      <span>{formatClock(updatedAt)} 更新</span>
+      <span>{isLive ? `${formatClock(updatedAt)} 实时` : `拉取 ${formatClock(updatedAt)}`}</span>
       {isStale && <span>(可能过期)</span>}
     </span>
   );

@@ -515,6 +515,9 @@ class TradeAdvisorEngine:
         return {
             "symbol": symbol,
             "name": name,
+            "theme": industry,
+            "risk_level": risk_level,
+            "red_flags": list(red_flags[:3]),
             "as_of": dt.strftime("%Y-%m-%d %H:%M:%S"),
             "current_price": round(price, digits),
             "pct_chg": round(pct_chg, 2),
