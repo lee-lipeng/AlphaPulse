@@ -13,7 +13,7 @@
 [![Tauri 2 (Windows)](https://img.shields.io/badge/Desktop-Windows%20x64-f59e0b?style=flat-square)](desktop/README.md)
 [![Docker Ready](https://img.shields.io/badge/Docker-Compose-0db7ed?style=flat-square)](docs/DEPLOYMENT.md)
 
-[界面预览](#界面预览) · [快速开始](#快速开始) · [核心亮点](#核心亮点) · [系统架构](#系统架构) · [工作台一览](#核心工作台) · [Windows 桌面端](desktop/README.md) · [生产部署指南](docs/DEPLOYMENT.md) · [插件开发](plugins/README.md)
+[界面预览](#界面预览) · [快速开始](#快速开始) · [AI 一键安装](#ai-agent-一键安装与配置) · [核心亮点](#核心亮点) · [系统架构](#系统架构) · [工作台一览](#核心工作台) · [Windows 桌面端](desktop/README.md) · [生产部署指南](docs/DEPLOYMENT.md) · [插件开发](plugins/README.md)
 
 <br />
 
@@ -89,9 +89,26 @@ AlphaPulse 面向个人进阶交易者与本地量化投研爱好者，将 **盘
 
 | 运行方式 | 适用平台 | 推荐场景 | 入口 / 文档 |
 | :--- | :--- | :--- | :--- |
+| **AI Agent 自动安装与配置** | Windows / macOS / Linux | 交由 Claude Code / Codex / Cursor / Antigravity 自动完成环境预检、部署与初始化配置 | [复制下方提示词](#ai-agent-一键安装与配置) |
 | **Windows 桌面客户端** | Windows 10/11 (x64) | 个人日常盯盘、系统托盘盘中常驻守护 | [下载安装包](https://github.com/lee-lipeng/AlphaPulse/releases) · [desktop/README.md](desktop/README.md) |
 | **本地浏览器一键启动** | Windows / macOS / Linux | 本机快速体验、二次开发与插件调试 | `scripts/dev.ps1` · `scripts/dev.sh` |
 | **Docker Compose 部署** | Linux 服务器 / NAS / macOS / Windows | 7×24 无人值守运行、盘后定时落湖与远程推送 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) |
+
+### AI Agent 一键安装与配置
+
+将以下提示词复制发送给 **Claude Code、Codex、Cursor、Antigravity、Windsurf、Cline** 等具备终端执行能力的 AI Agent，即可自动完成环境预检、项目拉取、配置加固与启动验收：
+
+```text
+请帮我自动完成 AlphaPulse（https://github.com/lee-lipeng/AlphaPulse.git）的本地拉取、环境配置与启动验收：
+
+1. 仓库准备与规范对齐：若当前不在项目目录内，执行 git clone https://github.com/lee-lipeng/AlphaPulse.git 并进入根目录；先阅读 README.md 与 docs/DEPLOYMENT.md（Windows 桌面端另读 desktop/README.md），严格遵循仓库既有脚本与单进程架构约束（workers=1）。
+2. 环境预检与部署选型：检测当前操作系统及已安装工具链（Docker Compose、uv、Python 3.12、Node.js 24 LTS / fnm），结合环境向我推荐并执行最匹配的方案：
+   - Docker Compose 常驻部署（Linux 服务器 / NAS / 跨平台首选）：若 .env 不存在则基于 .env.example 创建，随后执行 docker compose up -d --build 启动容器服务。
+   - 本地源码一键启动（桌面体验 / 二次开发）：确认 Python 3.12（uv）与 Node.js 24 LTS 就绪后，Windows 运行 .\scripts\dev.ps1，macOS / Linux 运行 bash ./scripts/dev.sh。
+   - Windows x64 原生桌面端：执行 uv tool install ./backend（或在 backend/ 下执行 uv sync）就绪本地后端，按 desktop/README.md 引导安装 Releases 安装包或执行 .\scripts\build-desktop.ps1。
+3. 配置与安全基线：保护已有 .env、./data 数据湖与 ~/.alphapulse 密钥目录不被覆盖；若需非本机或公网访问，在 .env 中设置 ALPHAPULSE_ENABLE_DOCS=false，并按实际访问源同步配置 ALPHAPULSE_CORS_ORIGINS、ALPHAPULSE_WEB_BASE_URL 及可选的 ALPHAPULSE_EXTERNAL_API_KEY。
+4. 就绪验收与交付：轮询健康探针（http://127.0.0.1:15173/api/v1/system/health 或 http://127.0.0.1:18000/api/v1/system/health）确认服务正常后，输出 Web 访问地址、「系统配置 → AI 模型网关」与「推送通道」初始化指引，并生成填入当前仓库真实绝对路径的本地 MCP 配置片段（uv --directory <仓库绝对路径>/backend run alphapulse mcp-stdio）。
+```
 
 ### 方式一：Docker Compose 一键部署（跨平台 / 服务器推荐）
 
@@ -103,9 +120,6 @@ docker compose up -d --build
 ```
 
 启动完成后访问 `http://127.0.0.1:15173`（后端健康探针：`http://127.0.0.1:15173/api/v1/system/health`）。
-
-> [!TIP]
-> 在 `2 GB` 内存等低配云服务器或网络受限环境中，推荐使用「本机构建 → 导出压缩镜像 → 云端离线导入启动（`--no-build`）」方案以彻底避免云端编译 OOM，详细步骤与故障排查见 [生产环境部署与运维指南](docs/DEPLOYMENT.md)。
 
 ### 方式二：本地浏览器一键启动（Windows / macOS / Linux）
 
@@ -286,7 +300,6 @@ AlphaPulse 通过单一工具注册表将全部内置与 `plugins/tools/` 插件
 | [第三方插件开发手册](plugins/README.md) | 六大插件扩展点契约、13 个内置插件清单、代码示例与热重载调试 |
 | [系统概要架构设计](docs/HLD.md) | 工程分层、数据真实性状态机、DuckDB 数据湖、MCP 工具网关与安全基线 |
 | [Magpie LLM 网关插件](integrations/magpie-plugin-alphapulse/README.md) | 接入 Magpie 本地多模型池与热切换配置说明 |
-| [开源贡献指南](CONTRIBUTING.md) | 工程红线、本地开发环境搭建与 PR 提交前校验清单 |
 
 <details>
 <summary><strong>展开查看：项目仓库目录结构与技术栈</strong></summary>
@@ -311,7 +324,7 @@ AlphaPulse/
 
 ## 开源协议与免责声明
 
-- 本项目基于 [MIT License](LICENSE) 开源，欢迎提交 Issue 与 Pull Request（详见 [CONTRIBUTING.md](CONTRIBUTING.md)）。
+- 本项目基于 [MIT License](LICENSE) 开源。
 
 > [!CAUTION]
 > **合规与投资风险免责声明**：本系统所有行情数据、期权/期指统计、可转债/ETF 指标、策略回测、盘中信号、封单预警与 AI 研报均基于公开免费渠道自动生成，**仅供本地学习研究与风控辅助参考，不构成任何投资建议**。本系统**不包含也不支持任何实盘自动下单或券商委托交易接口**；股市有风险，决策请独立审慎判断。

@@ -1,6 +1,6 @@
 # AlphaPulse 第三方插件开发指南
 
-> [返回项目首页](../README.md) · [系统架构设计](../docs/HLD.md) · [贡献指南](../CONTRIBUTING.md)
+> [返回项目首页](../README.md) · [系统架构设计](../docs/HLD.md)
 
 AlphaPulse 采用**零侵入热插拔插件架构**：无需修改任何核心源码，只需在 `plugins/` 对应子目录下放置 `.py` 模块并导出 `register(manager)` 函数，即可在界面 **「系统配置 → 插件中心」** 点击 **「热重载插件」** 即时生效并动态启停。
 
