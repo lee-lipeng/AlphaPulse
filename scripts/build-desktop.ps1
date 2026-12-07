@@ -1,7 +1,11 @@
 ﻿<#
 .SYNOPSIS
-    AlphaPulse Windows 桌面端一键打包脚本（输出 .msi 与 .exe 安装包）。
+    AlphaPulse Windows 桌面端全量一体打包脚本（内嵌独立 Python 后端与官方插件，输出免 Python 环境的 .msi 与 .exe 安装包）。
 #>
+param(
+    [switch]$ForceBackendBundle
+)
+
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
@@ -11,7 +15,7 @@ foreach ($cmd in @("uv", "npm", "cargo")) {
     }
 }
 
-Write-Host "[AlphaPulse Desktop] 1/3 检查并同步后端运行环境..." -ForegroundColor Cyan
+Write-Host "[AlphaPulse Desktop] 1/4 校验并同步后端依赖..." -ForegroundColor Cyan
 Push-Location "$RepoRoot\backend"
 try {
     uv sync
@@ -20,15 +24,15 @@ try {
     Pop-Location
 }
 
-# 记录本机工作区后端可执行文件路径至 ~/.alphapulse/backend_bin（不打入安装包），使本机安装版客户端免配置自动拉起
-$BackendExe = Join-Path $RepoRoot "backend\.venv\Scripts\alphapulse.exe"
-if (Test-Path $BackendExe) {
-    $AlphaHome = Join-Path $HOME ".alphapulse"
-    New-Item -ItemType Directory -Force -Path $AlphaHome | Out-Null
-    [System.IO.File]::WriteAllText((Join-Path $AlphaHome "backend_bin"), $BackendExe)
+Write-Host "[AlphaPulse Desktop] 2/4 组装全量独立后端运行时（内嵌 CPython 3.12 + 生产依赖 + 官方插件）..." -ForegroundColor Cyan
+$BundleArgs = @("run", "--project", "$RepoRoot\backend", "python", "$RepoRoot\scripts\bundle-backend.py")
+if ($ForceBackendBundle) {
+    $BundleArgs += "--force"
 }
+& uv @BundleArgs
+if ($LASTEXITCODE -ne 0) { throw "独立后端运行时打包失败（退出码 $LASTEXITCODE）" }
 
-Write-Host "[AlphaPulse Desktop] 2/3 安装前端与桌面端依赖..." -ForegroundColor Cyan
+Write-Host "[AlphaPulse Desktop] 3/4 安装前端与桌面端依赖..." -ForegroundColor Cyan
 Push-Location "$RepoRoot\frontend"
 try {
     if (Get-Command fnm -ErrorAction SilentlyContinue) {
@@ -50,11 +54,11 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "桌面端依赖安装失败（退出码 $LASTEXITCODE）" }
     }
 
-    Write-Host "[AlphaPulse Desktop] 3/3 编译前端产物并打包 Windows 桌面客户端..." -ForegroundColor Green
-    npm run build
+    Write-Host "[AlphaPulse Desktop] 4/4 编译前端产物并打包全量一体 Windows 桌面客户端..." -ForegroundColor Green
+    npx tauri build
     if ($LASTEXITCODE -ne 0) { throw "桌面端 Tauri 编译打包失败（退出码 $LASTEXITCODE）" }
 } finally {
     Pop-Location
 }
 
-Write-Host "[AlphaPulse Desktop] 打包完成！安装包位于：desktop\src-tauri\target\release\bundle\" -ForegroundColor Green
+Write-Host "[AlphaPulse Desktop] 全量一体打包完成！安装包位于：desktop\src-tauri\target\release\bundle\" -ForegroundColor Green

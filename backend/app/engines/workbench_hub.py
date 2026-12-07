@@ -17,10 +17,15 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 from sqlalchemy import select
 
 from app.core.calendar import CN_TZ, MarketSession, trading_calendar
+from app.core.lazy_import import lazy_module
+
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    np = lazy_module("numpy")
 from app.core.symbol import (
     CORE_INDICES,
     MarketBoard,

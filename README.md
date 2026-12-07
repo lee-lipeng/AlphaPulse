@@ -105,7 +105,7 @@ AlphaPulse 面向个人进阶交易者与本地量化投研爱好者，将 **盘
 2. 环境预检与部署选型：检测当前操作系统及已安装工具链（Docker Compose、uv、Python 3.12、Node.js 24 LTS / fnm），结合环境向我推荐并执行最匹配的方案：
    - Docker Compose 常驻部署（Linux 服务器 / NAS / 跨平台首选）：若 .env 不存在则基于 .env.example 创建，随后执行 docker compose up -d --build 启动容器服务。
    - 本地源码一键启动（桌面体验 / 二次开发）：确认 Python 3.12（uv）与 Node.js 24 LTS 就绪后，Windows 运行 .\scripts\dev.ps1，macOS / Linux 运行 bash ./scripts/dev.sh。
-   - Windows x64 原生桌面端：执行 uv tool install ./backend（或在 backend/ 下执行 uv sync）就绪本地后端，按 desktop/README.md 引导安装 Releases 安装包或执行 .\scripts\build-desktop.ps1。
+   - Windows x64 原生桌面端：按 [desktop/README.md](desktop/README.md) 下载全量一体安装包（内置 Python 3.12 与全部后端依赖，免环境开箱即用），或本机执行 `.\scripts\build-desktop.ps1` 构建。
 3. 配置与安全基线：保护已有 .env、./data 数据湖与 ~/.alphapulse 密钥目录不被覆盖；若需非本机或公网访问，在 .env 中设置 ALPHAPULSE_ENABLE_DOCS=false，并按实际访问源同步配置 ALPHAPULSE_CORS_ORIGINS、ALPHAPULSE_WEB_BASE_URL 及可选的 ALPHAPULSE_EXTERNAL_API_KEY。
 4. 就绪验收与交付：轮询健康探针（http://127.0.0.1:15173/api/v1/system/health 或 http://127.0.0.1:18000/api/v1/system/health）确认服务正常后，输出 Web 访问地址、「系统配置 → AI 模型网关」与「推送通道」初始化指引，并生成填入当前仓库真实绝对路径的本地 MCP 配置片段（uv --directory <仓库绝对路径>/backend run alphapulse mcp-stdio）。
 ```

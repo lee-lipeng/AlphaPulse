@@ -11,12 +11,17 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
 from sqlalchemy import desc, select
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.core.lazy_import import lazy_module
+
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    np = lazy_module("numpy")
 from app.core.symbol import CORE_INDICES, MarketBoard, normalize_symbol
 from app.engines.technical import TechnicalEngine
 from app.providers.base import QuoteSnapshot

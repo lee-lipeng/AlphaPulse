@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from loguru import logger
-from pypinyin import Style, lazy_pinyin
 from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -52,6 +51,8 @@ _SEED_WATCHLIST: list[tuple[str, str]] = [
 
 def to_pinyin_abbr(name: str) -> str:
     """将中文证券简称转为拼音首字母缩写（如 '贵州茅台' -> 'gzmt'）。"""
+    from pypinyin import Style, lazy_pinyin
+
     letters = lazy_pinyin(name, style=Style.FIRST_LETTER)
     return "".join(ch for ch in "".join(letters).lower() if ch.isalnum())
 

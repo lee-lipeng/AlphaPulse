@@ -17,11 +17,16 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 from loguru import logger
 from sqlalchemy import delete, select
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.core.lazy_import import lazy_module
+
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    np = lazy_module("numpy")
 from app.core.symbol import calc_limit_prices, normalize_symbol
 from app.engines.etf_national import NationalEtfEngine
 from app.engines.short_term import ShortTermEngine

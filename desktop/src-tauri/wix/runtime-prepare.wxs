@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- 标记组件：通过 tauri.conf.json 的 componentRefs 引用以将本 Fragment 链接进 MSI -->
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="AlphaPulseRuntimeHook" Guid="e27f60c8-9a4e-4d5a-9b0d-7f3a1c8e2b41" Win64="yes">
+        <CreateFolder />
+      </Component>
+    </DirectoryRef>
+
+    <!-- 安装/升级阶段：自动将 resources\backend-runtime.tar.gz 预解压至安装目录同级 runtime\ 并移除归档 -->
+    <CustomAction
+      Id="PrepareBundledRuntime"
+      FileKey="Path"
+      ExeCommand="--prepare-runtime --remove-archive"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <!-- 卸载阶段（排除升级覆盖）：清理安装目录中的 runtime\ 预解压目录 -->
+    <CustomAction
+      Id="CleanupBundledRuntime"
+      FileKey="Path"
+      ExeCommand="--cleanup-runtime"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="PrepareBundledRuntime" After="InstallFiles">NOT REMOVE="ALL"</Custom>
+      <Custom Action="CleanupBundledRuntime" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

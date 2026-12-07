@@ -33,16 +33,13 @@ AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端�
 ## 普通用户：快速安装（Windows x64）
 
 > [!IMPORTANT]
-> 桌面端安装包为轻量化原生外壳与前端界面（仅约 `2 MB`），**不含 Python 运行时**，首次使用前需在本机准备好 AlphaPulse 本地后端服务（或连接本机已在 Docker 中运行于 `127.0.0.1:18000` 的后端）。
+> 桌面端安装包为**全量一体自包含安装程序**（内置独立 CPython 3.12 运行时、全部后端生产依赖与 13 个官方插件），**无需目标电脑预先安装 Python、`uv` 或 Node.js**。NSIS 与 MSI 安装器均会在**安装阶段自动预解压内置后端引擎**至安装目录 `runtime\` 并清理大归档，安装完成后双击桌面图标即可**零解压直启**。
 
-1. **准备本地后端（二选一）**：
-   - **工作区模式**：在克隆的仓库目录中执行 `cd backend && uv sync`，并将 `backend\.venv\Scripts\alphapulse.exe` 绝对路径写入 `%USERPROFILE%\.alphapulse\backend_bin`（执行过 `.\scripts\build-desktop.ps1` 会自动写入）；
-   - **全局安装模式**：在仓库根目录执行 `uv tool install ./backend`（自动安装至 `%USERPROFILE%\.local\bin\alphapulse.exe`，桌面端启动时自动发现；仓库内 13 个官方插件已随后端 wheel 一并打包内置开箱可用，如需新增或覆写自定义插件，直接放入 `%USERPROFILE%\.alphapulse\plugins` 即可）。
-2. **安装桌面客户端**：
-   - 前往 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases) 下载：
+1. **安装桌面客户端**：
+   - 前往 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases) 下载（或本机运行 `.\scripts\build-desktop.ps1` 构建）：
      - `AlphaPulse_<version>_x64-setup.exe`（**推荐**：NSIS 简体中文向导，当前用户免管理员权限安装）
      - `AlphaPulse_<version>_x64_zh-CN.msi`（WiX 简体中文 MSI 安装包）
-   - 安装完成后直接双击桌面图标启动即可。
+   - 安装完成后直接双击桌面图标启动即可，个人数据湖、数据库与自定义插件自动保存在 `%USERPROFILE%\.alphapulse\`。
 
 ---
 
@@ -67,8 +64,10 @@ npm run check  # 仅执行 Rust 侧 cargo check 静态检查
 ### 一键打包安装程序
 
 ```powershell
-# 在仓库根目录执行（自动同步后端、校验工具链、编译前端与 Tauri Release 并写入本机 backend_bin）
+# 在仓库根目录执行（自动组装全量独立 Python 后端归档、编译前端与 Tauri Release 安装包）
 .\scripts\build-desktop.ps1
+# 如需忽略缓存强制重打内置后端运行时：
+.\scripts\build-desktop.ps1 -ForceBackendBundle
 ```
 
 打包完成后，输出产物位于 `desktop/src-tauri/target/release/`：
@@ -84,11 +83,10 @@ npm run check  # 仅执行 Rust 侧 cargo check 静态检查
 
 | 优先级 | 查找来源 | 适用场景 |
 | :---: | :--- | :--- |
-| 1 | 环境变量 `ALPHAPULSE_BACKEND_BIN` | 显式指定自定义或便携后端路径 |
-| 2 | 主程序同级 `./alphapulse.exe`、`./backend/`、`./resources/backend/` | 便携目录或同级捆绑分发 |
-| 3 | 当前程序祖先目录或相对目录中的 `backend/.venv/Scripts/alphapulse.exe` | 源码工作区调试与直接运行 `target/release/` |
-| 4 | 指针文件 `%USERPROFILE%\.alphapulse\backend_bin` | 安装版客户端免改系统环境变量绑定本地工作区 |
-| 5 | `%USERPROFILE%\.local\bin\alphapulse.exe` 及系统 `PATH` | `uv tool install ./backend` 等全局 CLI 安装 |
+| 1 | 环境变量 `ALPHAPULSE_BACKEND_BIN` | 显式指定自定义外部后端路径（覆盖内置后端） |
+| 2 | 安装目录同级预解压运行时 `runtime\python.exe`（NSIS/MSI 安装期自动部署）及归档兜底 `resources/backend-runtime.tar.gz` | **全量一体安装包默认模式**：安装即就绪、首次启动零解压、免 Python/uv 开箱即用 |
+| 3 | 当前程序同级/祖先目录中的 `backend/.venv/Scripts/alphapulse.exe` | 源码工作区开发调试（`npm run dev`） |
+| 4 | 指针文件 `%USERPROFILE%\.alphapulse\backend_bin`、`%USERPROFILE%\.local\bin\alphapulse.exe` 及系统 `PATH` | 未内嵌运行时的开发/自定义后端兜底 |
 
 > [!TIP]
 > - **复用外部后端**：若本机已有独立运行的后端监听 `127.0.0.1:18000`（如 Docker 或命令行启动），桌面端会自动复用并在退出时避免误关外部进程。

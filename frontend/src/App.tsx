@@ -2,7 +2,7 @@
  * AlphaPulse 应用路由总入口（Data Router 架构 + 自定义路由级 errorElement + 按需代码分割）。
  */
 
-import { Suspense, lazy, type ReactNode } from "react";
+import { Suspense, lazy, useCallback, useState, type ReactNode } from "react";
 import {
   Navigate,
   RouterProvider,
@@ -12,8 +12,12 @@ import {
   useRouteError,
 } from "react-router-dom";
 import { AlertCircle, RefreshCw } from "lucide-react";
+import { DesktopBootScreen } from "./components/layout/DesktopBootScreen";
 import { TerminalLayout } from "./components/layout/TerminalLayout";
 import { ErrorBoundary, SkeletonMetrics, SkeletonTable } from "./components/ui/primitives";
+import { isTauriRuntime } from "./lib/env";
+import { queryClient } from "./lib/queryClient";
+import type { SystemHealth } from "./types/market";
 
 const OverviewPage = lazy(() =>
   import("./pages/OverviewPage").then((m) => ({ default: m.OverviewPage }))
@@ -150,6 +154,18 @@ const router = createBrowserRouter([
 ]);
 
 export function App() {
+  const isDesktop = isTauriRuntime();
+  const [bootReady, setBootReady] = useState(!isDesktop);
+
+  const handleDesktopReady = useCallback((health: SystemHealth) => {
+    queryClient.setQueryData(["system-health"], health);
+    setBootReady(true);
+  }, []);
+
+  if (!bootReady) {
+    return <DesktopBootScreen onReady={handleDesktopReady} />;
+  }
+
   return <RouterProvider router={router} />;
 }
 

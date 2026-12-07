@@ -21,11 +21,16 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
-import polars as pl
 from loguru import logger
 from sqlalchemy import delete, select
 
 from app.core.calendar import trading_calendar
+from app.core.lazy_import import lazy_module
+
+if TYPE_CHECKING:
+    import polars as pl
+else:
+    pl = lazy_module("polars")
 from app.core.plugin_manager import PluginCategory, PluginManager
 from app.core.symbol import MarketBoard, calc_limit_prices, normalize_symbol
 from app.engines.market_sync import MarketSyncService

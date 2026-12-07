@@ -28,12 +28,17 @@ import math
 import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
 from loguru import logger
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.core.lazy_import import lazy_module
+
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    np = lazy_module("numpy")
 from app.core.http import create_direct_async_client
 from app.core.symbol import CORE_INDICES, MarketBoard, normalize_symbol
 from app.engines.market_sync import MarketSyncService

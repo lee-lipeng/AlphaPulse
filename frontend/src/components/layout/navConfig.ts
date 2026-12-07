@@ -1,7 +1,7 @@
 /**
  * 终端交易动线导航配置与 G 序列快捷键映射表（v4.0）：
- * - 默认落地页 `/`（今日驾驶舱）置于首位，修正首页与导航首位错位；
- * - 支持按交易时段高亮推荐模块；底部系统运维工具收拢至侧栏页脚，降低主列表视觉压迫。
+ * - 默认落地页 `/`（行情首页）置于首位，修正首页与导航首位错位；
+ * - 底部系统运维工具收拢至侧栏页脚，降低主列表视觉压迫。
  */
 
 import {
@@ -30,8 +30,6 @@ export interface NavItem {
   keywords: string;
   /** G + 单键序列快捷键字母（大写） */
   chordKey: string;
-  /** 建议在哪些交易阶段展示“当前时段”轻量指示点 */
-  hotSessions?: readonly string[];
   /** 是否作为底部运维快捷入口展示 */
   footer?: boolean;
 }
@@ -61,7 +59,6 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
           icon: Crosshair,
           keywords: "intraday 盘中 机会 策略 套利 弱转强 vwap 首阴 尾盘 封单 做t",
           chordKey: "X",
-          hotSessions: ["morning", "afternoon", "closing_auction"],
         },
         {
           id: "auction",
@@ -70,7 +67,6 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
           icon: Activity,
           keywords: "auction 集合竞价 早盘 弱转强 抢筹 核按钮 盘前",
           chordKey: "A",
-          hotSessions: ["pre_market", "auction_cancel", "auction_locked", "auction_match"],
         },
         {
           id: "anomaly",
@@ -161,7 +157,6 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
           icon: ClipboardCheck,
           keywords: "review 复盘 笔记 日志 错题本 盈亏日历 飞书简报",
           chordKey: "V",
-          hotSessions: ["post_market"],
         },
       ],
     },

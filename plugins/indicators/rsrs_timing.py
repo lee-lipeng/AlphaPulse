@@ -8,11 +8,18 @@
 
 from __future__ import annotations
 
-import numpy as np
-import polars as pl
+from typing import TYPE_CHECKING
 
+from app.core.lazy_import import lazy_module
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
 from app.engines.technical import BaseIndicator
+
+if TYPE_CHECKING:
+    import numpy as np
+    import polars as pl
+else:
+    np = lazy_module("numpy")
+    pl = lazy_module("polars")
 
 
 class RsrsTimingIndicator(BaseIndicator):

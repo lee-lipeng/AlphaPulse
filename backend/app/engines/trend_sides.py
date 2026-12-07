@@ -17,10 +17,15 @@ import asyncio
 from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
-import polars as pl
 from loguru import logger
 
 from app.core.calendar import trading_calendar
+from app.core.lazy_import import lazy_module
+
+if TYPE_CHECKING:
+    import polars as pl
+else:
+    pl = lazy_module("polars")
 from app.core.symbol import CORE_INDICES, MarketBoard, normalize_symbol
 from app.engines.market_sync import MarketSyncService
 from app.engines.risk_radar import RiskRadarEngine

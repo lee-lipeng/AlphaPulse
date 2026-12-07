@@ -12,13 +12,18 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import polars as pl
 from loguru import logger
 from sqlalchemy import select
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.core.lazy_import import lazy_module
+
+if TYPE_CHECKING:
+    import polars as pl
+else:
+    pl = lazy_module("polars")
 from app.core.symbol import MarketBoard, is_index_symbol, normalize_symbol
 from app.providers.base import SecurityInfo
 from app.providers.router import AllProvidersFailedError, DataRouter

@@ -12,26 +12,23 @@ for cmd in uv npm cargo; do
   fi
 done
 
-echo "[AlphaPulse Desktop] 1/3 检查并同步后端运行环境..."
+echo "[AlphaPulse Desktop] 1/4 检查并同步后端运行环境..."
 (cd "$REPO_ROOT/backend" && uv sync)
 
-BACKEND_BIN="$REPO_ROOT/backend/.venv/bin/alphapulse"
-if [ -x "$BACKEND_BIN" ] && [ -n "${HOME:-}" ]; then
-  mkdir -p "$HOME/.alphapulse"
-  printf '%s\n' "$BACKEND_BIN" > "$HOME/.alphapulse/backend_bin"
-fi
+echo "[AlphaPulse Desktop] 2/4 组装全量独立后端运行时（内嵌 CPython 3.12 + 生产依赖 + 官方插件）..."
+uv run --project "$REPO_ROOT/backend" python "$REPO_ROOT/scripts/bundle-backend.py" "$@"
 
-echo "[AlphaPulse Desktop] 2/3 安装前端与桌面端依赖..."
+echo "[AlphaPulse Desktop] 3/4 安装前端与桌面端依赖..."
 if command -v fnm >/dev/null 2>&1; then
   eval "$(fnm env --shell bash)"
 fi
 (cd "$REPO_ROOT/frontend" && { command -v fnm >/dev/null 2>&1 && fnm use --install-if-missing || true; } && { [ -d node_modules ] || npm ci; })
 
-echo "[AlphaPulse Desktop] 3/3 编译前端产物并打包原生桌面客户端..."
+echo "[AlphaPulse Desktop] 4/4 编译前端产物并打包全量一体原生桌面客户端..."
 cd "$REPO_ROOT/desktop"
 if [ ! -d node_modules ]; then
   if [ -f package-lock.json ]; then npm ci; else npm install; fi
 fi
-npm run build
+npx tauri build
 
-echo "[AlphaPulse Desktop] 打包完成！安装包位于：desktop/src-tauri/target/release/bundle/"
+echo "[AlphaPulse Desktop] 全量一体打包完成！安装包位于：desktop/src-tauri/target/release/bundle/"

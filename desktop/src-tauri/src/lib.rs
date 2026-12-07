@@ -1,13 +1,16 @@
 //! AlphaPulse 原生桌面端主逻辑（Tauri 2.x）：
-//! - 启动时自动探测 127.0.0.1:18000 本地后端，未运行时按优先级自动静默拉起（Windows 隐藏黑框）并等待就绪；
-//! - 内置系统托盘常驻与盘中后台守护：点击关闭按钮隐藏至托盘，盘中定时竞价定格与风控预警不中断；
-//! - 支持托盘一键唤醒、快速直达核心工作台、重启本地后端与彻底退出（优雅回收子进程）。
+//! - 全量一体自包含：优先自动校验并按指纹原子解压安装包内置的便携 Python 后端（零系统 Python/uv 依赖，
+//!   彻底绕开 uv trampoline 与 Windows MSI RedirectionTrust 目录联接限制），开发态自动回退至本地工作区后端；
+//! - 非阻塞启动：主窗口秒开，后台线程完成首次解压与后端拉起并实时向前端回报阶段状态；
+//! - 内置系统托盘常驻与盘中后台守护：点击关闭按钮隐藏至托盘，彻底退出前调用 DuckDB CHECKPOINT 刷盘并精准回收子进程。
+
+mod runtime_bundle;
 
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -19,11 +22,21 @@ use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 const BACKEND_HOST: &str = "127.0.0.1";
 const BACKEND_PORT: u16 = 18000;
+const BACKEND_START_WAIT_SECS: u64 = 25;
+
+#[derive(Clone)]
+struct BackendRuntimeMeta {
+    phase: String,
+    message: String,
+    bundled: bool,
+    log_path: Option<String>,
+}
 
 struct BackendState {
     child: Mutex<Option<Child>>,
     allow_exit: AtomicBool,
     restarting: AtomicBool,
+    meta: Mutex<BackendRuntimeMeta>,
 }
 
 struct AtomicResetGuard<'a>(&'a AtomicBool);
@@ -37,11 +50,28 @@ impl Drop for AtomicResetGuard<'_> {
 struct BackendStatus {
     alive: bool,
     managed: bool,
+    bundled: bool,
+    phase: String,
+    message: String,
     endpoint: String,
+    log_path: Option<String>,
+}
+
+struct BackendLaunchSpec {
+    program: PathBuf,
+    args: Vec<String>,
+    working_dir: Option<PathBuf>,
+    isolated_python: bool,
+    bundled: bool,
+    label: String,
 }
 
 fn backend_addr() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], BACKEND_PORT))
+}
+
+fn backend_endpoint() -> String {
+    format!("http://{BACKEND_HOST}:{BACKEND_PORT}")
 }
 
 /// 零外部依赖原生 HTTP/1.1 本地环回探测（严格受限于 127.0.0.1 且带读写超时）
@@ -84,38 +114,49 @@ fn request_backend_shutdown_prepare() {
     );
 }
 
-fn wait_backend_ready(mut child: Option<&mut Child>, timeout: Duration) -> bool {
-    let start = Instant::now();
-    while start.elapsed() < timeout {
-        if is_backend_alive() {
-            return true;
-        }
-        if let Some(proc_ref) = child.as_deref_mut() {
-            if let Ok(Some(_)) = proc_ref.try_wait() {
-                // 受管子进程已提前异常退出，立即结束轮询避免空等超时
-                return is_backend_alive();
-            }
-        }
-        thread::sleep(Duration::from_millis(150));
-    }
-    is_backend_alive()
-}
-
 fn user_alphapulse_home() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
     Some(PathBuf::from(home).join(".alphapulse"))
 }
 
+fn backend_log_path() -> Option<PathBuf> {
+    Some(user_alphapulse_home()?.join("logs").join("backend.log"))
+}
+
+/// 将桌面宿主关键启动诊断写入 ~/.alphapulse/logs/backend.log
+fn append_host_log(line: &str) {
+    let Some(log_path) = backend_log_path() else {
+        return;
+    };
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = writeln!(file, "[AlphaPulse Desktop] {line}");
+    }
+}
+
+/// 提取 backend.log 末尾最后一条非空错误摘要，便于前端提示
+fn read_last_log_line() -> Option<String> {
+    let log_path = backend_log_path()?;
+    let raw = fs::read_to_string(log_path).ok()?;
+    raw.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("[AlphaPulse Desktop]"))
+        .map(|s| s.chars().take(160).collect())
+}
+
 /// 将受管后端 stdout/stderr 重定向至 ~/.alphapulse/logs/backend.log，便于用户排障
 fn open_backend_log_stdio() -> (Stdio, Stdio) {
-    let Some(alpha_home) = user_alphapulse_home() else {
+    let Some(log_path) = backend_log_path() else {
         return (Stdio::null(), Stdio::null());
     };
-    let log_dir = alpha_home.join("logs");
-    if fs::create_dir_all(&log_dir).is_err() {
-        return (Stdio::null(), Stdio::null());
+    if let Some(log_dir) = log_path.parent() {
+        if fs::create_dir_all(log_dir).is_err() {
+            return (Stdio::null(), Stdio::null());
+        }
     }
-    let log_path = log_dir.join("backend.log");
     match OpenOptions::new().create(true).append(true).open(log_path) {
         Ok(out_file) => match out_file.try_clone() {
             Ok(err_file) => (Stdio::from(out_file), Stdio::from(err_file)),
@@ -136,26 +177,26 @@ fn configure_hidden_window(cmd: &mut Command) {
     }
 }
 
-/// 按优先级查找本地可执行的 AlphaPulse 后端程序：
-/// 1. 环境变量 ALPHAPULSE_BACKEND_BIN；
-/// 2. 当前桌面程序同级目录或 resources/backend/；
-/// 3. 开发工作区祖先目录或相对目录中的 backend/.venv；
-/// 4. 用户级指针文件 ~/.alphapulse/backend_bin（支持安装版客户端免系统环境变量绑定本地工作区）；
-/// 5. 常见用户级 CLI 目录（~/.local/bin、/opt/homebrew/bin、/usr/local/bin）与系统 PATH。
-fn discover_backend_executables() -> Vec<PathBuf> {
+fn update_meta(app: &AppHandle, phase: &str, message: impl Into<String>, bundled: Option<bool>) {
+    if let Some(state) = app.try_state::<BackendState>() {
+        if let Ok(mut meta) = state.meta.lock() {
+            meta.phase = phase.to_string();
+            meta.message = message.into();
+            if let Some(b) = bundled {
+                meta.bundled = b;
+            }
+        }
+    }
+}
+
+/// 按优先级查找外部/开发态后端可执行程序（仅在无内置便携运行时或环境变量显式覆写时使用）。
+fn discover_external_backend_executables() -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let bin_name = if cfg!(target_os = "windows") {
         "alphapulse.exe"
     } else {
         "alphapulse"
     };
-
-    if let Ok(env_bin) = std::env::var("ALPHAPULSE_BACKEND_BIN") {
-        let trimmed = env_bin.trim();
-        if !trimmed.is_empty() {
-            candidates.push(PathBuf::from(trimmed));
-        }
-    }
 
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
@@ -169,7 +210,6 @@ fn discover_backend_executables() -> Vec<PathBuf> {
                 PathBuf::from(".venv").join("bin").join(bin_name)
             };
 
-            // 向上遍历最多 6 层祖先目录，支持从 target/release/ 直接双击启动时自动定位仓库后端
             let mut ancestor = Some(exe_dir);
             for _ in 0..6 {
                 if let Some(dir) = ancestor {
@@ -216,8 +256,7 @@ fn discover_backend_executables() -> Vec<PathBuf> {
     candidates
 }
 
-fn apply_backend_working_env(cmd: &mut Command, candidate_exe: Option<&PathBuf>) {
-    // 1. 若后端位于源码仓库 backend/.venv/{Scripts,bin}/alphapulse，将工作目录设为仓库根目录以复用 .env、data/ 与 plugins/
+fn resolve_external_working_dir(candidate_exe: Option<&Path>) -> Option<PathBuf> {
     if let Some(exe) = candidate_exe {
         if let Some(repo_root) = exe
             .parent()
@@ -226,25 +265,184 @@ fn apply_backend_working_env(cmd: &mut Command, candidate_exe: Option<&PathBuf>)
             .and_then(|p| p.parent())
         {
             if repo_root.join("backend").join("pyproject.toml").is_file() {
-                cmd.current_dir(repo_root);
-                return;
+                return Some(repo_root.to_path_buf());
+            }
+        }
+    }
+    if !PathBuf::from("backend").join("pyproject.toml").is_file() {
+        if let Some(alpha_home) = user_alphapulse_home() {
+            let _ = fs::create_dir_all(&alpha_home);
+            return Some(alpha_home);
+        }
+    }
+    None
+}
+
+fn default_backend_cli_args() -> Vec<String> {
+    vec![
+        "--host".to_string(),
+        BACKEND_HOST.to_string(),
+        "--port".to_string(),
+        BACKEND_PORT.to_string(),
+        "--log-level".to_string(),
+        "info".to_string(),
+    ]
+}
+
+/// 按优先级解析本次启动所使用的后端命令：
+/// 1. 环境变量 ALPHAPULSE_BACKEND_BIN 显式覆写；
+/// 2. 全量一体安装包内置的独立便携 Python 运行时（首次启动自动校验并原子解压）；
+/// 3. 开发工作区 / 本机已安装的外部 alphapulse CLI 兜底。
+fn resolve_launch_spec(app: &AppHandle) -> Result<BackendLaunchSpec, String> {
+    let cli_args = default_backend_cli_args();
+
+    // 1. 环境变量显式指定
+    if let Ok(env_bin) = std::env::var("ALPHAPULSE_BACKEND_BIN") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                let wd = resolve_external_working_dir(Some(&p));
+                return Ok(BackendLaunchSpec {
+                    label: format!("ALPHAPULSE_BACKEND_BIN ({})", p.display()),
+                    program: p,
+                    args: cli_args,
+                    working_dir: wd,
+                    isolated_python: false,
+                    bundled: false,
+                });
             }
         }
     }
 
-    // 2. 非源码仓库启动（如安装至 Program Files / Applications）：将工作目录切至可写的 ~/.alphapulse
-    if !PathBuf::from("backend").join("pyproject.toml").is_file() {
-        if let Some(alpha_home) = user_alphapulse_home() {
-            let _ = fs::create_dir_all(&alpha_home);
-            cmd.current_dir(&alpha_home);
+    // 2. 优先直接命中安装阶段预解压好的同级独立后端（<exe_dir>/runtime，0 毫秒直启）
+    let resource_dir = app.path().resource_dir().ok();
+    if let Some(preinstalled) = runtime_bundle::locate_preinstalled_runtime(resource_dir.as_deref())
+    {
+        // 后台静默清理旧版本可能遗留在 %LOCALAPPDATA%\AlphaPulse\rt 的兜底缓存，释放重复磁盘空间
+        thread::spawn(|| {
+            runtime_bundle::cleanup_legacy_user_cache_if_unused();
+        });
+
+        let mut args = vec!["-m".to_string(), "app.cli".to_string()];
+        args.extend(cli_args);
+
+        let working_dir = user_alphapulse_home().inspect(|dir| {
+            let _ = fs::create_dir_all(dir);
+        });
+
+        return Ok(BackendLaunchSpec {
+            label: format!(
+                "内置预解压后端 v{} ({})",
+                preinstalled.version,
+                preinstalled.python_exe.display()
+            ),
+            program: preinstalled.python_exe,
+            args,
+            working_dir,
+            isolated_python: true,
+            bundled: true,
+        });
+    }
+
+    // 3. 兜底：若未走安装器（如绿色拷贝目录或升级异常），首次启动自动校验并原子解压内置归档
+    if let Some(locator) = runtime_bundle::locate_bundled_runtime(resource_dir.as_deref()) {
+        let prepared = runtime_bundle::ensure_bundled_runtime_ready(&locator, |manifest| {
+            let msg = format!(
+                "首次启动正在初始化内置后端引擎 (v{})，请稍候…",
+                manifest.app_version
+            );
+            append_host_log(&msg);
+            update_meta(app, "extracting", msg, Some(true));
+        })
+        .map_err(|e| format!("初始化内置后端运行时失败: {e}"))?;
+
+        if prepared.extracted_now {
+            append_host_log(&format!(
+                "内置后端运行时解压就绪 (v{}): {}",
+                prepared.version,
+                prepared.runtime_dir.display()
+            ));
+        }
+
+        let mut args = vec!["-m".to_string(), "app.cli".to_string()];
+        args.extend(cli_args);
+
+        let working_dir = user_alphapulse_home().inspect(|dir| {
+            let _ = fs::create_dir_all(dir);
+        });
+
+        return Ok(BackendLaunchSpec {
+            label: format!(
+                "内置独立后端 v{} ({})",
+                prepared.version,
+                prepared.python_exe.display()
+            ),
+            program: prepared.python_exe,
+            args,
+            working_dir,
+            isolated_python: true,
+            bundled: true,
+        });
+    }
+
+    // 3. 开发态 / 外部已安装后端回退
+    for exe in discover_external_backend_executables() {
+        if exe.is_file() {
+            let wd = resolve_external_working_dir(Some(&exe));
+            return Ok(BackendLaunchSpec {
+                label: format!("外部后端 ({})", exe.display()),
+                program: exe,
+                args: cli_args,
+                working_dir: wd,
+                isolated_python: false,
+                bundled: false,
+            });
         }
     }
 
-    // 3. 若桌面安装目录同级附带了 plugins/ 或 resources/plugins/ 且用户未自定义 ALPHAPULSE_PLUGINS_DIR，自动挂载
+    let fallback_bin = if cfg!(target_os = "windows") {
+        "alphapulse.exe"
+    } else {
+        "alphapulse"
+    };
+    Ok(BackendLaunchSpec {
+        label: format!("系统 PATH ({fallback_bin})"),
+        program: PathBuf::from(fallback_bin),
+        args: cli_args,
+        working_dir: resolve_external_working_dir(None),
+        isolated_python: false,
+        bundled: false,
+    })
+}
+
+fn spawn_backend_process(spec: &BackendLaunchSpec) -> Result<Child, String> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
+
+    if let Some(wd) = &spec.working_dir {
+        cmd.current_dir(wd);
+    }
+
+    if spec.isolated_python {
+        // 严格隔离目标机器可能存在的宿主机 Python/Anaconda 环境变量，保证内置运行时纯净启动
+        cmd.env_remove("PYTHONHOME")
+            .env_remove("PYTHONPATH")
+            .env_remove("VIRTUAL_ENV")
+            .env("PYTHONNOUSERSITE", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8");
+    }
+
+    // 若桌面安装目录同级附带了 plugins/ 且用户未自定义 ALPHAPULSE_PLUGINS_DIR，自动挂载
     if std::env::var_os("ALPHAPULSE_PLUGINS_DIR").is_none() {
         if let Ok(desktop_exe) = std::env::current_exe() {
             if let Some(exe_dir) = desktop_exe.parent() {
-                for rel in [exe_dir.join("plugins"), exe_dir.join("resources").join("plugins")] {
+                for rel in [
+                    exe_dir.join("plugins"),
+                    exe_dir.join("resources").join("plugins"),
+                ] {
                     if rel.is_dir() {
                         cmd.env("ALPHAPULSE_PLUGINS_DIR", rel);
                         break;
@@ -253,39 +451,40 @@ fn apply_backend_working_env(cmd: &mut Command, candidate_exe: Option<&PathBuf>)
             }
         }
     }
+
+    configure_hidden_window(&mut cmd);
+    cmd.spawn()
+        .map_err(|e| format!("拉起后端进程失败 [{}]: {e}", spec.label))
 }
 
-fn spawn_local_backend() -> Option<Child> {
-    if is_backend_alive() {
-        return None;
-    }
-
-    let port_str = BACKEND_PORT.to_string();
-    let args = ["--host", BACKEND_HOST, "--port", &port_str, "--log-level", "info"];
-
-    for exe in discover_backend_executables() {
-        if exe.is_file() {
-            let mut cmd = Command::new(&exe);
-            cmd.args(args);
-            apply_backend_working_env(&mut cmd, Some(&exe));
-            configure_hidden_window(&mut cmd);
-            if let Ok(child) = cmd.spawn() {
-                return Some(child);
-            }
+/// 轮询等待后端就绪，期间若受管子进程提前退出则立刻中断等待。
+fn wait_managed_backend_ready(app: &AppHandle, timeout: Duration) -> (bool, bool) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if is_backend_alive() {
+            return (true, false);
         }
+        let exited = app
+            .try_state::<BackendState>()
+            .and_then(|s| s.child.lock().ok().map(|mut guard| {
+                if let Some(child) = guard.as_mut() {
+                    matches!(child.try_wait(), Ok(Some(_)))
+                } else {
+                    true
+                }
+            }))
+            .unwrap_or(false);
+        if exited {
+            if let Some(state) = app.try_state::<BackendState>() {
+                if let Ok(mut guard) = state.child.lock() {
+                    *guard = None;
+                }
+            }
+            return (is_backend_alive(), true);
+        }
+        thread::sleep(Duration::from_millis(200));
     }
-
-    // 兜底：尝试系统 PATH 中已全局安装的 alphapulse CLI
-    let fallback_bin = if cfg!(target_os = "windows") {
-        "alphapulse.exe"
-    } else {
-        "alphapulse"
-    };
-    let mut cmd = Command::new(fallback_bin);
-    cmd.args(args);
-    apply_backend_working_env(&mut cmd, None);
-    configure_hidden_window(&mut cmd);
-    cmd.spawn().ok()
+    (is_backend_alive(), false)
 }
 
 fn stop_managed_backend(app: &AppHandle) {
@@ -299,6 +498,143 @@ fn stop_managed_backend(app: &AppHandle) {
             let _ = child.wait();
         }
     }
+}
+
+fn snapshot_backend_status(state: &BackendState) -> BackendStatus {
+    let alive = is_backend_alive();
+    let mut managed = false;
+    let mut child_exited = false;
+
+    if let Ok(mut guard) = state.child.lock() {
+        if let Some(child) = guard.as_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                *guard = None;
+                child_exited = true;
+            } else {
+                managed = true;
+            }
+        }
+    }
+
+    let (phase, message, bundled, log_path) = if let Ok(mut meta) = state.meta.lock() {
+        if alive {
+            if meta.phase != "ready" {
+                meta.phase = "ready".to_string();
+                meta.message.clear();
+            }
+        } else if child_exited && meta.phase == "starting" {
+            meta.phase = "error".to_string();
+            if meta.message.is_empty() {
+                meta.message = read_last_log_line()
+                    .map(|l| format!("本地后端启动异常退出：{l}"))
+                    .unwrap_or_else(|| "本地后端启动异常退出，请查看 backend.log".to_string());
+            }
+        } else if !managed && meta.phase == "ready" {
+            meta.phase = "offline".to_string();
+            meta.message = "无法连接本地后端 API，正在自动重试连接…".to_string();
+        }
+        (
+            meta.phase.clone(),
+            meta.message.clone(),
+            meta.bundled,
+            meta.log_path.clone(),
+        )
+    } else {
+        (
+            if alive { "ready" } else { "offline" }.to_string(),
+            String::new(),
+            false,
+            None,
+        )
+    };
+
+    BackendStatus {
+        alive,
+        managed,
+        bundled,
+        phase,
+        message,
+        endpoint: backend_endpoint(),
+        log_path,
+    }
+}
+
+/// 串行执行「按需解压内置运行时 -> 拉起后端 -> 等待健康探针就绪」。
+fn start_or_restart_backend_internal(app: &AppHandle, force_restart: bool) -> BackendStatus {
+    let Some(state) = app.try_state::<BackendState>() else {
+        return BackendStatus {
+            alive: is_backend_alive(),
+            managed: false,
+            bundled: false,
+            phase: "offline".to_string(),
+            message: String::new(),
+            endpoint: backend_endpoint(),
+            log_path: backend_log_path().map(|p| p.display().to_string()),
+        };
+    };
+
+    // 并发防重入锁：保证首启后台初始化与托盘「重启后端」严格互斥
+    if state
+        .restarting
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return snapshot_backend_status(&state);
+    }
+    let _reset_guard = AtomicResetGuard(&state.restarting);
+
+    if force_restart {
+        update_meta(app, "starting", "正在重启本地后端服务…", None);
+        stop_managed_backend(app);
+        thread::sleep(Duration::from_millis(300));
+    }
+
+    if is_backend_alive() {
+        update_meta(app, "ready", "", None);
+        return snapshot_backend_status(&state);
+    }
+
+    let spec = match resolve_launch_spec(app) {
+        Ok(s) => s,
+        Err(err) => {
+            append_host_log(&err);
+            update_meta(app, "error", err, None);
+            return snapshot_backend_status(&state);
+        }
+    };
+
+    let starting_msg = if spec.bundled {
+        "正在启动内置后端服务，请稍候…".to_string()
+    } else {
+        "正在启动本地后端服务，请稍候…".to_string()
+    };
+    update_meta(app, "starting", starting_msg, Some(spec.bundled));
+    append_host_log(&format!("启动后端: {}", spec.label));
+
+    match spawn_backend_process(&spec) {
+        Ok(child) => {
+            if let Ok(mut guard) = state.child.lock() {
+                *guard = Some(child);
+            }
+            let (alive, exited_early) =
+                wait_managed_backend_ready(app, Duration::from_secs(BACKEND_START_WAIT_SECS));
+            if alive {
+                update_meta(app, "ready", "", Some(spec.bundled));
+            } else if exited_early {
+                let err_msg = read_last_log_line()
+                    .map(|l| format!("本地后端启动失败：{l}"))
+                    .unwrap_or_else(|| "本地后端进程意外退出，请查看 backend.log".to_string());
+                append_host_log(&err_msg);
+                update_meta(app, "error", err_msg, Some(spec.bundled));
+            }
+        }
+        Err(err) => {
+            append_host_log(&err);
+            update_meta(app, "error", err, Some(spec.bundled));
+        }
+    }
+
+    snapshot_backend_status(&state)
 }
 
 fn show_and_focus_main_window(app: &AppHandle) {
@@ -324,63 +660,12 @@ fn navigate_main_window(app: &AppHandle, route: &str) {
 
 #[tauri::command]
 fn backend_status(state: tauri::State<'_, BackendState>) -> BackendStatus {
-    let managed = state
-        .child
-        .lock()
-        .map(|guard| guard.is_some())
-        .unwrap_or(false);
-    BackendStatus {
-        alive: is_backend_alive(),
-        managed,
-        endpoint: format!("http://{BACKEND_HOST}:{BACKEND_PORT}"),
-    }
+    snapshot_backend_status(&state)
 }
 
 #[tauri::command]
 fn restart_backend(app: AppHandle) -> BackendStatus {
-    let Some(state) = app.try_state::<BackendState>() else {
-        return BackendStatus {
-            alive: is_backend_alive(),
-            managed: false,
-            endpoint: format!("http://{BACKEND_HOST}:{BACKEND_PORT}"),
-        };
-    };
-
-    // 并发防重入锁：避免用户快速连点托盘「重启后端」拉起多个冲突进程
-    if state
-        .restarting
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        let managed = state.child.lock().map(|g| g.is_some()).unwrap_or(false);
-        return BackendStatus {
-            alive: is_backend_alive(),
-            managed,
-            endpoint: format!("http://{BACKEND_HOST}:{BACKEND_PORT}"),
-        };
-    }
-    let _reset_guard = AtomicResetGuard(&state.restarting);
-
-    stop_managed_backend(&app);
-    thread::sleep(Duration::from_millis(300));
-    let mut next_child = spawn_local_backend();
-    let alive = wait_backend_ready(next_child.as_mut(), Duration::from_secs(6));
-    let child_exited = next_child
-        .as_mut()
-        .and_then(|c| c.try_wait().ok().flatten())
-        .is_some();
-    if child_exited {
-        next_child = None;
-    }
-    let managed = next_child.is_some();
-    if let Ok(mut guard) = state.child.lock() {
-        *guard = next_child;
-    }
-    BackendStatus {
-        alive,
-        managed,
-        endpoint: format!("http://{BACKEND_HOST}:{BACKEND_PORT}"),
-    }
+    start_or_restart_backend_internal(&app, true)
 }
 
 #[tauri::command]
@@ -390,6 +675,38 @@ fn quit_app(app: AppHandle) {
     }
     stop_managed_backend(&app);
     app.exit(0);
+}
+
+#[tauri::command]
+fn window_start_dragging(window: tauri::Window) {
+    let _ = window.start_dragging();
+}
+
+#[tauri::command]
+fn window_minimize(window: tauri::Window) {
+    let _ = window.minimize();
+}
+
+#[tauri::command]
+fn window_toggle_maximize(window: tauri::Window) -> bool {
+    let maximized = window.is_maximized().unwrap_or(false);
+    if maximized {
+        let _ = window.unmaximize();
+        false
+    } else {
+        let _ = window.maximize();
+        true
+    }
+}
+
+#[tauri::command]
+fn window_is_maximized(window: tauri::Window) -> bool {
+    window.is_maximized().unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_close(window: tauri::Window) {
+    let _ = window.close();
 }
 
 fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -431,7 +748,7 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             "restart_backend" => {
                 let handle = app_handle.clone();
                 thread::spawn(move || {
-                    let _ = restart_backend(handle);
+                    let _ = start_or_restart_backend_internal(&handle, true);
                 });
             }
             "quit" => quit_app(app_handle.clone()),
@@ -456,34 +773,127 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// 处理由 NSIS / WiX 安装器调用的无窗口 CLI 维护命令（不启动 GUI 与后端）：
+/// - `--prepare-runtime [--target <dir>] [--remove-archive]`：安装阶段将内置后端预解压至安装目录；
+/// - `--cleanup-runtime [--target <dir>]`：卸载阶段清理预解压目录。
+pub fn try_handle_cli_maintenance() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let is_prepare = args.iter().any(|a| a == "--prepare-runtime");
+    let is_cleanup = args.iter().any(|a| a == "--cleanup-runtime");
+    if !is_prepare && !is_cleanup {
+        return None;
+    }
+
+    let mut target_override: Option<PathBuf> = None;
+    let mut remove_archive = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => {
+                if let Some(val) = args.get(i + 1) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        target_override = Some(PathBuf::from(trimmed));
+                    }
+                    i += 1;
+                }
+            }
+            "--remove-archive" => remove_archive = true,
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let target_dir = match target_override.or_else(|| runtime_bundle::default_preinstalled_runtime_dir().ok()) {
+        Some(dir) => dir,
+        None => {
+            append_host_log("维护命令失败：无法解析目标运行时目录");
+            return Some(1);
+        }
+    };
+
+    if is_prepare {
+        let Some(locator) = runtime_bundle::locate_bundled_runtime(None) else {
+            // 若安装目录已是预解压态（归档已清理），校验是否就绪即可
+            if runtime_bundle::locate_preinstalled_runtime(None).is_some() {
+                return Some(0);
+            }
+            append_host_log("安装期预解压跳过：未找到内置后端归档 backend-runtime.tar.gz");
+            return Some(1);
+        };
+        let started = Instant::now();
+        return match runtime_bundle::prepare_runtime_into_dir(&locator, &target_dir, remove_archive)
+        {
+            Ok(prepared) => {
+                append_host_log(&format!(
+                    "安装期预解压完成 (v{}, {:.2}s, remove_archive={remove_archive}): {}",
+                    prepared.version,
+                    started.elapsed().as_secs_f64(),
+                    prepared.runtime_dir.display()
+                ));
+                Some(0)
+            }
+            Err(err) => {
+                append_host_log(&format!("安装期预解压失败: {err}"));
+                Some(1)
+            }
+        };
+    }
+
+    if is_cleanup {
+        return match runtime_bundle::cleanup_runtime_dir(&target_dir) {
+            Ok(()) => {
+                append_host_log(&format!("卸载期已清理预解压运行时: {}", target_dir.display()));
+                Some(0)
+            }
+            Err(err) => {
+                append_host_log(&format!("卸载期清理运行时失败: {err}"));
+                Some(1)
+            }
+        };
+    }
+
+    None
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let mut backend_child = spawn_local_backend();
-    if backend_child.is_some() {
-        // 最多短暂等待 6s 让本地后端完成冷启动（就绪或提前退出会即刻返回），避免首屏闪烁离线提示
-        let _ = wait_backend_ready(backend_child.as_mut(), Duration::from_millis(6000));
-        if backend_child
-            .as_mut()
-            .and_then(|c| c.try_wait().ok().flatten())
-            .is_some()
-        {
-            backend_child = None;
-        }
-    }
+    let initial_alive = is_backend_alive();
+    let initial_meta = BackendRuntimeMeta {
+        phase: if initial_alive { "ready" } else { "starting" }.to_string(),
+        message: if initial_alive {
+            String::new()
+        } else {
+            "正在准备本地后端服务，请稍候…".to_string()
+        },
+        bundled: false,
+        log_path: backend_log_path().map(|p| p.display().to_string()),
+    };
 
     let app = tauri::Builder::default()
         .manage(BackendState {
-            child: Mutex::new(backend_child),
+            child: Mutex::new(None),
             allow_exit: AtomicBool::new(false),
             restarting: AtomicBool::new(false),
+            meta: Mutex::new(initial_meta),
         })
         .invoke_handler(tauri::generate_handler![
             backend_status,
             restart_backend,
-            quit_app
+            quit_app,
+            window_start_dragging,
+            window_minimize,
+            window_toggle_maximize,
+            window_is_maximized,
+            window_close
         ])
         .setup(|app| {
             let _ = setup_system_tray(app.handle());
+            // 后台线程非阻塞准备（按需解压内置运行时）并拉起本地后端，确保主窗口秒开不假死
+            let handle = app.handle().clone();
+            thread::spawn(move || {
+                let _ = start_or_restart_backend_internal(&handle, false);
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

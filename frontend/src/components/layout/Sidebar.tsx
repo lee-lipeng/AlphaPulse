@@ -1,12 +1,15 @@
 /**
  * 左侧交易动线可折叠导航栏（Sidebar v4.0）：
- * - 主工作台聚焦三大交易阶段（交易作战 / 深度投研 / 策略复盘），当前交易时段推荐入口附带微脉冲指示；
- * - 终端运维（推送与预警 / 系统配置）紧凑锚定在侧栏页脚，减少导航滚屏压迫感。
+ * - 主工作台聚焦三大交易阶段（实时看盘 / 个股与板块 / 选股与复盘）；
+ * - 终端运维（预警与推送 / 系统设置）紧凑锚定在侧栏页脚，减少导航滚屏压迫感。
  */
 
 import { NavLink, useLocation } from "react-router-dom";
 import { PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
-import { useMarketConnection } from "../../hooks/useMarketSocket";
+import {
+  handleDesktopDragMouseDown,
+  handleDesktopTitleDoubleClick,
+} from "../../lib/env";
 import type { SystemHealth } from "../../types/market";
 import type { NavGroup, NavItem } from "./navConfig";
 
@@ -28,8 +31,6 @@ export function Sidebar({
   health,
 }: Props) {
   const location = useLocation();
-  const wsConn = useMarketConnection();
-  const activeSession = wsConn.session !== "closed" ? wsConn.session : health?.session || "closed";
 
   const activeProvidersCount =
     health?.providers.filter((p) => p.enabled && p.available && p.health.state !== "open").length ??
@@ -47,7 +48,6 @@ export function Sidebar({
     const Icon = item.icon;
     const isTechnicalRoute =
       item.id === "technical" && location.pathname.startsWith("/technical");
-    const isHotNow = Boolean(item.hotSessions?.includes(activeSession));
     return (
       <NavLink
         key={item.id}
@@ -92,14 +92,6 @@ export function Sidebar({
               </span>
               {!effectiveCollapsed && (
                 <span className="flex shrink-0 items-center gap-1.5">
-                  {isHotNow && (
-                    <span
-                      className="rounded-full bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent-strong"
-                      title="当前时段常用入口"
-                    >
-                      当前
-                    </span>
-                  )}
                   <span className="num text-2xs text-faint opacity-0 transition-opacity group-hover:opacity-75">
                     G {item.chordKey}
                   </span>
@@ -131,9 +123,11 @@ export function Sidebar({
             : "relative hidden md:flex"
         } ${effectiveCollapsed ? "md:w-[58px]" : "md:w-[214px]"}`}
       >
-        {/* 品牌头 */}
+        {/* 品牌头（桌面端无边框模式下同步作为左侧可拖拽标题栏区域） */}
         <div
-          className={`flex h-12 items-center border-b border-line ${
+          onMouseDown={handleDesktopDragMouseDown}
+          onDoubleClick={handleDesktopTitleDoubleClick}
+          className={`flex h-12 select-none items-center border-b border-line ${
             effectiveCollapsed ? "justify-center px-1" : "justify-between px-3.5"
           }`}
         >

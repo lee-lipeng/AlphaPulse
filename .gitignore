@@ -20,6 +20,7 @@ frontend/.eslintcache
 *.tsbuildinfo
 desktop/node_modules/
 desktop/src-tauri/target/
+desktop/src-tauri/resources/backend-runtime*
 *.local
 
 # 本地数据湖、业务库、日志与敏感凭据

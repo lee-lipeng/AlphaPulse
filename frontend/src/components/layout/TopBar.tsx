@@ -14,6 +14,7 @@ import {
   Bot,
   CheckCheck,
   Keyboard,
+  Loader2,
   Menu,
   PanelRight,
   Search,
@@ -21,6 +22,11 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useMarketConnection } from "../../hooks/useMarketSocket";
+import {
+  handleDesktopDragMouseDown,
+  handleDesktopTitleDoubleClick,
+  isTauriRuntime,
+} from "../../lib/env";
 import { computeSessionCountdown, formatLocalTime, formatSessionLabel } from "../../lib/format";
 import { useMarketSocketStore } from "../../stores/marketSocket";
 import type { SystemHealth } from "../../types/market";
@@ -28,17 +34,20 @@ import { IconButton } from "../ui/Button";
 import { Kbd } from "../ui/Tooltip";
 import { MarketTape } from "./MarketTape";
 import { ThemePopover } from "./ThemePopover";
+import { WindowControls } from "./WindowControls";
 
 /** 独立 1s 倒计时叶子组件：仅自身每秒更新，不波及 TopBar 与 MarketTape */
 const SessionClock = memo(function SessionClock({
   session,
   healthError,
+  backendPhase,
   statusDotColor,
   connected,
   source,
 }: {
   session: string;
   healthError: boolean;
+  backendPhase?: string;
   statusDotColor: string;
   connected: boolean;
   source: string;
@@ -66,7 +75,13 @@ const SessionClock = memo(function SessionClock({
     >
       <span className="dot shrink-0" style={{ background: statusDotColor }} />
       <span className="text-xs font-medium text-fg">
-        {healthError ? "后端离线" : formatSessionLabel(session)}
+        {backendPhase === "extracting"
+          ? "初始化引擎"
+          : backendPhase === "starting"
+            ? "启动后端中"
+            : healthError
+              ? "后端离线"
+              : formatSessionLabel(session)}
       </span>
       {countdown ? (
         <span
@@ -215,6 +230,8 @@ function LiveAlertsBell() {
 interface Props {
   health?: SystemHealth | null;
   healthError?: boolean;
+  backendPhase?: string;
+  backendMessage?: string;
   copilotOpen: boolean;
   miniRailOpen?: boolean;
   chordArmed: boolean;
@@ -228,6 +245,8 @@ interface Props {
 export function TopBar({
   health,
   healthError = false,
+  backendPhase,
+  backendMessage,
   copilotOpen,
   miniRailOpen = false,
   chordArmed,
@@ -243,20 +262,30 @@ export function TopBar({
 
   const activeSession = wsConn.session !== "closed" ? wsConn.session : health?.session || "closed";
   const isMarketLive = wsConn.isLive || Boolean(health?.is_market_live);
+  const isBackendBooting =
+    !health && (backendPhase === "extracting" || backendPhase === "starting");
 
-  const statusDotColor = healthError
-    ? "var(--color-danger)"
-    : isMarketLive
-      ? wsConn.connected
-        ? "var(--color-ok)"
-        : "var(--color-warn)"
-      : "var(--color-accent)";
+  const statusDotColor = isBackendBooting
+    ? "var(--color-accent)"
+    : healthError
+      ? "var(--color-danger)"
+      : isMarketLive
+        ? wsConn.connected
+          ? "var(--color-ok)"
+          : "var(--color-warn)"
+        : "var(--color-accent)";
+
+  const isDesktop = isTauriRuntime();
 
   return (
     <div className="shrink-0">
       <header
         style={{ zIndex: "var(--z-header)" }}
-        className="relative flex h-12 min-w-0 items-center justify-between gap-2 overflow-x-clip border-b border-line bg-panel px-3 sm:gap-3 sm:px-4"
+        onMouseDown={handleDesktopDragMouseDown}
+        onDoubleClick={handleDesktopTitleDoubleClick}
+        className={`relative flex h-12 min-w-0 select-none items-center justify-between gap-2 overflow-x-clip border-b border-line bg-panel sm:gap-3 ${
+          isDesktop ? "pl-3 pr-0 sm:pl-4" : "px-3 sm:px-4"
+        }`}
       >
         {/* 左侧：窄屏抽屉开关 + 统一命令与证券极速搜索触发器 */}
         <div className="flex min-w-0 shrink items-center gap-2">
@@ -297,6 +326,7 @@ export function TopBar({
           <SessionClock
             session={activeSession}
             healthError={healthError}
+            backendPhase={isBackendBooting ? backendPhase : undefined}
             statusDotColor={statusDotColor}
             connected={wsConn.connected}
             source={wsConn.source}
@@ -353,30 +383,47 @@ export function TopBar({
             <span>AI助手</span>
             <Kbd className="hidden xl:inline-flex">Ctrl+J</Kbd>
           </button>
+
+          <WindowControls />
         </div>
 
         {fetchingCount > 0 && <span aria-hidden="true" className="fetch-bar" />}
       </header>
 
-      {(healthError || wsConn.warning) && (
+      {(isBackendBooting || healthError || wsConn.warning) && (
         <div
           role="status"
           className="flex items-center justify-between gap-2 border-b border-line bg-surface px-4 py-1.5 text-xs"
         >
-          <span className="inline-flex items-center gap-1.5 text-warn">
-            {healthError ? (
+          <span
+            className={`inline-flex items-center gap-1.5 ${
+              isBackendBooting ? "text-fg" : "text-warn"
+            }`}
+          >
+            {isBackendBooting ? (
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" aria-hidden="true" />
+            ) : healthError ? (
               <WifiOff className="h-3.5 w-3.5 shrink-0 text-danger" aria-hidden="true" />
             ) : (
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warn" aria-hidden="true" />
             )}
             <span>
-              {healthError
-                ? "无法连接本地后端 API，正在自动重试连接…"
-                : wsConn.warning}
+              {isBackendBooting
+                ? backendMessage ||
+                  (backendPhase === "extracting"
+                    ? "首次启动正在初始化内置后端引擎，请稍候…"
+                    : "正在启动本地后端服务，请稍候…")
+                : healthError
+                  ? backendMessage || "无法连接本地后端 API，正在自动重试连接…"
+                  : wsConn.warning}
             </span>
           </span>
           <span className="num text-2xs text-faint">
-            {wsConn.connected ? "WS 在线" : "WS 自动退避重连中"}
+            {isBackendBooting
+              ? "后端初始化中"
+              : wsConn.connected
+                ? "WS 在线"
+                : "WS 自动退避重连中"}
           </span>
         </div>
       )}

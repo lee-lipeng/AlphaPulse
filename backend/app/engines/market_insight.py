@@ -17,10 +17,15 @@ import json
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 from sqlalchemy import select
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.core.lazy_import import lazy_module
+
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    np = lazy_module("numpy")
 from app.engines.sentiment_reconciler import (
     ensure_sentiment_history_fresh,
     is_corrupt_sentiment_row,

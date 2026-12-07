@@ -15,6 +15,11 @@ import {
 } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
+import {
+  getDesktopBackendStatus,
+  isTauriRuntime,
+  type DesktopBackendStatus,
+} from "../../lib/env";
 import { hasActiveOverlay } from "../../stores/overlayStack";
 import { useQuickPeek } from "../../stores/quickPeek";
 import { useRecents } from "../../stores/recents";
@@ -284,13 +289,54 @@ export function TerminalLayout() {
     }
   }, [location.key, navType]);
 
-  // 系统健康与模型状态查询（盘中 25s、休市 60s 低开销轮询）
+  // 系统健康与模型状态查询（离线/启动阶段 1.5s 快速重连，在线后盘中 25s、休市 60s 低开销轮询）
   const { data: health, isError: healthError } = useQuery({
     queryKey: ["system-health"],
     queryFn: ({ signal }) => api.getSystemHealth({ signal }),
     staleTime: 20_000,
-    refetchInterval: (q) => (q.state.data?.is_market_live ? 25_000 : 60_000),
+    retry: 0,
+    refetchInterval: (q) =>
+      !q.state.data || q.state.status === "error"
+        ? 1_500
+        : q.state.data.is_market_live
+          ? 25_000
+          : 60_000,
   });
+
+  // 桌面端启动/离线期间轮询宿主后端阶段状态（区分“首次解压初始化 / 启动中 / 异常离线”）
+  const [desktopBackendStatus, setDesktopBackendStatus] = useState<DesktopBackendStatus | null>(
+    null
+  );
+  useEffect(() => {
+    if (!isTauriRuntime() || health) {
+      setDesktopBackendStatus(null);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      const status = await getDesktopBackendStatus();
+      if (!cancelled) setDesktopBackendStatus(status);
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [health]);
+
+  // 后端从离线/冷启动恢复在线时，自动重刷当前活跃页面查询，消除首屏初始失败残留
+  const hadOfflineRef = useRef(false);
+  useEffect(() => {
+    if (!health) {
+      hadOfflineRef.current = true;
+      return;
+    }
+    if (hadOfflineRef.current) {
+      hadOfflineRef.current = false;
+      void queryClient.invalidateQueries({ refetchType: "active" });
+    }
+  }, [health, queryClient]);
 
   const refreshCurrentPage = useCallback(() => {
     void queryClient.invalidateQueries({ refetchType: "active" });
@@ -403,6 +449,8 @@ export function TerminalLayout() {
         <TopBar
           health={health}
           healthError={healthError}
+          backendPhase={desktopBackendStatus?.phase}
+          backendMessage={desktopBackendStatus?.message}
           copilotOpen={copilotOpen}
           miniRailOpen={miniRailOpen && !copilotOpen}
           chordArmed={chordArmed}

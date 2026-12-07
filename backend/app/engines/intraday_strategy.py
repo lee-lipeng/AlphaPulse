@@ -12,12 +12,17 @@ import asyncio
 import json
 import math
 from datetime import UTC, date, datetime, time, timedelta
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-import numpy as np
 from sqlalchemy import desc, select
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.core.lazy_import import lazy_module
+
+if TYPE_CHECKING:
+    import numpy as np
+else:
+    np = lazy_module("numpy")
 from app.core.symbol import MarketBoard, calc_limit_prices, normalize_symbol, normalize_theme_name
 from app.engines.macro_timing import MacroTimingEngine
 from app.engines.risk_radar import RiskRadarEngine

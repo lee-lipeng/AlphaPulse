@@ -9,14 +9,20 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
-import polars as pl
 from loguru import logger
 
+from app.core.lazy_import import lazy_module
 from app.core.plugin_manager import PluginCategory, PluginManager
 from app.core.symbol import CORE_INDICES, calc_limit_prices, is_index_symbol
+
+if TYPE_CHECKING:
+    import numpy as np
+    import polars as pl
+else:
+    np = lazy_module("numpy")
+    pl = lazy_module("polars")
 
 
 class BaseIndicator(ABC):

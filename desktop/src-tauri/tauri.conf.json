@@ -20,7 +20,9 @@
         "minHeight": 700,
         "center": true,
         "resizable": true,
-        "backgroundColor": "#0b0c0e"
+        "decorations": false,
+        "shadow": true,
+        "backgroundColor": "#090c12"
       }
     ],
     "security": {
@@ -30,6 +32,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "resources": [
+      "resources/"
+    ],
     "category": "Finance",
     "shortDescription": "全维度 A 股智能投研与交易决策桌面终端",
     "longDescription": "本地优先、零付费数据源、原生集成 AI 助手与社交推送的 A 股全周期投研桌面客户端。",
@@ -42,12 +47,15 @@
     ],
     "windows": {
       "wix": {
-        "language": "zh-CN"
+        "language": "zh-CN",
+        "fragmentPaths": ["./wix/runtime-prepare.wxs"],
+        "componentRefs": ["AlphaPulseRuntimeHook"]
       },
       "nsis": {
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
-        "installMode": "currentUser"
+        "installMode": "currentUser",
+        "installerHooks": "./nsis/hooks.nsh"
       }
     }
   }
