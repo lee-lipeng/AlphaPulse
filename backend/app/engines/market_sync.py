@@ -187,7 +187,15 @@ class MarketSyncService:
             await self._cache.set(cache_key, (df, f"{source_used}({adjust})"), ttl_seconds=300.0)
             return df, f"{source_used}({adjust})"
 
-        target_end = trading_calendar.last_trading_day()
+        today_cn = trading_calendar.today_cn()
+        is_post_close = trading_calendar.is_post_close_of_day()
+        eff_day = trading_calendar.effective_data_trading_day()
+        # W1-01：落湖目标日采用有效数据交易日，非盘后回退至前一已完成交易日，避免盘前/盘中击穿缓存且杜绝盘中半日线落盘锁死 latest_local
+        target_end = (
+            eff_day
+            if (is_post_close or eff_day < today_cn)
+            else trading_calendar.previous_trading_day(today_cn)
+        )
         latest_local, row_count = await self._lake.run_async(
             lambda: self._lake.get_bar_stats(norm.standard, is_index=norm.is_index)
         )
@@ -205,7 +213,6 @@ class MarketSyncService:
 
         need_sync = force_refresh or latest_local is None or latest_local < target_end or needs_history_backfill
         if need_sync:
-            today_cn = trading_calendar.today_cn()
             is_full_pull = latest_local is None or force_refresh or needs_history_backfill
             start_dt = (
                 today_cn - timedelta(days=lookback_days)
@@ -224,7 +231,7 @@ class MarketSyncService:
                 bars, source_used = await self._router.fetch_daily_bars(
                     norm.standard,
                     start_date=start_dt,
-                    end_date=today_cn,
+                    end_date=target_end,
                     is_index=norm.is_index,
                     adjust="qfq",
                 )
@@ -249,14 +256,20 @@ class MarketSyncService:
                         bars, source_used = await self._router.fetch_daily_bars(
                             norm.standard,
                             start_date=today_cn - timedelta(days=lookback_days),
-                            end_date=today_cn,
+                            end_date=target_end,
                             is_index=False,
                             adjust="qfq",
                         )
                         source_used = f"{source_used}(recalibrated)"
 
-                if bars:
-                    bar_dicts = [b.model_dump() for b in bars]
+                # W1-01：非盘后严格过滤当日未收盘半日 K 线，仅将已收盘历史日线写入 DuckDB
+                bars_to_persist = (
+                    bars
+                    if is_post_close
+                    else [b for b in bars if b.trade_date < today_cn]
+                )
+                if bars_to_persist:
+                    bar_dicts = [b.model_dump() for b in bars_to_persist]
                     await self._lake.run_async(
                         lambda: self._lake.upsert_daily_bars(bar_dicts, is_index=norm.is_index)
                     )

@@ -697,7 +697,12 @@ class RiskRadarEngine:
             elif pe_ttm is not None and pe_ttm > 160:
                 yellow_flags.append(f"高估值波动关注：当前滚动 PE(TTM) 达 {pe_ttm:.1f} 倍，业绩兑现敏感度高")
 
-            if spot and spot.pct_chg <= -7.0 and spot.turnover_rate >= 12.0:
+            if (
+                spot
+                and spot.pct_chg <= -7.0
+                and spot.turnover_rate is not None
+                and spot.turnover_rate >= 12.0
+            ):
                 yellow_flags.append(
                     f"放量重挫警示：日内跌幅 {spot.pct_chg:.2f}% 且换手率 {spot.turnover_rate:.1f}%，短线筹码松动"
                 )

@@ -22,7 +22,8 @@ import io
 import json
 import re
 import warnings
-from datetime import UTC, date, datetime, timedelta
+from bisect import bisect_right
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 import httpx
@@ -1687,8 +1688,15 @@ class NationalEtfEngine:
     # 5. 尾盘放量监测（OPT-12）
     # =========================================================================
     async def _compute_late_session_surge(self, symbols: list[str]) -> dict[str, float]:
-        """计算核心宽基 ETF 在 14:00–15:00 尾盘一小时成交额占近 20 日同时段均值的放量倍数。"""
-        cached = await self._cache.get("etf:tail_surge_map")
+        """计算核心宽基 ETF 在 14:00–15:00 尾盘一小时成交额占近 20 日同时段均值的放量倍数（W1-15）。"""
+        dt_cn = datetime.now(CN_TZ)
+        # 交易日 14:00 之前尚未进入尾盘窗口，直接返回 1.0，避免把昨日尾盘放量误计入今日早盘护盘分
+        if trading_calendar.is_trading_day(dt_cn.date()) and dt_cn.time() < time(14, 0):
+            return {sym: 1.0 for sym in symbols}
+
+        target_day = trading_calendar.effective_data_trading_day(dt_cn).isoformat()
+        cache_key = f"etf:tail_surge_map:{target_day}"
+        cached = await self._cache.get(cache_key)
         if cached is not None:
             return cached
 
@@ -1703,7 +1711,7 @@ class NationalEtfEngine:
                         d_key = ts[:10]
                         tail_by_day[d_key] = tail_by_day.get(d_key, 0.0) + float(r.get("amount") or 0.0)
                 days = sorted(tail_by_day.keys())
-                if len(days) >= 3:
+                if len(days) >= 3 and days[-1] == target_day:
                     latest_tail = tail_by_day[days[-1]]
                     hist_vals = [tail_by_day[d] for d in days[:-1][-20:]]
                     avg_hist = sum(hist_vals) / max(1, len(hist_vals))
@@ -1713,7 +1721,7 @@ class NationalEtfEngine:
             except Exception:  # noqa: BLE001
                 out[sym] = 1.0
 
-        await self._cache.set("etf:tail_surge_map", out, ttl_seconds=60.0)
+        await self._cache.set(cache_key, out, ttl_seconds=60.0)
         return out
 
     # =========================================================================
@@ -1912,6 +1920,41 @@ class NationalEtfEngine:
         quotes, _ = await self._router.fetch_spot_quotes([s for s, _ in scan_targets])
         px_map = {q.symbol: q.price for q in quotes}
 
+        # W1-15：预载本地数据湖不复权历史日线，按各财报季 END_DATE 附近真实收盘价估算历史持仓市值
+        hist_close_series: dict[str, tuple[list[str], list[float]]] = {}
+        if self._lake is not None:
+            for std_s, _ in scan_targets:
+                try:
+                    df_h = self._lake.get_daily_bars(std_s, limit=600, adjust="none")
+                    if df_h is not None and not df_h.is_empty():
+                        h_dates: list[str] = []
+                        h_closes: list[float] = []
+                        for row_h in df_h.select(["trade_date", "close"]).to_dicts():
+                            c_h = float(row_h.get("close") or 0.0)
+                            if c_h > 0:
+                                h_dates.append(str(row_h["trade_date"])[:10])
+                                h_closes.append(c_h)
+                        if h_dates:
+                            hist_close_series[std_s] = (h_dates, h_closes)
+                except Exception:  # noqa: BLE001
+                    continue
+
+        def _estimate_quarter_price(std_s: str, end_dt_str: str, fallback_px: float) -> float:
+            series = hist_close_series.get(std_s)
+            if series and end_dt_str:
+                h_dates, h_closes = series
+                pos = bisect_right(h_dates, end_dt_str) - 1
+                if pos >= 0:
+                    try:
+                        delta_days = (
+                            date.fromisoformat(end_dt_str) - date.fromisoformat(h_dates[pos])
+                        ).days
+                        if 0 <= delta_days <= 20 and h_closes[pos] > 0:
+                            return h_closes[pos]
+                    except ValueError:
+                        pass
+            return fallback_px
+
         sem = asyncio.Semaphore(8)
 
         async def _fetch_stock_quarters(
@@ -1998,7 +2041,8 @@ class NationalEtfEngine:
                         )
                         change_desc = f"{chg_type} {val_txt}{ratio_txt}"
 
-                mv_yi = round((shares * px) / 1e8, 2) if (shares > 0 and px > 0) else 0.0
+                est_px = _estimate_quarter_price(std_sym, end_dt_raw, px)
+                mv_yi = round((shares * est_px) / 1e8, 2) if (shares > 0 and est_px > 0) else 0.0
                 discovered.append(
                     {
                         "symbol": std_sym,

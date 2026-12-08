@@ -383,11 +383,22 @@ class PortfolioBacktestEngine:
         max_dd = 0.0
         bench_base: float | None = None
 
-        for td in timeline:
+        for t_i, td in enumerate(timeline):
+            prev_td = timeline[t_i - 1] if t_i > 0 else None
             regime_today = bench_regime_map.get(td, "震荡结构")
-            gate_ok = bench_gate_allow.get(td, True) if use_market_gate else True
+            # W1-07：td 早盘开盘撮合昨日收盘生成的 pending_buys，大盘闸门与估值/ST 快照严格滞后 1 个交易日（prev_td），消除未来函数
+            open_gate_ok = (
+                bench_gate_allow.get(prev_td, True)
+                if (use_market_gate and prev_td is not None)
+                else True
+            )
+            entry_regime = (
+                bench_regime_map.get(prev_td, "震荡结构")
+                if prev_td is not None
+                else regime_today
+            )
 
-            if pending_buys and gate_ok and len(positions) < max_pos:
+            if pending_buys and open_gate_ok and len(positions) < max_pos:
                 slots = max_pos - len(positions)
                 # 早盘开盘估值严禁使用当日收盘价或末日未来价（停牌沿用最近已知收盘价 last_px，无前视偏差）
                 cur_equity = cash
@@ -416,7 +427,11 @@ class PortfolioBacktestEngine:
                     prev_c = sd["closes"][idx - 1]
                     if open_px <= 0 or prev_c <= 0:
                         continue
-                    val_info = _lookup_val_as_of(sym, td)
+                    val_info = (
+                        _lookup_val_as_of(sym, prev_td)
+                        if prev_td is not None
+                        else None
+                    )
                     is_st_flag = bool(val_info.get("is_st")) if val_info else False
                     st_name = "ST" if is_st_flag else ""
                     up_lim, _ = calc_limit_prices(prev_c, sym, st_name)
@@ -440,7 +455,7 @@ class PortfolioBacktestEngine:
                         "hold_days": 0,
                         "peak_px": max(buy_px, sd["highs"][idx]),
                         "last_px": sd["closes"][idx],
-                        "entry_regime": regime_today,
+                        "entry_regime": entry_regime,
                         "is_st": is_st_flag,
                     }
                     slots -= 1
@@ -513,7 +528,8 @@ class PortfolioBacktestEngine:
                     }
                 )
 
-            if gate_ok and len(positions) < max_pos:
+            close_gate_ok = bench_gate_allow.get(td, True) if use_market_gate else True
+            if close_gate_ok and len(positions) < max_pos:
                 pending_buys = [
                     (sym, sc)
                     for sym, sc in (daily_candidates.get(td) or [])

@@ -485,9 +485,19 @@ async def match_history_rhymes(
                 "stats": {},
             }
 
-        t3_vals = np.array([m["ret_t3"] for m in top_matches], dtype=np.float64)
-        t5_vals = np.array([m["ret_t5"] for m in top_matches], dtype=np.float64)
-        t10_vals = np.array([m["ret_t10"] for m in top_matches], dtype=np.float64)
+        def _win_rate_and_median(key: str) -> tuple[float | None, float | None]:
+            vals = [float(m[key]) for m in top_matches if m.get(key) is not None]
+            if not vals:
+                return None, None
+            arr = np.asarray(vals, dtype=np.float64)
+            return (
+                round(float(np.mean(arr > 0) * 100.0), 1),
+                round(float(np.median(arr)), 2),
+            )
+
+        win_t3, med_t3 = _win_rate_and_median("ret_t3")
+        win_t5, med_t5 = _win_rate_and_median("ret_t5")
+        win_t10, med_t10 = _win_rate_and_median("ret_t10")
         fwd_matrix = np.array([m["forward_path"] for m in top_matches], dtype=np.float64)
         mean_fwd = [round(float(x), 2) for x in np.mean(fwd_matrix, axis=0)]
         p25_fwd = [round(float(x), 2) for x in np.percentile(fwd_matrix, 25, axis=0)]
@@ -502,12 +512,12 @@ async def match_history_rhymes(
             "matches": top_matches,
             "stats": {
                 "sample_count": len(top_matches),
-                "win_rate_t3_pct": round(float(np.mean(t3_vals > 0) * 100.0), 1),
-                "win_rate_t5_pct": round(float(np.mean(t5_vals > 0) * 100.0), 1),
-                "win_rate_t10_pct": round(float(np.mean(t10_vals > 0) * 100.0), 1),
-                "median_t3_pct": round(float(np.median(t3_vals)), 2),
-                "median_t5_pct": round(float(np.median(t5_vals)), 2),
-                "median_t10_pct": round(float(np.median(t10_vals)), 2),
+                "win_rate_t3_pct": win_t3,
+                "win_rate_t5_pct": win_t5,
+                "win_rate_t10_pct": win_t10,
+                "median_t3_pct": med_t3,
+                "median_t5_pct": med_t5,
+                "median_t10_pct": med_t10,
                 "mean_forward_path": mean_fwd,
                 "p25_forward_path": p25_fwd,
                 "p75_forward_path": p75_fwd,

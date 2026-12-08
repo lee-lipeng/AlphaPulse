@@ -540,9 +540,9 @@ async def reconcile_sentiment_history(
 
     # 4. 一级权威源：近 18 个已收盘交易日，并发从东财 push2ex 官方四池核验（仅补缺/修复 legacy 或非终盘行）
     today_cn = trading_calendar.today_cn()
-    is_live_today = trading_calendar.is_market_live()
+    is_post_close_today = trading_calendar.is_post_close_of_day()
     closed_recent_dates = [
-        d for d in target_dates[-18:] if (d < today_cn or (d == today_cn and not is_live_today))
+        d for d in target_dates[-18:] if (d < today_cn or (d == today_cn and is_post_close_today))
     ]
     need_official_dates: list[date] = []
     for d in closed_recent_dates:
@@ -720,13 +720,13 @@ async def ensure_sentiment_history_fresh(
         if sh_df.is_empty():
             return False
         today_cn = trading_calendar.today_cn()
-        is_live = trading_calendar.is_market_live()
+        is_post_close = trading_calendar.is_post_close_of_day()
         idx_dates = [
             str(r["trade_date"])[:10]
             for r in sh_df.to_dicts()
             if (
                 str(r["trade_date"])[:10] < today_cn.isoformat()
-                or (str(r["trade_date"])[:10] == today_cn.isoformat() and not is_live)
+                or (str(r["trade_date"])[:10] == today_cn.isoformat() and is_post_close)
             )
         ]
         sent_rows = container.lake.get_sentiment_history(limit=max(lookback_days + 15, 65))

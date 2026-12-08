@@ -632,7 +632,8 @@ class PortfolioAnalyticsEngine:
                 all_dates.add(td)
 
         first_exec_date = execs[0].trade_date
-        timeline = sorted(d for d in all_dates if d >= first_exec_date)[-window_days:]
+        # W1-21：先沿 first_exec_date 起完整交易日序列重演全量 cash/holdings/equity_curve，返回前再按 window_days 切片
+        timeline = sorted(d for d in all_dates if d >= first_exec_date)
 
         # 2. 按时间轴重演每日现金、持仓市值与净值，同时追踪每笔闭环交易（含 MAE / MFE）
         execs_by_date: dict[str, list[TradeExecution]] = defaultdict(list)
@@ -682,61 +683,71 @@ class PortfolioAnalyticsEngine:
                     h = holdings.get(sym)
                     if h and h["shares"] > 0:
                         sell_sh = min(e.shares, h["shares"])
-                        entry_px = h["avg_cost"]
-                        pnl_yuan = round((e.price - entry_px) * sell_sh - e.fee_yuan, 2)
-                        pnl_pct = round((e.price - entry_px) / max(entry_px, 1e-6) * 100.0, 2)
-                        # 计算持有期 [open_date, td] 内的 MAE（最大浮亏%）与 MFE（最大浮盈%）
-                        s_bars = px_by_sym_date.get(sym) or {}
-                        hold_bars = [
-                            (d, b) for d, b in sorted(s_bars.items()) if h["open_date"] <= d <= td
-                        ]
-                        if hold_bars:
-                            min_low = min(b[1] for _, b in hold_bars)
-                            max_high = max(b[0] for _, b in hold_bars)
-                            mae_pct = round(min(0.0, (min_low - entry_px) / entry_px * 100.0), 2)
-                            mfe_pct = round(max(0.0, (max_high - entry_px) / entry_px * 100.0), 2)
+                        rem_sh = h["shares"] - sell_sh
+                        # 做 T 减仓（仍有底仓）将本次做 T 盈亏直接摊薄进剩余持仓成本，避免与最终清仓重复计入已实现盈亏
+                        if e.side == "t_sell" and rem_sh > 0:
+                            rem_cost = (
+                                h["avg_cost"] * h["shares"] - (e.price * sell_sh - e.fee_yuan)
+                            ) / rem_sh
+                            h["avg_cost"] = max(0.01, rem_cost)
+                            h["shares"] = rem_sh
                         else:
-                            mae_pct = round(min(0.0, pnl_pct), 2)
-                            mfe_pct = round(max(0.0, pnl_pct), 2)
+                            entry_px = h["avg_cost"]
+                            pnl_yuan = round((e.price - entry_px) * sell_sh - e.fee_yuan, 2)
+                            pnl_pct = round(pnl_yuan / max(entry_px * sell_sh, 1e-6) * 100.0, 2)
+                            # 计算持有期 [open_date, td] 内的 MAE（最大浮亏%）与 MFE（最大浮盈%）
+                            s_bars = px_by_sym_date.get(sym) or {}
+                            hold_bars = [
+                                (d, b) for d, b in sorted(s_bars.items()) if h["open_date"] <= d <= td
+                            ]
+                            if hold_bars:
+                                min_low = min(b[1] for _, b in hold_bars)
+                                max_high = max(b[0] for _, b in hold_bars)
+                                mae_pct = round(min(0.0, (min_low - entry_px) / entry_px * 100.0), 2)
+                                mfe_pct = round(max(0.0, (max_high - entry_px) / entry_px * 100.0), 2)
+                            else:
+                                mae_pct = round(min(0.0, pnl_pct), 2)
+                                mfe_pct = round(max(0.0, pnl_pct), 2)
 
-                        # 检查卖出后 5 日最高价（诊断是否被洗盘止损在地板上）
-                        after_bars = [
-                            b[0] for d, b in sorted(s_bars.items()) if d > td
-                        ][:5]
-                        post5_rebound_pct = (
-                            round((max(after_bars) - e.price) / max(e.price, 1e-6) * 100.0, 2)
-                            if after_bars
-                            else None
-                        )
-                        init_sl = h.get("initial_stop_loss")
-                        r_multiple: float | None = None
-                        if init_sl is not None and 0 < float(init_sl) < entry_px:
-                            one_r = (entry_px - float(init_sl)) * sell_sh
-                            if one_r > 1e-6:
-                                r_multiple = round(pnl_yuan / one_r, 2)
-                        closed_trades.append(
-                            {
-                                "symbol": sym,
-                                "name": h["name"],
-                                "open_date": h["open_date"],
-                                "close_date": td,
-                                "entry_price": round(entry_px, 3),
-                                "exit_price": round(e.price, 3),
-                                "initial_stop_loss": round(float(init_sl), 3) if init_sl is not None else None,
-                                "shares": sell_sh,
-                                "pnl_yuan": pnl_yuan,
-                                "pnl_pct": pnl_pct,
-                                "r_multiple": r_multiple,
-                                "mae_pct": mae_pct,
-                                "mfe_pct": mfe_pct,
-                                "post5_rebound_pct": post5_rebound_pct,
-                                "strategy_tag": e.strategy_tag or h["strategy_tag"],
-                                "market_stage": e.market_stage or h["market_stage"],
-                            }
-                        )
-                        h["shares"] -= sell_sh
-                        if h["shares"] <= 0:
-                            holdings.pop(sym, None)
+                            # 检查卖出后 5 日最高价（诊断是否被洗盘止损在地板上）
+                            after_bars = [
+                                b[0] for d, b in sorted(s_bars.items()) if d > td
+                            ][:5]
+                            post5_rebound_pct = (
+                                round((max(after_bars) - e.price) / max(e.price, 1e-6) * 100.0, 2)
+                                if after_bars
+                                else None
+                            )
+                            init_sl = h.get("initial_stop_loss")
+                            r_multiple: float | None = None
+                            if init_sl is not None and 0 < float(init_sl) < entry_px:
+                                one_r = (entry_px - float(init_sl)) * sell_sh
+                                if one_r > 1e-6:
+                                    r_multiple = round(pnl_yuan / one_r, 2)
+                            closed_trades.append(
+                                {
+                                    "symbol": sym,
+                                    "name": h["name"],
+                                    "open_date": h["open_date"],
+                                    "close_date": td,
+                                    "entry_price": round(entry_px, 3),
+                                    "exit_price": round(e.price, 3),
+                                    "initial_stop_loss": round(float(init_sl), 3) if init_sl is not None else None,
+                                    "shares": sell_sh,
+                                    "pnl_yuan": pnl_yuan,
+                                    "pnl_pct": pnl_pct,
+                                    "r_multiple": r_multiple,
+                                    "mae_pct": mae_pct,
+                                    "mfe_pct": mfe_pct,
+                                    "post5_rebound_pct": post5_rebound_pct,
+                                    "strategy_tag": e.strategy_tag or h["strategy_tag"],
+                                    "market_stage": e.market_stage or h["market_stage"],
+                                }
+                            )
+                            if rem_sh <= 0:
+                                holdings.pop(sym, None)
+                            else:
+                                h["shares"] = rem_sh
 
             mv = sum(
                 h["shares"] * last_close.get(sym, h["avg_cost"])
@@ -763,6 +774,9 @@ class PortfolioAnalyticsEngine:
                     "benchmark_return_pct": bench_ret,
                 }
             )
+
+        # 仅对返回的资金曲线按 window_days 切片，保留完整重演后的净值与闭环交易统计
+        equity_curve = equity_curve[-window_days:]
 
         # 3. 统计与个人交易行为毒瘤诊断
         wins = [t for t in closed_trades if t["pnl_yuan"] > 0]

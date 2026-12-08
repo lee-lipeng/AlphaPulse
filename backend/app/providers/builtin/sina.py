@@ -16,7 +16,7 @@ from typing import Any
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.http import create_direct_async_client
-from app.core.symbol import CORE_INDICES, NormalizedSymbol, normalize_symbol
+from app.core.symbol import CORE_INDICES, MarketBoard, NormalizedSymbol, normalize_symbol
 from app.providers.base import (
     BaseDataProvider,
     DailyBar,
@@ -442,10 +442,13 @@ class SinaQuoteProvider(BaseDataProvider):
                     out_v = _to_f(r.get("outamount"))
                     tot_v = _to_f(r.get("turnover")) or max(1.0, in_v + out_v)
                     ratio_pct = round(_to_f(r.get("ratioamount")) * 100.0, 2)
+                    raw_avg_chg = _to_opt_f(r.get("avg_changeratio"))
+                    if raw_avg_chg is None:
+                        raw_avg_chg = _to_opt_f(r.get("changeratio"))
                     sector_flows.append(
                         {
                             "theme": str(r.get("name") or "").strip(),
-                            "avg_pct_chg": round(_to_f(r.get("changeratio")) * 100.0, 2),
+                            "avg_pct_chg": round(raw_avg_chg * 100.0, 2) if raw_avg_chg is not None else None,
                             "main_net_inflow": round(net_v, 2),
                             "main_net_ratio": ratio_pct,
                             "total_amount": round(tot_v, 2),
@@ -471,19 +474,35 @@ class SinaQuoteProvider(BaseDataProvider):
                     continue
                 raw_sym = str(r.get("symbol") or "").strip()
                 try:
-                    std = normalize_symbol(raw_sym).standard
+                    norm = normalize_symbol(raw_sym)
                 except ValueError:
                     continue
+                # W4-02：排除债券/货基等场内 ETF，避免污染 A 股个股主力资金流排行
+                if norm.board == MarketBoard.ETF:
+                    continue
+                std = norm.standard
                 if std in seen_syms:
                     continue
                 seen_syms.add(std)
                 super_net = _to_f(r.get("r0_net"))
-                large_net = _to_f(r.get("r1_net"))
+                r1_net_opt = _to_opt_f(r.get("r1_net"))
+                r1_in_opt = _to_opt_f(r.get("r1_in"))
+                r1_out_opt = _to_opt_f(r.get("r1_out"))
+                has_large_detail = (
+                    r1_net_opt is not None or r1_in_opt is not None or r1_out_opt is not None
+                )
+                if r1_net_opt is not None:
+                    large_net = r1_net_opt
+                elif r1_in_opt is not None or r1_out_opt is not None:
+                    large_net = (r1_in_opt or 0.0) - (r1_out_opt or 0.0)
+                else:
+                    large_net = 0.0
                 mid_net = _to_f(r.get("r2_net"))
                 small_net = _to_f(r.get("r3_net"))
                 main_net = super_net + large_net
                 amt = _to_f(r.get("amount"))
-                main_ratio = round(main_net / amt * 100.0, 2) if amt > 0 else round(_to_f(r.get("netamount")) / max(1.0, amt) * 100.0, 2)
+                # W1-19：成交额 <= 0 时净占比直接归零，严禁除以 1.0 制造天价百分比
+                main_ratio = round(main_net / amt * 100.0, 2) if amt > 0 else 0.0
                 pct = round(_to_f(r.get("changeratio")) * 100.0, 2)
                 div_tag = (
                     "涨价出货警示"
@@ -502,7 +521,7 @@ class SinaQuoteProvider(BaseDataProvider):
                         "amount": round(amt, 2),
                         "main_net_inflow": round(main_net, 2),
                         "main_net_ratio": main_ratio,
-                        "super_large_net": round(super_net, 2),
+                        "super_large_net": round(super_net, 2) if has_large_detail else None,
                         "large_net": round(large_net, 2),
                         "mid_net": round(mid_net, 2),
                         "retail_net": round(small_net, 2),
@@ -520,3 +539,13 @@ def _to_f(val: Any) -> float:
         return float(val) if val not in (None, "", "-", "--") else 0.0
     except (TypeError, ValueError):
         return 0.0
+
+
+def _to_opt_f(val: Any) -> float | None:
+    if val in (None, "", "-", "--"):
+        return None
+    try:
+        v = float(val)
+        return None if v != v else v
+    except (TypeError, ValueError):
+        return None

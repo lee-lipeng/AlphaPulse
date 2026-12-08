@@ -404,9 +404,22 @@ class NewsCatalystEngine:
                 await self.sync_latest_news()
             elif (await self._cache.get("phase3:news_synced")) is None:
                 async with self._db.read_session() as check_sess:
-                    has_any = await check_sess.scalar(select(NewsArticle.id).limit(1))
-                if has_any is None:
-                    await self.sync_latest_news()
+                    latest_pub = await check_sess.scalar(
+                        select(NewsArticle.published_at)
+                        .order_by(desc(NewsArticle.published_at), desc(NewsArticle.id))
+                        .limit(1)
+                    )
+                latest_dt = _parse_pub_dt(latest_pub) if latest_pub else None
+                now_cn_naive = datetime.now(CN_TZ).replace(tzinfo=None)
+                is_stale = (
+                    latest_dt is None
+                    or (now_cn_naive - latest_dt).total_seconds() > 600.0
+                )
+                if is_stale:
+                    try:
+                        await asyncio.wait_for(self.sync_latest_news(), timeout=4.0)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(f"首屏同步最新快讯超时或降级回退本地库: {exc}")
                 else:
                     await self._cache.set("phase3:news_synced", True, ttl_seconds=90.0)
                     asyncio.create_task(self._safe_bg_sync())

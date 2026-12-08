@@ -20,6 +20,7 @@ from typing import Any, TypeVar
 
 from loguru import logger
 
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.plugin_manager import PluginCategory, PluginManager
 from app.providers.base import (
     BaseDataProvider,
@@ -258,6 +259,7 @@ class DataRouter:
     def _enrich_and_cache_quotes(self, quotes: list[QuoteSnapshot]) -> list[QuoteSnapshot]:
         """跨源字段富化并刷新最近有效盘口字典（补全 TDX/新浪不含的动态 PE/PB/市值/换手率与中文简称）。"""
         now = time.monotonic()
+        today_cn = trading_calendar.today_cn()
         tdx_prov = self.get_provider("tdx", enabled_only=False)
         new_names: dict[str, str] = {}
 
@@ -268,20 +270,24 @@ class DataRouter:
             prev_entry = self._last_quotes.get(q.symbol)
             if prev_entry is not None and (now - prev_entry[0]) < 1800.0:
                 prev_q = prev_entry[1]
-                if (not q.name or q.name == q.symbol) and prev_q.name and prev_q.name != q.symbol:
-                    q.name = prev_q.name
-                if q.pe_ttm is None and prev_q.pe_ttm is not None:
-                    q.pe_ttm = prev_q.pe_ttm
-                if q.pb is None and prev_q.pb is not None:
-                    q.pb = prev_q.pb
-                if q.total_mv is None and prev_q.total_mv is not None:
-                    q.total_mv = prev_q.total_mv
-                if q.circ_mv is None and prev_q.circ_mv is not None:
-                    q.circ_mv = prev_q.circ_mv
-                if q.turnover_rate is None and prev_q.turnover_rate is not None:
-                    q.turnover_rate = prev_q.turnover_rate
-                if q.volume_ratio is None and prev_q.volume_ratio is not None:
-                    q.volume_ratio = prev_q.volume_ratio
+                prev_dt = prev_q.updated_at
+                prev_date = prev_dt.astimezone(CN_TZ).date() if prev_dt.tzinfo else prev_dt.date()
+                # W1-20：跨源字段补全严格限定同交易日，杜绝将昨日换手率/量比嫁接到今日开盘快照
+                if prev_date == today_cn:
+                    if (not q.name or q.name == q.symbol) and prev_q.name and prev_q.name != q.symbol:
+                        q.name = prev_q.name
+                    if q.pe_ttm is None and prev_q.pe_ttm is not None:
+                        q.pe_ttm = prev_q.pe_ttm
+                    if q.pb is None and prev_q.pb is not None:
+                        q.pb = prev_q.pb
+                    if q.total_mv is None and prev_q.total_mv is not None:
+                        q.total_mv = prev_q.total_mv
+                    if q.circ_mv is None and prev_q.circ_mv is not None:
+                        q.circ_mv = prev_q.circ_mv
+                    if q.turnover_rate is None and prev_q.turnover_rate is not None:
+                        q.turnover_rate = prev_q.turnover_rate
+                    if q.volume_ratio is None and prev_q.volume_ratio is not None:
+                        q.volume_ratio = prev_q.volume_ratio
 
             self._last_quotes[q.symbol] = (now, q)
 
@@ -401,11 +407,13 @@ class DataRouter:
             from datetime import datetime
             from datetime import time as dt_time
 
-            from app.core.calendar import CN_TZ
-
             now_t = datetime.now(CN_TZ).time()
-            # 仅开盘前 15 分钟内允许 <15 根分时，其余时段(含盘后)要求至少 15 根防止 15:30 孤点异常
-            min_len = 1 if (dt_time(9, 25) <= now_t <= dt_time(9, 46)) else 15
+            # W1-20：仅交易日开盘前 15 分钟内允许 <15 根分时，其余时段（含盘后与非交易日）要求至少 15 根防止残缺孤点异常
+            min_len = (
+                1
+                if (trading_calendar.is_trading_day() and dt_time(9, 25) <= now_t <= dt_time(9, 46))
+                else 15
+            )
             try:
                 return await self._execute_with_failover(
                     DataCapability.PERIOD_BAR,

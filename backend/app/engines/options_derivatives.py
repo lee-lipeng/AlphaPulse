@@ -1546,6 +1546,17 @@ class OptionsDerivativesEngine:
         await self._cache.set(cached_key, months, ttl_seconds=1800.0)
         return months
 
+    async def fetch_stock_margin_history(
+        self, symbol: str, limit: int = 3
+    ) -> dict[str, Any]:
+        """公开两融历史明细查询接口（供自动化预警与外部调用方复用，W1-08）。"""
+        rows = await self._fetch_stock_margin_history(symbol, limit=limit)
+        return {
+            "symbol": symbol,
+            "items": rows,
+            "latest": rows[-1] if rows else None,
+        }
+
     async def _fetch_stock_margin_history(
         self, symbol: str, limit: int = 20
     ) -> list[dict[str, Any]]:
@@ -2429,12 +2440,32 @@ class OptionsDerivativesEngine:
             (float(r["qvix"]) for r in opt_rows if r.get("underlying") == "510300.SH" and r.get("qvix")),
             None,
         )
+        qvix_chg_pct: float | None = None
+        try:
+            qvix_hist = self._lake.get_option_daily_stats_history(underlying="510300.SH", limit=5)
+            valid_qvix = [
+                float(r["qvix"])
+                for r in qvix_hist
+                if r.get("qvix") is not None and float(r["qvix"]) > 0
+            ]
+            if valid_qvix:
+                if qvix_300 is None:
+                    qvix_300 = valid_qvix[-1]
+                if len(valid_qvix) >= 2 and valid_qvix[-2] > 0:
+                    qvix_chg_pct = round(
+                        (valid_qvix[-1] - valid_qvix[-2]) / valid_qvix[-2] * 100.0, 2
+                    )
+        except Exception:  # noqa: BLE001
+            pass
+
         pulse = {
             "oi_pcr": oi_pcr,
             "net_gex_yi": net_gex_yi,
             "cffex_if_net_chg": if_net_chg,
             "cffex_im_net_chg": im_net_chg,
             "qvix_300": qvix_300,
+            "qvix_value": qvix_300,
+            "qvix_chg_pct": qvix_chg_pct,
         }
         await self._cache.set("options:intraday_pulse", pulse, ttl_seconds=30.0)
         return pulse

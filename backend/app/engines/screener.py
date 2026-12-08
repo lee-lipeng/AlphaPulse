@@ -1104,6 +1104,7 @@ class ScreenerEngine:
         regime_rets5: dict[str, list[float]] = {"上升趋势期": [], "震荡分化期": [], "下跌退潮期": []}
 
         bench_map: dict[str, tuple[float, float, str]] = {}
+        bench_ret20_map: dict[str, float] = {}
         if not bench_df.is_empty():
             b_dates = [str(x) for x in bench_df["trade_date"].to_list()]
             b_opens = [float(x) for x in bench_df["open"].to_list()]
@@ -1119,6 +1120,11 @@ class ScreenerEngine:
                     else "震荡分化期"
                 )
                 bench_map[d_str] = (b_opens[bi], b_closes[bi], reg)
+                bench_ret20_map[d_str] = (
+                    round((b_closes[bi] / b_closes[bi - 20] - 1.0) * 100.0, 2)
+                    if bi >= 20 and b_closes[bi - 20] > 0
+                    else 0.0
+                )
 
         sample_signals = 0
         skipped_unbuyable = 0
@@ -1150,7 +1156,18 @@ class ScreenerEngine:
                 if i - last_hit < 5:
                     continue
                 snap = self._fast_historical_snapshot(
-                    sym, name, theme, opens, closes, highs, lows, vols, amounts, turns, i
+                    sym,
+                    name,
+                    theme,
+                    opens,
+                    closes,
+                    highs,
+                    lows,
+                    vols,
+                    amounts,
+                    turns,
+                    i,
+                    bench_ret20=bench_ret20_map.get(dates[i], 0.0),
                 )
                 if plugin_strategy is not None:
                     ok, _, _ = plugin_strategy.evaluate(snap)
@@ -1315,6 +1332,43 @@ class ScreenerEngine:
             if "turnover_rate" in df.columns
             else [0.0] * len(closes)
         )
+        # W1-18：盘中存在有效 spot 时，先将当日实时价格/成交融合进局部序列再算技术指标，避免今日新价配昨日旧指标
+        if spot is not None and spot.price > 0 and closes:
+            eff_td_str = trading_calendar.effective_data_trading_day().isoformat()
+            last_dt = str(df["trade_date"][-1])[:10] if "trade_date" in df.columns and len(df) > 0 else ""
+            s_px = float(spot.price)
+            s_open_raw = float(getattr(spot, "open", 0.0) or 0.0)
+            s_open = s_open_raw if s_open_raw > 0 else s_px
+            s_high = max(float(getattr(spot, "high", 0.0) or 0.0), s_px, s_open)
+            s_low_raw = float(getattr(spot, "low", 0.0) or 0.0)
+            s_low = min(s_low_raw, s_px, s_open) if s_low_raw > 0 else min(s_px, s_open)
+            s_vol = float(getattr(spot, "volume", 0.0) or 0.0)
+            s_amt = float(getattr(spot, "amount", 0.0) or 0.0)
+            s_turn = (
+                float(spot.turnover_rate)
+                if getattr(spot, "turnover_rate", None) is not None
+                else None
+            )
+            if last_dt == eff_td_str:
+                opens[-1] = s_open
+                closes[-1] = s_px
+                highs[-1] = max(highs[-1], s_high)
+                lows[-1] = min(lows[-1], s_low) if lows[-1] > 0 else s_low
+                if s_vol > 0:
+                    vols[-1] = s_vol
+                if s_amt > 0:
+                    amounts[-1] = s_amt
+                if s_turn is not None:
+                    turns[-1] = s_turn
+            elif not last_dt or last_dt < eff_td_str:
+                opens.append(s_open)
+                closes.append(s_px)
+                highs.append(s_high)
+                lows.append(s_low)
+                vols.append(s_vol)
+                amounts.append(s_amt)
+                turns.append(s_turn if s_turn is not None else 0.0)
+
         snap = self._fast_historical_snapshot(
             symbol, name, theme, opens, closes, highs, lows, vols, amounts, turns, len(closes) - 1
         )
@@ -1354,6 +1408,8 @@ class ScreenerEngine:
         amounts: list[float],
         turns: list[float],
         idx: int,
+        *,
+        bench_ret20: float = 0.0,
     ) -> dict[str, Any]:
         """无未来函数快速计算第 idx 交易日处的 22 项选股因子。"""
         c = closes[idx]
@@ -1378,7 +1434,12 @@ class ScreenerEngine:
                 gains += diff
             else:
                 losses -= diff
-        rsi14 = round(100.0 - 100.0 / (1.0 + gains / losses), 1) if losses > 1e-9 else 85.0
+        if losses > 1e-9:
+            rsi14 = round(100.0 - 100.0 / (1.0 + gains / losses), 1)
+        elif gains <= 1e-9:
+            rsi14 = 50.0
+        else:
+            rsi14 = 100.0
 
         # DATA-FIX-06：扩大 EMA12/EMA26 递推预热窗口至 130 根日线，保证 MACD 柱与技术分析页小数级一致
         w = closes[max(0, idx - 130) : idx + 1]
@@ -1507,7 +1568,7 @@ class ScreenerEngine:
             "ret_60d": ret_60d,
             "rps20": round(rps20_est, 1),
             "rps60": round(rps60_est, 1),
-            "rs_excess_20d": ret_20d,
+            "rs_excess_20d": round(ret_20d - bench_ret20, 2),
             "drawdown_60d": drawdown_60d,
             "volume_ratio": vol_ratio,
             "turnover_rate": round(turns[idx], 2) if idx < len(turns) else 0.0,

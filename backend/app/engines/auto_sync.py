@@ -77,6 +77,18 @@ def compute_market_breadth_from_lake(
                         PARTITION BY symbol ORDER BY trade_date
                         ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
                     ) AS cnt20,
+                    COUNT(*) OVER (
+                        PARTITION BY symbol ORDER BY trade_date
+                        ROWS BETWEEN 59 PRECEDING AND CURRENT ROW
+                    ) AS cnt60,
+                    COUNT(*) OVER (
+                        PARTITION BY symbol ORDER BY trade_date
+                        ROWS BETWEEN 119 PRECEDING AND CURRENT ROW
+                    ) AS cnt120,
+                    COUNT(*) OVER (
+                        PARTITION BY symbol ORDER BY trade_date
+                        ROWS BETWEEN 249 PRECEDING AND CURRENT ROW
+                    ) AS cnt250,
                     AVG(close) OVER (
                         PARTITION BY symbol ORDER BY trade_date
                         ROWS BETWEEN 19 PRECEDING AND CURRENT ROW
@@ -106,11 +118,14 @@ def compute_market_breadth_from_lake(
             )
             SELECT
                 trade_date,
-                COUNT(*) AS total,
-                SUM(CASE WHEN close >= ma20 THEN 1 ELSE 0 END) AS a20,
-                SUM(CASE WHEN close >= ma60 THEN 1 ELSE 0 END) AS a60,
-                SUM(CASE WHEN close >= ma120 THEN 1 ELSE 0 END) AS a120,
-                SUM(CASE WHEN close >= ma250 THEN 1 ELSE 0 END) AS a250,
+                SUM(CASE WHEN cnt20 >= 15 THEN 1 ELSE 0 END) AS n20,
+                SUM(CASE WHEN cnt20 >= 15 AND close >= ma20 THEN 1 ELSE 0 END) AS a20,
+                SUM(CASE WHEN cnt60 >= 50 THEN 1 ELSE 0 END) AS n60,
+                SUM(CASE WHEN cnt60 >= 50 AND close >= ma60 THEN 1 ELSE 0 END) AS a60,
+                SUM(CASE WHEN cnt120 >= 100 THEN 1 ELSE 0 END) AS n120,
+                SUM(CASE WHEN cnt120 >= 100 AND close >= ma120 THEN 1 ELSE 0 END) AS a120,
+                SUM(CASE WHEN cnt250 >= 200 THEN 1 ELSE 0 END) AS n250,
+                SUM(CASE WHEN cnt250 >= 200 AND close >= ma250 THEN 1 ELSE 0 END) AS a250,
                 SUM(CASE WHEN high >= high20 * 0.995 THEN 1 ELSE 0 END) AS nh,
                 SUM(CASE WHEN low <= low20 * 1.005 THEN 1 ELSE 0 END) AS nl
             FROM base
@@ -126,21 +141,24 @@ def compute_market_breadth_from_lake(
         return {"updated_days": 0, "latest_date": ""}
 
     upsert_payload: list[dict[str, Any]] = []
-    for td, total, a20, a60, a120, a250, nh, nl in rows:
-        tot = max(1, int(total or 0))
-        p20 = round(int(a20 or 0) / tot * 100.0, 1)
-        p60 = round(int(a60 or 0) / tot * 100.0, 1)
-        p120 = round(int(a120 or 0) / tot * 100.0, 1)
-        p250 = round(int(a250 or 0) / tot * 100.0, 1)
+    for td, n20, a20, n60, a60, n120, a120, n250, a250, nh, nl in rows:
+        n20_i = int(n20 or 0)
+        n60_i = int(n60 or 0)
+        n120_i = int(n120 or 0)
+        n250_i = int(n250 or 0)
+        p20 = round(int(a20 or 0) / n20_i * 100.0, 1) if n20_i > 0 else None
+        p60 = round(int(a60 or 0) / n60_i * 100.0, 1) if n60_i > 0 else None
+        p120 = round(int(a120 or 0) / n120_i * 100.0, 1) if n120_i > 0 else None
+        p250 = round(int(a250 or 0) / n250_i * 100.0, 1) if n250_i > 0 else None
         nh_i = int(nh or 0)
         nl_i = int(nl or 0)
         regime = (
             "宽度过热警戒"
-            if p20 >= 82.0
+            if p20 is not None and p20 >= 82.0
             else "健康多头宽度"
-            if p20 >= 55.0
+            if p20 is not None and p20 >= 55.0
             else "宽度冰点机会区"
-            if p20 <= 22.0
+            if p20 is not None and p20 <= 22.0
             else "分化整固"
         )
         upsert_payload.append(

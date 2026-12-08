@@ -231,14 +231,28 @@ class AkShareProvider(BaseDataProvider):
     def _parse_index_df(symbol: str, df: Any) -> list[DailyBar]:
         if df is None or df.empty:
             return []
+
+        def _pick(row: dict[str, Any], *keys: str) -> Any:
+            for k in keys:
+                if k in row:
+                    v = row[k]
+                    if v is not None and v == v:
+                        return v
+            return None
+
         bars: list[DailyBar] = []
         prev_close: float | None = None
         for row in df.to_dict(orient="records"):
-            raw_dt = row.get("date")
-            if raw_dt is None:
+            raw_dt = _pick(row, "date", "日期")
+            if raw_dt is None or str(raw_dt).strip() == "":
                 continue
-            bar_date = raw_dt if isinstance(raw_dt, date) else date.fromisoformat(str(raw_dt)[:10])
-            close_p = _safe_float(row.get("close"))
+            if isinstance(raw_dt, datetime):
+                bar_date = raw_dt.date()
+            elif isinstance(raw_dt, date):
+                bar_date = raw_dt
+            else:
+                bar_date = date.fromisoformat(str(raw_dt)[:10])
+            close_p = _safe_float(_pick(row, "close", "收盘"))
             pct = (
                 round((close_p - prev_close) / prev_close * 100.0, 2)
                 if prev_close and prev_close > 0
@@ -249,12 +263,12 @@ class AkShareProvider(BaseDataProvider):
                 DailyBar(
                     symbol=symbol,
                     trade_date=bar_date,
-                    open=_safe_float(row.get("open")),
-                    high=_safe_float(row.get("high")),
-                    low=_safe_float(row.get("low")),
+                    open=_safe_float(_pick(row, "open", "开盘")),
+                    high=_safe_float(_pick(row, "high", "最高")),
+                    low=_safe_float(_pick(row, "low", "最低")),
                     close=close_p,
-                    volume=_safe_float(row.get("volume")),
-                    amount=_safe_float(row.get("amount")),
+                    volume=_safe_float(_pick(row, "volume", "成交量")),
+                    amount=_safe_float(_pick(row, "amount", "成交额")),
                     pct_chg=pct,
                 )
             )

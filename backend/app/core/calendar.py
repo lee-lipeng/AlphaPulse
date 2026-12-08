@@ -198,10 +198,12 @@ class TradingCalendar:
         return 240
 
     def effective_quote_datetime(self, now: datetime | None = None) -> datetime:
-        """返回行情快照的有效交易时刻：盘中返回当前时间，休市/盘后返回有效交易日 15:00 收盘时刻。"""
+        """返回行情快照的有效交易时刻：盘中返回当前时间，午休返回当日 11:30，休市/盘后返回有效交易日 15:00 收盘时刻。"""
         dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
         if self.is_market_live(dt):
             return dt
+        if self.get_session(dt) == MarketSession.LUNCH_BREAK:
+            return datetime(dt.year, dt.month, dt.day, 11, 30, 0, tzinfo=CN_TZ)
         eff_d = self.effective_data_trading_day(dt)
         return datetime(eff_d.year, eff_d.month, eff_d.day, 15, 0, 0, tzinfo=CN_TZ)
 

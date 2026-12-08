@@ -164,10 +164,10 @@ class MarketDataLake:
                 """
                 CREATE TABLE IF NOT EXISTS market_breadth_daily (
                     trade_date       DATE    PRIMARY KEY,
-                    pct_above_ma20   DOUBLE  NOT NULL,
-                    pct_above_ma60   DOUBLE  NOT NULL,
-                    pct_above_ma120  DOUBLE  NOT NULL,
-                    pct_above_ma250  DOUBLE  NOT NULL,
+                    pct_above_ma20   DOUBLE,
+                    pct_above_ma60   DOUBLE,
+                    pct_above_ma120  DOUBLE,
+                    pct_above_ma250  DOUBLE,
                     nh_count         INTEGER NOT NULL,
                     nl_count         INTEGER NOT NULL,
                     nh_nl_diff       INTEGER NOT NULL,
@@ -175,6 +175,14 @@ class MarketDataLake:
                 );
                 """
             )
+            # 兼容既有库：允许长周期均线宽度在样本不足时写入 NULL（W1-11）
+            for _ma_col in ("pct_above_ma20", "pct_above_ma60", "pct_above_ma120", "pct_above_ma250"):
+                try:
+                    self._conn.execute(
+                        f"ALTER TABLE market_breadth_daily ALTER COLUMN {_ma_col} DROP NOT NULL"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS daily_valuation_snapshot (
@@ -329,7 +337,8 @@ class MarketDataLake:
                     UPDATE daily_bars
                     SET volume = volume * 100.0
                     WHERE close > 0 AND amount > 0 AND volume > 0
-                      AND ((amount / close) / volume) > 35.0
+                      AND ((amount / close) / volume) BETWEEN 80.0 AND 125.0
+                      AND (amount / (volume * 100.0)) BETWEEN low * 0.95 AND high * 1.05
                     """
                 )
                 self._conn.execute(
@@ -337,7 +346,8 @@ class MarketDataLake:
                     UPDATE daily_bars
                     SET volume = volume / 100.0
                     WHERE close > 0 AND amount > 0 AND volume > 0
-                      AND (volume / (amount / close)) > 35.0
+                      AND (volume / (amount / close)) BETWEEN 80.0 AND 125.0
+                      AND (amount / (volume / 100.0)) BETWEEN low * 0.95 AND high * 1.05
                     """
                 )
                 self._conn.execute(
@@ -445,9 +455,32 @@ class MarketDataLake:
                 params_list,
             )
         else:
+            # W1-04：按批次中每个标的最新交易日量纲识别已规范为『股』的 qfq 序列，避免高分红老股历史前复权因子过大时被误乘 100
+            latest_by_sym: dict[str, tuple[Any, float, float, float]] = {}
+            for r in valid_rows:
+                sym_k = str(r["symbol"])
+                td_k = r["trade_date"]
+                prev_latest = latest_by_sym.get(sym_k)
+                if prev_latest is None or td_k >= prev_latest[0]:
+                    latest_by_sym[sym_k] = (
+                        td_k,
+                        float(r["close"]),
+                        float(r["volume"]),
+                        float(r["amount"]),
+                    )
+            batch_confirmed_shares: set[str] = set()
+            for sym_k, (_, lc, lv, la) in latest_by_sym.items():
+                if lc > 0 and lv > 0 and la > 0:
+                    latest_ratio = (la / lc) / lv
+                    if 0.5 <= latest_ratio <= 2.0:
+                        batch_confirmed_shares.add(sym_k)
+
             params_list = []
             for r in valid_rows:
                 sym_str = str(r["symbol"])
+                open_v = float(r["open"])
+                high_v = float(r["high"])
+                low_v = float(r["low"])
                 close_v = float(r["close"])
                 vol_v = float(r["volume"])
                 amt_v = float(r["amount"])
@@ -459,20 +492,26 @@ class MarketDataLake:
                 elif amt_v > 500_000_000_000.0:
                     logger.warning(f"[DATA-FIX-01 守卫] 拒绝异常巨额日线写入 {sym_str} {r['trade_date']} amount={amt_v}")
                     continue
-                # 统一校准非指数日线成交量为『股』(防止上游手/股混写)
-                if close_v > 0 and amt_v > 0 and vol_v > 0:
+                # 仅在非已确认股数批次且量纲精确偏离 100 倍（对应换算均价落入当日 [low, high] 区间）时校准，防止高分红老股 qfq 误放大
+                if sym_str not in batch_confirmed_shares and close_v > 0 and amt_v > 0 and vol_v > 0:
                     est_shares = amt_v / close_v
-                    if (est_shares / vol_v) > 35.0:
-                        vol_v *= 100.0
-                    elif (vol_v / est_shares) > 35.0:
-                        vol_v /= 100.0
+                    ratio = est_shares / vol_v
+                    inv_ratio = vol_v / est_shares
+                    if 80.0 <= ratio <= 125.0:
+                        vwap_lots = amt_v / (vol_v * 100.0)
+                        if low_v * 0.95 <= vwap_lots <= high_v * 1.05:
+                            vol_v *= 100.0
+                    elif 80.0 <= inv_ratio <= 125.0:
+                        vwap_div = amt_v / (vol_v / 100.0)
+                        if low_v * 0.95 <= vwap_div <= high_v * 1.05:
+                            vol_v /= 100.0
                 params_list.append(
                     (
                         sym_str,
                         r["trade_date"],
-                        float(r["open"]),
-                        float(r["high"]),
-                        float(r["low"]),
+                        open_v,
+                        high_v,
+                        low_v,
                         close_v,
                         vol_v,
                         amt_v,
@@ -1162,10 +1201,10 @@ class MarketDataLake:
         params_list = [
             (
                 r["trade_date"],
-                float(r["pct_above_ma20"]),
-                float(r["pct_above_ma60"]),
-                float(r["pct_above_ma120"]),
-                float(r["pct_above_ma250"]),
+                float(r["pct_above_ma20"]) if r.get("pct_above_ma20") is not None else None,
+                float(r["pct_above_ma60"]) if r.get("pct_above_ma60") is not None else None,
+                float(r["pct_above_ma120"]) if r.get("pct_above_ma120") is not None else None,
+                float(r["pct_above_ma250"]) if r.get("pct_above_ma250") is not None else None,
                 int(r["nh_count"]),
                 int(r["nl_count"]),
                 int(r["nh_nl_diff"]),

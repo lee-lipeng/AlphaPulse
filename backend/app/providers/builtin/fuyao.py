@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from datetime import date, datetime
 from typing import Any
 
@@ -246,7 +247,7 @@ class FuyaoProvider(BaseDataProvider):
                 high=round(high_p, 4),
                 low=round(low_p, 4),
                 close=round(close_p, 4),
-                volume=_normalize_volume_shares(raw_vol, raw_amt, close_p),
+                volume=_normalize_volume_shares(raw_vol, raw_amt, close_p, adjust=adjust),
                 amount=round(raw_amt, 2),
                 pct_chg=_safe_opt_float(row.get("price_change_ratio_pct") or row.get("pct_chg")),
                 turnover_rate=_safe_opt_float(row.get("turnover_rate") or row.get("turnoverRatio")),
@@ -293,16 +294,25 @@ def _parse_fuyao_bar_date(row: dict[str, Any]) -> date | None:
         return None
 
 
-def _normalize_volume_shares(vol_raw: float, amount: float, price: float) -> float:
-    """将上游可能为『手(100股)』或『股』的成交量统一校准为标准『股』量纲。"""
+def _normalize_volume_shares(
+    vol_raw: float,
+    amount: float,
+    price: float,
+    *,
+    adjust: str = "none",
+) -> float:
+    """将上游可能为『手(100股)』或『股』的成交量统一校准为标准『股』量纲（W1-04 对数距离守卫）。"""
     if vol_raw <= 0:
         return 0.0
+    if adjust in ("qfq", "hfq"):
+        # 复权历史价与不复权成交额存在复权倍数差，扶摇历史 K 线 volume 本身已为股数，禁止按 est_shares/vol 误乘 100
+        return round(vol_raw, 2)
     if amount > 0 and price > 0:
         est_shares = amount / price
         if est_shares > 0:
-            r1 = abs((est_shares / vol_raw) - 1.0)
-            r100 = abs((est_shares / (vol_raw * 100.0)) - 1.0)
-            return round(vol_raw * 100.0, 2) if r100 < r1 else round(vol_raw, 2)
+            log_1 = abs(math.log10(est_shares / vol_raw))
+            log_100 = abs(math.log10(est_shares / (vol_raw * 100.0)))
+            return round(vol_raw * 100.0, 2) if log_100 < log_1 else round(vol_raw, 2)
     return vol_raw
 
 

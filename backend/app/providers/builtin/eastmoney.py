@@ -34,7 +34,6 @@ from app.providers.base import (
     BaseDataProvider,
     DailyBar,
     DataCapability,
-    OrderBookLevel,
     QuoteSnapshot,
     SecurityInfo,
 )
@@ -124,8 +123,9 @@ class EastmoneyDirectProvider(BaseDataProvider):
 
         total_mv_yuan = _em_opt(row.get("f20"))
         circ_mv_yuan = _em_opt(row.get("f21"))
-        bids = [OrderBookLevel(price=bid1, volume_lots=0.0)] if (not norm.is_index and bid1 > 0) else []
-        asks = [OrderBookLevel(price=ask1, volume_lots=0.0)] if (not norm.is_index and ask1 > 0) else []
+        # W1-03：东财快照不含买一/卖一挂单量，严禁伪造 volume_lots=0.0 占位盘口导致下游误判涨停炸板
+        bids = []
+        asks = []
 
         quote_dt = now_dt
         raw_epoch = row.get("f124")
@@ -538,7 +538,7 @@ class EastmoneyDirectProvider(BaseDataProvider):
             "invt": "2",
             "fid": "f62",
             "fs": "m:90 t:2",
-            "fields": "f12,f14,f2,f3,f6,f62,f184,f66,f72,f78,f84,f204",
+            "fields": "f12,f14,f2,f3,f6,f62,f184,f66,f72,f78,f84,f128,f136,f204",
         }
         stk_fields = "f12,f14,f2,f3,f6,f62,f184,f66,f72,f78,f84,f100"
         stk_base = {
@@ -573,14 +573,20 @@ class EastmoneyDirectProvider(BaseDataProvider):
                 amt_v = _em_num(r.get("f6")) or (
                     round(abs(net_v) / max(0.01, abs(ratio_v) / 100.0), 2) if ratio_v != 0 else 0.0
                 )
+                raw_f204 = str(r.get("f204") or "").strip()
+                raw_f128 = str(r.get("f128") or "").strip()
+                leader_name = raw_f204 or raw_f128 or "—"
+                raw_leader_pct = _em_opt(r.get("f136"))
+                if raw_f204 and raw_f128 and raw_f204 != raw_f128:
+                    raw_leader_pct = None
                 row_sf = {
                     "theme": th_clean,
                     "avg_pct_chg": round(_em_num(r.get("f3")), 2),
                     "main_net_inflow": round(net_v, 2),
                     "main_net_ratio": round(ratio_v, 2),
                     "total_amount": round(amt_v, 2),
-                    "leader_name": str(r.get("f204") or "—").strip(),
-                    "leader_pct": round(_em_num(r.get("f3")), 2),
+                    "leader_name": leader_name,
+                    "leader_pct": round(raw_leader_pct, 2) if raw_leader_pct is not None else None,
                 }
                 prev_sf = sector_by_theme.get(th_clean)
                 if prev_sf is None or abs(net_v) > abs(prev_sf["main_net_inflow"]):
@@ -734,12 +740,8 @@ class EastmoneyDirectProvider(BaseDataProvider):
                     std = normalize_symbol(code).standard
                 except ValueError:
                     continue
-                ft_raw = str(p.get("fba") or p.get("lbt") or "").strip()
-                ft_fmt = (
-                    f"{ft_raw.zfill(6)[:2]}:{ft_raw.zfill(6)[2:4]}:{ft_raw.zfill(6)[4:6]}"
-                    if ft_raw and ft_raw.isdigit()
-                    else ""
-                )
+                # W1-19：跌停池 fba 为封单资金额而非时间戳，严禁优先读取 fba；优先读 lbt 并严格校验 6 位 HHMMSS
+                ft_fmt = _format_hhmmss(p.get("lbt")) or _format_hhmmss(p.get("fbt"))
                 dt_list.append(
                     {
                         "symbol": std,
@@ -808,3 +810,19 @@ def _em_opt(val: Any) -> float | None:
         return None if f != f else round(f, 4)
     except (TypeError, ValueError):
         return None
+
+
+def _format_hhmmss(val: Any) -> str:
+    """校验并格式化东财 5~6 位整数/字符串时间戳为 HH:MM:SS，非法值返回空串。"""
+    if val is None:
+        return ""
+    raw = str(val).strip()
+    if not raw.isdigit() or not (5 <= len(raw) <= 6):
+        return ""
+    s6 = raw.zfill(6)
+    if s6 == "000000":
+        return ""
+    hh, mm, ss = int(s6[:2]), int(s6[2:4]), int(s6[4:6])
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return ""
+    return f"{s6[:2]}:{s6[2:4]}:{s6[4:6]}"

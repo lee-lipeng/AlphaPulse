@@ -21,7 +21,7 @@ import httpx
 from loguru import logger
 from sqlalchemy import delete, select
 
-from app.core.calendar import CN_TZ, trading_calendar
+from app.core.calendar import CN_TZ, MarketSession, trading_calendar
 from app.core.http import shared_http_pool
 from app.core.symbol import MarketBoard, calc_limit_prices, normalize_symbol, normalize_theme_name
 from app.engines.market_sync import MarketSyncService
@@ -308,7 +308,8 @@ class MarketUniverseEngine:
 
     async def get_market_snapshot(self, force_refresh: bool = False) -> tuple[list[QuoteSnapshot], str]:
         """获取全市场 A 股实时行情快照（采用 SWR 热缓存 + 后台静默保鲜，盘中 20s 新鲜 / 900s 容灾宽限）。"""
-        cache_key = "universe:full_a_spot"
+        eff_day = trading_calendar.effective_data_trading_day().isoformat()
+        cache_key = f"universe:full_a_spot:{eff_day}"
         ttl = 20.0 if trading_calendar.is_market_live() else 300.0
 
         async def _load_full_spot() -> tuple[list[QuoteSnapshot], str]:
@@ -711,7 +712,9 @@ class MarketUniverseEngine:
             up_lim, dn_lim = calc_limit_prices(q.prev_close, q.symbol, q.name)
             board_q = normalize_symbol(q.symbol).board
             eps = 0.001 if board_q == MarketBoard.ETF else 0.004
-            has_orderbook = bool(q.bids or q.asks)
+            has_orderbook = any(lv.volume_lots > 0 for lv in q.bids) or any(
+                lv.volume_lots > 0 for lv in q.asks
+            )
             is_sealed_lu = (
                 (bool(q.bids and q.bids[0].volume_lots > 0) and not (q.asks and q.asks[0].volume_lots > 0 and q.asks[0].price <= up_lim))
                 if has_orderbook
@@ -888,18 +891,38 @@ class MarketUniverseEngine:
                 "persisted_valuations": 0,
                 "source": "skipped_intraday",
             }
+        # W1-20：交易日盘前（<09:30 尚未开盘）直接跳过，杜绝将昨日收盘快照误按今日日期落盘
+        if (
+            trading_calendar.is_trading_day()
+            and not trading_calendar.is_post_close_of_day()
+            and trading_calendar.get_session()
+            in {
+                MarketSession.CLOSED,
+                MarketSession.PRE_MARKET,
+                MarketSession.AUCTION_CANCEL,
+                MarketSession.AUCTION_LOCKED,
+                MarketSession.AUCTION_MATCH,
+            }
+        ):
+            return {
+                "trade_date": str(trading_calendar.effective_data_trading_day()),
+                "synced_bars": 0,
+                "synced_valuations": 0,
+                "persisted_bars": 0,
+                "persisted_valuations": 0,
+                "source": "skipped_pre_market",
+            }
+        trade_dt = trading_calendar.effective_data_trading_day()
         quotes, source = await self.get_market_snapshot(force_refresh=True)
         if not quotes:
             return {
-                "trade_date": str(trading_calendar.last_trading_day()),
+                "trade_date": str(trade_dt),
                 "synced_bars": 0,
                 "synced_valuations": 0,
                 "persisted_bars": 0,
                 "persisted_valuations": 0,
                 "source": "unavailable",
             }
-
-        trade_dt = trading_calendar.last_trading_day()
         bar_rows: list[dict[str, Any]] = []
         val_rows: list[dict[str, Any]] = []
 

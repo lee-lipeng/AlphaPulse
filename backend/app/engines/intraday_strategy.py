@@ -1016,7 +1016,7 @@ class IntradayStrategyEngine:
             try:
                 syms = list({r.symbol for r in rows})
                 bars_map = await lake_ref.run_async(
-                    lambda: lake_ref.get_daily_bars_batch(syms, limit_per_symbol=5, adjust="none")
+                    lambda: lake_ref.get_daily_bars_batch(syms, limit_per_symbol=5)
                 )
                 for sym, b_df in bars_map.items():
                     if b_df is None or b_df.is_empty():

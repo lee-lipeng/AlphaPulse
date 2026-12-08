@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from datetime import date, datetime
 from typing import Any
 
@@ -294,7 +295,13 @@ class TencentQuoteProvider(BaseDataProvider):
         stock_node = (payload.get("data") or {}).get(t_code) or {}
         key_pref = f"{adjust_mode}day" if adjust_mode else "day"
         raw_rows = stock_node.get(key_pref) or stock_node.get("day") or []
-        return self._parse_kline_rows(norm.standard, raw_rows, start_date=start_date, end_date=end_date)
+        return self._parse_kline_rows(
+            norm.standard,
+            raw_rows,
+            start_date=start_date,
+            end_date=end_date,
+            adjust=adjust_mode or "none",
+        )
 
     async def fetch_period_bars(
         self,
@@ -488,7 +495,7 @@ class TencentQuoteProvider(BaseDataProvider):
             node = (payload.get("data") or {}).get(t_code) or {}
             key_pref = f"{adjust_mode}{period}" if adjust_mode else period
             raw_rows = node.get(key_pref) or node.get(period) or []
-            daily_like = self._parse_kline_rows(norm.standard, raw_rows)
+            daily_like = self._parse_kline_rows(norm.standard, raw_rows, adjust=adjust_mode or "none")
             return [
                 {
                     "time": b.trade_date.isoformat(),
@@ -510,6 +517,7 @@ class TencentQuoteProvider(BaseDataProvider):
         raw_rows: list[Any],
         start_date: date | None = None,
         end_date: date | None = None,
+        adjust: str = "qfq",
     ) -> list[DailyBar]:
         bars: list[DailyBar] = []
         prev_close: float | None = None
@@ -538,20 +546,29 @@ class TencentQuoteProvider(BaseDataProvider):
             )
             prev_close = close_p
             is_star = std_symbol.startswith(("688", "689"))
-            # 腾讯 fqkline row[8] 为真实成交额（单位：万元）；科创板(688/689) row[5] 本身已是股数，严禁无差别 ×100
+            is_idx = std_symbol in CORE_INDICES
+            # W1-04：腾讯 fqkline row[8] 为不复权真实成交额（万元）；科创板(688/689) row[5] 固定为股数，普通 A 股为手数
             raw_amt_wan = _to_float(row[8]) if len(row) > 8 else 0.0
             if raw_amt_wan > 0:
                 real_amount = round(raw_amt_wan * 10_000.0, 2)
-                if vol_hands > 0 and close_p > 0:
+                if is_star:
+                    # 科创板腾讯日K固定为股数，前复权因子 >1.99 时严禁误乘 100
+                    volume_shares = vol_hands
+                elif is_idx or adjust == "hfq":
+                    # 指数与后复权场景下 close_p 与成交额量纲失真，严格按源规则处理
+                    volume_shares = vol_hands * 100.0
+                elif vol_hands > 0 and close_p > 0:
                     est_shares = real_amount / close_p
-                    ratio_1 = abs((est_shares / vol_hands) - 1.0)
-                    ratio_100 = abs((est_shares / (vol_hands * 100.0)) - 1.0)
-                    volume_shares = vol_hands if ratio_1 < ratio_100 else vol_hands * 100.0
+                    if est_shares > 0:
+                        log_1 = abs(math.log10(est_shares / vol_hands))
+                        log_100 = abs(math.log10(est_shares / (vol_hands * 100.0)))
+                        volume_shares = vol_hands if log_1 < log_100 else vol_hands * 100.0
+                    else:
+                        volume_shares = vol_hands * 100.0
                 else:
-                    volume_shares = vol_hands if is_star else vol_hands * 100.0
+                    volume_shares = vol_hands * 100.0
             else:
                 volume_shares = vol_hands if is_star else vol_hands * 100.0
-                is_idx = std_symbol in ("000001.SH", "399001.SZ", "399006.SZ", "000300.SH", "000905.SH", "000852.SH", "000688.SH", "899050.BJ", "399303.SZ", "000922.SH")
                 real_amount = 0.0 if is_idx else round(volume_shares * ((open_p + close_p) / 2.0), 2)
             bars.append(
                 DailyBar(

@@ -69,10 +69,18 @@ def _third_friday_settlement(year: int, month: int) -> date:
     return settle
 
 
-def _days_to_cffex_settlement(today: date) -> tuple[date, int]:
-    """计算中金所股指期货当月主力合约精确交割日与剩余自然天数（FIX-07）。"""
+def _days_to_cffex_settlement(
+    today: date, *, roll_delivery_week: bool = False
+) -> tuple[date, int]:
+    """计算中金所股指期货交割日与剩余自然天数（FIX-07 & W1-14）。
+
+    当 `roll_delivery_week=True`（适用于新浪 nf_IF0/IH0/IC0/IM0 主力连续合约）且距当月第 3 个周五
+    <= 2 天或已过交割日时，主力持仓已移仓切换至下月合约，自动顺延至下月第 3 个周五，
+    避免 0~2 天剩余天数将年化基差放大百倍畸变。
+    """
     settle = _third_friday_settlement(today.year, today.month)
-    if today > settle:
+    should_roll = (settle - today).days <= 2 if roll_delivery_week else today > settle
+    if should_roll:
         next_year = today.year + (1 if today.month == 12 else 0)
         next_month = 1 if today.month == 12 else today.month + 1
         settle = _third_friday_settlement(next_year, next_month)
@@ -153,8 +161,10 @@ class MacroTimingEngine:
             q_map["000016.SH"] = ih_spot_quotes[0]
 
         today_cn = datetime.now(CN_TZ).date()
-        settle_date, remaining_days = _days_to_cffex_settlement(today_cn)
-        eff_days = max(2, remaining_days)
+        cur_month_settle = _third_friday_settlement(today_cn.year, today_cn.month)
+        is_roll_window = 0 <= (cur_month_settle - today_cn).days <= 2
+        settle_date, remaining_days = _days_to_cffex_settlement(today_cn, roll_delivery_week=True)
+        eff_days = max(5, remaining_days)
 
         basis_rows: list[dict[str, Any]] = []
         im_warning = ""
@@ -183,7 +193,7 @@ class MacroTimingEngine:
                 )
                 status_tag = (
                     f"{base_status}·交割周移仓窗口"
-                    if remaining_days <= 2
+                    if is_roll_window or remaining_days <= 2
                     else base_status
                 )
                 if f_code == "IM0" and ann_basis_pct <= -10.0:
@@ -265,8 +275,8 @@ class MacroTimingEngine:
         f_dict = fut_map if isinstance(fut_map, dict) else {}
 
         today_cn = datetime.now(CN_TZ).date()
-        settle_date, remaining_days = _days_to_cffex_settlement(today_cn)
-        eff_days = max(2, remaining_days)
+        settle_date, remaining_days = _days_to_cffex_settlement(today_cn, roll_delivery_week=True)
+        eff_days = max(5, remaining_days)
         spot_lookup = {
             "IF0": "000300.SH",
             "IH0": "000016.SH",
@@ -598,41 +608,50 @@ class MacroTimingEngine:
 
             lake_hist = self._lake.get_macro_pe_history(limit=1300)
             latest_lake_dt = str(lake_hist[-1]["trade_date"])[:10] if lake_hist else ""
+            valid_erp_cnt = sum(1 for r in lake_hist if r.get("erp_pct") is not None)
             fresh_cutoff = (date.today() - timedelta(days=5)).isoformat()
-            need_remote = not (latest_lake_dt >= fresh_cutoff and len(lake_hist) >= 30)
+            need_remote = not (latest_lake_dt >= fresh_cutoff and valid_erp_cnt >= 30)
 
             sync_res: dict[str, Any] = {}
             if need_remote:
-                # 若本地已有历史底座则仅增量拉取近 90 天（1 页 ~300ms），冷启动拉取近 365 天避免翻 19 页超时泄漏线程
-                bond_lookback_days = 90 if lake_hist else 365
+                # 若本地已有较完整历史底座则仅增量拉取近 90 天；冷启动拉满 5 年历史中债收益率（失败安全降级 365 天）
+                is_incremental = valid_erp_cnt >= 250
+                bond_lookback_days = 90 if is_incremental else (365 * 5 + 30)
 
                 def _sync_bond_and_pe() -> dict[str, Any]:
                     import akshare as ak
 
-                    start_s = (date.today() - timedelta(days=bond_lookback_days)).strftime("%Y%m%d")
                     bond_by_dt: dict[str, tuple[float, float]] = {}
                     cn10y_local = 0.0
                     us10y_local = 0.0
                     as_of_local = ""
-                    try:
-                        df = ak.bond_zh_us_yield_em(start_date=start_s)
-                        if df is not None and not df.empty:
-                            cn_col = "中国国债收益率10年"
-                            us_col = "美国国债收益率10年"
-                            valid = df.dropna(subset=[cn_col])
-                            if not valid.empty:
-                                for r in valid.to_dict(orient="records"):
-                                    d_s = str(r.get("日期") or "")[:10]
-                                    c_v = _to_f(r.get(cn_col))
-                                    u_v = _to_f(r.get(us_col))
-                                    if d_s and c_v > 0:
-                                        bond_by_dt[d_s] = (c_v, u_v)
-                                last_row = valid.iloc[-1]
-                                cn10y_local = _to_f(last_row.get(cn_col))
-                                us10y_local = _to_f(last_row.get(us_col))
-                                as_of_local = str(last_row.get("日期") or "")[:10]
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug(f"拉取中美国债收益率跳过: {exc}")
+                    lookback_attempts = (
+                        [bond_lookback_days]
+                        if is_incremental
+                        else [bond_lookback_days, 365]
+                    )
+                    for lb_days in lookback_attempts:
+                        start_s = (date.today() - timedelta(days=lb_days)).strftime("%Y%m%d")
+                        try:
+                            df = ak.bond_zh_us_yield_em(start_date=start_s)
+                            if df is not None and not df.empty:
+                                cn_col = "中国国债收益率10年"
+                                us_col = "美国国债收益率10年"
+                                valid = df.dropna(subset=[cn_col])
+                                if not valid.empty:
+                                    for r in valid.to_dict(orient="records"):
+                                        d_s = str(r.get("日期") or "")[:10]
+                                        c_v = _to_f(r.get(cn_col))
+                                        u_v = _to_f(r.get(us_col))
+                                        if d_s and c_v > 0:
+                                            bond_by_dt[d_s] = (c_v, u_v)
+                                    last_row = valid.iloc[-1]
+                                    cn10y_local = _to_f(last_row.get(cn_col))
+                                    us10y_local = _to_f(last_row.get(us_col))
+                                    as_of_local = str(last_row.get("日期") or "")[:10]
+                                    break
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(f"拉取中美国债收益率({lb_days}天)跳过: {exc}")
 
                     # FIX-07：废除硬编码 EPS=312，接入真实沪深300滚动 PE_TTM 序列（受全局 V8 锁保护防多线程崩溃）
                     pe_by_dt_local: dict[str, float] = {}
@@ -660,7 +679,10 @@ class MacroTimingEngine:
                     }
 
                 try:
-                    sync_res = await asyncio.wait_for(asyncio.to_thread(_sync_bond_and_pe), timeout=10.0)
+                    sync_timeout = 10.0 if is_incremental else 15.0
+                    sync_res = await asyncio.wait_for(
+                        asyncio.to_thread(_sync_bond_and_pe), timeout=sync_timeout
+                    )
                 except Exception as exc:  # noqa: BLE001
                     logger.debug(f"同步中债与沪深300真实PE超时: {exc}")
                     sync_res = {}
@@ -672,19 +694,35 @@ class MacroTimingEngine:
             as_of_dt = str(sync_res.get("as_of") or "")
 
             # 将真实 (trade_date, cn10y_yield, hs300_pe, erp_pct) 增量持久化至 DuckDB macro_market_daily
+            # W1-05：严格仅对 bond_by_dt 覆盖起始日及之后日期做前向填充（ffill），严禁用未来今日值 cn10y 倒填前 4 年历史
             if pe_by_dt:
+                existing_valid_dts = {
+                    str(r["trade_date"])[:10]
+                    for r in lake_hist
+                    if r.get("cn10y_yield") is not None and r.get("erp_pct") is not None
+                }
                 upsert_rows: list[dict[str, Any]] = []
                 sorted_bond_dts = sorted(bond_by_dt.keys())
-                last_y = cn10y
+                first_bond_dt = sorted_bond_dts[0] if sorted_bond_dts else ""
+                bond_cursor = 0
+                last_y: float | None = None
                 for d_s in sorted(pe_by_dt.keys()):
                     pe_val = pe_by_dt[d_s]
-                    y_pair = bond_by_dt.get(d_s)
-                    y_val = y_pair[0] if y_pair else last_y
-                    if y_pair:
-                        last_y = y_pair[0]
-                    elif sorted_bond_dts and not last_y:
-                        y_val = bond_by_dt[sorted_bond_dts[0]][0]
-                    erp_val = round((100.0 / pe_val) - y_val, 3) if y_val > 0 else None
+                    while bond_cursor < len(sorted_bond_dts) and sorted_bond_dts[bond_cursor] <= d_s:
+                        last_y = bond_by_dt[sorted_bond_dts[bond_cursor]][0]
+                        bond_cursor += 1
+                    if first_bond_dt and d_s >= first_bond_dt and last_y is not None and last_y > 0:
+                        y_val: float | None = last_y
+                    else:
+                        # 增量同步时保留库内既有已核验历史国债/ERP 行，不被 NULL 覆盖
+                        if valid_erp_cnt >= 250 and d_s in existing_valid_dts:
+                            continue
+                        y_val = None
+                    erp_val = (
+                        round((100.0 / pe_val) - y_val, 3)
+                        if (y_val is not None and y_val > 0 and pe_val > 0)
+                        else None
+                    )
                     try:
                         dt_obj = date.fromisoformat(d_s)
                     except ValueError:
@@ -692,7 +730,7 @@ class MacroTimingEngine:
                     upsert_rows.append(
                         {
                             "trade_date": dt_obj,
-                            "cn10y_yield": round(y_val, 4) if y_val > 0 else None,
+                            "cn10y_yield": round(y_val, 4) if (y_val is not None and y_val > 0) else None,
                             "hs300_pe": round(pe_val, 3),
                             "erp_pct": erp_val,
                         }
@@ -736,10 +774,16 @@ class MacroTimingEngine:
                     if r.get("erp_pct") is not None
                 ]
             if not hist_erps:
+                sorted_bond_dts = sorted(bond_by_dt.keys())
+                first_bond_dt = sorted_bond_dts[0] if sorted_bond_dts else ""
+                bond_cursor = 0
+                last_y_fb: float | None = None
                 for d_s, pe_v in sorted(pe_by_dt.items()):
-                    y_v = bond_by_dt.get(d_s, (cn10y, 0.0))[0]
-                    if pe_v > 0 and y_v > 0:
-                        hist_erps.append((100.0 / pe_v) - y_v)
+                    while bond_cursor < len(sorted_bond_dts) and sorted_bond_dts[bond_cursor] <= d_s:
+                        last_y_fb = bond_by_dt[sorted_bond_dts[bond_cursor]][0]
+                        bond_cursor += 1
+                    if first_bond_dt and d_s >= first_bond_dt and last_y_fb is not None and last_y_fb > 0 and pe_v > 0:
+                        hist_erps.append((100.0 / pe_v) - last_y_fb)
 
             below_cnt = sum(1 for v in hist_erps if v <= erp_pct)
             erp_pctile = round(below_cnt / max(1, len(hist_erps)) * 100.0, 1)
@@ -844,7 +888,7 @@ class MacroTimingEngine:
         etf_5d_flow_yi = 0.0
         etf_has_data = False
         for sym in ("510300.SH", "510050.SH", "510500.SH", "159915.SZ", "510310.SH"):
-            hist = self._lake.get_etf_share_history(sym, limit=5)
+            hist = self._lake.get_etf_share_history(sym, limit=5, verified_only=True)
             if hist:
                 etf_has_data = True
                 etf_5d_flow_yi += sum(float(x.get("net_flow_yuan") or 0.0) for x in hist) / 1e8

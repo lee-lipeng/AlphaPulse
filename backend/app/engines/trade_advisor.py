@@ -944,16 +944,17 @@ class TradeAdvisorEngine:
         bars_map: dict[str, Any] = {}
         bench_df: Any = None
         if syms and self._lake is not None:
-            try:
-                bars_map, bench_df = await asyncio.gather(
-                    asyncio.to_thread(self._lake.get_daily_bars_batch, syms, 80),
-                    asyncio.to_thread(
-                        self._lake.get_daily_bars, "000300.SH", 80, "qfq", True
-                    ),
-                )
-            except Exception:  # noqa: BLE001
-                bars_map = {}
-                bench_df = None
+            res_bars, res_bench = await asyncio.gather(
+                asyncio.to_thread(self._lake.get_daily_bars_batch, syms, 80),
+                asyncio.to_thread(
+                    lambda: self._lake.get_daily_bars(
+                        "000300.SH", limit=80, is_index=True, adjust="none"
+                    )
+                ),
+                return_exceptions=True,
+            )
+            bars_map = res_bars if isinstance(res_bars, dict) else {}
+            bench_df = None if isinstance(res_bench, BaseException) else res_bench
 
         return self.compute_portfolio_quant_risk_deterministic(
             positions=positions,

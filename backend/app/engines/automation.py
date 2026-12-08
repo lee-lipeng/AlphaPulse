@@ -336,23 +336,47 @@ class AutomationAlertEngine:
         }
 
     async def list_alert_rules(self) -> list[dict[str, Any]]:
-        """返回全部复合结构预警规则（含全局内置规则与用户按标的定制规则）。"""
+        """返回全部复合结构预警规则（含全局内置规则与用户按标的定制规则；自动去重遗留 MARKET 冷却行）。"""
         rules = await self._ensure_builtin_alert_rules()
-        return [
-            {
-                "id": r.id,
-                "symbol": r.symbol,
-                "rule_type": r.rule_type,
-                "threshold": float(r.threshold or 0.0),
-                "enabled": bool(r.enabled),
-                "cooldown_minutes": int(r.cooldown_minutes or 30),
-                "last_triggered_at": (
-                    r.last_triggered_at.isoformat() if r.last_triggered_at else None
-                ),
-                "note": r.note or "",
-            }
-            for r in rules
-        ]
+        global_rule_types = {r.rule_type for r in rules if r.symbol == "*"}
+        legacy_market_triggers: dict[str, datetime] = {}
+        for r in rules:
+            if r.symbol == "MARKET" and r.rule_type in global_rule_types and r.last_triggered_at:
+                prev_dt = legacy_market_triggers.get(r.rule_type)
+                cur_dt = (
+                    r.last_triggered_at.replace(tzinfo=UTC)
+                    if r.last_triggered_at.tzinfo is None
+                    else r.last_triggered_at
+                )
+                if prev_dt is None or cur_dt > prev_dt:
+                    legacy_market_triggers[r.rule_type] = cur_dt
+
+        out: list[dict[str, Any]] = []
+        for r in rules:
+            if r.symbol == "MARKET" and r.rule_type in global_rule_types:
+                continue
+            trig_dt = r.last_triggered_at
+            if r.symbol == "*" and r.rule_type in legacy_market_triggers:
+                legacy_dt = legacy_market_triggers[r.rule_type]
+                if trig_dt is None:
+                    trig_dt = legacy_dt
+                else:
+                    norm_trig = trig_dt.replace(tzinfo=UTC) if trig_dt.tzinfo is None else trig_dt
+                    if legacy_dt > norm_trig:
+                        trig_dt = legacy_dt
+            out.append(
+                {
+                    "id": r.id,
+                    "symbol": r.symbol,
+                    "rule_type": r.rule_type,
+                    "threshold": float(r.threshold or 0.0),
+                    "enabled": bool(r.enabled),
+                    "cooldown_minutes": int(r.cooldown_minutes or 30),
+                    "last_triggered_at": trig_dt.isoformat() if trig_dt else None,
+                    "note": r.note or "",
+                }
+            )
+        return out
 
     async def upsert_alert_rule(
         self,
@@ -814,7 +838,7 @@ class AutomationAlertEngine:
             broken_hit = lu_cnt >= 8 and broken_rate >= 40.0
             im_hit = im_shift <= -4.0 or (im_ann is not None and im_ann <= -12.0)
             if (broken_hit or im_hit) and await self._check_and_mark_rule_cooldown(
-                symbol="MARKET",
+                symbol="*",
                 rule_type="market_systemic_risk",
                 cooldown_minutes=30,
                 threshold=40.0,
@@ -1014,7 +1038,7 @@ class AutomationAlertEngine:
                 pcr_hi = max(70.0, global_thresh.get("option_pcr_extreme", 95.0))
                 if oi_pcr is not None and (float(oi_pcr) >= pcr_hi or float(oi_pcr) <= 55.0):
                     if await self._check_and_mark_rule_cooldown(
-                        symbol="MARKET",
+                        symbol="*",
                         rule_type="option_pcr_extreme",
                         cooldown_minutes=90,
                         threshold=float(oi_pcr),
@@ -1043,7 +1067,7 @@ class AutomationAlertEngine:
                 qvix_thr = max(3.0, global_thresh.get("qvix_spike", 10.0))
                 if qvix_chg is not None and float(qvix_chg) >= qvix_thr:
                     if await self._check_and_mark_rule_cooldown(
-                        symbol="MARKET",
+                        symbol="*",
                         rule_type="qvix_spike",
                         cooldown_minutes=90,
                         threshold=qvix_thr,
@@ -1076,7 +1100,7 @@ class AutomationAlertEngine:
                 cffex_thr = max(500.0, global_thresh.get("cffex_short_surge", 3000.0))
                 if worst_chg <= -cffex_thr:
                     if await self._check_and_mark_rule_cooldown(
-                        symbol="MARKET",
+                        symbol="*",
                         rule_type="cffex_short_surge",
                         cooldown_minutes=120,
                         threshold=cffex_thr,

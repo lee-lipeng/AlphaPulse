@@ -19,6 +19,7 @@ import asyncio
 import json
 import math
 import threading
+from bisect import bisect_right
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -157,7 +158,7 @@ class ShortTermEngine:
         self._market_sync = market_sync
         self._macro = macro_engine
         self._risk = risk_engine
-        self._trial_auction_cache: dict[str, QuoteSnapshot] = {}
+        self._trial_auction_cache: dict[tuple[str, str], QuoteSnapshot] = {}
         # FIX-02：盘中异动首次触发时间戳与 10 分钟冷却去重字典 (trade_date, symbol, event_type) -> (HH:MM:SS, epoch_ts)
         self._anomaly_events: dict[tuple[str, str, str], tuple[str, float]] = {}
         # 并发单飞锁：避免并发请求重复穿透慢速外网资金流与两融接口
@@ -186,8 +187,11 @@ class ShortTermEngine:
                 source = u_src
 
         if trading_calendar.get_session() == MarketSession.AUCTION_CANCEL:
+            today_iso = trading_calendar.today_cn().isoformat()
+            if self._trial_auction_cache and next(iter(self._trial_auction_cache))[0] != today_iso:
+                self._trial_auction_cache.clear()
             for q in stock_quotes:
-                self._trial_auction_cache[q.symbol] = q
+                self._trial_auction_cache[(today_iso, q.symbol)] = q
 
         return idx_quotes, stock_quotes, etf_quotes, source
 
@@ -435,8 +439,8 @@ class ShortTermEngine:
                 else round((open_p - prev) / prev * 100.0, 2)
             )
 
-            # 09:19 试盘价与 09:20 不可撤单斜率（DATA-FIX-07：严禁用未匹配量伪造固定 ±3% 斜率，无真实切片返回 None）
-            trial_snap = self._trial_auction_cache.get(q.symbol)
+            # 09:19 试盘价与 09:20 不可撤单斜率（DATA-FIX-07 & W1-20：按交易日隔离试盘缓存防跨日泄漏）
+            trial_snap = self._trial_auction_cache.get((dt_now.date().isoformat(), q.symbol))
             trial_pct: float | None = None
             phase2_delta: float | None = None
             if t19 and t19.get("open_pct") is not None:
@@ -572,6 +576,8 @@ class ShortTermEngine:
                 or UNIVERSE_THEME_MAP.get(q.symbol)
                 or "活跃标的"
             )
+            clean_nm = (q.name or "").strip().upper()
+            is_new_unlimited = clean_nm.startswith(("N", "C")) or abs(open_pct) > 30.5
             row = {
                 "symbol": q.symbol,
                 "name": q.name,
@@ -589,9 +595,10 @@ class ShortTermEngine:
                 "signal": signal,
                 "signal_type": signal_type,
                 "has_prev_divergence": has_prev_divergence,
+                "is_new_unlimited": is_new_unlimited,
             }
             items.append(row)
-            if theme != "活跃标的":
+            if theme != "活跃标的" and not is_new_unlimited:
                 sector_agg.setdefault(theme, []).append(row)
 
         volume_burst = sorted(
@@ -649,9 +656,15 @@ class ShortTermEngine:
             )
         sectors.sort(key=lambda s: s["avg_open_pct"], reverse=True)
 
-        avg_open_all = round(sum(x["open_pct_0925"] for x in items) / max(1, len(items)), 2)
+        # W4-03：全池均开与高开率剔除上市前 5 日无涨跌幅限制新股（N/C 或 |open_pct| > 30.5%），防单票扭曲早盘定调
+        bench_items = [x for x in items if not x.get("is_new_unlimited")]
+        bench_pool = bench_items if bench_items else items
+        avg_open_all = round(
+            sum(x["open_pct_0925"] for x in bench_pool) / max(1, len(bench_pool)), 2
+        )
         high_open_ratio = round(
-            sum(1 for x in items if x["open_pct_0925"] > 0) / max(1, len(items)) * 100.0, 1
+            sum(1 for x in bench_pool if x["open_pct_0925"] > 0) / max(1, len(bench_pool)) * 100.0,
+            1,
         )
         burst_count = sum(
             1
@@ -1355,10 +1368,18 @@ class ShortTermEngine:
                 }
             )
 
-        # 全市场真实上涨占比与大面家数（来自 OPT-09 全市场分布）
-        dist = (
-            await self._universe.get_market_breadth_distribution()
+        # 全市场真实上涨占比与大面家数（来自 OPT-09 全市场分布；W1-12 透传 exclude_st 并拷贝防篡改共享缓存）
+        raw_dist = (
+            await self._universe.get_market_breadth_distribution(exclude_st=exclude_st)
             if self._universe is not None
+            else None
+        )
+        dist = (
+            {
+                **raw_dist,
+                "buckets": [dict(b) for b in raw_dist.get("buckets") or []],
+            }
+            if isinstance(raw_dist, dict)
             else None
         )
         up_ratio = float(dist["up_ratio"]) if dist and dist["sample_count"] > 0 else (
@@ -3048,22 +3069,47 @@ class ShortTermEngine:
         if cached is not None:
             return cached
 
-        # 1. 预拉取所涉及的基准指数近 35 交易日收盘序列
-        bench_syms = {get_regulatory_benchmark(x["symbol"]) for x in high_boards}
-        bench_closes: dict[str, list[float]] = {}
+        # 1. 预拉取所涉及的基准指数近 45 交易日收盘序列（按 trade_date 映射，并融合盘中实时指数价）
+        eff_td = trading_calendar.effective_data_trading_day()
+        eff_td_str = eff_td.isoformat()
+        prev_td_str = trading_calendar.previous_trading_day(eff_td).isoformat()
+
+        bench_syms = sorted({get_regulatory_benchmark(x["symbol"]) for x in high_boards})
+        live_bench_px: dict[str, float] = {}
+        if bench_syms:
+            try:
+                b_quotes, _ = await self._router.fetch_spot_quotes(bench_syms)
+                for bq in b_quotes:
+                    if bq.price and bq.price > 0:
+                        live_bench_px[bq.symbol] = float(bq.price)
+            except Exception:  # noqa: BLE001
+                pass
+
+        bench_maps: dict[str, dict[str, float]] = {}
+        bench_dates_sorted: dict[str, list[str]] = {}
         for b_sym in bench_syms:
-            b_df = self._lake.get_daily_bars(b_sym, limit=40, is_index=True)
+            b_df = self._lake.get_daily_bars(b_sym, limit=45, is_index=True, adjust="none")
             if (b_df.is_empty() or len(b_df) < 12) and self._market_sync is not None:
                 try:
-                    b_df, _ = await self._market_sync.ensure_daily_bars(b_sym, lookback_days=75, limit=40)
+                    b_df, _ = await self._market_sync.ensure_daily_bars(b_sym, lookback_days=75, limit=45)
                 except Exception:  # noqa: BLE001
                     pass
             if not b_df.is_empty():
-                bench_closes[b_sym] = [float(v) for v in b_df["close"].to_list()]
+                b_map = {
+                    str(r["trade_date"])[:10]: float(r["close"])
+                    for r in b_df.select(["trade_date", "close"]).to_dicts()
+                    if r.get("close") is not None and float(r["close"]) > 0
+                }
+                if b_map:
+                    b_latest_dt = max(b_map.keys())
+                    if b_sym in live_bench_px and b_latest_dt >= prev_td_str:
+                        b_map[eff_td_str] = live_bench_px[b_sym]
+                    bench_maps[b_sym] = b_map
+                    bench_dates_sorted[b_sym] = sorted(b_map.keys())
 
         # 2. 单次 DuckDB 批量查询全部连板股日线，本地不足 12 根时并发调用 ensure_daily_bars 补齐
         hb_syms = [x["symbol"] for x in high_boards if normalize_symbol(x["symbol"]).board != MarketBoard.BSE]
-        batch_dfs = self._lake.get_daily_bars_batch(hb_syms, limit_per_symbol=40) if hb_syms else {}
+        batch_dfs = self._lake.get_daily_bars_batch(hb_syms, limit_per_symbol=45) if hb_syms else {}
         missing_syms = [s for s in hb_syms if s not in batch_dfs or len(batch_dfs[s]) < 12]
         if missing_syms and self._market_sync is not None:
             sem = asyncio.Semaphore(8)
@@ -3072,7 +3118,7 @@ class ShortTermEngine:
                 async with sem:
                     try:
                         df_new, _ = await asyncio.wait_for(
-                            self._market_sync.ensure_daily_bars(sym_fill, lookback_days=75, limit=40),
+                            self._market_sync.ensure_daily_bars(sym_fill, lookback_days=75, limit=45),
                             timeout=5.0,
                         )
                         return sym_fill, df_new
@@ -3084,6 +3130,18 @@ class ShortTermEngine:
                 if df_v is not None and not df_v.is_empty():
                     batch_dfs[s_k] = df_v
 
+        def _lookup_bench_close(b_sym_k: str, target_dt: str) -> float | None:
+            b_map_k = bench_maps.get(b_sym_k)
+            b_dts_k = bench_dates_sorted.get(b_sym_k)
+            if not b_map_k or not b_dts_k:
+                return None
+            if target_dt in b_map_k:
+                return b_map_k[target_dt]
+            pos = bisect_right(b_dts_k, target_dt) - 1
+            if pos >= 0:
+                return b_map_k[b_dts_k[pos]]
+            return b_map_k[b_dts_k[0]]
+
         watch_items: list[dict[str, Any]] = []
         for item in high_boards:
             sym = item["symbol"]
@@ -3091,36 +3149,60 @@ class ShortTermEngine:
             if norm.board == MarketBoard.BSE:
                 continue
             b_sym = get_regulatory_benchmark(sym)
-            idx_seq = bench_closes.get(b_sym) or []
+            b_dts = bench_dates_sorted.get(b_sym) or []
             s_df = batch_dfs.get(sym)
-            if s_df is None or s_df.is_empty() or len(s_df) < 2 or len(idx_seq) < 2:
+            if s_df is None or s_df.is_empty() or len(s_df) < 2 or len(b_dts) < 2:
                 continue
 
-            closes = [float(v) for v in s_df["close"].to_list()]
-            cur_p = float(item.get("price") or closes[-1])
-            p_base10 = closes[-10] if len(closes) >= 10 else closes[0]
-            i_cur = idx_seq[-1]
-            i_base10 = idx_seq[-10] if len(idx_seq) >= 10 else idx_seq[0]
+            stk_map = {
+                str(r["trade_date"])[:10]: float(r["close"])
+                for r in s_df.select(["trade_date", "close"]).to_dicts()
+                if r.get("close") is not None and float(r["close"]) > 0
+            }
+            if len(stk_map) < 2:
+                continue
 
-            idx_ret10 = (i_cur / i_base10 - 1.0) if i_base10 > 0 else 0.0
-            stk_ret10 = (cur_p / p_base10 - 1.0) if p_base10 > 0 else 0.0
+            s_latest_dt = max(stk_map.keys())
+            b_latest_dt = b_dts[-1]
+            cur_p_input = float(item.get("price") or 0.0)
+            # 当本地 K 线已覆盖至昨收且处于当日交易/盘后时段，将当日实时价融合为末点
+            if max(s_latest_dt, b_latest_dt) >= prev_td_str and cur_p_input > 0:
+                cur_dt = eff_td_str
+                stk_map[cur_dt] = cur_p_input
+            else:
+                cur_dt = s_latest_dt
+                if cur_p_input > 0:
+                    stk_map[cur_dt] = cur_p_input
+
+            stk_dates = sorted(stk_map.keys())
+            cur_p = stk_map[cur_dt]
+            # 10 个交易日累计涨幅基准日为前第 10 个交易日收盘价（含今日共 11 点时取 [-11]）
+            base10_dt = stk_dates[-11] if len(stk_dates) >= 11 else stk_dates[0]
+            p_base10 = stk_map[base10_dt]
+            i_cur = _lookup_bench_close(b_sym, cur_dt)
+            i_base10 = _lookup_bench_close(b_sym, base10_dt)
+            if i_cur is None or i_base10 is None or i_base10 <= 0 or p_base10 <= 0:
+                continue
+
+            idx_ret10 = i_cur / i_base10 - 1.0
+            stk_ret10 = cur_p / p_base10 - 1.0
             dev_10d = round((stk_ret10 - idx_ret10) * 100.0, 2)
             # 触发 10 日 +100% 偏离的精确临界股价：P_trigger = P_base10 * (1 + 1.00 + idx_ret10)
             trigger_10d = round(p_base10 * (2.0 + idx_ret10), 2)
 
             dev_30d = 0.0
-            if len(closes) >= 30 and len(idx_seq) >= 30:
-                p_base30 = closes[-30]
-                i_base30 = idx_seq[-30]
-                idx_ret30 = (i_cur / i_base30 - 1.0) if i_base30 > 0 else 0.0
-                stk_ret30 = (cur_p / p_base30 - 1.0) if p_base30 > 0 else 0.0
-                dev_30d = round((stk_ret30 - idx_ret30) * 100.0, 2)
-            elif len(closes) >= 11 and len(idx_seq) >= 11:
-                p_base30 = closes[0]
-                i_base30 = idx_seq[max(0, len(idx_seq) - len(closes))]
-                idx_ret30 = (i_cur / i_base30 - 1.0) if i_base30 > 0 else 0.0
-                stk_ret30 = (cur_p / p_base30 - 1.0) if p_base30 > 0 else 0.0
-                dev_30d = round((stk_ret30 - idx_ret30) * 100.0, 2)
+            base30_dt: str | None = None
+            if len(stk_dates) >= 31:
+                base30_dt = stk_dates[-31]
+            elif len(stk_dates) >= 12:
+                base30_dt = stk_dates[0]
+            if base30_dt is not None:
+                p_base30 = stk_map[base30_dt]
+                i_base30 = _lookup_bench_close(b_sym, base30_dt)
+                if p_base30 > 0 and i_base30 is not None and i_base30 > 0:
+                    idx_ret30 = i_cur / i_base30 - 1.0
+                    stk_ret30 = cur_p / p_base30 - 1.0
+                    dev_30d = round((stk_ret30 - idx_ret30) * 100.0, 2)
 
             lim_pct = get_limit_pct(sym, item["name"])
             next_lu_price = round(cur_p * (1.0 + lim_pct), 2)
@@ -3344,7 +3426,7 @@ class ShortTermEngine:
             MarketSession.AUCTION_MATCH,
         )
         is_empty_pool = zt_cnt == 0 and dt_cnt == 0 and max_board == 0
-        is_final = not trading_calendar.is_market_live()
+        is_final = trading_calendar.is_post_close_of_day()
         write_source = "live_eod" if is_final else "live_intraday"
 
         should_write = (not is_empty_pool) and (not is_pre_open)
