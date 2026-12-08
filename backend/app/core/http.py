@@ -18,8 +18,10 @@ import httpx
 
 from app.core.config import get_settings
 
-# 全进程唯一 V8 / py_mini_racer 互斥锁：防止多线程并发初始化 V8 ConfigurablePool 触发 C++ FATAL 崩溃
-GLOBAL_V8_LOCK = threading.Lock()
+# 全进程唯一 V8 / py_mini_racer 可重入互斥锁：
+# 防止多线程并发初始化 V8 ConfigurablePool 触发 C++ FATAL 崩溃，
+# 同时允许外层持锁调用与补丁后的 MiniRacer.__init__/eval/call 同线程重入，避免自锁死锁
+GLOBAL_V8_LOCK = threading.RLock()
 _MINI_RACER_PATCHED = False
 
 

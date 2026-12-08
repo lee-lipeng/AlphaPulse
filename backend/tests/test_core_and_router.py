@@ -400,3 +400,50 @@ async def test_router_hedged_failover_granular_breaker_and_swr_cache() -> None:
     assert all(x == "val-1" for x in concurrent_res)
     assert load_calls == 1
     await cache.clear()
+
+
+def test_global_v8_lock_reentrant_after_mini_racer_patch() -> None:
+    """回归测试：GLOBAL_V8_LOCK 必须可重入，避免外层持锁调用 MiniRacer 时发生同线程死锁。"""
+    import threading
+
+    from app.core.http import GLOBAL_V8_LOCK, patch_mini_racer_thread_safety
+
+    patch_mini_racer_thread_safety()
+
+    # 1. 验证跨线程依然保持互斥
+    acquired_in_other_thread: list[bool] = []
+    with GLOBAL_V8_LOCK:
+        def _probe_other_thread() -> None:
+            ok = GLOBAL_V8_LOCK.acquire(blocking=False)
+            acquired_in_other_thread.append(ok)
+            if ok:
+                GLOBAL_V8_LOCK.release()
+
+        probe = threading.Thread(target=_probe_other_thread, daemon=True)
+        probe.start()
+        probe.join(timeout=2.0)
+        assert not probe.is_alive()
+    assert acquired_in_other_thread == [False]
+
+    # 2. 验证外层持有 GLOBAL_V8_LOCK 时调用补丁后的 MiniRacer.__init__/eval/call 不死锁
+    py_mini_racer = pytest.importorskip("py_mini_racer")
+    result_box: list[object] = []
+    error_box: list[BaseException] = []
+    done = threading.Event()
+
+    def _run_reentrant_v8() -> None:
+        try:
+            with GLOBAL_V8_LOCK:
+                ctx = py_mini_racer.MiniRacer()
+                ctx.eval("function add(a, b) { return a + b; }")
+                result_box.append(ctx.call("add", 19, 23))
+        except BaseException as exc:  # noqa: BLE001
+            error_box.append(exc)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_run_reentrant_v8, daemon=True)
+    worker.start()
+    assert done.wait(timeout=5.0), "外层持 GLOBAL_V8_LOCK 调用 MiniRacer 发生同线程死锁"
+    assert not error_box, f"MiniRacer 调用异常: {error_box[0]!r}"
+    assert result_box == [42]
