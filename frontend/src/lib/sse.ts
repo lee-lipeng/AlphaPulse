@@ -6,7 +6,7 @@
  * - 若底层连接意外中断且未收到终止事件，兜底通知 `onStreamEnd` 杜绝 UI 永久卡死在 streaming 状态。
  */
 
-import { buildApiUrl } from "./env";
+import { buildApiUrl, getExternalApiKey } from "./env";
 
 export interface SSEConsumeOptions {
   path: string;
@@ -30,9 +30,13 @@ export async function consumeSSEStream({
 }: SSEConsumeOptions): Promise<void> {
   let resp: Response;
   try {
+    const apiKey = getExternalApiKey();
     resp = await fetch(buildApiUrl(path), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(apiKey ? { "X-API-Key": apiKey } : {}),
+      },
       body: JSON.stringify(body),
       signal,
     });
@@ -75,7 +79,7 @@ export async function consumeSSEStream({
       if (t === "done" || t === "error") terminated = true;
       onEvent(evt);
     } catch {
-      // 忽略单行残缺 JSON
+      if (import.meta.env.DEV) console.warn("[SSE] malformed JSON frame", jsonStr);
     }
   };
 

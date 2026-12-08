@@ -2,7 +2,7 @@
  * 强类型 REST API 与流式 SSE 客户端（支持 AbortSignal 竞态取消、超时保护与状态码分层错误）。
  */
 
-import { buildApiUrl } from "./env";
+import { buildApiUrl, getExternalApiKey } from "./env";
 import { consumeSSEStream } from "./sse";
 import type {
   AgentReportEvent,
@@ -136,16 +136,18 @@ async function requestJson<T>(
   path: string,
   init?: RequestInit & { timeoutMs?: number }
 ): Promise<T> {
-  const { timeoutMs = 20_000, signal: extSignal, ...restInit } = init || {};
+  const { timeoutMs = 20_000, signal: extSignal, headers: extHeaders, ...restInit } = init || {};
   const { signal, cleanup } = createCombinedSignal(extSignal ?? undefined, timeoutMs);
 
   try {
+    const apiKey = getExternalApiKey();
     const resp = await fetch(buildApiUrl(path), {
+      ...restInit,
       headers: {
         "Content-Type": "application/json",
-        ...(restInit.headers || {}),
+        ...(apiKey ? { "X-API-Key": apiKey } : {}),
+        ...(extHeaders || {}),
       },
-      ...restInit,
       signal,
     });
     if (!resp.ok) {

@@ -106,9 +106,9 @@ function OptionPcrQvixChart({
           ...tooltipBounds,
           trigger: "axis",
           formatter: (params: unknown) => {
-            const list = Array.isArray(params) ? params : [];
-            const d = list[0]?.axisValue ?? "";
-            const pt = merged.find((m) => m.trade_date === d);
+            const list = Array.isArray(params) ? (params as Array<{ dataIndex?: number }>) : [];
+            const idx = typeof list[0]?.dataIndex === "number" ? list[0].dataIndex : -1;
+            const pt = idx >= 0 ? merged[idx] : undefined;
             if (!pt) return "";
             return [
               `<div style="font-weight:600;margin-bottom:4px;color:${t.fgStrong}">${title} · ${pt.trade_date}</div>`,

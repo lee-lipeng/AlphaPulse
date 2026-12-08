@@ -183,9 +183,16 @@ export function DailyReviewPage() {
       await streamDailyReviewAI(
         { trade_date: data.trade_date, tier },
         {
-          onDelta: (chunk) => setAiText((prev) => prev + chunk),
-          onDone: () => setStreaming(false),
+          onDelta: (chunk) => {
+            if (abortRef.current !== ctrl) return;
+            setAiText((prev) => prev + chunk);
+          },
+          onDone: () => {
+            if (abortRef.current !== ctrl) return;
+            setStreaming(false);
+          },
           onError: (msg) => {
+            if (abortRef.current !== ctrl) return;
             toast.error(msg);
             setStreaming(false);
           },
@@ -193,6 +200,7 @@ export function DailyReviewPage() {
         ctrl.signal
       );
     } catch (err) {
+      if (abortRef.current !== ctrl) return;
       if ((err as Error).name !== "AbortError") {
         toast.error((err as Error).message || "AI 复盘生成中断");
       }

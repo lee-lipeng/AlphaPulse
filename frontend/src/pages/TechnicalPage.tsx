@@ -96,6 +96,7 @@ export function TechnicalPage() {
   const [adoptingPlan, setAdoptingPlan] = useState(false);
   const capitalEditedRef = useRef(false);
   const sizerEditedRef = useRef(false);
+  const lastHydratedSymbolRef = useRef<string>("");
 
   const [alertAbove, setAlertAbove] = useState("");
   const [alertBelow, setAlertBelow] = useState("");
@@ -107,6 +108,7 @@ export function TechnicalPage() {
   const [sizerStop, setSizerStop] = useState("");
   const [sizerTarget, setSizerTarget] = useState("");
   const [debouncedChecklistParams, setDebouncedChecklistParams] = useState<{
+    symbol?: string;
     entry?: number;
     stop?: number;
     target?: number;
@@ -118,7 +120,7 @@ export function TechnicalPage() {
   const techRefresh = useRefreshPolicy("technical");
 
   const klineQuery = useQuery({
-    queryKey: ["kline", symbol, period, adjust],
+    queryKey: ["kline", symbol, period, adjust, 240],
     queryFn: ({ signal }) => api.getKline(symbol, adjust, 240, false, period, { signal }),
     placeholderData: keepPreviousData,
     staleTime: 20_000,
@@ -126,7 +128,7 @@ export function TechnicalPage() {
   });
 
   const secondaryKlineQuery = useQuery({
-    queryKey: ["kline", symbol, secondaryPeriod, adjust],
+    queryKey: ["kline", symbol, secondaryPeriod, adjust, 180],
     queryFn: ({ signal }) => api.getKline(symbol, adjust, 180, false, secondaryPeriod, { signal }),
     enabled: splitView && secondaryPeriod !== period,
     placeholderData: keepPreviousData,
@@ -178,21 +180,6 @@ export function TechnicalPage() {
     }
   }, [portfolioQuery.data?.total_capital]);
 
-  // 400ms 防抖再触发买前 6 项体检接口，杜绝逐字键入风暴
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      const eNum = Number(sizerEntry);
-      const sNum = Number(sizerStop);
-      const tNum = Number(sizerTarget);
-      setDebouncedChecklistParams({
-        entry: Number.isFinite(eNum) && eNum > 0 ? eNum : undefined,
-        stop: Number.isFinite(sNum) && sNum > 0 ? sNum : undefined,
-        target: Number.isFinite(tNum) && tNum > 0 ? tNum : undefined,
-      });
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [sizerEntry, sizerStop, sizerTarget]);
-
   const tradePlanQuery = useQuery({
     queryKey: ["stock-trade-plan", symbol],
     queryFn: ({ signal }) => api.getStockTradePlan(symbol, { signal }),
@@ -243,17 +230,39 @@ export function TechnicalPage() {
     setAlertBelow(matchedWatch?.alert_below != null ? String(matchedWatch.alert_below) : "");
   }, [currentSymbol, matchedWatch?.id, matchedWatch?.alert_above, matchedWatch?.alert_below]);
 
-  // 切换证券时重置手动止损/目标位编辑标记
+  // 切换证券时重置手动止损/目标位编辑标记、测算结果与输入框，杜绝旧股价格串用及 15s 轮询清空测算
   useEffect(() => {
     sizerEditedRef.current = false;
-  }, [currentSymbol]);
-
-  // 标的切换成功加载后：记录最近访问、回填以损定仓默认参数（优先对齐交易作战卡止损/目标位）
-  useEffect(() => {
-    if (!data || data.symbol !== currentSymbol) return;
-    recordSecurity({ symbol: data.symbol, name: data.name, board: data.board });
     setSizerResult(null);
     setSizerError(null);
+    setSizerEntry("");
+    setSizerStop("");
+    setSizerTarget("");
+    setDebouncedChecklistParams({});
+  }, [currentSymbol]);
+
+  // 400ms 防抖再触发买前 6 项体检接口，绑定标的符号杜绝切股瞬间串用旧股价格
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const eNum = Number(sizerEntry);
+      const sNum = Number(sizerStop);
+      const tNum = Number(sizerTarget);
+      setDebouncedChecklistParams({
+        symbol: currentSymbol,
+        entry: Number.isFinite(eNum) && eNum > 0 ? eNum : undefined,
+        stop: Number.isFinite(sNum) && sNum > 0 ? sNum : undefined,
+        target: Number.isFinite(tNum) && tNum > 0 ? tNum : undefined,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [currentSymbol, sizerEntry, sizerStop, sizerTarget]);
+
+  // 新标的首次加载完成后：记录最近访问、回填以损定仓默认参数，15s 轮询不重复覆写
+  useEffect(() => {
+    if (!data || data.symbol !== currentSymbol) return;
+    if (lastHydratedSymbolRef.current === data.symbol) return;
+    lastHydratedSymbolRef.current = data.symbol;
+    recordSecurity({ symbol: data.symbol, name: data.name, board: data.board });
     if (sizerEditedRef.current) return;
 
     const px =
@@ -297,7 +306,7 @@ export function TechnicalPage() {
   const handleForceSync = async () => {
     try {
       const fresh = await api.getKline(symbol, adjust, 240, true, period);
-      queryClient.setQueryData(["kline", symbol, period, adjust], fresh);
+      queryClient.setQueryData(["kline", symbol, period, adjust, 240], fresh);
       void fundQuery.refetch();
       toast.ok(`已同步 ${fresh.name} 最新行情与指标`, { durationMs: 2000 });
     } catch (err) {
@@ -1693,9 +1702,9 @@ export function TechnicalPage() {
                             title={wf.detail}
                             className={`rounded px-1.5 py-0.5 text-2xs ${
                               wf.bias === "bullish"
-                                ? "bg-ok/15 text-ok"
+                                ? "bg-up/15 text-up"
                                 : wf.bias === "bearish"
-                                  ? "bg-danger/15 text-danger"
+                                  ? "bg-down/15 text-down"
                                   : "bg-warn/15 text-warn"
                             }`}
                           >
@@ -1742,13 +1751,25 @@ export function TechnicalPage() {
             </div>
           )}
 
-          {/* 买前 6 项反冲动风控体检（400ms 防抖输入，杜绝键入风暴） */}
+          {/* 买前 6 项反冲动风控体检（400ms 防抖输入，杜绝键入风暴与切股串价） */}
           {data && (
             <PreTradeChecklistCard
               symbol={currentSymbol}
-              entryPrice={debouncedChecklistParams.entry}
-              stopLoss={debouncedChecklistParams.stop}
-              targetPrice={debouncedChecklistParams.target}
+              entryPrice={
+                debouncedChecklistParams.symbol === currentSymbol
+                  ? debouncedChecklistParams.entry
+                  : undefined
+              }
+              stopLoss={
+                debouncedChecklistParams.symbol === currentSymbol
+                  ? debouncedChecklistParams.stop
+                  : undefined
+              }
+              targetPrice={
+                debouncedChecklistParams.symbol === currentSymbol
+                  ? debouncedChecklistParams.target
+                  : undefined
+              }
               plannedAmount={sizerResult?.position_value}
             />
           )}

@@ -78,13 +78,16 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
     return out;
   }, [bars]);
   const canTrain = safeBars.length >= WARMUP_BARS + 20;
+  const safeBarsRef = useRef(safeBars);
+  safeBarsRef.current = safeBars;
 
   const pickRandomStart = useCallback(() => {
-    if (!canTrain) return WARMUP_BARS;
+    const list = safeBarsRef.current;
+    if (list.length < WARMUP_BARS + 20) return WARMUP_BARS;
     const minIdx = WARMUP_BARS;
-    const maxIdx = Math.max(minIdx, safeBars.length - 25);
+    const maxIdx = Math.max(minIdx, list.length - 25);
     return minIdx + Math.floor(Math.random() * (maxIdx - minIdx + 1));
-  }, [canTrain, safeBars.length]);
+  }, []);
 
   const [startIdx, setStartIdx] = useState<number>(() => pickRandomStart());
   const [cursorIdx, setCursorIdx] = useState<number>(() => startIdx);
@@ -113,28 +116,38 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
   const ma5Ref = useRef<ISeriesApi<"Line"> | null>(null);
   const ma20Ref = useRef<ISeriesApi<"Line"> | null>(null);
 
-  const resetSession = useCallback(
-    (newStart: number) => {
-      const cap = calcTrainingCapital(safeBars[newStart]?.close);
-      setAutoPlay(false);
-      setStartIdx(newStart);
-      setCursorIdx(newStart);
-      setInitCash(cap);
-      setCash(cap);
-      setShares(0);
-      setLockedShares(0);
-      setAvgCost(0);
-      setPeakEquity(cap);
-      setMaxDdPct(0);
-      setTrades([]);
-    },
-    [safeBars]
-  );
+  const resetSession = useCallback((newStart: number) => {
+    const cap = calcTrainingCapital(safeBarsRef.current[newStart]?.close);
+    setAutoPlay(false);
+    setStartIdx(newStart);
+    setCursorIdx(newStart);
+    setInitCash(cap);
+    setCash(cap);
+    setShares(0);
+    setLockedShares(0);
+    setAvgCost(0);
+    setPeakEquity(cap);
+    setMaxDdPct(0);
+    setTrades([]);
+  }, []);
 
-  // 切换标的时重置训练会话
+  const initializedRef = useRef(canTrain);
+  const prevSymbolRef = useRef(symbol);
+
+  // 仅在切换标的或首次从不可训练变为可训练时初始化/重置，避免 15s 行情轮询清空进行中的训练
   useEffect(() => {
-    resetSession(pickRandomStart());
-  }, [symbol, pickRandomStart, resetSession]);
+    const symbolChanged = prevSymbolRef.current !== symbol;
+    const becameTrainable = canTrain && !initializedRef.current;
+    prevSymbolRef.current = symbol;
+    if (!canTrain) {
+      initializedRef.current = false;
+      return;
+    }
+    if (symbolChanged || becameTrainable) {
+      initializedRef.current = true;
+      resetSession(pickRandomStart());
+    }
+  }, [symbol, canTrain, pickRandomStart, resetSession]);
 
   const currentBar = safeBars[cursorIdx];
   const startBar = safeBars[startIdx];
@@ -373,7 +386,7 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
       );
     candleRef.current.setMarkers(markers);
     chartApiRef.current?.timeScale().scrollToRealTime();
-  }, [canTrain, safeBars, startIdx, cursorIdx, blindMode, trades, precision]);
+  }, [canTrain, safeBars, startIdx, cursorIdx, blindMode, trades, precision, theme, quoteColorMode]);
 
   if (!canTrain) {
     return (

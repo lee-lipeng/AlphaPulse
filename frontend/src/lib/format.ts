@@ -5,7 +5,7 @@
 const EMPTY = "—";
 
 function isMissing(val: number | null | undefined): val is null | undefined {
-  return val === null || val === undefined || Number.isNaN(val);
+  return val === null || val === undefined || !Number.isFinite(val);
 }
 
 export function formatPrice(val: number | null | undefined, digits = 2): string {
@@ -30,6 +30,14 @@ export function formatAmount(yuan: number | null | undefined): string {
   if (abs >= 1e8) return `${(yuan / 1e8).toFixed(2)}亿`;
   if (abs >= 1e4) return `${(yuan / 1e4).toFixed(1)}万`;
   return yuan.toFixed(0);
+}
+
+/** 带符号金额格式化：缺失返回 "—"，零值返回 "0.00"，避免出现 "+—" */
+export function formatSignedAmount(yuan: number | null | undefined): string {
+  if (isMissing(yuan)) return EMPTY;
+  if (yuan === 0) return "0.00";
+  if (yuan > 0) return `+${formatAmount(yuan)}`;
+  return formatAmount(yuan);
 }
 
 /** 自适应总市值/流通市值（兼容『元』与『亿元』双量纲，输出亿元数值字符串） */

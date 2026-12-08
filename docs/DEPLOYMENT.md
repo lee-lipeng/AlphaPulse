@@ -134,7 +134,7 @@ uv run alphapulse --host 127.0.0.1 --port 18000
 | `ALPHAPULSE_DATABASE_URL` | 空（默认本地 SQLite） | 可选切换外部 PostgreSQL 异步连接串 |
 | `ALPHAPULSE_STATIC_DIR` | 空 | 可选指向 `frontend/dist` 启用单进程一体化静态托管 |
 | `ALPHAPULSE_AUTO_SYNC_ENABLED` | `true` | 是否启用启动自检与盘后静默全市场数据湖自动追赶同步 |
-| `ALPHAPULSE_EXTERNAL_API_KEY` | 空 | 可选开启对外 MCP / Open Tool Gateway (`/api/v1/tools/*`) 的 Bearer / `X-API-Key` 鉴权 |
+| `ALPHAPULSE_EXTERNAL_API_KEY` | 空 | 可选开启高危管理接口、MCP 与 Open Tool Gateway (`/api/v1/tools/*`) 的 Bearer / `X-API-Key` 鉴权；远程通过 Web 端访问时可在「系统配置 → 远程外部访问密钥」填入以自动随 REST/SSE 注入 |
 | `ALPHAPULSE_WEB_PORT` | `15173` | Docker Compose 宿主机 Web 访问端口映射 |
 | `ALPHAPULSE_BACKEND_BIND_PORT` | `18000` | Docker Compose 宿主机本机环回后端调试/MCP 端口映射 |
 | `ALPHAPULSE_DATA_VOLUME` | `./data` | Docker Compose 宿主机持久化数据湖挂载目录（NAS 可指向独立大容量存储卷） |

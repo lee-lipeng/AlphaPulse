@@ -109,6 +109,12 @@ export function ScreenerPage() {
   const tiltAlert = tiltQuery.data?.tilt_alert;
 
   const catalog = catalogQuery.data;
+  const activeStrategy = useMemo(
+    () => catalog?.strategies.find((s) => s.strategy_id === activeId) ?? null,
+    [catalog?.strategies, activeId]
+  );
+  const currentScreenTarget = () =>
+    activeStrategy && !activeStrategy.dsl ? { strategy_id: activeId } : { dsl };
 
   const executeScreen = async (opts: {
     strategy_id?: string;
@@ -242,6 +248,7 @@ export function ScreenerPage() {
   };
 
   const handleAddRule = () => {
+    setActiveId("adhoc_dsl");
     setDsl((prev) => ({
       ...prev,
       rules: [...prev.rules, { field: "volume_ratio", op: ">=", value: 1.1 }],
@@ -249,6 +256,7 @@ export function ScreenerPage() {
   };
 
   const handleUpdateRule = (index: number, patch: Partial<DslRule>) => {
+    setActiveId("adhoc_dsl");
     setDsl((prev) => ({
       ...prev,
       rules: prev.rules.map((r, i) => (i === index ? { ...r, ...patch } : r)),
@@ -256,6 +264,7 @@ export function ScreenerPage() {
   };
 
   const handleRemoveRule = (index: number) => {
+    setActiveId("adhoc_dsl");
     setDsl((prev) => ({
       ...prev,
       rules: prev.rules.length > 1 ? prev.rules.filter((_, i) => i !== index) : prev.rules,
@@ -347,7 +356,7 @@ export function ScreenerPage() {
             onChange={(e) => {
               const v = e.target.checked;
               setExcludeSt(v);
-              void executeScreen({ dsl, nextExcludeSt: v });
+              void executeScreen({ ...currentScreenTarget(), nextExcludeSt: v });
             }}
             className="accent-[var(--color-accent)]"
           />
@@ -360,7 +369,7 @@ export function ScreenerPage() {
             onChange={(e) => {
               const v = e.target.checked;
               setExcludeBse(v);
-              void executeScreen({ dsl, nextExcludeBse: v });
+              void executeScreen({ ...currentScreenTarget(), nextExcludeBse: v });
             }}
             className="accent-[var(--color-accent)]"
           />
@@ -377,7 +386,7 @@ export function ScreenerPage() {
             } catch {
               // ignore
             }
-            void executeScreen({ dsl, scope: nextScope });
+            void executeScreen({ ...currentScreenTarget(), scope: nextScope });
           }}
           options={[
             { value: "core", label: "核心龙头池" },
@@ -401,7 +410,7 @@ export function ScreenerPage() {
           <Button
             size="sm"
             variant="primary"
-            onClick={() => void executeScreen({ dsl })}
+            onClick={() => void executeScreen(currentScreenTarget())}
           >
             <Play className="h-3 w-3" />
             按当前条件扫描
@@ -595,7 +604,10 @@ export function ScreenerPage() {
                   size="sm"
                   ariaLabel="条件组合逻辑"
                   value={dsl.logic}
-                  onChange={(logic) => setDsl((prev) => ({ ...prev, logic }))}
+                  onChange={(logic) => {
+                    setActiveId("adhoc_dsl");
+                    setDsl((prev) => ({ ...prev, logic }));
+                  }}
                   options={[
                     { value: "AND", label: "全部满足 (AND)" },
                     { value: "OR", label: "任一满足 (OR)" },

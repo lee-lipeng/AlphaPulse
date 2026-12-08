@@ -659,13 +659,31 @@ fn navigate_main_window(app: &AppHandle, route: &str) {
 }
 
 #[tauri::command]
-fn backend_status(state: tauri::State<'_, BackendState>) -> BackendStatus {
-    snapshot_backend_status(&state)
+async fn backend_status(app: AppHandle) -> Result<BackendStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(state) = app.try_state::<BackendState>() {
+            snapshot_backend_status(&state)
+        } else {
+            BackendStatus {
+                alive: is_backend_alive(),
+                managed: false,
+                bundled: false,
+                phase: "offline".to_string(),
+                message: String::new(),
+                endpoint: backend_endpoint(),
+                log_path: backend_log_path().map(|p| p.display().to_string()),
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("查询本地后端状态任务失败: {e}"))
 }
 
 #[tauri::command]
-fn restart_backend(app: AppHandle) -> BackendStatus {
-    start_or_restart_backend_internal(&app, true)
+async fn restart_backend(app: AppHandle) -> Result<BackendStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || start_or_restart_backend_internal(&app, true))
+        .await
+        .map_err(|e| format!("重启本地后端任务失败: {e}"))
 }
 
 #[tauri::command]

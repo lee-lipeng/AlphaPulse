@@ -35,6 +35,19 @@ const PLACEHOLDER_BY_TYPE: Record<string, string> = {
   bark: "例如：iPhone Bark 极速弹窗",
 };
 
+const RULE_TYPE_LABELS: Record<string, string> = {
+  holding_below_vwap: "持仓跌破分时均线",
+  holding_stop_or_atr: "持仓触及止损 / ATR",
+  limit_up_seal_decay: "涨停封单骤降",
+  market_systemic_risk: "大盘系统性风险",
+  breakout_20d: "放量突破 20 日新高",
+  supertrend_break: "跌破 SuperTrend 趋势线",
+  margin_surge: "两融净买骤增",
+  option_pcr_extreme: "期权 PCR 极端值",
+  qvix_spike: "QVIX 波动率飙升",
+  cffex_short_surge: "期指机构净空暴增",
+};
+
 /** 检查 Schema 字段的条件显隐规则（when: { field: value | value[] }） */
 function isSchemaFieldVisible(
   field: NotifierConfigFieldSchema,
@@ -299,7 +312,7 @@ export function NotificationsPage() {
         name: ch.name,
         channel_type: ch.channel_type,
         enabled: !ch.enabled,
-        config: ch.config,
+        config: {},
         topics: ch.topics,
         min_priority: ch.min_priority,
       });
@@ -762,22 +775,29 @@ export function NotificationsPage() {
               </tr>
             </thead>
             <tbody>
-              {alertRules.map((r) => (
-                <tr key={r.id}>
-                  <td className="num font-medium text-fg-strong">{r.rule_type}</td>
-                  <td className="num text-muted">{r.symbol === "*" ? "全监控池" : r.symbol}</td>
-                  <td className="num text-right text-accent">{r.threshold}</td>
-                  <td className="num text-right text-faint">{r.cooldown_minutes}m</td>
-                  <td className="text-muted">{r.note}</td>
-                  <td className="text-right">
-                    <Switch
-                      on={r.enabled}
-                      onChange={() => void handleToggleRule(r)}
-                      ariaLabel={`切换规则 ${r.rule_type}`}
-                    />
-                  </td>
-                </tr>
-              ))}
+              {alertRules.map((r) => {
+                const ruleLabel = RULE_TYPE_LABELS[r.rule_type] || r.rule_type;
+                const scopeLabel =
+                  r.symbol === "*" ? "全监控池" : r.symbol === "MARKET" ? "全市场" : r.symbol;
+                return (
+                  <tr key={r.id}>
+                    <td className="font-medium text-fg-strong" title={r.rule_type}>
+                      {ruleLabel}
+                    </td>
+                    <td className="num text-muted">{scopeLabel}</td>
+                    <td className="num text-right text-accent">{r.threshold}</td>
+                    <td className="num text-right text-faint">{r.cooldown_minutes}m</td>
+                    <td className="text-muted">{r.note}</td>
+                    <td className="text-right">
+                      <Switch
+                        on={r.enabled}
+                        onChange={() => void handleToggleRule(r)}
+                        ariaLabel={`切换规则 ${ruleLabel}`}
+                      />
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

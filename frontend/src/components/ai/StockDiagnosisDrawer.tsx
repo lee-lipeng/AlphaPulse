@@ -53,10 +53,20 @@ export function StockDiagnosisDrawer({ symbol, name }: Props) {
       await streamStockDiagnosis(
         { symbol, question, tier },
         {
-          onMeta: (m) => setMeta(m),
-          onDelta: (chunk) => setOutput((prev) => prev + chunk),
-          onDone: () => setStreaming(false),
+          onMeta: (m) => {
+            if (abortRef.current !== ctrl) return;
+            setMeta(m);
+          },
+          onDelta: (chunk) => {
+            if (abortRef.current !== ctrl) return;
+            setOutput((prev) => prev + chunk);
+          },
+          onDone: () => {
+            if (abortRef.current !== ctrl) return;
+            setStreaming(false);
+          },
           onError: (msg) => {
+            if (abortRef.current !== ctrl) return;
             setError(msg);
             setStreaming(false);
           },
@@ -64,6 +74,7 @@ export function StockDiagnosisDrawer({ symbol, name }: Props) {
         ctrl.signal
       );
     } catch (err) {
+      if (abortRef.current !== ctrl) return;
       if ((err as Error).name !== "AbortError") {
         setError((err as Error).message || "诊断流中断");
       }

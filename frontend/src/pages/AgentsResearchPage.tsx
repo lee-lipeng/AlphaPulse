@@ -162,24 +162,32 @@ export function AgentsResearchPage() {
       await streamMultiAgentDebate(
         { symbol: clean, tier, use_llm: engineMode === "llm" },
         {
-          onStage: (_s, msg) => setStageText(msg),
+          onStage: (_s, msg) => {
+            if (abortRef.current !== ctrl) return;
+            setStageText(msg);
+          },
           onDossier: (meta) => {
+            if (abortRef.current !== ctrl) return;
             setDossier(meta);
             setSymbol(meta.symbol);
             setSearchParams({ symbol: meta.symbol }, { replace: true });
           },
-          onReport: (rep) =>
+          onReport: (rep) => {
+            if (abortRef.current !== ctrl) return;
             setReports((prev) => ({
               ...prev,
               [rep.role_id]: rep,
-            })),
+            }));
+          },
           onDone: (mode) => {
+            if (abortRef.current !== ctrl) return;
             setRunning(false);
             setStageText("多角色辩论与终审裁决已完成（已自动归档至本地研报库）");
             setDoneMode(mode);
             void archivedQuery.refetch();
           },
           onError: (msg) => {
+            if (abortRef.current !== ctrl) return;
             setRunning(false);
             setFailed(true);
             toast.error(msg);
@@ -188,6 +196,7 @@ export function AgentsResearchPage() {
         ctrl.signal
       );
     } catch (err) {
+      if (abortRef.current !== ctrl) return;
       if ((err as Error).name !== "AbortError") {
         setFailed(true);
         toast.error((err as Error).message || "多角色推演中断");

@@ -17,6 +17,9 @@ export function useEChart(
 ): RefObject<HTMLDivElement | null> {
   const domRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const observerRef = useRef<ResizeObserver | null>(null);
+  const observedElRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number>(0);
   const themeKey = useSettings((s) => `${s.theme}-${s.quoteColorMode}`);
   const [previewTick, setPreviewTick] = useState(0);
 
@@ -27,22 +30,14 @@ export function useEChart(
     return () => window.removeEventListener("alphapulse:theme-change", onThemeChange);
   }, []);
 
-  // 挂载期建立单一 ResizeObserver 与卸载清理，不再随数据轮询反复重建
+  // 无条件卸载清理：无论容器是否延迟挂载或动态重建，卸载时均彻底释放 rAF、ResizeObserver 与实例
   useEffect(() => {
-    const el = domRef.current;
-    if (!el) return;
-    let raf = 0;
-    const obs = new ResizeObserver(() => {
-      window.cancelAnimationFrame(raf);
-      raf = window.requestAnimationFrame(() => {
-        const inst = chartRef.current;
-        if (inst && !inst.isDisposed()) inst.resize();
-      });
-    });
-    obs.observe(el);
     return () => {
-      window.cancelAnimationFrame(raf);
-      obs.disconnect();
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+      observerRef.current?.disconnect();
+      observerRef.current = null;
+      observedElRef.current = null;
       if (chartRef.current && !chartRef.current.isDisposed()) {
         chartRef.current.dispose();
         chartRef.current = null;
@@ -52,7 +47,18 @@ export function useEChart(
 
   useEffect(() => {
     const el = domRef.current;
-    if (!el) return;
+    if (!el) {
+      if (observerRef.current) {
+        observerRef.current.disconnect();
+        observerRef.current = null;
+        observedElRef.current = null;
+      }
+      if (chartRef.current && !chartRef.current.isDisposed()) {
+        chartRef.current.dispose();
+        chartRef.current = null;
+      }
+      return;
+    }
 
     const option = buildOption(getChartTokens());
     if (!option) {
@@ -64,10 +70,30 @@ export function useEChart(
     }
 
     let chart = chartRef.current;
+    if (chart && !chart.isDisposed() && chart.getDom() !== el) {
+      chart.dispose();
+      chart = null;
+      chartRef.current = null;
+    }
     if (!chart || chart.isDisposed()) {
       chart = echarts.init(el);
       chartRef.current = chart;
     }
+
+    if (observedElRef.current !== el) {
+      observerRef.current?.disconnect();
+      const obs = new ResizeObserver(() => {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = window.requestAnimationFrame(() => {
+          const inst = chartRef.current;
+          if (inst && !inst.isDisposed()) inst.resize();
+        });
+      });
+      obs.observe(el);
+      observerRef.current = obs;
+      observedElRef.current = el;
+    }
+
     chart.setOption(option, { notMerge: true, lazyUpdate: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, themeKey, previewTick]);

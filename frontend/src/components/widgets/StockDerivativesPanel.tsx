@@ -132,9 +132,9 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
 
   const stanceColor =
     d?.fusion.stance === "bullish" || d?.fusion.stance === "mild_bull"
-      ? "text-ok"
+      ? "text-up"
       : d?.fusion.stance === "bearish" || d?.fusion.stance === "mild_bear"
-        ? "text-danger"
+        ? "text-down"
         : "text-muted";
 
   return (
@@ -407,13 +407,13 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
                   </div>
                 ))}
                 {d.fusion.bull_factors.map((f, i) => (
-                  <div key={`bull-${i}`} className="flex items-start gap-1 text-ok">
+                  <div key={`bull-${i}`} className="flex items-start gap-1 text-up">
                     <TrendingUp className="mt-0.5 h-3 w-3 shrink-0" />
                     <span>{f}</span>
                   </div>
                 ))}
                 {d.fusion.bear_factors.map((f, i) => (
-                  <div key={`bear-${i}`} className="text-danger">
+                  <div key={`bear-${i}`} className="text-down">
                     · {f}
                   </div>
                 ))}

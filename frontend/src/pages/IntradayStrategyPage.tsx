@@ -6,7 +6,7 @@
  * - 底部：尾盘先手及盘中策略历史信号 T+1 兑现胜率闭环验证表。
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -80,6 +80,8 @@ export function IntradayStrategyPage() {
   const queryClient = useQueryClient();
 
   const [activeStrategy, setActiveStrategy] = useState<IntradayStrategyId>("strat_01_leader_arb");
+  const userPickedStrategyRef = useRef(false);
+  const autoPickedStrategyRef = useRef(false);
   const [excludeSt, setExcludeSt] = useState(true);
   const [rightTab, setRightTab] = useState<"decay" | "t0">("decay");
   const [tiltCollapsed, setTiltCollapsed] = useState(false);
@@ -116,6 +118,20 @@ export function IntradayStrategyPage() {
   const tabs = data?.strategy_tabs || [];
   const activeTabMeta = tabs.find((t) => t.strategy_id === activeStrategy);
   const activeSignals = data?.signals_by_strategy?.[activeStrategy] || [];
+
+  // 首次拿到盘中数据时，若用户未手动切 Tab 且默认策略无实时信号，自动切到首个有信号的策略 Tab
+  useEffect(() => {
+    if (userPickedStrategyRef.current || autoPickedStrategyRef.current || !data) return;
+    autoPickedStrategyRef.current = true;
+    const currentSignals = data.signals_by_strategy?.[activeStrategy] || [];
+    if (currentSignals.length > 0) return;
+    const firstWithSignals = (data.strategy_tabs || []).find(
+      (t) => (data.signals_by_strategy?.[t.strategy_id]?.length || 0) > 0
+    );
+    if (firstWithSignals && firstWithSignals.strategy_id !== activeStrategy) {
+      setActiveStrategy(firstWithSignals.strategy_id);
+    }
+  }, [data, activeStrategy]);
 
   const extractors = useMemo<
     Record<SignalSortField, (r: IntradayStrategySignal) => number | null | undefined>
@@ -460,7 +476,10 @@ export function IntradayStrategyPage() {
                     <button
                       key={t.strategy_id}
                       type="button"
-                      onClick={() => setActiveStrategy(t.strategy_id)}
+                      onClick={() => {
+                        userPickedStrategyRef.current = true;
+                        setActiveStrategy(t.strategy_id);
+                      }}
                       title={t.lock_reason || t.summary}
                       className={`flex flex-col justify-between rounded-[2px] border px-2.5 py-2 text-left transition-colors ${
                         selected

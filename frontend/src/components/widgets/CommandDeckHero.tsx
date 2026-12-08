@@ -17,7 +17,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { api } from "../../lib/api";
-import { formatAmount, formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
+import { formatPct, formatPrice, formatSignedAmount, priceDigitsOf, trendClass } from "../../lib/format";
 import { useQuickPeek } from "../../stores/quickPeek";
 import { Button } from "../ui/Button";
 
@@ -163,8 +163,7 @@ export function CommandDeckHero({ refetchInterval }: { refetchInterval: number |
           </div>
           <div className="flex items-baseline justify-between gap-2">
             <span className={`num text-lg font-semibold ${trendClass(pf.total_unrealized_pnl)}`}>
-              {pf.total_unrealized_pnl >= 0 ? "+" : ""}
-              {formatAmount(pf.total_unrealized_pnl)}
+              {formatSignedAmount(pf.total_unrealized_pnl)}
             </span>
             <span className={`num text-xs font-medium ${trendClass(pf.total_unrealized_pnl_pct)}`}>
               浮盈 {formatPct(pf.total_unrealized_pnl_pct)}

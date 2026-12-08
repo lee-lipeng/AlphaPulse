@@ -369,7 +369,7 @@ export function AuctionPage() {
                                   r.signal_type === "bullish"
                                     ? "var(--color-up)"
                                     : r.signal_type === "bearish"
-                                      ? "var(--color-danger)"
+                                      ? "var(--color-down)"
                                       : r.signal_type === "warning"
                                         ? "var(--color-warn)"
                                         : undefined,
@@ -377,7 +377,7 @@ export function AuctionPage() {
                                   r.signal_type === "bullish"
                                     ? "var(--color-up)"
                                     : r.signal_type === "bearish"
-                                      ? "var(--color-danger)"
+                                      ? "var(--color-down)"
                                       : r.signal_type === "warning"
                                         ? "var(--color-warn)"
                                         : undefined,

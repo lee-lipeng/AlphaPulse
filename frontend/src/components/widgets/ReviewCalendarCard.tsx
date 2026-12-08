@@ -8,7 +8,7 @@ import { useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { CalendarDays, ChevronLeft, ChevronRight, FileText, ShieldCheck } from "lucide-react";
 import { api } from "../../lib/api";
-import { formatAmount, trendClass } from "../../lib/format";
+import { formatSignedAmount, trendClass } from "../../lib/format";
 
 const WEEKDAY_LABELS = ["一", "二", "三", "四", "五", "六", "日"];
 
@@ -57,8 +57,7 @@ export function ReviewCalendarCard({ selectedDate, onSelectDate }: Props) {
           <span className="panel-title">每月盈亏日历</span>
           {data && (
             <span className={`num text-xs font-semibold ${trendClass(data.summary.month_pnl_yuan)}`}>
-              本月 {data.summary.month_pnl_yuan >= 0 ? "+" : ""}
-              {formatAmount(data.summary.month_pnl_yuan)}
+              本月 {formatSignedAmount(data.summary.month_pnl_yuan)}
             </span>
           )}
         </div>

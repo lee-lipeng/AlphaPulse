@@ -464,7 +464,7 @@ export function MultiAssetToolboxPanel() {
                                 it.timing_state === "强势可配"
                                   ? "border-[var(--color-up)]/40 up"
                                   : it.timing_state === "趋势走弱"
-                                    ? "border-danger/40 text-danger"
+                                    ? "border-[var(--color-down)]/40 down"
                                     : "text-muted"
                               }`}
                             >

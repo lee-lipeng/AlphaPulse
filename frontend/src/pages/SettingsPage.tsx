@@ -22,6 +22,7 @@ import {
   Switch,
 } from "../components/ui/primitives";
 import { api } from "../lib/api";
+import { getExternalApiKey, setExternalApiKey } from "../lib/env";
 import { downloadTextFile } from "../lib/exportDoc";
 import {
   QUOTE_MODE_OPTIONS,
@@ -50,6 +51,7 @@ export function SettingsPage() {
   const setRefreshOverride = useSettings((s) => s.setRefreshOverride);
 
   const [fuyaoKey, setFuyaoKey] = useState("");
+  const [externalApiKey, setExternalApiKeyState] = useState(() => getExternalApiKey());
   const [gatewayMode, setGatewayMode] = useState<"magpie" | "litellm_direct">("litellm_direct");
   const [magpieUrl, setMagpieUrl] = useState("http://127.0.0.1:3425");
   const [defaultModel, setDefaultModel] = useState("deepseek/deepseek-chat");
@@ -60,6 +62,7 @@ export function SettingsPage() {
   const [magpieModels, setMagpieModels] = useState<string[]>([]);
   const [manualModelInput, setManualModelInput] = useState(false);
   const [hydratedLlm, setHydratedLlm] = useState(false);
+  const prevProviderPrefixRef = useRef<string>("");
 
   const [busyAction, setBusyAction] = useState<string>("");
   const [settingsTab, setSettingsTab] = useState<"appearance" | "llm" | "data" | "plugins">(
@@ -127,6 +130,9 @@ export function SettingsPage() {
   const toMagpieModelValue = (rawId: string) =>
     rawId.startsWith("openai/") ? rawId : `openai/${rawId}`;
 
+  const getProviderPrefix = (model: string) =>
+    model.includes("/") ? model.split("/")[0].trim() || "openai" : "openai";
+
   // 首次获取后端 LLM 配置时同步至表单状态
   useEffect(() => {
     const cfg = llmQuery.data?.config;
@@ -138,11 +144,9 @@ export function SettingsPage() {
     setFastModel(cfg.fast_model);
     setReasoningModel(cfg.reasoning_model);
     setMagpieModels(cfg.available_models_snapshot || []);
-    const initPrefix = cfg.default_model.includes("/") ? cfg.default_model.split("/")[0] : "openai";
-    const savedBase = cfg.direct_providers?.[initPrefix]?.api_base;
-    if (savedBase) {
-      setDirectBase(savedBase);
-    }
+    const initPrefix = getProviderPrefix(cfg.default_model);
+    prevProviderPrefixRef.current = initPrefix;
+    setDirectBase(cfg.direct_providers?.[initPrefix]?.api_base || "");
 
     if (
       cfg.gateway_mode === "magpie" &&
@@ -158,6 +162,16 @@ export function SettingsPage() {
         .catch(() => {});
     }
   }, [llmQuery.data?.config, hydratedLlm]);
+
+  // LiteLLM 直连切换模型供应商前缀时同步切换对应的 api_base，防止旧供应商地址残留污染
+  useEffect(() => {
+    if (!hydratedLlm || gatewayMode !== "litellm_direct") return;
+    const nextPrefix = getProviderPrefix(defaultModel);
+    if (nextPrefix !== prevProviderPrefixRef.current) {
+      prevProviderPrefixRef.current = nextPrefix;
+      setDirectBase(llmQuery.data?.config.direct_providers?.[nextPrefix]?.api_base || "");
+    }
+  }, [hydratedLlm, gatewayMode, defaultModel, llmQuery.data?.config.direct_providers]);
 
   const saveLLMConfig = useCallback(async () => {
     if (!defaultModel.trim()) {
@@ -352,6 +366,7 @@ export function SettingsPage() {
 
       {/* 1. 终端皮肤、涨跌语义色与实时交互偏好 */}
       {settingsTab === "appearance" && (
+      <>
       <Panel
         title="外观皮肤与实时交互偏好"
         meta="6 套金融级深浅皮肤 · 切换后全站与图表零闪烁热重载并持久化至本地"
@@ -466,6 +481,53 @@ export function SettingsPage() {
           </div>
         </div>
       </Panel>
+
+      <Panel
+        title={
+          <span className="inline-flex items-center gap-1.5">
+            <Lock className="h-3.5 w-3.5 text-accent" />
+            远程外部访问密钥（X-API-Key）
+          </span>
+        }
+        meta="仅存当前浏览器 localStorage · 当后端通过局域网/公网部署并启用 ALPHAPULSE_EXTERNAL_API_KEY 时自动随 REST 与 SSE 请求注入"
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const trimmed = externalApiKey.trim();
+            setExternalApiKey(trimmed);
+            setExternalApiKeyState(trimmed);
+            void queryClient.invalidateQueries();
+            toast.ok(trimmed ? "外部访问密钥已保存，正在刷新受保护接口" : "已清空外部访问密钥");
+          }}
+          className="flex flex-wrap items-center gap-2 p-3.5"
+        >
+          <SecretInput
+            value={externalApiKey}
+            onChange={(e) => setExternalApiKeyState(e.target.value)}
+            placeholder="本机访问无需填写；远程部署时填入后端 ALPHAPULSE_EXTERNAL_API_KEY"
+            className="min-w-[260px] flex-1"
+          />
+          <Button type="submit" size="sm" variant="primary">
+            保存密钥
+          </Button>
+          {externalApiKey && (
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => {
+                setExternalApiKey("");
+                setExternalApiKeyState("");
+                void queryClient.invalidateQueries();
+                toast.info("已清除本地外部访问密钥");
+              }}
+            >
+              清除
+            </Button>
+          )}
+        </form>
+      </Panel>
+      </>
       )}
 
       {/* 2. 模型网关 */}

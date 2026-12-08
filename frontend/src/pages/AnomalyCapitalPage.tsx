@@ -617,7 +617,7 @@ export function AnomalyCapitalPage() {
                         {formatPct(st.main_net_ratio)}
                       </td>
                       <td className={`num text-right ${trendClass(st.super_large_net)}`}>
-                        {st.super_large_net > 0 ? "+" : ""}
+                        {st.super_large_net != null && st.super_large_net > 0 ? "+" : ""}
                         {formatAmount(st.super_large_net)}
                       </td>
                     </tr>

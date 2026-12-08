@@ -8,6 +8,35 @@
  */
 
 const DEFAULT_DESKTOP_API_BASE = "http://127.0.0.1:18000";
+const EXTERNAL_API_KEY_STORAGE_KEY = "alphapulse.external_api_key";
+
+/** 读取本地外部访问鉴权密钥（优先 localStorage，回退 VITE_EXTERNAL_API_KEY） */
+export function getExternalApiKey(): string {
+  if (typeof window !== "undefined") {
+    try {
+      const stored = window.localStorage.getItem(EXTERNAL_API_KEY_STORAGE_KEY)?.trim();
+      if (stored) return stored;
+    } catch {
+      // 忽略隐私模式读取异常
+    }
+  }
+  return ((import.meta.env.VITE_EXTERNAL_API_KEY as string | undefined) || "").trim();
+}
+
+/** 保存或清空本地外部访问鉴权密钥 */
+export function setExternalApiKey(key: string): void {
+  if (typeof window === "undefined") return;
+  const trimmed = key.trim();
+  try {
+    if (trimmed) {
+      window.localStorage.setItem(EXTERNAL_API_KEY_STORAGE_KEY, trimmed);
+    } else {
+      window.localStorage.removeItem(EXTERNAL_API_KEY_STORAGE_KEY);
+    }
+  } catch {
+    // 忽略隐私模式写入异常
+  }
+}
 
 /** 检测当前页面是否运行在 Tauri 2.x 桌面客户端 WebView 中 */
 export function isTauriRuntime(): boolean {

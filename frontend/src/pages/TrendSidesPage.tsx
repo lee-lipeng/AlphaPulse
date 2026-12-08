@@ -458,13 +458,14 @@ export function TrendSidesPage() {
                   站上 MA20 宽度 {b.sample_count ? `(${b.sample_count}只)` : ""}
                 </div>
                 <div className="num mt-1 text-lg font-semibold text-fg-strong">
-                  {b.pct_above_ma20.toFixed(1)}%
+                  {b.pct_above_ma20 != null ? `${b.pct_above_ma20.toFixed(1)}%` : "—"}
                 </div>
               </div>
               <div className="bg-panel px-3.5 py-2.5">
                 <div className="text-xs text-faint">站上 MA60 / MA250</div>
                 <div className="num mt-1 text-md font-semibold text-fg">
-                  {b.pct_above_ma60.toFixed(0)}% / {b.pct_above_ma250.toFixed(0)}%
+                  {b.pct_above_ma60 != null ? `${b.pct_above_ma60.toFixed(0)}%` : "—"} /{" "}
+                  {b.pct_above_ma250 != null ? `${b.pct_above_ma250.toFixed(0)}%` : "—"}
                 </div>
               </div>
               <div className="bg-panel px-3.5 py-2.5">

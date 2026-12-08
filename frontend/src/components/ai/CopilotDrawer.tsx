@@ -36,6 +36,7 @@ import { MarkdownLite } from "../ui/MarkdownLite";
 type CopilotEntry =
   | {
       kind: "message";
+      id?: string;
       role: "user" | "assistant";
       content: string;
       prompt?: string;
@@ -265,6 +266,7 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
   const [streaming, setStreaming] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const activeAssistantIdRef = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevCtxRef = useRef<string>(`${pageContext}|${focusSymbol}`);
@@ -275,18 +277,36 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
   const entriesRef = useRef(entries);
   entriesRef.current = entries;
 
-  const finalizeRunningTraces = useCallback((reason: string) => {
+  const finalizeRunningTraces = useCallback((reason: string, targetId?: string | null) => {
+    const lookupId = targetId ?? activeAssistantIdRef.current;
     setEntries((prev) => {
-      const idx = prev.length - 1;
-      const last = prev[idx];
-      if (!last || last.kind !== "message" || last.role !== "assistant" || !last.toolTraces?.length) {
+      let idx = -1;
+      if (lookupId) {
+        idx = prev.findIndex(
+          (e) => e.kind === "message" && e.role === "assistant" && e.id === lookupId
+        );
+      }
+      if (idx < 0) {
+        for (let i = prev.length - 1; i >= 0; i--) {
+          const e = prev[i];
+          if (e.kind === "message" && e.role === "assistant") {
+            idx = i;
+            break;
+          }
+        }
+      }
+      if (idx < 0) return prev;
+      const target = prev[idx];
+      if (target.kind !== "message" || !target.toolTraces?.length) {
         return prev;
       }
-      if (!last.toolTraces.some((t) => t.status === "running")) return prev;
-      const patchedTraces = last.toolTraces.map((t) =>
+      if (!target.toolTraces.some((t) => t.status === "running")) return prev;
+      const patchedTraces = target.toolTraces.map((t) =>
         t.status === "running" ? { ...t, status: "error" as const, error: reason } : t
       );
-      return [...prev.slice(0, idx), { ...last, toolTraces: patchedTraces }];
+      const next = [...prev];
+      next[idx] = { ...target, toolTraces: patchedTraces };
+      return next;
     });
   }, []);
 
@@ -382,23 +402,29 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
       { route: copilotRoute, extras: copilotExtras }
     );
 
+    const assistantId = `asst-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    activeAssistantIdRef.current = assistantId;
+
     setInput("");
     setStreaming(true);
     setEntries((prev) => [
       ...prev,
       { kind: "message", role: "user", content: q },
-      { kind: "message", role: "assistant", content: "", prompt: q, toolTraces: [] },
+      { kind: "message", id: assistantId, role: "assistant", content: "", prompt: q, toolTraces: [] },
     ]);
 
     const updateLastAssistant = (
       updater: (msg: Extract<CopilotEntry, { kind: "message" }>) => Extract<CopilotEntry, { kind: "message" }>
     ) => {
       setEntries((prev) => {
+        const idx = prev.findIndex(
+          (e) => e.kind === "message" && e.role === "assistant" && e.id === assistantId
+        );
+        if (idx < 0) return prev;
+        const target = prev[idx];
+        if (target.kind !== "message") return prev;
         const next = [...prev];
-        const last = next[next.length - 1];
-        if (last && last.kind === "message" && last.role === "assistant") {
-          next[next.length - 1] = updater(last);
-        }
+        next[idx] = updater(target);
         return next;
       });
     };
@@ -464,24 +490,30 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
             }));
           },
           onDone: (info) => {
+            if (abortRef.current !== ctrl) return;
             if (info?.mode) {
               updateLastAssistant((last) => ({ ...last, mode: info.mode }));
             }
+            activeAssistantIdRef.current = null;
             setStreaming(false);
           },
           onError: (msg) => {
-            finalizeRunningTraces("连接中断");
+            if (abortRef.current !== ctrl) return;
+            finalizeRunningTraces("连接中断", assistantId);
             updateLastAssistant((last) => ({
               ...last,
               content: last.content ? `${last.content}\n\n> 请求中断：${msg}` : `请求中断：${msg}`,
             }));
+            activeAssistantIdRef.current = null;
             setStreaming(false);
           },
         },
         ctrl.signal
       );
     } catch (err) {
+      if (abortRef.current !== ctrl) return;
       if ((err as Error).name !== "AbortError") {
+        activeAssistantIdRef.current = null;
         setStreaming(false);
       }
     }
@@ -627,8 +659,12 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
               );
             }
 
-            const isLast = idx === entries.length - 1;
-            const isStreamingHere = streaming && isLast && entry.role === "assistant";
+            const isStreamingHere =
+              streaming &&
+              entry.role === "assistant" &&
+              (activeAssistantIdRef.current
+                ? entry.id === activeAssistantIdRef.current
+                : idx === entries.length - 1);
             const traces = entry.toolTraces || [];
 
             return (
@@ -725,6 +761,7 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
             onClick={() => {
               abortRef.current?.abort();
               finalizeRunningTraces("已手动停止");
+              activeAssistantIdRef.current = null;
               setStreaming(false);
             }}
             className="btn shrink-0"

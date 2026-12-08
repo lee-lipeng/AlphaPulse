@@ -345,6 +345,7 @@ export interface NotifyChannelItem {
   channel_type: string;
   enabled: boolean;
   config: Record<string, unknown>;
+  configured_secrets?: string[];
   topics: string[];
   min_priority: string;
   updated_at: string;
@@ -456,7 +457,7 @@ export interface SectorResonanceItem {
 
 export interface SectorFlowItem {
   theme: string;
-  avg_pct_chg: number;
+  avg_pct_chg: number | null;
   main_net_inflow: number;
   main_net_ratio: number;
   total_amount: number;
@@ -475,7 +476,7 @@ export interface StockFlowItem {
   amount: number;
   main_net_inflow: number;
   main_net_ratio: number;
-  super_large_net: number;
+  super_large_net: number | null;
   large_net: number;
   retail_net: number;
   divergence_tag?: string;
@@ -818,10 +819,10 @@ export interface StyleRotationItem {
 
 export interface MarketBreadthPoint {
   trade_date: string;
-  pct_above_ma20: number;
-  pct_above_ma60: number;
-  pct_above_ma120: number;
-  pct_above_ma250: number;
+  pct_above_ma20: number | null;
+  pct_above_ma60: number | null;
+  pct_above_ma120: number | null;
+  pct_above_ma250: number | null;
   nh_count: number;
   nl_count: number;
   nh_nl_diff: number;

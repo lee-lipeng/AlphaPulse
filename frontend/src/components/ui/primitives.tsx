@@ -248,10 +248,10 @@ export function useTableSort<T, K extends string>(
 ) {
   const storageKey = persistKey ? `alphapulse.sort.${persistKey}` : "";
 
-  const [sortState, setSortState] = useState<{ key: K | null; dir: SortDirection }>(() => {
-    if (storageKey) {
+  const loadSortState = (key: string): { key: K | null; dir: SortDirection } => {
+    if (key) {
       try {
-        const raw = window.sessionStorage.getItem(storageKey);
+        const raw = window.sessionStorage.getItem(key);
         if (raw) {
           const parsed = JSON.parse(raw) as { key: K | null; dir: SortDirection };
           if (parsed && (parsed.key === null || parsed.key in extractors)) {
@@ -263,15 +263,26 @@ export function useTableSort<T, K extends string>(
       }
     }
     return { key: initialKey, dir: initialKey ? initialDir : null };
-  });
+  };
+
+  const [sortState, setSortState] = useState<{ key: K | null; dir: SortDirection }>(() =>
+    loadSortState(storageKey)
+  );
+  const prevStorageKeyRef = useRef(storageKey);
 
   useEffect(() => {
+    if (prevStorageKeyRef.current !== storageKey) {
+      prevStorageKeyRef.current = storageKey;
+      setSortState(loadSortState(storageKey));
+      return;
+    }
     if (!storageKey) return;
     try {
       window.sessionStorage.setItem(storageKey, JSON.stringify(sortState));
     } catch {
       // ignore
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storageKey, sortState]);
 
   const toggleSort = (key: K) => {

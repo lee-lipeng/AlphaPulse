@@ -120,7 +120,7 @@ export function PreTradeChecklistCard({
             </div>
             <div>
               <span className="text-faint">SuperTrend：</span>
-              <span className={`num font-semibold ${d.supertrend_dir === 1 ? "text-ok" : d.supertrend_dir === -1 ? "text-danger" : "text-muted"}`}>
+              <span className={`num font-semibold ${d.supertrend_dir === 1 ? "text-up" : d.supertrend_dir === -1 ? "text-down" : "text-muted"}`}>
                 {d.supertrend_price != null ? d.supertrend_price.toFixed(2) : "—"}
               </span>
             </div>
