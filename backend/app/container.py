@@ -277,7 +277,11 @@ class AppContainer:
         await self.restore_plugin_states()
         self.llm_config_mgr.load()
         self.llm_config_mgr.start_watcher()
-        self._configure_scheduler()
+        try:
+            auto_cfg = await self.automation_engine.get_config()
+        except Exception:  # noqa: BLE001
+            auto_cfg = None
+        self._configure_scheduler(auto_cfg)
         if (
             self.settings.auto_sync_enabled
             and self.settings.env != "test"
@@ -433,8 +437,24 @@ class AppContainer:
                 row.value = encoded
                 row.updated_at = datetime.now(UTC)
 
-    def _configure_scheduler(self) -> None:
-        """配置交易日历感知的定时同步任务（盘前证券目录刷新）。"""
+    @staticmethod
+    def _parse_hhmm(raw: Any, default_hour: int, default_minute: int) -> tuple[int, int]:
+        s = str(raw or "").strip()
+        if len(s) == 5 and s[2] == ":":
+            try:
+                hh, mm = int(s[:2]), int(s[3:])
+                if 0 <= hh <= 23 and 0 <= mm <= 59:
+                    return hh, mm
+            except ValueError:
+                pass
+        return default_hour, default_minute
+
+    def _configure_scheduler(self, automation_cfg: dict[str, Any] | None = None) -> None:
+        """配置交易日历感知的定时同步任务（盘前证券目录刷新与可配时刻自动推送）。"""
+        cfg = automation_cfg or {}
+        pb_h, pb_m = self._parse_hhmm(cfg.get("personal_brief_time"), 8, 45)
+        ab_h, ab_m = self._parse_hhmm(cfg.get("auction_brief_time"), 9, 26)
+        dr_h, dr_m = self._parse_hhmm(cfg.get("daily_review_time"), 15, 35)
         async def _daily_directory_job() -> None:
             if not trading_calendar.is_trading_day():
                 return
@@ -485,8 +505,8 @@ class AppContainer:
         self.scheduler.add_job(
             self.automation_engine.run_personal_brief,
             trigger="cron",
-            hour=8,
-            minute=45,
+            hour=pb_h,
+            minute=pb_m,
             kwargs={"push": True, "force": False},
             id="auto_personal_tactical_brief_push",
             replace_existing=True,
@@ -494,8 +514,8 @@ class AppContainer:
         self.scheduler.add_job(
             self.automation_engine.run_auction_brief,
             trigger="cron",
-            hour=9,
-            minute=26,
+            hour=ab_h,
+            minute=ab_m,
             id="auto_auction_brief_push",
             replace_existing=True,
         )
@@ -585,8 +605,8 @@ class AppContainer:
         self.scheduler.add_job(
             self.automation_engine.run_daily_review_push,
             trigger="cron",
-            hour=15,
-            minute=35,
+            hour=dr_h,
+            minute=dr_m,
             id="auto_daily_review_push",
             replace_existing=True,
         )

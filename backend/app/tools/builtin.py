@@ -57,10 +57,17 @@ def _compact_pool_item(item: dict[str, Any]) -> dict[str, Any]:
         "first_seal_time",
         "last_seal_time",
         "open_times",
+        "broken_count",
         "board_label",
+        "board_type",
         "reg_status",
         "prev_boards",
         "open_pct",
+        "high_pct",
+        "pullback_pct",
+        "open_premium_pct",
+        "current_pct",
+        "dev_10d_pct",
     )
     return {k: item[k] for k in keys if k in item and item[k] is not None and item[k] != ""}
 
@@ -521,7 +528,7 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
             tags=("stock", "trade_plan", "advisor"),
             timeout_sec=22.0,
             summarizer=lambda d: (
-                f"{d.get('name') or d.get('symbol')} 作战卡 · {d.get('action_label') or d.get('stance') or '已生成'}"
+                f"{d.get('name') or d.get('symbol')} 作战卡 · {d.get('verdict_label') or d.get('verdict_code') or '已生成'}"
             ),
         )
     )
@@ -596,6 +603,7 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
         raw_ladder = data.get("ladder") or []
         ladder_clean: list[dict[str, Any]] = []
         for grp in raw_ladder:
+            lvl = int(grp.get("board_level") or grp.get("boards") or 0)
             stocks_in_grp = grp.get("stocks") or []
             if theme_filter:
                 stocks_in_grp = [
@@ -603,13 +611,14 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
                     for s in stocks_in_grp
                     if theme_filter in f"{s.get('theme', '')} {s.get('name', '')}".lower()
                 ]
-            if min_boards > 0 and int(grp.get("boards") or 0) < min_boards:
+            if min_boards > 0 and lvl < min_boards:
                 continue
             if theme_filter and not stocks_in_grp:
                 continue
             ladder_clean.append(
                 {
-                    "boards": grp.get("boards"),
+                    "board_level": lvl,
+                    "boards": lvl,
                     "label": grp.get("label"),
                     "count": grp.get("count", len(stocks_in_grp)),
                     "promotion_rate": grp.get("promotion_rate"),
@@ -746,7 +755,7 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
         if theme_kw:
             anomalies = [
                 a for a in anomalies
-                if theme_kw in f"{a.get('theme', '')} {a.get('name', '')} {a.get('event_type', '')}".lower()
+                if theme_kw in f"{a.get('theme', '')} {a.get('name', '')} {a.get('type') or a.get('event_type', '')}".lower()
             ]
             sector_flows = [
                 s for s in sector_flows
@@ -1059,7 +1068,7 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
             tags=("etf", "national_team", "huijin", "fund_flow"),
             timeout_sec=30.0,
             summarizer=lambda d: (
-                f"5日净流 {(d.get('summary') or {}).get('total_net_flow_5d', 0):+.2f}亿 · "
+                f"5日净流 {((d.get('summary') or {}).get('total_net_flow_5d') or 0) / 1e8:+.2f}亿 · "
                 f"护盘分 {(d.get('intervention_monitor') or {}).get('overall_score', '-')}"
                 f"({(d.get('intervention_monitor') or {}).get('alert_level', '-')})"
             ),
@@ -1070,6 +1079,9 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
         importance = str(args.get("importance") or "ALL").strip()
         sentiment = str(args.get("sentiment") or "ALL").strip()
         source = str(args.get("source") or "ALL").strip()
+        category = str(args.get("category") or "ALL").strip()
+        raw_hide_noise = args.get("hide_noise")
+        hide_noise = True if raw_hide_noise is None else bool(raw_hide_noise)
         keyword = str(args.get("keyword") or "").strip()
         raw_sym = str(args.get("symbol") or "").strip()
         std_sym = ""
@@ -1088,6 +1100,8 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
             importance=importance,
             sentiment=sentiment,
             source_filter=source,
+            category=category,
+            hide_noise=hide_noise,
             keyword=keyword,
             symbol=std_sym,
             limit=limit,
@@ -1102,6 +1116,8 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
                         importance=importance,
                         sentiment=sentiment,
                         source_filter=source,
+                        category=category,
+                        hide_noise=hide_noise,
                         keyword=stock_name,
                         limit=limit,
                         force_refresh=False,
@@ -1116,11 +1132,11 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
     registry.register(
         ToolDefinition(
             name="get_news_catalyst",
-            label="三源财经快讯与催化",
+            label="四源财经快讯与公告催化",
             category="news",
             description=(
-                "获取「消息与公告」页面全部真实消息面数据：财联社电报 + 金十数据 + 同花顺扶摇三源去重实时财经快讯与题材催化剂，"
-                "含 S/A/B/C 重要度分级、多空情绪标注、共振来源、关联个股与题材标签。支持按个股、关键词/题材、重要度、情绪与来源过滤。"
+                "获取「资讯与公告」页面全部真实消息面数据：财联社电报 + 金十数据 + 上市公司公告 + 同花顺扶摇四源去重实时财经快讯与题材催化剂，"
+                "含 S/A/B/C 重要度分级、多空情绪标注、共振来源、关联个股与题材标签。支持按个股、关键词/题材、重要度、情绪、来源与业务分类过滤。"
             ),
             input_schema={
                 "type": "object",
@@ -1129,9 +1145,20 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
                     "keyword": {"type": "string", "default": "", "description": "可选：全文、行业或题材关键词，如 算力 / 降息 / 机器人 / 固态电池"},
                     "importance": {"type": "string", "enum": ["ALL", "S", "A", "B", "C"], "default": "ALL"},
                     "sentiment": {"type": "string", "enum": ["ALL", "bullish", "neutral", "bearish"], "default": "ALL"},
-                    "source": {"type": "string", "enum": ["ALL", "财联社电报", "金十数据", "同花顺扶摇"], "default": "ALL"},
+                    "source": {"type": "string", "enum": ["ALL", "财联社电报", "金十数据", "上市公司公告", "同花顺扶摇"], "default": "ALL"},
+                    "category": {
+                        "type": "string",
+                        "enum": ["ALL", "宏观政策", "公司公告", "产业题材", "外盘映射", "市场快讯", "盘面热度"],
+                        "default": "ALL",
+                        "description": "可选：业务分类过滤（默认 ALL）",
+                    },
+                    "hide_noise": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "是否默认屏蔽纯盘面人气榜单噪音播报",
+                    },
                     "limit": {"type": "integer", "default": 30, "minimum": 5, "maximum": 100},
-                    "refresh": {"type": "boolean", "default": False, "description": "是否强制拉取最新外网三源电报"},
+                    "refresh": {"type": "boolean", "default": False, "description": "是否强制拉取最新外网快讯与公告"},
                 },
             },
             handler=_get_news_catalyst,
@@ -1140,7 +1167,8 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
             timeout_sec=20.0,
             summarizer=lambda d: (
                 f"命中快讯 {len(d.get('items') or [])}条 · "
-                f"S级 {(d.get('stats') or {}).get('s_count', 0)} / 利好 {(d.get('stats') or {}).get('bullish', 0)}"
+                f"S级 {(d.get('stats') or {}).get('S', (d.get('stats') or {}).get('s_count', 0))} / "
+                f"利好 {(d.get('stats') or {}).get('bullish', 0)}"
             ),
         )
     )
@@ -1913,7 +1941,7 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
     )
 
     async def _get_data_lake_health(c: AppContainer, args: dict[str, Any]) -> dict[str, Any]:
-        return c.lake.get_health_dashboard()
+        return await c.lake.run_async(c.lake.get_health_dashboard)
 
     registry.register(
         ToolDefinition(
@@ -1943,13 +1971,19 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
                 auto_status = await c.automation_engine.get_status()
             except Exception:  # noqa: BLE001
                 auto_status = None
+        lake_obj = getattr(c, "lake", None)
+        lake_stats = (
+            await lake_obj.run_async(lake_obj.get_stats_cached)
+            if lake_obj is not None
+            else None
+        )
         return {
             "app": c.settings.app_name if getattr(c, "settings", None) else "AlphaPulse",
             "version": __version__,
             "session": trading_calendar.get_session().value,
             "is_trading_day": trading_calendar.is_trading_day(),
             "is_market_live": trading_calendar.is_market_live(),
-            "lake_stats": c.lake.get_stats() if getattr(c, "lake", None) else None,
+            "lake_stats": lake_stats,
             "llm_mode": (
                 c.llm_config_mgr.current.gateway_mode
                 if getattr(c, "llm_config_mgr", None)

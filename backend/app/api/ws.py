@@ -261,7 +261,7 @@ async def market_websocket(websocket: WebSocket) -> None:
     try:
         recv_task = asyncio.create_task(_receiver())
         write_task = asyncio.create_task(_writer())
-        await asyncio.gather(recv_task, write_task)
+        await asyncio.wait({recv_task, write_task}, return_when=asyncio.FIRST_COMPLETED)
     finally:
         stop_event.set()
         active_tasks = [t for t in (recv_task, write_task) if t is not None]

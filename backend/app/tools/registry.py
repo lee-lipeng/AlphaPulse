@@ -22,11 +22,11 @@ if TYPE_CHECKING:
     from app.container import AppContainer
 
 
-# 前端 14 个工作台页面（ID / 中文标签）到后端对应工具集的权威映射
+# 前端 15 个工作台页面（ID / 中文标签）到后端对应工具集的权威映射
 PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
     "overview": {
         "page_id": "overview",
-        "label": "市场全景",
+        "label": "行情首页",
         "route": "/",
         "tools": [
             "get_market_overview",
@@ -41,7 +41,7 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
     },
     "intraday": {
         "page_id": "intraday",
-        "label": "盘中实战策略",
+        "label": "盘中机会",
         "route": "/intraday",
         "tools": ["get_intraday_strategies", "get_intraday_signal_history", "get_pre_market_plan"],
         "description": "盘中红绿灯总闸门、七大盘中策略实时信号、题材五维共振、封单衰减防炸雷达、持仓做T与历史胜率",
@@ -55,45 +55,45 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
     },
     "anomaly": {
         "page_id": "anomaly",
-        "label": "异动与资金",
+        "label": "资金异动",
         "route": "/anomaly",
         "tools": ["get_anomaly_and_capital", "get_intraday_strategies"],
         "description": "两市成交额与预测、后北向两融/汇率宏观资金、板块共振、异动流与板块/个股主力净流入流出榜",
     },
     "sentiment": {
         "page_id": "sentiment",
-        "label": "连板与情绪",
+        "label": "涨停连板",
         "route": "/sentiment",
         "tools": ["get_sentiment_cycle", "get_deep_market_insight"],
         "description": "0-100情绪周期状态机、完整连板天梯与分层晋级率、涨停/炸板/跌停/昨涨停四池明细、主线生命周期、监管红线与龙虎榜",
     },
     "trend": {
         "page_id": "trend",
-        "label": "趋势与左右侧",
+        "label": "趋势与板块",
         "route": "/trend",
         "tools": ["get_trend_and_rotation", "get_deep_market_insight", "get_macro_timing", "get_market_cycle_resonance", "analyze_left_right"],
         "description": "多指数趋势周期、市场宽度曲线、五维顶底共振温度计、大小盘/成长价值风格轮动、申万行业RRG象限与个股左右侧评测",
     },
     "national": {
         "page_id": "national",
-        "label": "国家队与宽基",
+        "label": "ETF与国家队",
         "route": "/national-etf",
         "tools": ["get_national_etf_flow"],
         "description": "18大宽基ETF严格份额净申购资金流、国家队三因子疑似护盘评分与多季度持仓穿透",
     },
     "options": {
         "page_id": "options",
-        "label": "期权与机构多空",
+        "label": "期权与期指",
         "route": "/options",
         "tools": ["get_options_market_overview", "get_cffex_institution_positions"],
         "description": "9大A股场内股票期权每日PCR与QVIX恐慌指数、期权链T型报价/Max Pain最大痛点/持仓墙/Net GEX、中金所IF/IH/IC/IM/IO/MO/HO每日机构多空单与ETF期权龙虎榜",
     },
     "news": {
         "page_id": "news",
-        "label": "消息与公告",
+        "label": "资讯与公告",
         "route": "/news",
         "tools": ["get_news_catalyst"],
-        "description": "财联社电报 + 金十数据 + 同花顺扶摇三源去重快讯流、S/A/B/C催化分级与个股/题材关联",
+        "description": "财联社电报 + 金十数据 + 上市公司公告 + 同花顺扶摇四源去重快讯流、S/A/B/C催化分级与个股/题材关联",
     },
     "technical": {
         "page_id": "technical",
@@ -113,14 +113,14 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
     },
     "screener": {
         "page_id": "screener",
-        "label": "策略选股工厂",
+        "label": "条件选股",
         "route": "/screener",
         "tools": ["list_screener_strategies", "run_strategy_screener", "run_strategy_backtest"],
         "description": "内置/自定义/外部插件选股策略清单、量化因子DSL、实时选股、T+1/3/5/10胜率与组合级事件回测实验室",
     },
     "agents": {
         "page_id": "agents",
-        "label": "多角色投研",
+        "label": "AI 深度研报",
         "route": "/agents",
         "tools": ["get_archived_research_reports", "get_system_overview"],
         "description": "已归档AI多空辩论研报与发布后真实收益回溯、双向MCP生态与数据工具状态",
@@ -140,22 +140,41 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
     },
     "notifications": {
         "page_id": "notifications",
-        "label": "推送通道",
+        "label": "预警与推送",
         "route": "/notifications",
         "tools": ["get_system_overview"],
         "description": "定时推送自动化任务配置、自选股价格预警线与系统运行状态",
     },
     "settings": {
         "page_id": "settings",
-        "label": "系统配置",
+        "label": "系统设置",
         "route": "/settings",
         "tools": ["get_system_overview", "get_data_lake_health"],
         "description": "系统健康状态、DuckDB 12表数据湖健康度与补齐、数据源熔断健康矩阵、已加载插件清单与模型网关状态",
     },
 }
 
+_LEGACY_PAGE_ALIASES: dict[str, str] = {
+    "市场全景": "overview",
+    "盘中实战策略": "intraday",
+    "异动与资金": "anomaly",
+    "连板与情绪": "sentiment",
+    "趋势与左右侧": "trend",
+    "国家队与宽基": "national",
+    "national_etf": "national",
+    "national-etf": "national",
+    "期权与机构多空": "options",
+    "消息与公告": "news",
+    "策略选股工厂": "screener",
+    "多角色投研": "agents",
+    "AI深度研报": "agents",
+    "推送通道": "notifications",
+    "系统配置": "settings",
+}
+
 _PAGE_LABEL_TO_ID: dict[str, str] = {
-    meta["label"]: pid for pid, meta in PAGE_TOOL_MAPPING.items()
+    **_LEGACY_PAGE_ALIASES,
+    **{meta["label"]: pid for pid, meta in PAGE_TOOL_MAPPING.items()},
 }
 
 
@@ -169,6 +188,8 @@ def resolve_page_id(page: str) -> str:
         return low
     if clean in _PAGE_LABEL_TO_ID:
         return _PAGE_LABEL_TO_ID[clean]
+    if low in _PAGE_LABEL_TO_ID:
+        return _PAGE_LABEL_TO_ID[low]
     if low.startswith("/technical"):
         return "technical"
     for pid, meta in PAGE_TOOL_MAPPING.items():
@@ -228,7 +249,10 @@ class AlphaPulseToolRegistry:
             items = [
                 t
                 for t in items
-                if pid in t.pages or page in t.pages or not t.pages
+                if pid in t.pages
+                or page in t.pages
+                or any(resolve_page_id(tp) == pid for tp in t.pages)
+                or not t.pages
             ]
         if tag:
             tag_low = tag.strip().lower()

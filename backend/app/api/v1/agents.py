@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
@@ -10,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.api.sse_utils import safe_json_dumps
 from app.container import get_container
 
 router = APIRouter(prefix="/agents", tags=["Phase4 多智能体投研与 Copilot"])
@@ -61,9 +61,9 @@ async def stream_multi_agent_debate(req: DebateStreamRequest) -> StreamingRespon
                 tier=req.tier,
                 use_llm=req.use_llm,
             ):
-                yield f"data: {json.dumps(evt, ensure_ascii=False)}\n\n"
+                yield f"data: {safe_json_dumps(evt)}\n\n"
         except Exception as exc:  # noqa: BLE001
-            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)}, ensure_ascii=False)}\n\n"
+            yield f"data: {safe_json_dumps({'type': 'error', 'message': str(exc)})}\n\n"
 
     return StreamingResponse(
         _event_stream(),
@@ -121,9 +121,9 @@ async def stream_copilot(req: CopilotChatRequest) -> StreamingResponse:
                 page_state=req.page_state,
                 enable_tools=req.enable_tools,
             ):
-                yield f"data: {json.dumps(evt, ensure_ascii=False, default=str)}\n\n"
+                yield f"data: {safe_json_dumps(evt)}\n\n"
         except Exception as exc:  # noqa: BLE001
-            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)}, ensure_ascii=False)}\n\n"
+            yield f"data: {safe_json_dumps({'type': 'error', 'message': str(exc)})}\n\n"
 
     return StreamingResponse(
         _event_stream(),

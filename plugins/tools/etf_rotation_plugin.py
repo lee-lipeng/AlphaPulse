@@ -215,7 +215,7 @@ class EtfMomentumRotationTool(BaseDataTool):
     tool_name: ClassVar[str] = "get_etf_momentum_rotation"
     label: ClassVar[str] = "全天候 ETF 动量轮动与跨境溢价雷达"
     category: ClassVar[str] = "research"
-    pages: ClassVar[tuple[str, ...]] = ("national_etf", "trend", "screener")
+    pages: ClassVar[tuple[str, ...]] = ("national", "trend", "screener")
     tags: ClassVar[tuple[str, ...]] = ("ETF", "动量轮动", "全天候", "跨境溢价", "RSRS择时", "插件")
     description: ClassVar[str] = (
         "计算 17 只全天候核心 ETF（宽基/红利/行业/黄金/国债/跨境）的对数斜率×R²动量评分、"
@@ -257,7 +257,10 @@ class EtfMomentumRotationTool(BaseDataTool):
         bars_map: dict[str, Any] = {}
         if lake is not None:
             try:
-                bars_map = lake.get_daily_bars_batch(symbols, limit_per_symbol=80)
+                if hasattr(lake, "run_async"):
+                    bars_map = await lake.run_async(lake.get_daily_bars_batch, symbols, 80)
+                else:
+                    bars_map = lake.get_daily_bars_batch(symbols, limit_per_symbol=80)
             except Exception:  # noqa: BLE001
                 bars_map = {}
 

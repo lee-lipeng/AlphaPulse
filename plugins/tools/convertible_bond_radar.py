@@ -194,7 +194,7 @@ class ConvertibleBondRadarTool(BaseDataTool):
     tool_name: ClassVar[str] = "get_convertible_bond_radar"
     label: ClassVar[str] = "可转债双低 / 强赎 / 下修博弈雷达"
     category: ClassVar[str] = "research"
-    pages: ClassVar[tuple[str, ...]] = ("national_etf", "screener", "trend")
+    pages: ClassVar[tuple[str, ...]] = ("national", "screener", "trend")
     tags: ClassVar[tuple[str, ...]] = ("可转债", "双低", "强赎预警", "下修博弈", "T+0", "插件")
     description: ClassVar[str] = (
         "基于免费东方财富公共数据扫描全市场可转债，输出市场价格/溢价率中位数、"

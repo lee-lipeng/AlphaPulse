@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
@@ -12,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.ai.gateway import SUPPORTED_PROVIDER_PRESETS
 from app.ai.llm_config import DirectProviderCredential, LLMConfig
+from app.api.sse_utils import safe_json_dumps
 from app.container import get_container
 from app.core.net_guard import validate_outbound_url
 from app.core.symbol import CORE_INDICES, normalize_symbol
@@ -304,18 +304,18 @@ async def stream_stock_diagnosis(req: StockDiagnosisRequest) -> StreamingRespons
             "gateway_mode": c.llm_config_mgr.current.gateway_mode,
             "provenance": grounded_context["data_provenance"],
         }
-        yield f"data: {json.dumps(meta_event, ensure_ascii=False)}\n\n"
+        yield f"data: {safe_json_dumps(meta_event)}\n\n"
         try:
             async for delta in c.llm_gateway.stream_stock_diagnosis(
                 grounded_context=grounded_context,
                 user_question=req.question,
                 tier=req.tier,
             ):
-                yield f"data: {json.dumps({'type': 'delta', 'content': delta}, ensure_ascii=False)}\n\n"
-            yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+                yield f"data: {safe_json_dumps({'type': 'delta', 'content': delta})}\n\n"
+            yield f"data: {safe_json_dumps({'type': 'done'})}\n\n"
         except Exception as exc:  # noqa: BLE001
             err_evt = {"type": "error", "message": f"AI 分析流异常: {exc}"}
-            yield f"data: {json.dumps(err_evt, ensure_ascii=False)}\n\n"
+            yield f"data: {safe_json_dumps(err_evt)}\n\n"
 
     return StreamingResponse(
         _event_stream(),

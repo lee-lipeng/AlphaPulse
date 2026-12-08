@@ -52,15 +52,16 @@ async def add_watchlist_item(req: WatchlistAddRequest) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    clean_group = req.group_name.strip() or "核心观察"
     async with c.db.session() as sess:
         exists = await sess.scalar(
             select(WatchlistItem).where(
                 WatchlistItem.symbol == norm.standard,
-                WatchlistItem.group_name == req.group_name,
+                WatchlistItem.group_name == clean_group,
             )
         )
         if exists:
-            raise HTTPException(status_code=409, detail=f"{norm.standard} 已在分组 [{req.group_name}] 中")
+            raise HTTPException(status_code=409, detail=f"{norm.standard} 已在分组 [{clean_group}] 中")
 
         sec_name = req.name.strip()
         if not sec_name or sec_name.upper() == norm.standard.upper() or sec_name.isdigit():
@@ -108,7 +109,7 @@ async def add_watchlist_item(req: WatchlistAddRequest) -> dict[str, Any]:
         item = WatchlistItem(
             symbol=norm.standard,
             name=sec_name,
-            group_name=req.group_name.strip() or "核心观察",
+            group_name=clean_group,
             note=req.note.strip(),
             alert_above=req.alert_above,
             alert_below=req.alert_below,

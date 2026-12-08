@@ -54,9 +54,10 @@ def _mask_channel_config(raw: dict[str, Any], secret_fields: set[str] | None = N
     sensitive = secret_fields or set(_SENSITIVE_FIELDS)
     out: dict[str, Any] = {}
     for k, v in raw.items():
+        if k.startswith("has_"):
+            continue
         if k in sensitive and isinstance(v, str) and v:
             out[k] = SecretCipher.mask(v)
-            out[f"has_{k}"] = True
         else:
             out[k] = v
     return out
@@ -80,13 +81,17 @@ async def list_channels() -> dict[str, Any]:
     for r in rows:
         decrypted = json.loads(c.cipher.decrypt(r.encrypted_config) or "{}") if r.encrypted_config else {}
         notifier = c.notifier_dispatcher.get_notifier(r.channel_type)
+        secret_fields = _collect_secret_fields(notifier)
         items.append(
             {
                 "id": r.id,
                 "name": r.name,
                 "channel_type": r.channel_type,
                 "enabled": r.enabled,
-                "config": _mask_channel_config(decrypted, _collect_secret_fields(notifier)),
+                "config": _mask_channel_config(decrypted, secret_fields),
+                "configured_secrets": sorted(
+                    k for k in secret_fields if isinstance(decrypted.get(k), str) and decrypted.get(k)
+                ),
                 "topics": json.loads(r.topics_json or '["*"]'),
                 "min_priority": r.min_priority,
                 "updated_at": r.updated_at.isoformat(),
@@ -151,9 +156,16 @@ async def update_channel(channel_id: int, req: NotifyChannelUpsertRequest) -> di
             raise HTTPException(status_code=409, detail=f"渠道名称 [{clean_name}] 已存在")
 
         old_cfg = json.loads(c.cipher.decrypt(ch.encrypted_config) or "{}") if ch.encrypted_config else {}
-        merged = dict(old_cfg)
+        merged = {k: v for k, v in old_cfg.items() if not k.startswith("has_")}
         for k, v in req.config.items():
-            if k in secret_fields and (v is None or v == "" or "***" in str(v)):
+            if k.startswith("has_"):
+                continue
+            if k in secret_fields and (
+                v is None
+                or v == ""
+                or "*" in str(v)
+                or str(v) == SecretCipher.mask(str(old_cfg.get(k, "")))
+            ):
                 continue
             merged[k] = v
 
@@ -242,14 +254,25 @@ async def list_notify_logs(limit: int = Query(50, ge=1, le=200)) -> dict[str, An
     }
 
 
+_HHMM_PATTERN = r"^(?:[01]\d|2[0-3]):[0-5]\d$"
+_AUTOMATION_TIME_JOBS: tuple[tuple[str, str], ...] = (
+    ("auction_brief_time", "auto_auction_brief_push"),
+    ("personal_brief_time", "auto_personal_tactical_brief_push"),
+    ("daily_review_time", "auto_daily_review_push"),
+)
+
+
 class AutomationConfigPatch(BaseModel):
     """定时自动推送与预警规则配置更新。"""
 
     auction_brief_enabled: bool | None = None
+    auction_brief_time: str | None = Field(default=None, pattern=_HHMM_PATTERN)
     personal_brief_enabled: bool | None = None
+    personal_brief_time: str | None = Field(default=None, pattern=_HHMM_PATTERN)
     intraday_alert_enabled: bool | None = None
     intervention_threshold: float | None = Field(default=None, ge=40.0, le=95.0)
     daily_review_enabled: bool | None = None
+    daily_review_time: str | None = Field(default=None, pattern=_HHMM_PATTERN)
 
 
 class AlertRuleUpsertRequest(BaseModel):
@@ -271,8 +294,17 @@ async def get_automation_status() -> dict[str, Any]:
 
 @router.put("/automation")
 async def update_automation_config(req: AutomationConfigPatch) -> dict[str, Any]:
-    """保存定时推送任务开关与护盘监测预警阈值。"""
-    cfg = await get_container().automation_engine.save_config(req.model_dump(exclude_none=True))
+    """保存定时推送任务开关、执行时刻与护盘监测预警阈值。"""
+    c = get_container()
+    patch = req.model_dump(exclude_none=True)
+    cfg = await c.automation_engine.save_config(patch)
+    sched = getattr(c, "scheduler", None)
+    if sched is not None:
+        for time_key, job_id in _AUTOMATION_TIME_JOBS:
+            if time_key in patch and isinstance(cfg.get(time_key), str):
+                hh, mm = (int(x) for x in cfg[time_key].split(":", 1))
+                if sched.get_job(job_id) is not None:
+                    sched.reschedule_job(job_id, trigger="cron", hour=hh, minute=mm)
     return {"saved": True, "config": cfg}
 
 

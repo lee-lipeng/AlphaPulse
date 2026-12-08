@@ -10,13 +10,13 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.api.sse_utils import safe_json_dumps
 from app.container import get_container
 from app.engines.market_insight import build_deep_market_insight
 from app.providers.router import AllProvidersFailedError
@@ -181,7 +181,7 @@ async def stream_ai_daily_review(req: ReviewAIStreamRequest) -> StreamingRespons
             "gateway_mode": c.llm_config_mgr.current.gateway_mode,
             "trade_date": review_data["trade_date"],
         }
-        yield f"data: {json.dumps(meta_evt, ensure_ascii=False)}\n\n"
+        yield f"data: {safe_json_dumps(meta_evt)}\n\n"
         collected: list[str] = []
         question = (
             "请务必结合以上【当日结构化数据】与【multi_day_deep_insight 跨日多周期历史脉络】，"
@@ -202,7 +202,7 @@ async def stream_ai_daily_review(req: ReviewAIStreamRequest) -> StreamingRespons
                 tier=req.tier,
             ):
                 collected.append(delta)
-                yield f"data: {json.dumps({'type': 'delta', 'content': delta}, ensure_ascii=False)}\n\n"
+                yield f"data: {safe_json_dumps({'type': 'delta', 'content': delta})}\n\n"
             full_text = "".join(collected).strip()
             if full_text:
                 # 仅回写 ai_summary，不传入 user_note，彻底避免覆盖用户流式等待期间编辑保存的笔记
@@ -211,10 +211,10 @@ async def stream_ai_daily_review(req: ReviewAIStreamRequest) -> StreamingRespons
                     user_note=None,
                     ai_summary=full_text,
                 )
-            yield f"data: {json.dumps({'type': 'done'}, ensure_ascii=False)}\n\n"
+            yield f"data: {safe_json_dumps({'type': 'done'})}\n\n"
         except Exception as exc:  # noqa: BLE001
             err_evt = {"type": "error", "message": f"AI 复盘生成失败: {exc}"}
-            yield f"data: {json.dumps(err_evt, ensure_ascii=False)}\n\n"
+            yield f"data: {safe_json_dumps(err_evt)}\n\n"
 
     return StreamingResponse(
         _event_stream(),
