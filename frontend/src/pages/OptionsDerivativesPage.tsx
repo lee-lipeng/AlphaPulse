@@ -15,7 +15,6 @@ import {
   BarChart3,
   Database,
   Flame,
-  Info,
   RefreshCw,
   Scale,
   TrendingUp,
@@ -24,7 +23,6 @@ import {
   AutoRefreshControl,
   Button,
   DataState,
-  Notice,
   PageHeader,
   Panel,
   Segmented,
@@ -191,7 +189,7 @@ function OptionPcrQvixChart({
   if (merged.length === 0) {
     return (
       <div className="flex h-[220px] items-center justify-center text-xs text-faint">
-        暂无历史趋势数据，请点击右上角「同步回补历史」写入 DuckDB 数据湖
+        暂无历史趋势数据，可点击右上角「同步回补15日」获取
       </div>
     );
   }
@@ -315,7 +313,7 @@ function CffexInstHistoryChart({
   if (series.length === 0) {
     return (
       <div className="flex h-[220px] items-center justify-center text-xs text-faint">
-        暂无该机构多日持仓曲线，可点击顶部「同步回补历史」拉取近 15 日中金所数据
+        暂无该机构多日持仓曲线，可点击右上角「同步回补15日」获取
       </div>
     );
   }
@@ -565,7 +563,6 @@ export function OptionsDerivativesPage() {
   const [wallMode, setWallMode] = useState<WallChartMode>("oi_wall");
   const [chainTab, setChainTab] = useState<ChainTabMode>("t_chain");
   const [lhbTypeFilter, setLhbTypeFilter] = useState<string>("ALL");
-  const [showDisclosure, setShowDisclosure] = useState(true);
 
   const policy = useRefreshPolicy("options");
 
@@ -726,8 +723,6 @@ export function OptionsDerivativesPage() {
             <span>
               中金所持仓日：<strong className="num text-fg">{inst?.trade_date || "—"}</strong>
             </span>
-            <span>·</span>
-            <span>数据源：上交所 / 深交所 / 中金所 / 新浪期权链 / 东方财富（100% 零付费）</span>
           </span>
         }
       >
@@ -744,7 +739,7 @@ export function OptionsDerivativesPage() {
           size="sm"
           loading={syncMutation.isPending}
           onClick={() => syncMutation.mutate(15)}
-          title="拉取近 15 个交易日上交所/深交所期权统计、中金所 7 品种机构多空持仓与期权龙虎榜落入本地 DuckDB"
+          title="同步近 15 个交易日期权统计、中金所机构持仓与期权龙虎榜"
         >
           <Database className="h-3.5 w-3.5" />
           同步回补15日
@@ -756,12 +751,6 @@ export function OptionsDerivativesPage() {
           onRefresh={() => void overviewQuery.refetch()}
         />
       </PageHeader>
-
-      {showDisclosure && data?.disclosure && (
-        <Notice tone="info" onClose={() => setShowDisclosure(false)}>
-          <span className="text-xs leading-relaxed">{data.disclosure}</span>
-        </Notice>
-      )}
 
       {/* 顶部 6 格高密度 KPI 概览条 */}
       {overviewQuery.isLoading && !data ? (
@@ -794,7 +783,7 @@ export function OptionsDerivativesPage() {
                 / {mkt?.volume_pcr != null ? `${mkt.volume_pcr.toFixed(1)}%` : "—"}
               </span>
             </div>
-            <div className="mt-0.5 text-2xs text-faint">认沽/认购比（&gt;90%偏恐慌）</div>
+            <div className="mt-0.5 text-2xs text-faint">认沽 / 认购比</div>
           </div>
 
           <div className="panel p-3">
@@ -868,10 +857,10 @@ export function OptionsDerivativesPage() {
               title={
                 <span className="inline-flex items-center gap-1.5">
                   <BarChart3 className="h-3.5 w-3.5 text-accent" />
-                  9 大场内股票期权每日统计（点击行切换联动）
+                  9 大场内股票期权每日统计
                 </span>
               }
-              meta={`${data?.stats_trade_date || "最新"} · 沪深交易所官方`}
+              meta={data?.stats_trade_date || "最新"}
             >
               <div className="overflow-x-auto">
                 <table className="dt w-full text-[11px]">
@@ -1379,12 +1368,6 @@ export function OptionsDerivativesPage() {
                 ]}
               />
             )}
-            {chainTab === "t_chain" && (
-              <span className="inline-flex items-center gap-1 text-2xs text-faint">
-                <Info className="h-3 w-3" />
-                左侧认购 Call · 中间行权价（高亮为平值附近）· 右侧认沽 Put
-              </span>
-            )}
           </div>
 
           {chainTab === "t_chain" && (
@@ -1551,8 +1534,7 @@ export function OptionsDerivativesPage() {
             <div className="overflow-x-auto">
               <div className="flex items-center justify-between bg-canvas/40 px-3 py-1.5 text-2xs text-faint">
                 <span>
-                  东方财富期权龙虎榜 · 标的：{data?.option_lhb?.underlying_name}（
-                  {data?.option_lhb?.underlying}）
+                  标的：{data?.option_lhb?.underlying_name}（{data?.option_lhb?.underlying}）
                 </span>
                 <span>披露交易日：{data?.option_lhb?.trade_date || "—"}</span>
               </div>

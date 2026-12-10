@@ -425,8 +425,6 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
                     </div>
                   )}
               </div>
-
-              <div className="text-2xs leading-relaxed text-faint">{d.disclosure}</div>
             </div>
           </div>
         </div>
