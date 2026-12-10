@@ -123,7 +123,7 @@ export function TechnicalPage() {
     queryKey: ["kline", symbol, period, adjust, 240],
     queryFn: ({ signal }) => api.getKline(symbol, adjust, 240, false, period, { signal }),
     placeholderData: keepPreviousData,
-    staleTime: 20_000,
+    staleTime: period === "1m" ? 5_000 : 20_000,
     refetchInterval: techRefresh.intervalMs,
   });
 
@@ -132,7 +132,7 @@ export function TechnicalPage() {
     queryFn: ({ signal }) => api.getKline(symbol, adjust, 180, false, secondaryPeriod, { signal }),
     enabled: splitView && secondaryPeriod !== period,
     placeholderData: keepPreviousData,
-    staleTime: 25_000,
+    staleTime: secondaryPeriod === "1m" ? 5_000 : 25_000,
     refetchInterval: splitView && secondaryPeriod !== period ? techRefresh.intervalMs : false,
   });
 
@@ -204,6 +204,17 @@ export function TechnicalPage() {
       (data.symbol.toUpperCase() === normRouteSym ||
         (normRouteSym.length === 6 && data.symbol.toUpperCase().startsWith(normRouteSym)))
   );
+  // keepPreviousData 在同股切换周期（如 日K -> 分时）期间可能短暂保留旧周期响应，
+  // 必须以响应自身声明的 period 渲染，防止把日K数据塞入 1m 分时槽位过滤为空而塌陷闪烁。
+  const effectivePeriod: KlinePeriod = isCurrentData && data?.period ? data.period : period;
+  const secondaryData = secondaryKlineQuery.data;
+  const isCurrentSecondaryData = Boolean(
+    secondaryData &&
+      (secondaryData.symbol.toUpperCase() === normRouteSym ||
+        (normRouteSym.length === 6 && secondaryData.symbol.toUpperCase().startsWith(normRouteSym)))
+  );
+  const effectiveSecondaryPeriod: KlinePeriod =
+    isCurrentSecondaryData && secondaryData?.period ? secondaryData.period : secondaryPeriod;
   const currentSymbol = isCurrentData && data ? data.symbol : normRouteSym;
 
   // 实时行情推送覆盖快照，盯盘时现价与五档实时跳动
@@ -1034,9 +1045,9 @@ export function TechnicalPage() {
           }`}
         >
           <DataState
-            loading={klineQuery.isLoading && !data}
-            error={!data ? klineQuery.error : null}
-            empty={Boolean(data && data.bars.length === 0)}
+            loading={(klineQuery.isLoading && !data) || (!isCurrentData && klineQuery.isFetching)}
+            error={!isCurrentData ? klineQuery.error : null}
+            empty={Boolean(isCurrentData && data && data.bars.length === 0)}
             emptyText="当前标的暂无该周期 K 线数据"
             onRetry={() => void klineQuery.refetch()}
             skeleton={
@@ -1045,9 +1056,9 @@ export function TechnicalPage() {
               </div>
             }
           >
-            {data && (
+            {isCurrentData && data && (
               <div className="space-y-3">
-                {replayOpen && period === "day" && (
+                {replayOpen && period === "day" && effectivePeriod === "day" && (
                   <Suspense
                     fallback={
                       <div className="panel flex h-40 items-center justify-center text-xs text-faint">
@@ -1072,18 +1083,18 @@ export function TechnicalPage() {
                 }`}
               >
                 <div className="min-w-0 flex-1">
-                  <ErrorBoundary resetKey={`${currentSymbol}-${period}-${adjust}`}>
+                  <ErrorBoundary resetKey={`${currentSymbol}-${effectivePeriod}-${adjust}`}>
                     <CandlestickWorkspace
                       symbol={currentSymbol}
                       bars={data.bars}
                       indicators={data.indicators}
                       pluginIndicators={data.plugin_indicators}
-                      period={period}
+                      period={effectivePeriod}
                       overlay={overlay}
                       subChart={subChart}
                       subChart2={subChart2}
                       precision={priceDigits}
-                      prevClose={q?.prev_close || data.quote?.prev_close}
+                      prevClose={q?.prev_close || data.quote?.prev_close || data.prev_close || undefined}
                       upLimit={data.up_limit}
                       downLimit={data.down_limit}
                       events={data.news_events}
@@ -1257,25 +1268,25 @@ export function TechnicalPage() {
                       <div className="panel flex h-[540px] items-center justify-center text-xs text-faint">
                         请选择与主周期不同的副屏周期以开启联屏对照
                       </div>
-                    ) : secondaryKlineQuery.data ? (
+                    ) : isCurrentSecondaryData && secondaryData ? (
                       <CandlestickWorkspace
                         symbol={currentSymbol}
-                        bars={secondaryKlineQuery.data.bars}
-                        indicators={secondaryKlineQuery.data.indicators}
-                        pluginIndicators={secondaryKlineQuery.data.plugin_indicators}
-                        period={secondaryPeriod}
+                        bars={secondaryData.bars}
+                        indicators={secondaryData.indicators}
+                        pluginIndicators={secondaryData.plugin_indicators}
+                        period={effectiveSecondaryPeriod}
                         overlay={overlay}
                         subChart={subChart}
                         subChart2="none"
                         precision={priceDigits}
-                        prevClose={q?.prev_close || secondaryKlineQuery.data.quote?.prev_close}
-                        upLimit={secondaryKlineQuery.data.up_limit}
-                        downLimit={secondaryKlineQuery.data.down_limit}
-                        volFlags={secondaryKlineQuery.data.vol_flags}
-                        candleTags={secondaryKlineQuery.data.candle_tags}
-                        tdSeq={secondaryKlineQuery.data.td_seq}
-                        unfilledGaps={secondaryKlineQuery.data.unfilled_gaps}
-                        divergences={secondaryKlineQuery.data.divergences}
+                        prevClose={q?.prev_close || secondaryData.quote?.prev_close || secondaryData.prev_close || undefined}
+                        upLimit={secondaryData.up_limit}
+                        downLimit={secondaryData.down_limit}
+                        volFlags={secondaryData.vol_flags}
+                        candleTags={secondaryData.candle_tags}
+                        tdSeq={secondaryData.td_seq}
+                        unfilledGaps={secondaryData.unfilled_gaps}
+                        divergences={secondaryData.divergences}
                         refreshing={secondaryKlineQuery.isFetching}
                       />
                     ) : (

@@ -29,6 +29,12 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { getChartTokens, getDynamicChartPalette } from "../../lib/chartTokens";
+import {
+  CANONICAL_1M_HHMM,
+  computeIntradayAxisMeta,
+  INTRADAY_MARGIN_RATIO,
+  normalizeIntraday1mBars,
+} from "../../lib/intradayChart";
 import { buildLwChartOptions } from "../../lib/lwChartOptions";
 import { formatAmount, formatPct, formatPrice, trendClass } from "../../lib/format";
 import { useSettings } from "../../stores/settings";
@@ -124,7 +130,6 @@ const ALL_MA_KEYS = ["ma5", "ma10", "ma20", "ma30", "ma60", "ma120", "ma250"] as
 type MaKey = (typeof ALL_MA_KEYS)[number];
 
 const FIB_RATIOS = [0, 0.236, 0.382, 0.5, 0.618, 1];
-const INTRADAY_MARGIN_RATIO = 0.006;
 
 function toChartTime(rawTime: string): Time {
   const s = rawTime.trim();
@@ -139,18 +144,6 @@ function toChartTime(rawTime: string): Time {
   }
   return s.slice(0, 10) as Time;
 }
-
-/** 生成 A 股单日标准 241 个连续竞价分钟标签（09:30~11:30 共 121 槽 + 13:01~15:00 共 120 槽） */
-const CANONICAL_1M_HHMM: readonly string[] = (() => {
-  const list: string[] = [];
-  for (let mins = 9 * 60 + 30; mins <= 11 * 60 + 30; mins++) {
-    list.push(`${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`);
-  }
-  for (let mins = 13 * 60 + 1; mins <= 15 * 60; mins++) {
-    list.push(`${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`);
-  }
-  return list;
-})();
 
 /**
  * 构建带 WhitespaceData 占位的折线序列数据：
@@ -343,106 +336,37 @@ export function CandlestickWorkspace({
     let safeCandleTags: Array<"limit_up" | "broken_board" | "limit_down" | null> = [];
     let safeTdSeq: Array<number | null> = [];
 
-    if (period === "1m" && indexed.length > 0) {
+    if (period === "1m" && bars.length > 0) {
       // 严格按 A 股 241 分钟标准槽位对齐（09:30=槽0, 10:30=槽60, 11:30=槽120, 14:00=槽180, 15:00=槽240）
-      const lastNormTime = indexed[indexed.length - 1].bar.time.replace("T", " ");
-      const sessionDate = lastNormTime.slice(0, 10);
-      const byHhMm = new Map<string, { bar: KlineBar; origIdx: number }>();
-
-      for (const entry of indexed) {
-        const normT = entry.bar.time.replace("T", " ");
-        if (!normT.startsWith(sessionDate)) continue;
-        const hhmm = normT.slice(11, 16);
-        if (!hhmm || hhmm < "09:30" || hhmm > "15:00") continue;
-        if (hhmm > "11:30" && hhmm < "13:00") continue;
-        if (hhmm === "13:00") {
-          // 13:00 午盘开盘点归并至 13:01 首分钟槽位，保持上/下午严格 121+120 对称比例
-          const existing1301 = byHhMm.get("13:01");
-          if (existing1301) {
-            byHhMm.set("13:01", {
-              origIdx: existing1301.origIdx,
-              bar: {
-                ...existing1301.bar,
-                open: entry.bar.open,
-                high: Math.max(entry.bar.high, existing1301.bar.high),
-                low: Math.min(entry.bar.low, existing1301.bar.low),
-                volume: entry.bar.volume + existing1301.bar.volume,
-                amount: entry.bar.amount + existing1301.bar.amount,
-              },
-            });
-          } else {
-            byHhMm.set("13:01", {
-              origIdx: entry.origIdx,
-              bar: { ...entry.bar, time: `${sessionDate} 13:01` },
-            });
-          }
-          continue;
-        }
-        byHhMm.set(hhmm, { bar: entry.bar, origIdx: entry.origIdx });
-      }
-
-      allTimeline = CANONICAL_1M_HHMM.map((hhmm) => toChartTime(`${sessionDate} ${hhmm}`));
-      let lastSlotWithData = -1;
-      for (let s = CANONICAL_1M_HHMM.length - 1; s >= 0; s--) {
-        if (byHhMm.has(CANONICAL_1M_HHMM[s])) {
-          lastSlotWithData = s;
-          break;
-        }
-      }
-
-      if (lastSlotWithData >= 0) {
-        let firstKnownEntry: { bar: KlineBar; origIdx: number } | undefined;
-        for (let s = 0; s <= lastSlotWithData; s++) {
-          const hit = byHhMm.get(CANONICAL_1M_HHMM[s]);
-          if (hit) {
-            firstKnownEntry = hit;
-            break;
-          }
-        }
-        const slotOrigIndices: Array<number | null> = [];
-        let prevCloseCarry = firstKnownEntry
-          ? firstKnownEntry.bar.open > 0
-            ? firstKnownEntry.bar.open
-            : firstKnownEntry.bar.close
-          : 0;
-
-        for (let s = 0; s <= lastSlotWithData; s++) {
-          const hhmm = CANONICAL_1M_HHMM[s];
+      const normalized = normalizeIntraday1mBars(bars, indicators.vwap, propPrevClose);
+      if (normalized.sessionDate && normalized.bars.length > 0) {
+        allTimeline = CANONICAL_1M_HHMM.map((hhmm) =>
+          toChartTime(`${normalized.sessionDate} ${hhmm}`)
+        );
+        for (let s = 0; s < normalized.bars.length; s++) {
           const ct = allTimeline[s];
-          const hit = byHhMm.get(hhmm);
-          if (hit) {
-            prevCloseCarry = hit.bar.close;
-            safeBars.push({ ...hit.bar, time: `${sessionDate} ${hhmm}` });
-            slotOrigIndices.push(hit.origIdx);
-          } else {
-            safeBars.push({
-              time: `${sessionDate} ${hhmm}`,
-              open: prevCloseCarry,
-              high: prevCloseCarry,
-              low: prevCloseCarry,
-              close: prevCloseCarry,
-              volume: 0,
-              amount: 0,
-            });
-            slotOrigIndices.push(null);
-          }
+          safeBars.push(normalized.bars[s]);
           chartTimes.push(ct);
-          chartKeyToIdx.set(String(ct), safeBars.length - 1);
+          chartKeyToIdx.set(String(ct), s);
         }
-
         for (const [k, arr] of Object.entries(indicators)) {
-          let lastIndVal: number | null = null;
-          safeIndicators[k] = slotOrigIndices.map((origIdx) => {
-            if (origIdx !== null) {
-              lastIndVal = arr[origIdx] ?? lastIndVal;
-              return arr[origIdx] ?? null;
-            }
-            return k === "vwap" ? lastIndVal : null;
-          });
+          if (k === "vwap") {
+            safeIndicators[k] = normalized.cleanVwap;
+            continue;
+          }
+          safeIndicators[k] = normalized.slotOrigIndices.map((origIdx) =>
+            origIdx !== null ? arr[origIdx] ?? null : null
+          );
         }
-        safeVolFlags = slotOrigIndices.map((idx) => (idx !== null ? volFlags[idx] ?? null : null));
-        safeCandleTags = slotOrigIndices.map((idx) => (idx !== null ? candleTags[idx] ?? null : null));
-        safeTdSeq = slotOrigIndices.map((idx) => (idx !== null ? tdSeq[idx] ?? null : null));
+        safeVolFlags = normalized.slotOrigIndices.map((idx) =>
+          idx !== null ? volFlags[idx] ?? null : null
+        );
+        safeCandleTags = normalized.slotOrigIndices.map((idx) =>
+          idx !== null ? candleTags[idx] ?? null : null
+        );
+        safeTdSeq = normalized.slotOrigIndices.map((idx) =>
+          idx !== null ? tdSeq[idx] ?? null : null
+        );
       }
     } else {
       const seen = new Set<string>();
@@ -485,67 +409,19 @@ export function CandlestickWorkspace({
       rawSeenDates,
       eventMap,
     };
-  }, [bars, indicators, events, volFlags, candleTags, tdSeq, period]);
+  }, [bars, indicators, events, volFlags, candleTags, tdSeq, period, propPrevClose]);
 
   // 同花顺规范分时对称坐标轴元数据（昨收严格居中 50%，涨停贴最顶边，跌停贴最底边，左价右涨跌幅）
   const intradayAxisMeta = useMemo(() => {
     if (period !== "1m" || safeData.safeBars.length === 0) return null;
-    const { safeBars, safeIndicators } = safeData;
-    const refPrev =
-      propPrevClose && propPrevClose > 0
-        ? propPrevClose
-        : safeBars[0]?.open || safeBars[0]?.close || 0;
-    if (refPrev <= 0) return null;
-
-    let maxDev = 0;
-    for (let i = 0; i < safeBars.length; i++) {
-      const b = safeBars[i];
-      maxDev = Math.max(
-        maxDev,
-        Math.abs(b.high - refPrev),
-        Math.abs(b.low - refPrev),
-        Math.abs(b.close - refPrev)
-      );
-      const vw = safeIndicators.vwap?.[i];
-      if (vw != null && vw > 0 && vw >= refPrev * 0.7 && vw <= refPrev * 1.3) {
-        maxDev = Math.max(maxDev, Math.abs(vw - refPrev));
-      }
-    }
-
-    const hasLimits = Boolean(
-      upLimit && downLimit && upLimit > refPrev && downLimit < refPrev
-    );
-    const limitHalf = hasLimits
-      ? Math.max(upLimit! - refPrev, refPrev - downLimit!)
-      : Number.POSITIVE_INFINITY;
-    const minHalf = refPrev * 0.01;
-    const snapToLimit = Boolean(hasLimits && maxDev >= limitHalf * 0.92);
-    const half = snapToLimit
-      ? limitHalf
-      : Math.min(Math.max(maxDev, minHalf), limitHalf);
-
-    const upper = refPrev + half;
-    const lower = Math.max(0.01, refPrev - half);
-    const topLabelPrice = snapToLimit && upLimit ? upLimit : upper;
-    const bottomLabelPrice = snapToLimit && downLimit ? downLimit : lower;
-    const topPct = ((topLabelPrice - refPrev) / refPrev) * 100;
-    const bottomPct = ((bottomLabelPrice - refPrev) / refPrev) * 100;
-    const midHalfPct = (half / refPrev) * 50;
-
-    return {
-      refPrev,
-      upper,
-      lower,
-      half,
-      snapToLimit,
-      topLabelPrice,
-      upperQuarterPrice: refPrev + half * 0.5,
-      lowerQuarterPrice: refPrev - half * 0.5,
-      bottomLabelPrice,
-      topPct,
-      midHalfPct,
-      bottomPct,
-    };
+    return computeIntradayAxisMeta({
+      bars: safeData.safeBars,
+      cleanVwap: safeData.safeIndicators.vwap,
+      prevClose: propPrevClose,
+      upLimit,
+      downLimit,
+      marginRatio: INTRADAY_MARGIN_RATIO,
+    });
   }, [period, safeData, propPrevClose, upLimit, downLimit]);
 
   useEffect(() => {
@@ -571,7 +447,7 @@ export function CandlestickWorkspace({
     const palette = getDynamicChartPalette(tokens);
     const isIntraday = period === "1m" || period.endsWith("m");
     const isMinuteLine = period === "1m";
-    const width = mainRef.current.clientWidth;
+    const width = Math.max(240, mainRef.current.clientWidth || stackWrapRef.current?.clientWidth || 0);
 
     const hasSub2 = subChart2 !== "none" && Boolean(sub2Ref.current);
     const mainChart: IChartApi = createChart(
@@ -580,7 +456,9 @@ export function CandlestickWorkspace({
         showTimeScale: false,
         showVertCrosshair: false,
         hideHorzGrid: isMinuteLine,
+        hideVertGrid: isMinuteLine,
         hideRightAxisTicks: isMinuteLine,
+        lockViewport: isMinuteLine,
       })
     );
     mainChartApiRef.current = mainChart;
@@ -589,6 +467,8 @@ export function CandlestickWorkspace({
       buildLwChartOptions(width, 104, isIntraday, {
         showTimeScale: false,
         showVertCrosshair: false,
+        hideVertGrid: isMinuteLine,
+        lockViewport: isMinuteLine,
       })
     );
     const subChartApi: IChartApi = createChart(
@@ -596,6 +476,8 @@ export function CandlestickWorkspace({
       buildLwChartOptions(width, 146, isIntraday, {
         showTimeScale: !hasSub2,
         showVertCrosshair: false,
+        hideVertGrid: isMinuteLine,
+        lockViewport: isMinuteLine,
       })
     );
     const sub2ChartApi: IChartApi | null =
@@ -605,6 +487,8 @@ export function CandlestickWorkspace({
             buildLwChartOptions(width, 134, isIntraday, {
               showTimeScale: true,
               showVertCrosshair: false,
+              hideVertGrid: isMinuteLine,
+              lockViewport: isMinuteLine,
             })
           )
         : null;
@@ -626,25 +510,21 @@ export function CandlestickWorkspace({
             },
           })
         : undefined;
+      // 刚开盘仅有 1 根分时点时启用圆点标记，避免线段长度为 0 导致主图空白
+      const isSingleIntradayPoint = safeBars.length === 1;
 
       // 先绘制暖金黄分时均价线（VWAP），再绘制纯白/高对比分时价格线使其始终压在均价线上方（指数无 VWAP 自动跳过）
-      if (safeIndicators.vwap) {
-        const cleanVwap = safeBars.map((b, i) => {
-          const v = safeIndicators.vwap?.[i];
-          if (v == null || v <= 0) return null;
-          if (b.close > 0 && (v < b.close * 0.7 || v > b.close * 1.3)) return null;
-          return v;
+      if (safeIndicators.vwap && safeIndicators.vwap.some((v) => v != null)) {
+        const vwapSeries = mainChart.addLineSeries({
+          color: palette.vwap,
+          lineWidth: 2,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          pointMarkersVisible: isSingleIntradayPoint,
+          pointMarkersRadius: 3,
+          autoscaleInfoProvider: autoscaleFn,
         });
-        if (cleanVwap.some((v) => v != null)) {
-          const vwapSeries = mainChart.addLineSeries({
-            color: palette.vwap,
-            lineWidth: 2,
-            priceLineVisible: false,
-            lastValueVisible: false,
-            autoscaleInfoProvider: autoscaleFn,
-          });
-          vwapSeries.setData(buildLineData(allTimeline, cleanVwap));
-        }
+        vwapSeries.setData(buildLineData(allTimeline, safeIndicators.vwap));
       }
 
       const priceLine = mainChart.addAreaSeries({
@@ -654,6 +534,8 @@ export function CandlestickWorkspace({
         lineWidth: 2,
         priceLineVisible: false,
         lastValueVisible: false,
+        pointMarkersVisible: isSingleIntradayPoint,
+        pointMarkersRadius: 3,
         autoscaleInfoProvider: autoscaleFn,
         priceFormat: {
           type: "price",
@@ -1515,6 +1397,35 @@ export function CandlestickWorkspace({
     // 4. 全周期（分时 / 5m~60m / 日K / 周K / 月K）多窗格时间轴与同花顺式「一线贯通全图」实线十字游标双向同步
     const allCharts: IChartApi[] = syncPanes.map((p) => p.chart);
 
+    // 关键修复：Lightweight Charts 的 DataLayer 会过滤 WhitespaceData，盘中仅 1..N 根分时时
+    // baseIndex 会停留在 N-1 而非 240，与 fixRightEdge:true 冲突会把整条分时线推到画布最右侧！
+    // 在每个分时窗格挂载一条不可见且独立叠加轴（priceScaleId:""）的全天 241 槽时间锚点序列，
+    // 不影响任何绘制与 Y 轴自动缩放，却能将全部窗格 baseIndex 严格锁定在 240（15:00）。
+    if (isMinuteLine && allTimeline.length > 0) {
+      const anchorData = allTimeline.map((time) => ({ time, value: 0 }));
+      allCharts.forEach((ch) => {
+        const anchor = ch.addLineSeries({
+          visible: false,
+          priceScaleId: "",
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        });
+        anchor.setData(anchorData);
+      });
+    }
+
+    let syncingRange = false;
+    const fitIntradayCharts = () => {
+      if (!isMinuteLine) return;
+      syncingRange = true;
+      try {
+        allCharts.forEach((ch) => ch.timeScale().fitContent());
+      } finally {
+        syncingRange = false;
+      }
+    };
+
     const equalizeRightAxisWidths = () => {
       let maxAxisW = 74;
       for (const ch of allCharts) {
@@ -1525,21 +1436,23 @@ export function CandlestickWorkspace({
         ch.applyOptions({ rightPriceScale: { minimumWidth: maxAxisW } })
       );
       setRightAxisW((prev) => (prev === maxAxisW ? prev : maxAxisW));
+      fitIntradayCharts();
     };
 
-    let syncingRange = false;
-    allCharts.forEach((srcChart, srcIdx) => {
-      srcChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
-        if (syncingRange || !range) return;
-        syncingRange = true;
-        allCharts.forEach((dstChart, dstIdx) => {
-          if (dstIdx !== srcIdx) {
-            dstChart.timeScale().setVisibleLogicalRange(range);
-          }
+    if (!isMinuteLine) {
+      allCharts.forEach((srcChart, srcIdx) => {
+        srcChart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+          if (syncingRange || !range) return;
+          syncingRange = true;
+          allCharts.forEach((dstChart, dstIdx) => {
+            if (dstIdx !== srcIdx) {
+              dstChart.timeScale().setVisibleLogicalRange(range);
+            }
+          });
+          syncingRange = false;
         });
-        syncingRange = false;
       });
-    });
+    }
 
     const hideGuideLine = () => {
       if (guideLineRef.current) {
@@ -1547,16 +1460,25 @@ export function CandlestickWorkspace({
       }
     };
 
+    const getPlotMaxWidth = () => {
+      const tsW = mainChart.timeScale().width();
+      if (tsW > 0) return tsW;
+      const boxW = mainRef.current?.clientWidth ?? stackWrapRef.current?.clientWidth ?? 0;
+      const axisW = Math.ceil(mainChart.priceScale("right").width());
+      return Math.max(0, boxW - axisW);
+    };
+
     const showGuideLineAtTime = (targetTime: Time) => {
       const coordX = mainChart.timeScale().timeToCoordinate(targetTime);
-      const plotMaxW = mainChart.timeScale().width();
+      const plotMaxW = getPlotMaxWidth();
       if (
         guideLineRef.current &&
         coordX !== null &&
-        coordX >= 0 &&
-        (plotMaxW <= 0 || coordX <= plotMaxW)
+        coordX >= -1 &&
+        (plotMaxW <= 0 || coordX <= plotMaxW + 1)
       ) {
-        guideLineRef.current.style.transform = `translate3d(${Math.round(coordX)}px, 0, 0)`;
+        const clampedX = Math.max(0, plotMaxW > 0 ? Math.min(plotMaxW, coordX) : coordX);
+        guideLineRef.current.style.transform = `translate3d(${Math.round(clampedX)}px, 0, 0)`;
         guideLineRef.current.style.opacity = "1";
       } else {
         hideGuideLine();
@@ -1582,7 +1504,7 @@ export function CandlestickWorkspace({
       if (!stackWrapRef.current || syncingCrosshair || safeBars.length === 0) return;
       const rect = stackWrapRef.current.getBoundingClientRect();
       const relX = clientX - rect.left;
-      const plotMaxW = mainChart.timeScale().width();
+      const plotMaxW = getPlotMaxWidth();
       if (relX < 0 || (plotMaxW > 0 && relX > plotMaxW)) {
         clearAllCrosshairs();
         return;
@@ -1705,6 +1627,8 @@ export function CandlestickWorkspace({
     } else if (!isIntraday && safeBars.length > 105) {
       const range = { from: safeBars.length - 100, to: safeBars.length + 3 };
       allCharts.forEach((ch) => ch.timeScale().setVisibleLogicalRange(range));
+    } else if (isMinuteLine) {
+      fitIntradayCharts();
     } else {
       allCharts.forEach((ch) => ch.timeScale().fitContent());
     }
@@ -1807,7 +1731,7 @@ export function CandlestickWorkspace({
     period === "1m"
       ? propPrevClose && propPrevClose > 0
         ? propPrevClose
-        : 0
+        : intradayAxisMeta?.refPrev ?? 0
       : activeBar && activeIdx > 0
         ? safeBars[activeIdx - 1].close
         : propPrevClose && propPrevClose > 0
@@ -2293,24 +2217,38 @@ export function CandlestickWorkspace({
               style={{ right: rightAxisW }}
               className="num pointer-events-none absolute inset-y-0 left-0 z-[4] text-[11px]"
             >
-              {/* 上四分位与下四分位对称细网格线 + 正中 50% 昨收基准虚线 */}
+              {/* 竖向交易时段网格线（10:30=25% · 11:30/13:00午休分界=50% · 14:00=75%） */}
+              <div
+                style={{ left: "25%", borderLeftColor: livePalette.gridLine }}
+                className="absolute inset-y-0 border-l"
+              />
+              <div
+                style={{ left: "50%", borderLeftColor: "var(--color-line)" }}
+                className="absolute inset-y-0 border-l border-dashed"
+              />
+              <div
+                style={{ left: "75%", borderLeftColor: livePalette.gridLine }}
+                className="absolute inset-y-0 border-l"
+              />
+
+              {/* 上四分位与下四分位对称细网格线 + 精确昨收基准虚线 */}
               <div
                 style={{
-                  top: `${(INTRADAY_MARGIN_RATIO + (1 - 2 * INTRADAY_MARGIN_RATIO) * 0.25) * 100}%`,
+                  top: `${intradayAxisMeta.upperQuarterPct}%`,
                   borderTopColor: livePalette.gridLine,
                 }}
                 className="absolute inset-x-0 border-t"
               />
               <div
                 style={{
-                  top: "50%",
+                  top: `${intradayAxisMeta.prevLinePct}%`,
                   borderTopColor: "var(--color-line-strong)",
                 }}
                 className="absolute inset-x-0 border-t border-dashed"
               />
               <div
                 style={{
-                  top: `${(INTRADAY_MARGIN_RATIO + (1 - 2 * INTRADAY_MARGIN_RATIO) * 0.75) * 100}%`,
+                  top: `${intradayAxisMeta.lowerQuarterPct}%`,
                   borderTopColor: livePalette.gridLine,
                 }}
                 className="absolute inset-x-0 border-t"
@@ -2329,7 +2267,7 @@ export function CandlestickWorkspace({
               {/* 上半区中位（+1/2 幅度） */}
               <div
                 style={{
-                  top: `${(INTRADAY_MARGIN_RATIO + (1 - 2 * INTRADAY_MARGIN_RATIO) * 0.25) * 100}%`,
+                  top: `${intradayAxisMeta.upperQuarterPct}%`,
                 }}
                 className="absolute inset-x-1.5 -translate-y-1/2 flex items-center justify-between text-2xs leading-none opacity-80"
               >
@@ -2337,12 +2275,16 @@ export function CandlestickWorkspace({
                   {formatPrice(intradayAxisMeta.upperQuarterPrice, precision)}
                 </span>
                 <span className="rounded-[2px] bg-panel/75 px-1 up">
-                  +{intradayAxisMeta.midHalfPct.toFixed(2)}%
+                  {intradayAxisMeta.upperQuarterPctChg >= 0 ? "+" : ""}
+                  {intradayAxisMeta.upperQuarterPctChg.toFixed(2)}%
                 </span>
               </div>
 
-              {/* 正中 50%：昨收中轴（左昨收价 · 右 0.00%） */}
-              <div className="absolute inset-x-1.5 top-1/2 -translate-y-1/2 flex items-center justify-between leading-none">
+              {/* 昨收中轴（左昨收价 · 右 0.00%） */}
+              <div
+                style={{ top: `${intradayAxisMeta.prevLinePct}%` }}
+                className="absolute inset-x-1.5 -translate-y-1/2 flex items-center justify-between leading-none"
+              >
                 <span className="rounded-[2px] bg-panel/85 px-1 text-muted">
                   {formatPrice(intradayAxisMeta.refPrev, precision)}
                 </span>
@@ -2352,7 +2294,7 @@ export function CandlestickWorkspace({
               {/* 下半区中位（-1/2 幅度） */}
               <div
                 style={{
-                  top: `${(INTRADAY_MARGIN_RATIO + (1 - 2 * INTRADAY_MARGIN_RATIO) * 0.75) * 100}%`,
+                  top: `${intradayAxisMeta.lowerQuarterPct}%`,
                 }}
                 className="absolute inset-x-1.5 -translate-y-1/2 flex items-center justify-between text-2xs leading-none opacity-80"
               >
@@ -2360,7 +2302,8 @@ export function CandlestickWorkspace({
                   {formatPrice(intradayAxisMeta.lowerQuarterPrice, precision)}
                 </span>
                 <span className="rounded-[2px] bg-panel/75 px-1 down">
-                  -{intradayAxisMeta.midHalfPct.toFixed(2)}%
+                  {intradayAxisMeta.lowerQuarterPctChg > 0 ? "+" : ""}
+                  {intradayAxisMeta.lowerQuarterPctChg.toFixed(2)}%
                 </span>
               </div>
 
@@ -2370,6 +2313,7 @@ export function CandlestickWorkspace({
                   {formatPrice(intradayAxisMeta.bottomLabelPrice, precision)}
                 </span>
                 <span className="rounded-[2px] bg-panel/80 px-1 py-0.5 font-medium down">
+                  {intradayAxisMeta.bottomPct > 0 ? "+" : ""}
                   {intradayAxisMeta.bottomPct.toFixed(2)}%
                 </span>
               </div>
@@ -2377,17 +2321,25 @@ export function CandlestickWorkspace({
           )}
         </div>
 
-        {/* 分时专属同花顺式开休市关键时间刻度带（09:30 · 11:30/13:00 · 15:00） */}
+        {/* 分时专属同花顺式开休市关键时间刻度带（严格按 0%/25%/50%/75%/100% 像素对齐 241 槽位） */}
         {period === "1m" && (
-          <div
-            style={{ paddingRight: rightAxisW }}
-            className="num flex items-center justify-between border-t border-line bg-panel px-1.5 py-0.5 text-2xs text-faint"
-          >
-            <span>09:30</span>
-            <span>10:30</span>
-            <span>11:30/13:00</span>
-            <span>14:00</span>
-            <span>15:00</span>
+          <div className="border-t border-line bg-panel py-0.5 text-2xs text-faint">
+            <div
+              style={{ marginRight: rightAxisW }}
+              className="num relative h-4 select-none"
+            >
+              <span className="absolute left-1 top-1/2 -translate-y-1/2">09:30</span>
+              <span className="absolute left-1/4 top-1/2 -translate-x-1/2 -translate-y-1/2">
+                10:30
+              </span>
+              <span className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+                11:30/13:00
+              </span>
+              <span className="absolute left-3/4 top-1/2 -translate-x-1/2 -translate-y-1/2">
+                14:00
+              </span>
+              <span className="absolute right-1 top-1/2 -translate-y-1/2">15:00</span>
+            </div>
           </div>
         )}
 

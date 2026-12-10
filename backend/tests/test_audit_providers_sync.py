@@ -819,3 +819,139 @@ async def test_w1_20_universe_cache_key_by_day_and_premarket_persist_skip(
     finally:
         await db.close()
         lake.close()
+
+
+@pytest.mark.asyncio
+async def test_intraday_1m_cache_day_isolation_and_prev_close_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1m 分时缓存按有效交易日隔离，且实时行情缺失时通过上一交易日收盘价兜底 prev_close 与涨跌停。"""
+    import polars as pl
+
+    from app.engines.technical import TechnicalEngine
+    from app.tools.facade import query_kline_with_indicators
+
+    lake = MarketDataLake(tmp_path / "lake_1m_iso.duckdb", tmp_path / "parquet")
+    lake.initialize()
+    db = DatabaseManager(f"sqlite+aiosqlite:///{(tmp_path / '1m_iso.db').as_posix()}")
+    await db.initialize()
+    try:
+        pm = PluginManager()
+        router = DataRouter(pm)
+        cache = MemoryTTLCache()
+        sync = MarketSyncService(router, lake, db, cache=cache)
+
+        d1 = date(2026, 12, 9)
+        d2 = date(2026, 12, 10)
+        calls = 0
+
+        async def _fake_period_bars(
+            symbol: str,
+            period: str = "1m",
+            count: int = 240,
+            is_index: bool = False,
+            adjust: str = "qfq",
+        ) -> tuple[list[dict[str, Any]], str]:
+            nonlocal calls
+            calls += 1
+            dt_prefix = d1.isoformat() if calls == 1 else d2.isoformat()
+            base_px = 10.0 if calls == 1 else 10.5
+            return (
+                [
+                    {
+                        "time": f"{dt_prefix} 09:30",
+                        "open": base_px,
+                        "high": base_px + 0.1,
+                        "low": base_px - 0.1,
+                        "close": base_px + 0.05,
+                        "volume": 10000.0,
+                        "amount": base_px * 10000.0,
+                        "vwap": base_px,
+                    }
+                ],
+                "stub_1m",
+            )
+
+        monkeypatch.setattr(router, "fetch_period_bars", _fake_period_bars)
+        monkeypatch.setattr("app.engines.market_sync.trading_calendar.is_market_live", lambda _now=None: True)
+
+        monkeypatch.setattr("app.engines.market_sync.trading_calendar.effective_data_trading_day", lambda _now=None: d1)
+        df1, _ = await sync.ensure_period_bars("000001.SZ", period="1m", limit=240)
+        assert calls == 1
+        assert str(df1["trade_date"][0]).startswith(d1.isoformat())
+
+        # 跨日切到 d2：不得继续复用 d1 的 1m 缓存
+        monkeypatch.setattr("app.engines.market_sync.trading_calendar.effective_data_trading_day", lambda _now=None: d2)
+        df2, _ = await sync.ensure_period_bars("000001.SZ", period="1m", limit=240)
+        assert calls == 2
+        assert str(df2["trade_date"][0]).startswith(d2.isoformat())
+
+        # 实时 quote 缺失时，query_kline_with_indicators 应使用上一交易日日线收盘价兜底 prev_close / up_limit / down_limit
+        async def _fail_spot(_syms: list[str]) -> tuple[list[QuoteSnapshot], str]:
+            raise RuntimeError("spot timeout")
+
+        day_df = pl.DataFrame(
+            [
+                {
+                    "trade_date": date(2026, 12, 8),
+                    "open": 9.8,
+                    "high": 10.1,
+                    "low": 9.7,
+                    "close": 9.9,
+                    "volume": 100_000.0,
+                    "amount": 990_000.0,
+                    "pct_chg": 0.5,
+                    "turnover_rate": 1.0,
+                    "adj_factor": 1.0,
+                },
+                {
+                    "trade_date": d1,
+                    "open": 9.9,
+                    "high": 10.2,
+                    "low": 9.85,
+                    "close": 10.0,
+                    "volume": 120_000.0,
+                    "amount": 1_200_000.0,
+                    "pct_chg": 1.01,
+                    "turnover_rate": 1.2,
+                    "adj_factor": 1.0,
+                },
+                {
+                    "trade_date": d2,
+                    "open": 10.5,
+                    "high": 10.7,
+                    "low": 10.4,
+                    "close": 10.6,
+                    "volume": 80_000.0,
+                    "amount": 848_000.0,
+                    "pct_chg": 6.0,
+                    "turnover_rate": 0.8,
+                    "adj_factor": 1.0,
+                },
+            ]
+        )
+
+        async def _stub_daily(*args: Any, **kwargs: Any) -> tuple[pl.DataFrame, str]:
+            return day_df, "stub_daily"
+
+        monkeypatch.setattr(router, "fetch_spot_quotes", _fail_spot)
+        monkeypatch.setattr(sync, "ensure_daily_bars", _stub_daily)
+
+        class _MiniContainer:
+            def __init__(self) -> None:
+                self.data_router = router
+                self.market_sync = sync
+                self.technical_engine = TechnicalEngine(pm)
+                self.db = db
+                self.lake = None
+                self.risk_engine = None
+                self.news_engine = None
+
+        res = await query_kline_with_indicators(_MiniContainer(), "000001.SZ", period="1m", limit=240)  # type: ignore[arg-type]
+        assert res["quote"] is None
+        assert res["prev_close"] == pytest.approx(10.0)
+        assert res["up_limit"] == pytest.approx(11.0)
+        assert res["down_limit"] == pytest.approx(9.0)
+    finally:
+        await db.close()
+        lake.close()

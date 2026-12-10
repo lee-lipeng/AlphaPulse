@@ -19,7 +19,9 @@ export function buildLwChartOptions(
     showTimeScale?: boolean;
     showVertCrosshair?: boolean;
     hideHorzGrid?: boolean;
+    hideVertGrid?: boolean;
     hideRightAxisTicks?: boolean;
+    lockViewport?: boolean;
   }
 ): DeepPartial<ChartOptions> {
   const t = getChartTokens();
@@ -57,7 +59,7 @@ export function buildLwChartOptions(
       },
     },
     grid: {
-      vertLines: { color: p.gridLine },
+      vertLines: opts?.hideVertGrid ? { visible: false } : { color: p.gridLine },
       horzLines: opts?.hideHorzGrid ? { visible: false } : { color: p.gridLine },
     },
     crosshair: {
@@ -82,6 +84,12 @@ export function buildLwChartOptions(
       minimumWidth: 74,
       ...(opts?.hideRightAxisTicks ? { textColor: "transparent" } : {}),
     },
+    ...(opts?.lockViewport
+      ? {
+          handleScroll: false,
+          handleScale: false,
+        }
+      : {}),
     timeScale: {
       visible: showTimeScale,
       borderColor: t.line,
@@ -89,6 +97,7 @@ export function buildLwChartOptions(
       secondsVisible: false,
       fixLeftEdge: isIntraday,
       fixRightEdge: isIntraday,
+      lockVisibleTimeRangeOnResize: isIntraday,
     },
     width,
     height,

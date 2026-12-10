@@ -230,6 +230,7 @@ export interface KlineResponse {
   period?: KlinePeriod;
   adjust: "qfq" | "hfq" | "none";
   bar_source: string;
+  prev_close?: number | null;
   up_limit?: number;
   down_limit?: number;
   amplitude_pct?: number | null;

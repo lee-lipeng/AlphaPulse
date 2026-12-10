@@ -396,11 +396,24 @@ async def query_kline_with_indicators(
         benchmark_symbol=bench_symbol,
     )
 
+    fallback_prev_close = 0.0
     if period != "day":
         try:
             day_df, _ = await container.market_sync.ensure_daily_bars(
                 norm.standard, limit=180, adjust="qfq", force_refresh=False
             )
+            if not day_df.is_empty() and "trade_date" in day_df.columns and "close" in day_df.columns:
+                session_date_str = ""
+                if analysis.get("bars"):
+                    session_date_str = str(analysis["bars"][-1].get("time") or "")[:10]
+                if not session_date_str:
+                    session_date_str = trading_calendar.effective_data_trading_day().isoformat()
+                day_dates = [str(d)[:10] for d in day_df["trade_date"].to_list()]
+                day_closes = day_df["close"].to_list()
+                for d_str, c_val in zip(reversed(day_dates), reversed(day_closes), strict=False):
+                    if d_str < session_date_str and c_val is not None and float(c_val) > 0:
+                        fallback_prev_close = round(float(c_val), 4)
+                        break
             if quote_obj is not None and not day_df.is_empty():
                 day_df = container.market_sync.fuse_live_quote_into_df(
                     day_df, quote_obj, is_index=norm.is_index, persist_post_market=False
@@ -499,15 +512,20 @@ async def query_kline_with_indicators(
         _scan_risk_fast(), _load_events_fast(), _load_concepts_fast()
     )
 
+    eff_prev_close = (
+        float(quote_obj.prev_close)
+        if quote_obj is not None and quote_obj.prev_close > 0
+        else fallback_prev_close
+    )
     up_limit = 0.0
     down_limit = 0.0
     amplitude_pct: float | None = None
     vwap_est: float | None = None
+    if eff_prev_close > 0 and not norm.is_index:
+        up_limit, down_limit = calc_limit_prices(
+            eff_prev_close, norm.standard, resolved_name
+        )
     if quote_obj and quote_obj.prev_close > 0:
-        if not norm.is_index:
-            up_limit, down_limit = calc_limit_prices(
-                quote_obj.prev_close, norm.standard, resolved_name
-            )
         if quote_obj.high > 0 and quote_obj.low > 0:
             amplitude_pct = round(
                 (quote_obj.high - quote_obj.low) / quote_obj.prev_close * 100.0, 2
@@ -531,6 +549,7 @@ async def query_kline_with_indicators(
         "period": period,
         "adjust": adjust,
         "bar_source": bar_source,
+        "prev_close": eff_prev_close if eff_prev_close > 0 else None,
         "up_limit": up_limit,
         "down_limit": down_limit,
         "amplitude_pct": amplitude_pct,

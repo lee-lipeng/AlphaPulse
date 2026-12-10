@@ -13,6 +13,11 @@ import { api } from "../../lib/api";
 import { getDynamicChartPalette } from "../../lib/chartTokens";
 import { buildChartTooltip } from "../../lib/echartsRegistry";
 import {
+  CANONICAL_1M_HHMM,
+  computeIntradayAxisMeta,
+  normalizeIntraday1mBars,
+} from "../../lib/intradayChart";
+import {
   boardLabel,
   formatAmount,
   formatPct,
@@ -45,65 +50,108 @@ function MiniIntradayChart({
   const domRef = useEChart(
     (t) => {
       if (bars.length === 0) return null;
-      const p = getDynamicChartPalette(t);
-      const times = bars.map((b) => (b.time.length > 10 ? b.time.slice(11, 16) : b.time));
-      const closes = bars.map((b) => b.close);
-      const vwapPts = (vwap || []).slice(0, bars.length).map((v, idx) => {
-        const refPx = closes[idx] || 0;
-        if (v == null || v <= 0) return null;
-        if (refPx > 0 && (v < refPx * 0.5 || v > refPx * 1.5)) return null;
-        return v;
-      });
+      const normalized = normalizeIntraday1mBars(bars, vwap, prevClose);
+      if (normalized.bars.length === 0) return null;
 
-      // A股标准对称分时坐标轴：以昨收为中轴对称展开，涨停贴顶、跌停贴底
-      const refPrev = prevClose && prevClose > 0 ? prevClose : bars[0]?.open || closes[0] || 0;
+      const p = getDynamicChartPalette(t);
+      const totalSlots = CANONICAL_1M_HHMM.length;
+      const closes: Array<number | null> = Array.from({ length: totalSlots }, (_, i) =>
+        i < normalized.bars.length ? normalized.bars[i].close : null
+      );
+      const vwapPts: Array<number | null> = Array.from({ length: totalSlots }, (_, i) =>
+        i < normalized.cleanVwap.length ? normalized.cleanVwap[i] : null
+      );
+
+      // A股标准对称分时坐标轴：严格按 241 槽位对齐，以昨收为中轴展开，左右轴同源步长绝不错行
+      const axisMeta = computeIntradayAxisMeta({
+        bars: normalized.bars,
+        cleanVwap: normalized.cleanVwap,
+        prevClose,
+        upLimit,
+        downLimit,
+        marginRatio: 0,
+      });
+      const refPrev = axisMeta?.refPrev ?? 0;
+      const isSinglePoint = normalized.bars.length === 1;
+
       let yMin: number | undefined;
       let yMax: number | undefined;
-      if (refPrev > 0) {
-        let maxDev = 0;
-        for (let i = 0; i < bars.length; i++) {
-          const b = bars[i];
-          maxDev = Math.max(
-            maxDev,
-            Math.abs(b.high - refPrev),
-            Math.abs(b.low - refPrev),
-            Math.abs(b.close - refPrev)
-          );
-          const vw = vwapPts[i];
-          if (vw != null) maxDev = Math.max(maxDev, Math.abs(vw - refPrev));
+      let yInterval: number | undefined;
+      if (axisMeta) {
+        const rawStep = Math.max(1e-6, (axisMeta.upper - axisMeta.lower) / 4);
+        const step = Number(rawStep.toFixed(precision + 4));
+        const symmetric = Math.abs(axisMeta.prevLinePct - 50) < 0.05;
+        if (symmetric) {
+          yMin = Number((refPrev - step * 2).toFixed(precision + 4));
+          yMax = Number((refPrev + step * 2).toFixed(precision + 4));
+        } else {
+          yMin = Number(axisMeta.lower.toFixed(precision + 4));
+          yMax = Number((yMin + step * 4).toFixed(precision + 4));
         }
-        const hasLimits = Boolean(
-          upLimit && downLimit && upLimit > refPrev && downLimit < refPrev
-        );
-        const limitHalf = hasLimits
-          ? Math.max(upLimit! - refPrev, refPrev - downLimit!)
-          : Number.POSITIVE_INFINITY;
-        const minHalf = refPrev * 0.01;
-        const half =
-          hasLimits && maxDev >= limitHalf * 0.92
-            ? limitHalf
-            : Math.min(Math.max(maxDev, minHalf), limitHalf);
-        yMax = Number((refPrev + half).toFixed(precision + 2));
-        yMin = Number(Math.max(0.01, refPrev - half).toFixed(precision + 2));
+        yInterval = step;
       }
 
-      const maxPct =
-        refPrev > 0 && yMax !== undefined ? ((yMax - refPrev) / refPrev) * 100 : 0;
+      const formatPctTick = (val: number) => {
+        if (refPrev <= 0) return "";
+        const pct = ((val - refPrev) / refPrev) * 100;
+        if (Math.abs(pct) < 0.005) return "0.00%";
+        return `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`;
+      };
+
+      const hasVwap = vwapPts.some((v) => v != null);
 
       return {
         backgroundColor: "transparent",
         animation: false,
-        tooltip: buildChartTooltip({ trigger: "axis" }),
-        grid: { left: 46, right: 44, top: 10, bottom: 20 },
+        tooltip: buildChartTooltip({
+          trigger: "axis",
+          formatter: (params: unknown) => {
+            const list = Array.isArray(params) ? params : [params];
+            const first = list[0] as
+              | { dataIndex?: number; axisValueLabel?: string }
+              | undefined;
+            const idx = first?.dataIndex ?? -1;
+            if (idx < 0 || idx >= normalized.bars.length) return "";
+            const px = closes[idx];
+            if (px == null) return "";
+            const vw = vwapPts[idx];
+            const pct = refPrev > 0 ? ((px - refPrev) / refPrev) * 100 : 0;
+            const pctStr = `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`;
+            const pctColor = pct > 0.005 ? t.up : pct < -0.005 ? t.down : t.muted;
+            const hhmm = CANONICAL_1M_HHMM[idx] || first?.axisValueLabel || "";
+            const lines = [
+              `<div style="font-size:11px;color:${t.muted};margin-bottom:2px">${hhmm}</div>`,
+              `<div>分时 <strong style="color:${pctColor}">${px.toFixed(precision)}</strong> <span style="color:${pctColor}">(${pctStr})</span></div>`,
+            ];
+            if (vw != null) {
+              lines.push(
+                `<div>均价 <strong style="color:${p.vwap}">${vw.toFixed(precision)}</strong></div>`
+              );
+            }
+            return lines.join("");
+          },
+        }),
+        grid: { left: 48, right: 48, top: 10, bottom: 20 },
         xAxis: {
           type: "category",
-          data: times,
+          boundaryGap: false,
+          data: CANONICAL_1M_HHMM as unknown as string[],
           axisLine: { lineStyle: { color: t.line } },
           axisTick: { show: false },
           axisLabel: {
             color: t.faint,
             fontSize: 9,
-            interval: Math.max(1, Math.floor(times.length / 4)),
+            interval: 0,
+            showMinLabel: true,
+            showMaxLabel: true,
+            formatter: (_val: string, idx: number) => {
+              if (idx === 0) return "09:30";
+              if (idx === 60) return "10:30";
+              if (idx === 120) return "11:30";
+              if (idx === 180) return "14:00";
+              if (idx === 240) return "15:00";
+              return "";
+            },
           },
         },
         yAxis: [
@@ -112,7 +160,7 @@ function MiniIntradayChart({
             scale: true,
             min: yMin,
             max: yMax,
-            splitNumber: 4,
+            interval: yInterval,
             axisLabel: {
               color: (val: number) =>
                 refPrev > 0 && val > refPrev + 1e-4
@@ -128,27 +176,38 @@ function MiniIntradayChart({
           },
           {
             type: "value",
-            min: -maxPct,
-            max: maxPct,
-            splitNumber: 4,
+            position: "right",
+            scale: true,
+            min: yMin,
+            max: yMax,
+            interval: yInterval,
             axisLabel: {
               color: (val: number) =>
-                val > 0.01 ? t.up : val < -0.01 ? t.down : t.muted,
+                refPrev > 0 && val > refPrev + 1e-4
+                  ? t.up
+                  : refPrev > 0 && val < refPrev - 1e-4
+                    ? t.down
+                    : t.muted,
               fontSize: 9,
               fontFamily: t.fontMono,
-              formatter: (v: number) => `${v > 0.01 ? "+" : ""}${v.toFixed(2)}%`,
+              formatter: formatPctTick,
             },
             splitLine: { show: false },
           },
         ],
         series: [
-          ...(vwapPts.some((v) => v != null)
+          ...(hasVwap
             ? [
                 {
                   name: "均价",
                   type: "line",
-                  symbol: "none",
+                  yAxisIndex: 0,
+                  showSymbol: isSinglePoint,
+                  symbol: isSinglePoint ? "circle" : "none",
+                  symbolSize: 4,
+                  connectNulls: false,
                   lineStyle: { color: p.vwap, width: 1.3 },
+                  itemStyle: { color: p.vwap },
                   data: vwapPts,
                 },
               ]
@@ -156,8 +215,13 @@ function MiniIntradayChart({
           {
             name: "分时",
             type: "line",
-            symbol: "none",
+            yAxisIndex: 0,
+            showSymbol: isSinglePoint,
+            symbol: isSinglePoint ? "circle" : "none",
+            symbolSize: 5,
+            connectNulls: false,
             lineStyle: { color: p.intradayPrice, width: 1.6 },
+            itemStyle: { color: p.intradayPrice },
             areaStyle: { color: p.intradayAreaTop },
             data: closes,
             markLine:
@@ -170,6 +234,16 @@ function MiniIntradayChart({
                     data: [{ yAxis: refPrev }],
                   }
                 : undefined,
+          },
+          {
+            name: "_pct_axis_anchor",
+            type: "line",
+            yAxisIndex: 1,
+            silent: true,
+            showSymbol: false,
+            tooltip: { show: false },
+            lineStyle: { opacity: 0 },
+            data: [],
           },
         ],
       };
@@ -464,7 +538,13 @@ export function StockQuickPeekModal() {
               <MiniIntradayChart
                 bars={minData.bars}
                 vwap={minData.indicators.vwap}
-                prevClose={q?.prev_close || minData.quote?.prev_close}
+                prevClose={
+                  q?.prev_close ||
+                  minData.quote?.prev_close ||
+                  minData.prev_close ||
+                  dayData?.prev_close ||
+                  undefined
+                }
                 upLimit={dayData?.up_limit || minData.up_limit}
                 downLimit={dayData?.down_limit || minData.down_limit}
                 precision={digits}

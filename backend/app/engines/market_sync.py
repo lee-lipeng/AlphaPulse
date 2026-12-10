@@ -416,8 +416,11 @@ class MarketSyncService:
 
         is_index = is_index_symbol(symbol)
         norm = normalize_symbol(symbol, is_index=is_index)
-        cache_key = f"period_kline:v3:{norm.standard}:{period}:{adjust}:{limit}"
-        ttl = 8.0 if period in ("1m", "5m", "15m") and trading_calendar.is_market_live() else 90.0
+        eff_day = trading_calendar.effective_data_trading_day().isoformat()
+        is_live = trading_calendar.is_market_live()
+        cache_key = f"period_kline:v4:{eff_day}:{norm.standard}:{period}:{adjust}:{limit}"
+        ttl = 8.0 if period in ("1m", "5m", "15m") and is_live else 90.0
+        stale_ttl = 45.0 if period == "1m" and is_live else 600.0
 
         async def _load_period() -> tuple[pl.DataFrame, str]:
             req_count = 300 if period == "1m" else limit
@@ -436,7 +439,7 @@ class MarketSyncService:
                 cache_key,
                 _load_period,
                 ttl_seconds=ttl,
-                stale_ttl_seconds=600.0,
+                stale_ttl_seconds=stale_ttl,
                 force_refresh=force_refresh,
                 validator=lambda r: not r[0].is_empty(),
             )
