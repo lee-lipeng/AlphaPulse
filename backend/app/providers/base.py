@@ -81,7 +81,7 @@ class QuoteSnapshot(BaseModel):
         if local_ts.date() != trade_date:
             return False
         try:
-            return local_ts.time() >= daily_turnover_final_time(self.symbol)
+            return local_ts.time() >= daily_turnover_final_time(self.symbol, trade_date)
         except ValueError:
             return False
 

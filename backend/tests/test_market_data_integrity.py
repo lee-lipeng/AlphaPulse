@@ -88,7 +88,7 @@ def test_dated_exchange_limits():
 
 async def test_full_snapshot_rejects_partial_and_repeated_symbols():
     symbols = [f"{600000 + i}.SH" for i in range(5300)]
-    end = datetime(2026, 12, 14, 15, tzinfo=CN_TZ)
+    end = datetime(2026, 12, 14, 15, 30, tzinfo=CN_TZ)
 
     class Provider(BaseDataProvider):
         capabilities = {DataCapability.SPOT_QUOTE}
@@ -128,7 +128,7 @@ async def test_intentional_eod_does_not_reuse_swr_or_overwrite_final(lake, post_
     router.fetch_spot_quotes.side_effect = None
     router.fetch_spot_quotes.return_value = ([early], "stub")
     assert (await engine.persist_eod_snapshot_to_lake())["persisted_bars"] == 0
-    late = _quote(sym, datetime(2026, 12, 14, 15, tzinfo=CN_TZ))
+    late = _quote(sym, datetime(2026, 12, 14, 15, 35, tzinfo=CN_TZ))
     router.fetch_spot_quotes.return_value = ([late.model_copy(update={"exchange_timestamp": None})], "stub")
     assert (await engine.persist_eod_snapshot_to_lake())["persisted_bars"] == 0
     router.fetch_spot_quotes.return_value = ([late], "stub")
@@ -209,12 +209,14 @@ def test_warehouse_rejects_inconsistent_ohlc_and_does_not_scale_turnover(lake):
     assert row["volume"] == 61e6
 
 
-@pytest.mark.parametrize("symbol", ["688981.SH", "300750.SZ"])
-def test_star_and_chinext_turnover_is_not_final_at_regular_close(symbol):
+@pytest.mark.parametrize("symbol", ["688981.SH", "300750.SZ", "600000.SH", "000001.SZ", "510300.SH"])
+def test_sh_sz_turnover_is_not_final_at_regular_close(symbol):
     assert not _quote(symbol, datetime(2026, 12, 14, 15, 0, tzinfo=CN_TZ)).is_final_for(TRADE_DATE)
     assert not _quote(symbol, datetime(2026, 12, 14, 15, 29, 59, tzinfo=CN_TZ)).is_final_for(TRADE_DATE)
     assert _quote(symbol, datetime(2026, 12, 14, 15, 30, tzinfo=CN_TZ)).is_final_for(TRADE_DATE)
-    assert _quote("600000.SH", datetime(2026, 12, 14, 15, 0, tzinfo=CN_TZ)).is_final_for(TRADE_DATE)
+    assert _quote("830799.BJ", datetime(2026, 12, 14, 15, 0, tzinfo=CN_TZ)).is_final_for(TRADE_DATE)
+    assert _quote("000001.SH", datetime(2026, 12, 14, 15, 0, tzinfo=CN_TZ)).is_final_for(TRADE_DATE)
+    assert _quote("600000.SH", datetime(2026, 7, 3, 15, 0, tzinfo=CN_TZ)).is_final_for(date(2026, 7, 3))
 
 
 async def test_star_daily_does_not_persist_incomplete_after_hours(lake, post_close, monkeypatch):

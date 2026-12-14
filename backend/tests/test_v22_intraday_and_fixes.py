@@ -130,6 +130,7 @@ async def test_calendar_pre_market_isolation(tmp_path: Path) -> None:
     t_0910 = datetime(2026, 11, 27, 9, 10, 0, tzinfo=CN_TZ)
     t_1030 = datetime(2026, 11, 27, 10, 30, 0, tzinfo=CN_TZ)
     t_1510 = datetime(2026, 11, 27, 15, 10, 0, tzinfo=CN_TZ)
+    t_1535 = datetime(2026, 11, 27, 15, 35, 0, tzinfo=CN_TZ)
 
     assert cal.effective_data_trading_day(t_0845) == date(2026, 11, 26)
     assert cal.latest_completed_trading_day(t_0845) == date(2026, 11, 26)
@@ -156,8 +157,9 @@ async def test_calendar_pre_market_isolation(tmp_path: Path) -> None:
             rows = (await sess.execute(select(DailyReviewSnapshot))).scalars().all()
         assert len(rows) == 0
 
-        # 盘后 15:10 正常归档今日复盘快照
-        res_post = await env["short_term"].get_daily_review(now=t_1510)
+        # 收盘价已定而盘后定价账未结时仅预览，15:30 后才正常归档。
+        assert (await env["short_term"].get_daily_review(now=t_1510))["is_intraday_preview"] is True
+        res_post = await env["short_term"].get_daily_review(now=t_1535)
         assert res_post["is_intraday_preview"] is False
         async with env["db"].session() as sess:
             rows_after = (await sess.execute(select(DailyReviewSnapshot))).scalars().all()

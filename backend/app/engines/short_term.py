@@ -1620,7 +1620,7 @@ class ShortTermEngine:
         if target_date > today or not trading_calendar.is_trading_day(parsed_date):
             raise ReviewUnavailableError(f"{target_date} 不是可用的复盘交易日。")
         is_today = target_date == today and can_build_today
-        is_intraday_preview = is_today and dt_now.time() < time(15, 5)
+        is_intraday_preview = is_today and dt_now.time() < time(15, 30)
 
         async with self._db.session() as sess:
             snap = await sess.scalar(
@@ -1763,7 +1763,7 @@ class ShortTermEngine:
             "broad_etfs": [q.model_dump(mode="json") for q in etf_quotes],
         }
 
-        # 往日不得用当前行情补写；15:05 前的今日数据也只作预览。
+        # 往日不得用当前行情补写；15:30 前的今日数据也只作预览。
         if not is_intraday_preview:
             await self._upsert_review_snapshot(target_date, core_payload, watch_candidates)
 
@@ -2173,7 +2173,7 @@ class ShortTermEngine:
                     "待下个交易日 09:25 集合竞价定盘后自动核验达标率。"
                 )
         else:
-            bullets.append("暂未归档上一交易日复盘观察池，可在 15:05 收盘后进入每日复盘自动固化次日锚定池。")
+            bullets.append("暂未归档上一交易日复盘观察池，可在 15:30 盘后定价交易结束后进入每日复盘自动固化次日锚定池。")
 
         if macro_data.get("im_basis_warning"):
             bullets.append(str(macro_data["im_basis_warning"]))

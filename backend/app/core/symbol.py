@@ -128,10 +128,20 @@ def infer_exchange(code: str, is_index: bool = False) -> Exchange:
     raise ValueError(f"无法从代码 {code!r} 自动推断交易所，请显式附带 .SH/.SZ/.BJ 后缀")
 
 
-def daily_turnover_final_time(symbol: str) -> time:
-    """独立于 15:00 收盘价，科创板与创业板的盘后定价成交额在 15:30 才结算。"""
-    board = normalize_symbol(symbol).board
-    return time(15, 30) if board in (MarketBoard.STAR, MarketBoard.CHINEXT) else time(15, 0)
+def daily_turnover_final_time(symbol: str, trade_date: date) -> time:
+    """全天成交量/额晚于 15:00 收盘价定格；按交易日适用盘后交易规则。"""
+    norm = normalize_symbol(symbol)
+    if norm.board in (MarketBoard.STAR, MarketBoard.CHINEXT):
+        return time(15, 30)
+    # 沪深交易所 2026 年修订规则：7 月 6 日起范围扩展到全部 A 股与 ETF。
+    if (
+        trade_date >= date(2026, 7, 6)
+        and norm.exchange in (Exchange.SH, Exchange.SZ)
+        and norm.board in (MarketBoard.MAIN, MarketBoard.ETF)
+        and not norm.code.startswith(("900", "200"))  # 沪深 B 股不在扩展范围。
+    ):
+        return time(15, 30)
+    return time(15, 0)
 
 
 def safe_float(val: Any, default: float = 0.0) -> float:

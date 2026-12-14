@@ -776,7 +776,7 @@ async def test_w1_20_universe_cache_key_by_day_and_premarket_persist_skip(
                         amount=1_500_000_000.0,
                         source="stub",
                     exchange_timestamp=datetime(
-                        2026, 12, 7 if fetch_calls == 1 else 8, 15, 0, tzinfo=CN_TZ
+                        2026, 12, 7 if fetch_calls == 1 else 8, 15, 30, tzinfo=CN_TZ
                     ),
                     )
                 ],

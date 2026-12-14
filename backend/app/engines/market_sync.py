@@ -207,8 +207,8 @@ class MarketSyncService:
         )
         # 收盘价已定格，不代表盘后定价单已计入当日总量/总额。
         if (
-            target_end == today_cn and norm.board in (MarketBoard.STAR, MarketBoard.CHINEXT)
-            and datetime.now(CN_TZ).time() < daily_turnover_final_time(norm.standard)
+            target_end == today_cn and not norm.is_index
+            and datetime.now(CN_TZ).time() < daily_turnover_final_time(norm.standard, target_end)
         ):
             target_end = trading_calendar.previous_trading_day(today_cn)
         (latest_local, row_count), verified = await self._lake.run_async(

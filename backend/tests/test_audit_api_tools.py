@@ -668,7 +668,7 @@ async def test_w2_06_async_paths_offload_duckdb_via_run_async(
                     name="贵州茅台",
                     price=1600.0,
                     prev_close=1534.0,
-                    exchange_timestamp=datetime(2026, 12, 8, 15, 0, tzinfo=CN_TZ),
+                    exchange_timestamp=datetime(2026, 12, 8, 15, 30, tzinfo=CN_TZ),
                     open=1570.0,
                     high=1608.0,
                     low=1565.0,
