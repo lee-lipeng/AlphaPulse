@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from app.core.calendar import trading_calendar
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.lazy_import import lazy_module
 
 if TYPE_CHECKING:
@@ -871,11 +871,19 @@ class TrendAndSidesEngine:
                 "inner_vol": spot.inner_vol,
             }
 
+        quote_ts = getattr(spot, "exchange_timestamp", None) if spot and spot.price > 0 else None
+        if quote_ts is not None and quote_ts.tzinfo is None:
+            quote_ts = None
+        has_live_price = bool(spot and spot.price > 0)
+        bar_date = str(df["trade_date"][-1])[:10] if "trade_date" in df.columns else None
         return {
             "symbol": symbol,
             "name": name,
             "theme": theme,
-            "source": source,
+            "source": (spot.source or source) if has_live_price else "local_daily_bars",
+            "price_session": (quote_ts.astimezone(CN_TZ).date().isoformat() if quote_ts else None) if has_live_price else bar_date,
+            "price_timestamp": quote_ts.isoformat() if quote_ts else None,
+            "price_basis": "raw_quote" if has_live_price and quote_ts else ("unknown" if has_live_price else "qfq_close"),
             "price": close,
             "pct_chg": spot.pct_chg if spot else (round((closes[-1] / closes[-2] - 1.0) * 100.0, 2) if len(closes) >= 2 and closes[-2] > 0 else 0.0),
             "verdict": verdict,

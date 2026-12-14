@@ -17,7 +17,7 @@ import asyncio
 import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 
 from loguru import logger
@@ -25,7 +25,7 @@ from sqlalchemy import desc, or_, select
 
 from app.ai.base_agent import BaseAnalystAgent
 from app.ai.gateway import LLMGatewayService
-from app.core.calendar import CN_TZ
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.plugin_manager import PluginCategory, PluginManager
 from app.core.symbol import normalize_symbol
 from app.engines.etf_national import NationalEtfEngine
@@ -361,7 +361,14 @@ class MultiAgentResearchService:
 
         if risk_block:
             parsed_verdict.update(verdict="红灯风险回避", stance="avoid", confidence=None)
-        if DISCLAIMER not in chief_text:
+        anchors = dossier.get("data_anchors") or {}
+        if anchors:
+            lines = [
+                f"- {label}：{item.get('source') or '来源未提供'}；{item.get('date') or '时间/报告期未提供'}"
+                for label, item in anchors.items()
+            ]
+            chief_text = "### 数据锚定清单\n" + "\n".join(lines) + "\n\n" + chief_text
+        if not chief_text.rstrip().endswith(DISCLAIMER):
             chief_text = f"{chief_text}\n\n> {DISCLAIMER}"
 
         yield {
@@ -398,7 +405,8 @@ class MultiAgentResearchService:
         if self._db is None:
             return None
         try:
-            today_str = datetime.now(CN_TZ).strftime("%Y-%m-%d")
+            price_session = dossier.get("price_session")
+            today_str = price_session or trading_calendar.effective_data_trading_day().isoformat()
             quant_verdict = str(dossier["left_right"]["verdict"])[:64]
             final_verdict = str((parsed_verdict or {}).get("verdict") or quant_verdict)[:64]
             stance = str(
@@ -415,7 +423,10 @@ class MultiAgentResearchService:
                 "quant_verdict": quant_verdict,
                 "stance": stance,
                 "confidence": confidence,
+                "price_basis": dossier.get("price_basis", "unknown"),
+                "data_anchors": dossier.get("data_anchors") or {},
             }
+            md_to_store = report_md if len(report_md) <= 6000 else f"{report_md[:5900]}\n\n> {DISCLAIMER}"
             async with self._db.session() as sess:
                 # DATA-FIX-09：同标的/交易日/引擎 60 秒内幂等 Upsert，避免重复归档
                 recent_row = await sess.scalar(
@@ -439,7 +450,7 @@ class MultiAgentResearchService:
                         recent_row.base_price = float(dossier["price"] or 0.0)
                         recent_row.verdict = final_verdict
                         recent_row.dossier_json = json.dumps(summary_dossier, ensure_ascii=False)
-                        recent_row.report_md = report_md[:6000]
+                        recent_row.report_md = md_to_store
                         recent_row.created_at = now_utc
                         await sess.flush()
                         return recent_row.id
@@ -452,7 +463,7 @@ class MultiAgentResearchService:
                     verdict=final_verdict,
                     engine_mode=engine_mode,
                     dossier_json=json.dumps(summary_dossier, ensure_ascii=False),
-                    report_md=report_md[:6000],
+                    report_md=md_to_store,
                     created_at=now_utc,
                 )
                 sess.add(rec)
@@ -485,24 +496,79 @@ class MultiAgentResearchService:
             if not pending:
                 return {"checked": 0, "updated": 0}
 
-            symbols = sorted({r.symbol for r in pending})
-            earliest = min(str(r.trade_date)[:10] for r in pending if r.trade_date)
-            series_map = await asyncio.to_thread(
-                self._lake.get_qfq_closes_from_date, symbols, earliest
-            )
+            completed = trading_calendar.latest_completed_trading_day()
+            reference: dict[int, tuple[str, dict[int, str]]] = {}
+            session_keys: list[tuple[str, str]] = []
+            legacy = []
+            for row in pending:
+                try:
+                    dossier = json.loads(row.dossier_json or "{}")
+                except json.JSONDecodeError:
+                    dossier = {}
+                basis = (dossier if isinstance(dossier, dict) else {}).get("price_basis")
+                if not basis:
+                    legacy.append(row)
+                    continue
+                if basis not in ("raw_quote", "qfq_close"):
+                    continue  # a quote without a verified exchange date cannot anchor a return
+                try:
+                    ref_day = cursor = date.fromisoformat(row.trade_date)
+                except ValueError:
+                    continue
+                if ref_day >= completed:
+                    continue
+                dates: dict[int, str] = {}
+                sessions = 0
+                for _ in range(45):
+                    cursor += timedelta(days=1)
+                    if cursor > completed:
+                        break
+                    if trading_calendar.is_trading_day(cursor):
+                        sessions += 1
+                        if sessions in (3, 5, 10) and getattr(row, f"ret_t{sessions}") is None:
+                            dates[sessions] = cursor.isoformat()
+                        if sessions == 10:
+                            break
+                if dates:
+                    reference[row.id] = basis, dates
+                    session_keys.extend((row.symbol, d) for d in [row.trade_date, *dates.values()])
 
+            exact = await self._lake.run_async(self._lake.get_session_prices, session_keys) if session_keys else {}
             updated = 0
-            for r in pending:
+            for row in pending:
+                if row.id not in reference:
+                    continue
+                basis, dates = reference[row.id]
+                base_bar = exact.get((row.symbol, row.trade_date))
+                if base_bar is None or not base_bar[3] or base_bar[3] <= 0:
+                    continue
+                reference_price = (row.base_price if basis == "raw_quote" else base_bar[2]) * base_bar[3]
+                if reference_price <= 0:
+                    continue
+                changed = False
+                for horizon, target in dates.items():
+                    bar = exact.get((row.symbol, target))
+                    if bar and bar[3] and bar[3] > 0:
+                        setattr(row, f"ret_t{horizon}", round((bar[2] * bar[3] / reference_price - 1.0) * 100.0, 2))
+                        changed = True
+                updated += int(changed)
+
+            series_map = {}
+            if legacy:
+                symbols = sorted({r.symbol for r in legacy})
+                earliest = min(str(r.trade_date)[:10] for r in legacy if r.trade_date)
+                series_map = await asyncio.to_thread(self._lake.get_qfq_closes_from_date, symbols, earliest)
+            for r in legacy:
                 series = series_map.get(r.symbol)
                 if not series:
                     continue
                 td = str(r.trade_date)[:10]
                 # 优先使用同日前复权收盘作为基价，消除分红送转导致的跨期误差；否则退回 base_price
                 same_day_px = next((px for d, px in series if d == td), None)
-                ref_px = same_day_px if (same_day_px and same_day_px > 0) else float(r.base_price or 0.0)
+                ref_px = same_day_px if (same_day_px and same_day_px > 0) else 0.0
                 if ref_px <= 0:
                     continue
-                after_closes = [px for d, px in series if d > td]
+                after_closes = [px for d, px in series if td < d <= completed.isoformat()]
                 changed = False
                 if r.ret_t3 is None and len(after_closes) >= 3:
                     r.ret_t3 = round((after_closes[2] / ref_px - 1.0) * 100.0, 2)
@@ -909,9 +975,11 @@ class MultiAgentResearchService:
         )
         # 若该股无直接匹配电报，补充按题材匹配或最新 3 条市场快讯
         news_items = news_data["items"]
+        news_scope = "标的关联"
         if not news_items:
             broad_news = await self._news.get_news_feed(limit=4)
             news_items = broad_news["items"]
+            news_scope = "市场背景，未关联标的"
 
         stock_flow = next(
             (x for x in (anom_data["stock_inflow_top"] + anom_data["stock_outflow_top"]) if x["symbol"] == symbol),
@@ -936,6 +1004,16 @@ class MultiAgentResearchService:
             "price": lr_data["price"],
             "pct_chg": lr_data["pct_chg"],
             "left_right": lr_data,
+            "price_session": lr_data.get("price_session"),
+            "price_basis": lr_data.get("price_basis", "unknown"),
+            "data_anchors": {
+                "量价": {"source": lr_data.get("source"), "date": lr_data.get("price_timestamp") or lr_data.get("price_session")},
+                "情绪": {"source": sent_data.get("source"), "date": sent_data.get("trade_date")},
+                "资金": {"source": anom_data.get("flow_source") or anom_data.get("source")},
+                "ETF": {"source": etf_data.get("source"), "date": etf_data.get("as_of")},
+                "财报": {"source": (fund_data or {}).get("source"), "date": ((fund_data or {}).get("financials") or {}).get("report_period")},
+                "消息": {"source": news_scope, "date": (news_items[0].get("published_at") if news_items else None)},
+            },
             "fundamentals": fund_data,
             "risk_radar": lr_data.get("risk_radar"),
             "reflective_memory": reflective_mem,
@@ -964,6 +1042,7 @@ class MultiAgentResearchService:
                     "importance": n["importance"],
                     "sentiment": n["sentiment"],
                     "published_at": n["published_at"],
+                    "scope": news_scope,
                 }
                 for n in news_items[:4]
             ],
@@ -1060,7 +1139,7 @@ class MultiAgentResearchService:
         if not d["news"]:
             return "- 近期暂无直接命中该标的的 S/A 级突发公告或电报催化，走势主要受量价与大盘情绪主导。"
         lines = [
-            f"- [{n['importance']}级/{n['sentiment']}] {n['title']}（{n['published_at']}）"
+            f"- [{n.get('scope', '范围未标明')} · {n['importance']}级/{n['sentiment']}] {n['title']}（{n['published_at']}）"
             for n in d["news"][:3]
         ]
         return "\n".join(lines)

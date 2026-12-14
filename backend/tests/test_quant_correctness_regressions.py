@@ -20,7 +20,7 @@ from app.engines.trade_advisor import TradeAdvisorEngine
 from app.engines.trend_sides import TrendAndSidesEngine
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
-from app.storage.models import IntradaySignalLog
+from app.storage.models import AiResearchReport, IntradaySignalLog
 
 SYMBOL = "600000.SH"
 DATES = [
@@ -265,3 +265,37 @@ async def test_failed_llm_chief_does_not_archive_quant_as_llm() -> None:
     assert events[-2]["mode"] == events[-1]["engine_mode"] == "quant_fallback"
     assert DISCLAIMER in events[-2]["content"]
     assert service._archive_research_report.await_args.args[2] == "quant_fallback"
+
+
+async def test_ai_calibration_uses_captured_raw_price_and_completed_exact_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    lake = MarketDataLake(tmp_path / "lake.duckdb", tmp_path / "parquet")
+    await db.initialize()
+    lake.initialize()
+    monkeypatch.setattr(trading_calendar, "latest_completed_trading_day", lambda: date.fromisoformat(DATES[4]))
+    monkeypatch.setattr(trading_calendar, "is_trading_day", lambda d: d.weekday() < 5)
+    try:
+        svc = MultiAgentResearchService(None, None, None, None, None, None, db=db, lake=lake)
+        async with db.session() as sess:
+            for i, basis in enumerate(("raw_quote", "qfq_close", "unknown")):
+                sess.add(AiResearchReport(
+                    symbol=SYMBOL, name=f"fixture-{i}", trade_date=DATES[0], base_price=10.,
+                    verdict="中性", engine_mode="quant", dossier_json=f'{{"price_basis": "{basis}"}}',
+                ))
+        # Signal: actual intraday quote 10, same day's eventual close 11.
+        # T+3: confirmed close 5.5 with factor 2; T+5 has an unfinished/future bar.
+        lake.upsert_daily_bars([
+            dict(symbol=SYMBOL, trade_date=DATES[i], open=px, high=px, low=px, close=px,
+                 volume=10_000., amount=10_000. * px, adj_factor=fac)
+            for i, px, fac in [(0, 11., 1.), (3, 5.5, 2.), (5, 6., 2.)]
+        ])
+        assert (await svc.backfill_research_report_returns())["updated"] == 2
+        async with db.session() as sess:
+            rows = (await sess.execute(select(AiResearchReport).order_by(AiResearchReport.id))).scalars().all()
+            assert [r.ret_t3 for r in rows] == [10., 0., None]
+            assert [r.ret_t5 for r in rows] == [None, None, None]
+    finally:
+        lake.close()
+        await db.close()
