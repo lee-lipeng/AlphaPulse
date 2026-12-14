@@ -7,7 +7,7 @@
 **开源、本地优先（Local-First）、零付费数据源的 A 股全周期智能投研与交易决策工作台**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.1.0-2563eb?style=flat-square)](https://github.com/lee-lipeng/AlphaPulse/releases)
+[![Release](https://img.shields.io/badge/Release-v1.1.1-2563eb?style=flat-square)](https://github.com/lee-lipeng/AlphaPulse/releases)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776ab?style=flat-square)](backend/pyproject.toml)
 [![React 19](https://img.shields.io/badge/React-19-087ea4?style=flat-square)](frontend/package.json)
 [![Tauri 2 (Windows)](https://img.shields.io/badge/Desktop-Windows%20x64-f59e0b?style=flat-square)](desktop/README.md)
