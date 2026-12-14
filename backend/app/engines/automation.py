@@ -34,6 +34,7 @@ from app.engines.technical import TechnicalEngine
 from app.engines.universe import compute_adaptive_vwap
 from app.notifiers.base import MetricItem, NotificationPayload, NotifyPriority
 from app.notifiers.dispatcher import NotifierDispatcher
+from app.providers.base import QuoteSnapshot
 from app.providers.router import DataRouter
 from app.storage.db import DatabaseManager
 from app.storage.models import AlertRule, PortfolioPosition, SystemSetting, WatchlistItem
@@ -47,6 +48,18 @@ if TYPE_CHECKING:
     from app.engines.universe import MarketUniverseEngine
 
 _SETTING_KEY = "automation_push_config"
+_ALERT_QUOTE_MAX_AGE = timedelta(seconds=45)
+_ALERT_QUOTE_CLOCK_SKEW = timedelta(seconds=5)
+
+
+def _alert_timestamp_is_fresh(
+    updated_at: datetime, as_of: datetime, max_age: timedelta = _ALERT_QUOTE_MAX_AGE
+) -> bool:
+    tick = updated_at.astimezone(CN_TZ) if updated_at.tzinfo else updated_at.replace(tzinfo=CN_TZ)
+    return tick.date() == as_of.date() and (
+        -_ALERT_QUOTE_CLOCK_SKEW <= as_of - tick <= max_age
+    )
+
 
 # OPT-26：四类零配置内置盘中动态结构预警规则（30 分钟冷却去重）
 BUILTIN_STRUCTURAL_RULES: list[dict[str, Any]] = [
@@ -171,6 +184,8 @@ class AutomationAlertEngine:
         self._below_vwap_date: str = ""
         self._builtin_rules_seeded: bool = False
         self._intraday_poll_lock = asyncio.Lock()
+        self._price_alert_lock = asyncio.Lock()
+        self._last_price_alerts: dict[tuple[int, str, float], datetime] = {}
 
     async def _ensure_builtin_alert_rules(self) -> list[AlertRule]:
         """初始化并返回零配置盘中动态结构预警规则（首次种子后直接读取，避免 60s 轮询 N+1 查询）。"""
@@ -502,58 +517,55 @@ class AutomationAlertEngine:
         self._last_runs["auction_brief"] = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
         return {"job": "auction_brief", "results": results}
 
-    async def run_intraday_alerts(
-        self, force: bool = False, now: datetime | None = None
-    ) -> dict[str, Any]:
-        """检测自选价格、护盘脉冲与 OPT-26 零配置动态结构预警（互斥防重叠 + 跨日清理 + 30 分钟冷却去重）。"""
-        if not force and self._intraday_poll_lock.locked():
-            return {"skipped": True, "reason": "上一轮盘中巡检尚未结束，已自动跳过重叠执行"}
-        async with self._intraday_poll_lock:
-            return await self._run_intraday_alerts_impl(force=force, now=now)
-
-    async def _run_intraday_alerts_impl(
-        self, force: bool = False, now: datetime | None = None
-    ) -> dict[str, Any]:
-        cfg = await self.get_config()
-        dt_cn = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
-        dt_utc = dt_cn.astimezone(UTC)
-        today_key = dt_cn.strftime("%Y-%m-%d")
-        if today_key != self._below_vwap_date:
-            self._below_vwap_since.clear()
-            self._below_vwap_date = today_key
-        if not force and (
-            not cfg.get("intraday_alert_enabled")
-            or not trading_calendar.is_market_live(dt_cn)
-        ):
-            return {"skipped": True, "reason": "未开启或当前非盘中交易时段"}
-
-        await self._ensure_builtin_alert_rules()
-        triggered: list[dict[str, Any]] = []
-
-        async with self._db.session() as sess:
-            wl_all = (await sess.execute(select(WatchlistItem))).scalars().all()
-            pf_all = (await sess.execute(select(PortfolioPosition))).scalars().all()
-
-        wl_rows = [w for w in wl_all if w.alert_above is not None or w.alert_below is not None]
-        held_syms = {p.symbol for p in pf_all if p.shares > 0}
-        watched_syms = {w.symbol for w in wl_all}
-
-        # 合并获取持仓 + 自选最新行情（优先复用环形队列零外网开销，缺失再小批量补拉）
-        quote_map: dict[str, Any] = {}
-        micro_map: dict[str, Any] = {}
-        if self._universe is not None:
-            quote_map.update(self._universe.get_latest_quotes_map())
-            micro_map = self._universe.get_microstructure_map()
-        need_syms = list((held_syms | watched_syms) - set(quote_map.keys()))
-        if need_syms:
+    async def _get_alert_quotes(
+        self,
+        symbols: set[str],
+        as_of: datetime,
+        *,
+        max_cached_age: timedelta = _ALERT_QUOTE_MAX_AGE,
+    ) -> tuple[dict[str, QuoteSnapshot], set[str]]:
+        """Reuse only recent same-session quotes; expiry never counts as crossing a threshold."""
+        quotes: dict[str, QuoteSnapshot] = {}
+        if symbols and self._universe is not None:
+            quotes.update({
+                symbol: quote
+                for symbol, quote in self._universe.get_latest_quotes_map().items()
+                if symbol in symbols
+                and quote.price > 0
+                and _alert_timestamp_is_fresh(quote.updated_at, as_of, max_cached_age)
+            })
+        from_frame = set(quotes)
+        missing = sorted(symbols - from_frame)
+        if missing:
             try:
-                fetched, _ = await self._router.fetch_spot_quotes(need_syms)
+                clock = asyncio.get_running_loop().time
+                requested_at = clock()
+                fetched, _ = await self._router.fetch_spot_quotes(missing)
+                # Account for time spent awaiting the upstream call while keeping tests deterministic.
+                received_at = as_of + timedelta(seconds=clock() - requested_at)
+                missing_set = set(missing)
                 for q in fetched:
-                    quote_map[q.symbol] = q
+                    if (
+                        q.symbol in missing_set
+                        and q.price > 0
+                        and _alert_timestamp_is_fresh(q.updated_at, received_at)
+                    ):
+                        quotes[q.symbol] = q
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"动态预警行情补拉跳过: {exc}")
+                logger.warning(f"动态预警新鲜行情补拉失败，跳过不可用标的: {exc}")
+        return quotes, from_frame
 
-        # 1. 检测自选股静态上下界价格预警
+    async def _publish_price_alerts(
+        self,
+        wl_rows: list[WatchlistItem],
+        quote_map: dict[str, QuoteSnapshot],
+        now: datetime,
+    ) -> list[dict[str, Any]]:
+        triggered: list[dict[str, Any]] = []
+        self._last_price_alerts = {
+            key: since for key, since in self._last_price_alerts.items()
+            if now - since < timedelta(minutes=30)
+        }
         for w in wl_rows:
             q = quote_map.get(w.symbol)
             if not q or q.price <= 0:
@@ -569,6 +581,10 @@ class AutomationAlertEngine:
             if not hit_type:
                 continue
 
+            key = (w.id, hit_type, threshold)
+            if key in self._last_price_alerts:
+                continue
+            self._last_price_alerts[key] = now
             label_name = w.name or q.name or w.symbol
             payload = NotificationPayload(
                 topic="watchlist.price_alert",
@@ -589,6 +605,89 @@ class AutomationAlertEngine:
             )
             res = await self._notifier.dispatch(payload)
             triggered.append({"type": "price_alert", "symbol": w.symbol, "event": hit_type, "results": res})
+
+        return triggered
+
+    async def run_watchlist_price_alerts(self, now: datetime | None = None) -> dict[str, Any]:
+        """Fast watchlist thresholds: no derivatives, technical calculations or full-market pull."""
+        dt_cn = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        if self._price_alert_lock.locked() or not trading_calendar.is_market_live(dt_cn):
+            return {"skipped": True}
+        async with self._price_alert_lock:
+            if not (await self.get_config()).get("intraday_alert_enabled"):
+                return {"skipped": True}
+            async with self._db.read_session() as sess:
+                rows = list((await sess.execute(
+                    select(WatchlistItem).where(
+                        (WatchlistItem.alert_above.is_not(None))
+                        | (WatchlistItem.alert_below.is_not(None))
+                    )
+                )).scalars())
+            quotes, _ = await self._get_alert_quotes(
+                {row.symbol for row in rows}, dt_cn, max_cached_age=timedelta(seconds=5)
+            )
+            triggered = await self._publish_price_alerts(rows, quotes, dt_cn.astimezone(UTC))
+            return {
+                "job": "watchlist_price_alerts",
+                "triggered_count": len(triggered),
+                "triggered": triggered,
+                "quote_unavailable_symbols": sorted({row.symbol for row in rows} - quotes.keys()),
+            }
+
+    async def run_intraday_alerts(
+        self, force: bool = False, now: datetime | None = None, *, include_price_alerts: bool = True
+    ) -> dict[str, Any]:
+        """检测自选价格、护盘脉冲与 OPT-26 零配置动态结构预警（互斥防重叠 + 跨日清理 + 30 分钟冷却去重）。"""
+        if not force and self._intraday_poll_lock.locked():
+            return {"skipped": True, "reason": "上一轮盘中巡检尚未结束，已自动跳过重叠执行"}
+        async with self._intraday_poll_lock:
+            return await self._run_intraday_alerts_impl(
+                force=force, now=now, include_price_alerts=include_price_alerts
+            )
+
+    async def _run_intraday_alerts_impl(
+        self, force: bool, now: datetime | None, include_price_alerts: bool
+    ) -> dict[str, Any]:
+        cfg = await self.get_config()
+        dt_cn = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+        dt_utc = dt_cn.astimezone(UTC)
+        today_key = dt_cn.strftime("%Y-%m-%d")
+        if today_key != self._below_vwap_date:
+            self._below_vwap_since.clear()
+            self._below_vwap_date = today_key
+        if not force and (
+            not cfg.get("intraday_alert_enabled")
+            or not trading_calendar.is_market_live(dt_cn)
+        ):
+            return {"skipped": True, "reason": "未开启或当前非盘中交易时段"}
+
+        all_rules = await self._ensure_builtin_alert_rules()
+        global_thresh = {r.rule_type: float(r.threshold) for r in all_rules if r.symbol == "*"}
+        triggered: list[dict[str, Any]] = []
+
+        async with self._db.session() as sess:
+            wl_all = (await sess.execute(select(WatchlistItem))).scalars().all()
+            pf_all = (await sess.execute(select(PortfolioPosition))).scalars().all()
+
+        wl_rows = [w for w in wl_all if w.alert_above is not None or w.alert_below is not None]
+        held_syms = {p.symbol for p in pf_all if p.shares > 0}
+        watched_syms = {w.symbol for w in wl_all}
+
+        # 强制演练仍遵守行情时效性；休市时允许有效交易日收盘快照。
+        quote_ref = trading_calendar.effective_quote_datetime(dt_cn)
+        quote_map, from_frame = await self._get_alert_quotes(held_syms | watched_syms, quote_ref)
+        micro_map: dict[str, Any] = {}
+        if self._universe is not None and from_frame:
+            frame_dt = self._universe.latest_snapshot_frame_time
+            if frame_dt is not None and _alert_timestamp_is_fresh(frame_dt, quote_ref):
+                micro_map = {
+                    s: m for s, m in self._universe.get_microstructure_map().items()
+                    if s in from_frame
+                }
+
+        if include_price_alerts:
+            async with self._price_alert_lock:
+                triggered.extend(await self._publish_price_alerts(wl_rows, quote_map, dt_utc))
 
         # 2. 检测国家队三因子疑似护盘脉冲（综合分 >= 设定阈值）
         try:
@@ -617,7 +716,12 @@ class AutomationAlertEngine:
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"三因子护盘监测巡检跳过: {exc}")
 
-        # 3. OPT-26 规则①：持仓股有效跌破分时 VWAP 超过 -1.5% 且持续 >= 10 分钟
+        # 3. 持仓股持续跌破可配置的分时 VWAP 偏离阈值。
+        vwap_thr = min(0.0, global_thresh.get("holding_below_vwap", -1.5))
+        self._below_vwap_since = {
+            s: since for s, since in self._below_vwap_since.items()
+            if s in held_syms and s in quote_map
+        }
         for pos in pf_all:
             if pos.shares <= 0:
                 continue
@@ -632,7 +736,7 @@ class AutomationAlertEngine:
                 vwap_val = compute_adaptive_vwap(q.price, q.volume, q.amount, q.low, q.high)
                 dist_v = round((q.price - vwap_val) / vwap_val * 100.0, 2) if vwap_val > 0 else 0.0
 
-            if dist_v <= -1.5:
+            if dist_v <= vwap_thr:
                 since = self._below_vwap_since.get(pos.symbol)
                 if since is None:
                     self._below_vwap_since[pos.symbol] = dt_utc
@@ -641,8 +745,8 @@ class AutomationAlertEngine:
                         symbol=pos.symbol,
                         rule_type="holding_below_vwap",
                         cooldown_minutes=30,
-                        threshold=-1.5,
-                        note="持仓有效跌破分时 VWAP 超 -1.5% 持续 >= 10 分钟",
+                        threshold=vwap_thr,
+                        note=f"持仓有效跌破分时 VWAP {vwap_thr:+.2f}% 持续 >= 10 分钟",
                         now_utc=dt_utc,
                     ):
                         mins = int((dt_utc - since).total_seconds() // 60)
@@ -659,7 +763,7 @@ class AutomationAlertEngine:
                             ],
                             markdown_body=(
                                 f"- **持仓标的**：{nm}（{pos.symbol}）\n"
-                                f"- **动态结构破位**：连续 {mins} 分钟位于分时均价线 VWAP 下方超 -1.5%，建议评估反抽减仓防守。"
+                                f"- **动态结构破位**：连续 {mins} 分钟达到 VWAP 偏离阈值 {vwap_thr:+.2f}%，建议评估反抽减仓防守。"
                             ),
                             tags=["持仓守护", "跌破VWAP"],
                             action_url=f"{self._web_base}/intraday",
@@ -678,12 +782,14 @@ class AutomationAlertEngine:
             else:
                 self._below_vwap_since.pop(pos.symbol, None)
 
-        # 4. OPT-26 规则②：持仓股跌破预设硬止损价 stop_loss 或 2 * ATR14 追踪止损位
+        # 4. 固定止损价优先，其次使用可配置 ATR14 倍数计算追踪止损位。
+        atr_mult = max(0.0, global_thresh.get("holding_stop_or_atr", 2.0))
         bars_by_sym: dict[str, Any] = {}
         lake_ref = getattr(self._short_term, "_lake", None)
         if pf_all and lake_ref is not None:
             try:
-                bars_by_sym = lake_ref.get_daily_bars_batch(
+                bars_by_sym = await asyncio.to_thread(
+                    lake_ref.get_daily_bars_batch,
                     [p.symbol for p in pf_all if p.shares > 0], limit_per_symbol=35
                 )
             except Exception:  # noqa: BLE001
@@ -708,7 +814,7 @@ class AutomationAlertEngine:
                 if valid_atr:
                     atr14 = valid_atr[-1]
                     ref_high = max(float(np.max(h_arr[-20:])), float(pos.avg_cost or 0.0), float(q.high or 0.0))
-                    atr_stop = round(ref_high - 2.0 * atr14, 3)
+                    atr_stop = round(ref_high - atr_mult * atr14, 3)
 
             breach_reason = ""
             stop_ref = 0.0
@@ -716,7 +822,7 @@ class AutomationAlertEngine:
                 breach_reason = f"跌破硬止损价 ¥{hard_stop:.2f}"
                 stop_ref = hard_stop
             elif atr_stop is not None and atr_stop > 0 and q.price <= atr_stop:
-                breach_reason = f"跌破 2×ATR14 追踪止损位 ¥{atr_stop:.2f}"
+                breach_reason = f"跌破 {atr_mult:g}×ATR14 追踪止损位 ¥{atr_stop:.2f}"
                 stop_ref = atr_stop
 
             if breach_reason and await self._check_and_mark_rule_cooldown(
@@ -762,7 +868,8 @@ class AutomationAlertEngine:
                     }
                 )
 
-        # 5. OPT-26 规则③：持仓/自选涨停股买一封单 1 分钟内骤降 >= 50%
+        # 5. 持仓/自选涨停股买一封单 1 分钟内降幅达到可配置阈值。
+        seal_thr = min(0.0, global_thresh.get("limit_up_seal_decay", -50.0))
         for sym in held_syms | watched_syms:
             m = micro_map.get(sym)
             q = quote_map.get(sym)
@@ -770,13 +877,13 @@ class AutomationAlertEngine:
                 continue
             up_lim, _ = calc_limit_prices(q.prev_close, sym, q.name)
             is_lu = m.is_at_limit_up or (up_lim > 0 and q.price >= up_lim - 0.01 and q.pct_chg > 0)
-            if is_lu and m.seal_delta_1m_pct <= -50.0:
+            if is_lu and m.seal_delta_1m_pct < 0 and m.seal_delta_1m_pct <= seal_thr:
                 if await self._check_and_mark_rule_cooldown(
                     symbol=sym,
                     rule_type="limit_up_seal_decay",
                     cooldown_minutes=30,
-                    threshold=-50.0,
-                    note="持仓/自选涨停股买一封单 1m 骤降 >= 50%",
+                    threshold=seal_thr,
+                    note=f"持仓/自选涨停股买一封单 1m 变化 ≤ {seal_thr:+.1f}%",
                     now_utc=dt_utc,
                 ):
                     role_txt = "持仓" if sym in held_syms else "自选"
@@ -835,13 +942,14 @@ class AutomationAlertEngine:
                         )
                         im_shift = float(gate_res.get("im_basis_intraday_shift") or 0.0)
 
-            broken_hit = lu_cnt >= 8 and broken_rate >= 40.0
+            broken_thr = min(100.0, max(0.0, global_thresh.get("market_systemic_risk", 40.0)))
+            broken_hit = lu_cnt >= 8 and broken_rate >= broken_thr
             im_hit = im_shift <= -4.0 or (im_ann is not None and im_ann <= -12.0)
             if (broken_hit or im_hit) and await self._check_and_mark_rule_cooldown(
                 symbol="*",
                 rule_type="market_systemic_risk",
                 cooldown_minutes=30,
-                threshold=40.0,
+                threshold=broken_thr,
                 note="全市场高炸板率或 IM 期指贴水急扩",
                 now_utc=dt_utc,
             ):
@@ -887,15 +995,13 @@ class AutomationAlertEngine:
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"盘中系统性风控巡检跳过: {exc}")
 
-        # 读取全局规则阈值字典，允许用户自定义触发阈值
-        all_rules = await self._ensure_builtin_alert_rules()
-        global_thresh = {r.rule_type: float(r.threshold or 0.0) for r in all_rules if r.symbol == "*"}
-
         # 7. V4 复合结构预警：20 日放量突破 + SuperTrend(10,3) 趋势跌破 + 单日融资骤增
         monitor_syms = list(held_syms | watched_syms)
         if monitor_syms and lake_ref is not None:
             try:
-                ext_bars = lake_ref.get_daily_bars_batch(monitor_syms, limit_per_symbol=40)
+                ext_bars = await asyncio.to_thread(
+                    lake_ref.get_daily_bars_batch, monitor_syms, limit_per_symbol=40
+                )
             except Exception:  # noqa: BLE001
                 ext_bars = {}
 
@@ -1128,7 +1234,12 @@ class AutomationAlertEngine:
                 logger.debug(f"衍生品极端预警巡检跳过: {exc}")
 
         self._last_runs["intraday_alerts"] = dt_cn.strftime("%Y-%m-%d %H:%M:%S")
-        return {"job": "intraday_alerts", "triggered_count": len(triggered), "triggered": triggered}
+        return {
+            "job": "intraday_alerts",
+            "triggered_count": len(triggered),
+            "triggered": triggered,
+            "quote_unavailable_symbols": sorted((held_syms | watched_syms) - quote_map.keys()),
+        }
 
     async def run_personal_brief(self, push: bool = True, force: bool = True) -> dict[str, Any]:
         """生成（并可选推送）个人专属自选+持仓盘前/盘后战术作战简报。"""

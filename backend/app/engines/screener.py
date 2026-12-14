@@ -309,6 +309,7 @@ class ScreenerEngine:
         self._plugins = plugin_manager
         self._cache = cache
         self._universe = universe_engine
+        self._screen_lock = asyncio.Lock()
 
     async def list_strategies(self) -> dict[str, Any]:
         """列出全部内置策略、自定义 DSL 策略及 Python 外部策略插件。"""
@@ -400,12 +401,26 @@ class ScreenerEngine:
         self,
         strategy_id: str | None = None,
         custom_dsl: dict[str, Any] | None = None,
-        run_backtest: bool = True,
+        run_backtest: bool = False,
         universe_scope: str = "core",
         exclude_st: bool = True,
         exclude_bse: bool = False,
     ) -> dict[str, Any]:
         """执行多股票池策略扫描与 A 股 T+1 摩擦成本历史验证（OPT-16 & OPT-17）。"""
+        async with self._screen_lock:
+            return await self._run_screen_impl(
+                strategy_id, custom_dsl, run_backtest, universe_scope, exclude_st, exclude_bse
+            )
+
+    async def _run_screen_impl(
+        self,
+        strategy_id: str | None,
+        custom_dsl: dict[str, Any] | None,
+        run_backtest: bool,
+        universe_scope: str,
+        exclude_st: bool,
+        exclude_bse: bool,
+    ) -> dict[str, Any]:
         dsl: dict[str, Any] | None = None
         plugin_strategy: BaseStrategy | None = None
         strategy_name = "自定义条件组合"
@@ -464,7 +479,7 @@ class ScreenerEngine:
                 "validation": None,
             }
 
-        # FIX-08：大池（lake 模式 > 80 只）直接走 DuckDB 单次批量窗口查询 + 复用 universe 内存快照，耗时压至 <= 2.5s
+        # 大池通过一次 DuckDB 列式查询加载日线，并复用全市场快照。
         if len(syms) > 80:
             async def _fetch_fast_quotes() -> tuple[list[Any], str]:
                 if self._universe is not None:
@@ -479,7 +494,8 @@ class ScreenerEngine:
                 self._load_benchmark_bars(),
             )
             qmap = {q.symbol: q for q in quotes}
-            dfs = [batch_bars.get(s, pl.DataFrame()) for s in syms]
+            empty = pl.DataFrame()
+            dfs = [batch_bars.get(s, empty) for s in syms]
         else:
             sem = asyncio.Semaphore(16)
 
@@ -495,7 +511,52 @@ class ScreenerEngine:
             quotes, source = quotes_tuple
             qmap = {q.symbol: q for q in quotes}
 
-        # 第一遍提取全部有效标的快照，并计算全池真实横截面欧奈尔 RPS20 / RPS60 百分位排名（OPT-16）
+        raw_snaps = await asyncio.to_thread(
+            self._scan_factor_rows, universe, dfs, qmap, exclude_st
+        )
+
+        # V4 批量注入相对沪深300的 20 日超额收益（RS）与本地 5 日主力净流入
+        bench_ret_20d = 0.0
+        if not bench_df.is_empty() and len(bench_df) >= 21:
+            b_closes = bench_df["close"].to_list()
+            if b_closes[-21] and float(b_closes[-21]) > 0:
+                bench_ret_20d = (float(b_closes[-1]) / float(b_closes[-21]) - 1.0) * 100.0
+        cap_map = await asyncio.to_thread(
+            self._lake.get_latest_capital_flows_batch,
+            [x[0] for x in raw_snaps],
+            5,
+        )
+        matched_rows = await asyncio.to_thread(
+            self._match_rows, raw_snaps, bench_ret_20d, cap_map, dsl, plugin_strategy
+        )
+
+        validation = None
+        if run_backtest:
+            validation = await asyncio.to_thread(
+                self._validate_sampled_bundles, raw_snaps, dsl, plugin_strategy, bench_df
+            )
+
+        return {
+            "as_of": trading_calendar.effective_data_trading_day().isoformat(),
+            "source": source,
+            "universe_scope": universe_scope,
+            "strategy_id": strategy_id or "adhoc_dsl",
+            "strategy_name": strategy_name,
+            "strategy_description": strategy_desc,
+            "dsl": dsl,
+            "scanned_count": len(raw_snaps),
+            "matched_count": len(matched_rows),
+            "matches": matched_rows[:120],
+            "validation": validation,
+        }
+
+    def _scan_factor_rows(
+        self,
+        universe: list[tuple[str, str, str]],
+        dfs: list[pl.DataFrame],
+        qmap: dict[str, Any],
+        exclude_st: bool,
+    ) -> list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]]:
         raw_snaps: list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]] = []
         for (sym, name, theme), df in zip(universe, dfs, strict=False):
             if df.is_empty() or len(df) < 25:
@@ -511,18 +572,16 @@ class ScreenerEngine:
             raw_snaps.append((sym, name, theme, df, snap))
 
         self._assign_cross_sectional_rps([x[4] for x in raw_snaps])
+        return raw_snaps
 
-        # V4 批量注入相对沪深300的 20 日超额收益（RS）与本地 5 日主力净流入
-        bench_ret_20d = 0.0
-        if not bench_df.is_empty() and len(bench_df) >= 21:
-            b_closes = bench_df["close"].to_list()
-            if b_closes[-21] and float(b_closes[-21]) > 0:
-                bench_ret_20d = (float(b_closes[-1]) / float(b_closes[-21]) - 1.0) * 100.0
-        cap_map = await asyncio.to_thread(
-            self._lake.get_latest_capital_flows_batch,
-            [x[0] for x in raw_snaps],
-            5,
-        )
+    def _match_rows(
+        self,
+        raw_snaps: list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]],
+        bench_ret_20d: float,
+        cap_map: dict[str, dict[str, Any]],
+        dsl: dict[str, Any] | None,
+        plugin_strategy: BaseStrategy | None,
+    ) -> list[dict[str, Any]]:
         for sym, _, _, _, snap in raw_snaps:
             snap["rs_excess_20d"] = round(float(snap.get("ret_20d") or 0.0) - bench_ret_20d, 2)
             cf = cap_map.get(sym)
@@ -531,10 +590,8 @@ class ScreenerEngine:
                 snap["main_net_ratio"] = cf["main_net_ratio"]
 
         matched_rows: list[dict[str, Any]] = []
-        valid_bar_bundles: list[tuple[str, str, str, pl.DataFrame]] = []
 
-        for sym, name, theme, df, snap in raw_snaps:
-            valid_bar_bundles.append((sym, name, theme, df))
+        for sym, _, theme, _, snap in raw_snaps:
             if plugin_strategy is not None:
                 ok, score, reasons = plugin_strategy.evaluate(snap)
             else:
@@ -567,30 +624,19 @@ class ScreenerEngine:
                 )
 
         matched_rows.sort(key=lambda x: (x["score"], x["rps20"], x["ret_20d"]), reverse=True)
+        return matched_rows
 
-        # FIX-08：彻底移除 valid_bar_bundles[:160] 字母序截断，改用按四大板块真实占比分层无偏抽样（>= 600 只）
-        sampled_bundles = self.select_stratified_bundles(valid_bar_bundles, target_size=640)
-        validation = (
-            self._run_realistic_t1_validation(
-                sampled_bundles, dsl, plugin_strategy, bench_df
-            )
-            if run_backtest
-            else None
+    def _validate_sampled_bundles(
+        self,
+        raw_snaps: list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]],
+        dsl: dict[str, Any] | None,
+        plugin_strategy: BaseStrategy | None,
+        bench_df: pl.DataFrame,
+    ) -> dict[str, Any]:
+        sampled_bundles = self.select_stratified_bundles(
+            [(sym, name, theme, df) for sym, name, theme, df, _ in raw_snaps], target_size=640
         )
-
-        return {
-            "as_of": trading_calendar.effective_data_trading_day().isoformat(),
-            "source": source,
-            "universe_scope": universe_scope,
-            "strategy_id": strategy_id or "adhoc_dsl",
-            "strategy_name": strategy_name,
-            "strategy_description": strategy_desc,
-            "dsl": dsl,
-            "scanned_count": len(valid_bar_bundles),
-            "matched_count": len(matched_rows),
-            "matches": matched_rows[:120],
-            "validation": validation,
-        }
+        return self._run_realistic_t1_validation(sampled_bundles, dsl, plugin_strategy, bench_df)
 
     # =========================================================================
     # P1-3：多因子复合打分选股（Rank 百分位 / 去极值 Z-Score + 申万行业中性化）
@@ -775,6 +821,32 @@ class ScreenerEngine:
         preset_name: str = "自定义多因子打分",
     ) -> dict[str, Any]:
         """执行横截面多因子加权复合打分选股并返回按综合分排序的领跑清单。"""
+        async with self._screen_lock:
+            return await self._run_multifactor_score_impl(
+                factors=factors,
+                standardize=standardize,
+                industry_neutral=industry_neutral,
+                universe_scope=universe_scope,
+                exclude_st=exclude_st,
+                exclude_bse=exclude_bse,
+                min_amount_yi=min_amount_yi,
+                top_n=top_n,
+                preset_name=preset_name,
+            )
+
+    async def _run_multifactor_score_impl(
+        self,
+        *,
+        factors: list[dict[str, Any]],
+        standardize: Literal["rank", "zscore"],
+        industry_neutral: bool,
+        universe_scope: str,
+        exclude_st: bool,
+        exclude_bse: bool,
+        min_amount_yi: float,
+        top_n: int,
+        preset_name: str,
+    ) -> dict[str, Any]:
         universe = await self._resolve_universe(
             universe_scope, exclude_st=exclude_st, exclude_bse=exclude_bse
         )
@@ -805,7 +877,8 @@ class ScreenerEngine:
                 self._load_benchmark_bars(),
             )
             qmap = {q.symbol: q for q in quotes}
-            dfs = [batch_bars.get(s, pl.DataFrame()) for s in syms]
+            empty = pl.DataFrame()
+            dfs = [batch_bars.get(s, empty) for s in syms]
         else:
             sem = asyncio.Semaphore(16)
 
@@ -821,19 +894,10 @@ class ScreenerEngine:
             quotes, source = quotes_tuple
             qmap = {q.symbol: q for q in quotes}
 
-        snaps: list[dict[str, Any]] = []
-        for (sym, name, theme), df in zip(universe, dfs, strict=False):
-            if df.is_empty() or len(df) < 25:
-                continue
-            spot = qmap.get(sym)
-            if exclude_st and ("ST" in name.upper() or (spot and "ST" in spot.name.upper())):
-                continue
-            cur_px = spot.price if (spot and spot.price > 0) else float(df["close"][-1])
-            if cur_px < 1.5 and normalize_symbol(sym).board != MarketBoard.ETF:
-                continue
-            snaps.append(self._extract_factor_snapshot(sym, name, theme, df, spot))
-
-        self._assign_cross_sectional_rps(snaps)
+        raw_snaps = await asyncio.to_thread(
+            self._scan_factor_rows, universe, dfs, qmap, exclude_st
+        )
+        snaps = [snap for *_, snap in raw_snaps]
         bench_ret_20d = 0.0
         if not bench_df.is_empty() and len(bench_df) >= 21:
             b_closes = bench_df["close"].to_list()
@@ -851,7 +915,8 @@ class ScreenerEngine:
                 snap["main_net_5d_wan"] = cf["main_net_5d_wan"]
                 snap["main_net_ratio"] = cf["main_net_ratio"]
 
-        matches = self.score_snapshots_multifactor(
+        matches = await asyncio.to_thread(
+            self.score_snapshots_multifactor,
             snaps,
             factors,
             standardize=standardize,
@@ -978,9 +1043,9 @@ class ScreenerEngine:
             return out
 
         if scope == "lake":
-            lake_syms = self._lake.list_mature_symbols(min_bars=25, limit=5500)
+            lake_syms = await asyncio.to_thread(self._lake.list_mature_symbols, min_bars=25, limit=5500)
             if not lake_syms:
-                lake_syms = self._lake.list_covered_symbols(limit=5500)
+                lake_syms = await asyncio.to_thread(self._lake.list_covered_symbols, limit=5500)
             async with self._db.session() as sess:
                 sec_rows = (
                     (await sess.execute(select(Security).where(Security.symbol.in_(lake_syms))))
@@ -1300,10 +1365,12 @@ class ScreenerEngine:
             )
             return df
         except Exception:  # noqa: BLE001
-            return self._lake.get_daily_bars("000300.SH", limit=240, is_index=True)
+            return await asyncio.to_thread(self._lake.get_daily_bars, "000300.SH", limit=240, is_index=True)
 
     async def _load_bars(self, symbol: str, sync_if_missing: bool = True) -> pl.DataFrame:
-        local_df = self._lake.get_daily_bars(symbol, limit=220, is_index=False, adjust="qfq")
+        local_df = await asyncio.to_thread(
+            self._lake.get_daily_bars, symbol, limit=220, is_index=False, adjust="qfq"
+        )
         if not sync_if_missing and not local_df.is_empty():
             return local_df
         try:

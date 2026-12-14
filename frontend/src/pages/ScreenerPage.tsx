@@ -122,6 +122,7 @@ export function ScreenerPage() {
     scope?: "core" | "watchlist" | "lake";
     nextExcludeSt?: boolean;
     nextExcludeBse?: boolean;
+    validateHistory?: boolean;
   }) => {
     scanAbortRef.current?.abort();
     const ctrl = new AbortController();
@@ -133,13 +134,14 @@ export function ScreenerPage() {
         {
           strategy_id: opts.strategy_id,
           dsl: opts.dsl,
-          run_backtest: true,
+          run_backtest: opts.validateHistory ?? false,
           universe_scope: opts.scope || universeScope,
           exclude_st: opts.nextExcludeSt ?? excludeSt,
           exclude_bse: opts.nextExcludeBse ?? excludeBse,
         },
         { signal: ctrl.signal }
       );
+      if (scanAbortRef.current !== ctrl || ctrl.signal.aborted) return;
       setResult(res);
       if (res.dsl) {
         setDsl(res.dsl);
@@ -700,6 +702,19 @@ export function ScreenerPage() {
           </section>
 
           {/* 轻量化历史信号验证 */}
+          {result && !result.validation && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+              <Button
+                size="sm"
+                variant="default"
+                disabled={running}
+                onClick={() => void executeScreen({ ...currentScreenTarget(), validateHistory: true })}
+              >
+                运行历史验证
+              </Button>
+              <span>重新扫描当前条件并验证历史信号，耗时长于普通扫描。</span>
+            </div>
+          )}
           {result?.validation && (
             <section className="panel">
               <div className="panel-head">

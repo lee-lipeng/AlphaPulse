@@ -1111,13 +1111,13 @@ async def test_opt26_dynamic_structural_alerts_and_tilt_breaker(tmp_path: Path) 
                     )
                 )
 
-        # 喂入两帧（间距 60s）以构造 603019.SH 封单 1 分钟骤降 -65%
-        env["universe"].push_snapshot_frame(
-            [q_hold_0, q_lu_0],
-            frame_ts=(t1 - timedelta(seconds=60)).timestamp(),
-            wall_dt=t1 - timedelta(seconds=60),
-        )
-        env["universe"].push_snapshot_frame([q_hold_0, q_lu_1], frame_ts=t1.timestamp(), wall_dt=t1)
+        # 在 t0 前喂入两帧（间距 60s），不能让 t0 的巡检看到 t1 的未来报价。
+        prev = t0 - timedelta(seconds=60)
+        q_hold_0.updated_at = t0
+        q_lu_0.updated_at = prev
+        q_lu_1.updated_at = t0
+        env["universe"].push_snapshot_frame([q_hold_0, q_lu_0], wall_dt=prev)
+        env["universe"].push_snapshot_frame([q_hold_0, q_lu_1], wall_dt=t0)
 
         # 桩：炸板率 44% 触发全市场系统性风险，国家队护盘返回低分不干扰
         async def _mock_sent(exclude_st: bool = True) -> dict[str, Any]:
@@ -1158,6 +1158,9 @@ async def test_opt26_dynamic_structural_alerts_and_tilt_breaker(tmp_path: Path) 
         assert "holding_below_vwap" not in types1
 
         # 第 2 次巡检 (t1=10:12，已过 12 分钟)：触发持续跌破 VWAP 预警，而其余 3 项因 30 分钟冷却不重复触发
+        q_hold_1 = q_hold_0.model_copy(update={"updated_at": t1, "amount": q_hold_0.amount + 1000})
+        q_lu_2 = q_lu_1.model_copy(update={"updated_at": t1})
+        env["universe"].push_snapshot_frame([q_hold_1, q_lu_2], wall_dt=t1)
         res2 = await auto_eng.run_intraday_alerts(force=True, now=t1)
         types2 = {x["type"] for x in res2["triggered"]}
         assert "holding_below_vwap" in types2

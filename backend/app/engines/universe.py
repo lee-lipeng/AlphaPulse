@@ -595,6 +595,13 @@ class MarketUniverseEngine:
         return {q.symbol: q for q in self._latest_quotes}
 
     @property
+    def latest_snapshot_frame_time(self) -> datetime | None:
+        """Timestamp of the last computed microstructure frame, not the latest REST access."""
+        if not self._ring_buffer:
+            return None
+        return datetime.fromtimestamp(self._ring_buffer[-1].ts, tz=CN_TZ)
+
+    @property
     def ring_buffer_depth(self) -> int:
         """当前环形缓冲区已积累的快照帧数。"""
         return len(self._ring_buffer)

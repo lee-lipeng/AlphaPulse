@@ -727,6 +727,8 @@ async def test_automation_v4_rules_derivatives_alerts_and_personal_brief(tmp_pat
                 dispatched.append(payload.topic)
                 return [{"status": "success"}]
 
+        alert_time = datetime(2026, 11, 27, 10, 0, tzinfo=CN_TZ)
+
         class _StubRouter:
             async def fetch_spot_quotes(self, symbols: list[str]) -> tuple[list[QuoteSnapshot], str]:
                 out = []
@@ -746,7 +748,7 @@ async def test_automation_v4_rules_derivatives_alerts_and_personal_brief(tmp_pat
                             volume=100_000.0,
                             amount=1e8,
                             source="stub",
-                            updated_at=datetime.now(CN_TZ),
+                            updated_at=alert_time,
                         )
                     )
                 return out, "stub"
@@ -817,7 +819,7 @@ async def test_automation_v4_rules_derivatives_alerts_and_personal_brief(tmp_pat
         assert updated["threshold"] == 8.0
 
         # 运行盘中巡检：验证 3 类衍生品极端告警与持仓止损均被触发
-        alert_res = await auto.run_intraday_alerts(force=True)
+        alert_res = await auto.run_intraday_alerts(force=True, now=alert_time)
         hit_types = {x["type"] for x in alert_res["triggered"]}
         assert "option_pcr_extreme" in hit_types
         assert "qvix_spike" in hit_types

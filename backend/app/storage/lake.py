@@ -955,39 +955,48 @@ class MarketDataLake:
                 """,
                 [unique_syms, limit_per_symbol],
             )
-            cols = [d[0] for d in cur.description] if cur.description else []
-            rows = cur.fetchall()
+            # Fetch columns without constructing a Python tuple and boxed numbers for every row.
+            columns = cur.fetchnumpy()
 
-        if not rows or not cols:
+        if not len(columns["symbol"]):
             return {}
 
-        typed_schema: dict[str, pl.DataType] = {
-            c: (pl.String if c == "symbol" else (pl.Date if c == "trade_date" else pl.Float64))
-            for c in cols
-        }
-        df_all = pl.DataFrame(rows, schema=typed_schema, orient="row")
-        if df_all.is_empty():
-            return {}
-
-        # 按标的分组计算前复权价格（只要任意历史行复权因子与最新因子不同即执行复权，修复最新为 1.0 时漏算）
-        out: dict[str, pl.DataFrame] = {}
-        for part in df_all.partition_by("symbol", maintain_order=True):
-            sym = str(part["symbol"][0])
-            factors = part["adj_factor"].fill_null(1.0)
-            latest_f = float(factors[-1]) if len(factors) > 0 and float(factors[-1]) > 0 else 1.0
-            has_factor_diff = bool(((factors - latest_f).abs() > 1e-6).any())
-            if has_factor_diff:
-                ratio = pl.col("adj_factor").fill_null(1.0) / latest_f
-                part = part.with_columns(
-                    [
-                        (pl.col("open") * ratio).round(4).alias("open"),
-                        (pl.col("high") * ratio).round(4).alias("high"),
-                        (pl.col("low") * ratio).round(4).alias("low"),
-                        (pl.col("close") * ratio).round(4).alias("close"),
-                    ]
+        # DuckDB nullable doubles arrive as masked arrays; preserve nulls (and keep unmasked
+        # NaNs distinct) instead of letting the underlying masked storage become valid data.
+        series = []
+        for name, values in columns.items():
+            if name == "trade_date":
+                series.append(pl.Series(name, values.astype("datetime64[D]"), dtype=pl.Date))
+            elif name == "symbol":
+                series.append(pl.Series(name, values.astype(str), dtype=pl.String))
+            elif hasattr(values, "mask"):
+                series.append(
+                    pl.Series(name, values.data, dtype=pl.Float64).set(
+                        pl.Series(values.mask), None
+                    )
                 )
-            out[sym] = part
-        return out
+            else:
+                series.append(pl.Series(name, values, dtype=pl.Float64))
+        df_all = pl.DataFrame(series)
+
+        # One vectorized adjustment per batch, preserving historical behavior: only groups
+        # whose factors differ are rounded, and missing/nonpositive latest factors use 1.0.
+        factor = pl.col("adj_factor").fill_null(1.0)
+        last = factor.last().over("symbol")
+        latest = pl.when(last > 0).then(last).otherwise(1.0)
+        adjusted = (factor - latest).abs().gt(1e-6).any().over("symbol")
+        ratio = factor / latest
+        df_all = df_all.with_columns(
+            pl.when(adjusted)
+            .then((pl.col(c) * ratio).round(4))
+            .otherwise(pl.col(c))
+            .alias(c)
+            for c in ("open", "high", "low", "close")
+        )
+        return {
+            str(part["symbol"][0]): part
+            for part in df_all.partition_by("symbol", maintain_order=True)
+        }
 
     def upsert_capital_flows(self, rows: list[dict[str, Any]]) -> int:
         """批量持久化个股真实主力资金流（OPT-03）。"""

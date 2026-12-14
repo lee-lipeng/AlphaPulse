@@ -104,7 +104,7 @@ class ScreenRunRequest(BaseModel):
 
     strategy_id: str | None = Field(default=None, description="内置/自定义/插件策略 ID")
     dsl: dict[str, Any] | None = Field(default=None, description="临时可视化 JSON DSL 条件树")
-    run_backtest: bool = Field(default=True, description="是否同步运行 T+1/3/5/10 真实摩擦成本历史验证")
+    run_backtest: bool = Field(default=False, description="是否额外运行 T+1/3/5/10 真实摩擦成本历史验证")
     universe_scope: str = Field(default="core", pattern="^(core|watchlist|lake)$", description="股票池范围")
     exclude_st: bool = Field(default=True, description="是否自动剔除 ST/*ST/退市风险标的")
     exclude_bse: bool = Field(default=False, description="是否剔除北交所 30% 涨跌幅标的")
