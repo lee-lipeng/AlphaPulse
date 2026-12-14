@@ -121,12 +121,14 @@ export function Segmented<T extends string>({
   onChange,
   size = "md",
   ariaLabel,
+  wrap = false,
 }: {
   value: T;
   options: ReadonlyArray<{ value: T; label: string }>;
   onChange: (next: T) => void;
   size?: "md" | "sm";
   ariaLabel?: string;
+  wrap?: boolean;
 }) {
   const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
@@ -159,7 +161,7 @@ export function Segmented<T extends string>({
 
   return (
     <div
-      className={`seg ${size === "sm" ? "seg-sm" : ""}`}
+      className={`seg ${size === "sm" ? "seg-sm" : ""} ${wrap ? "max-w-full flex-wrap" : ""}`}
       role="radiogroup"
       aria-label={ariaLabel}
     >

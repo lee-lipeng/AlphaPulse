@@ -7,7 +7,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useBlocker, useNavigate } from "react-router-dom";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Download, Play, Plus, RefreshCw, Save, Send, Square, Trash2 } from "lucide-react";
 import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import { MarkdownLite } from "../components/ui/MarkdownLite";
@@ -36,6 +36,7 @@ import {
   markdownToStandaloneHtml,
 } from "../lib/exportDoc";
 import { formatAmount, formatPct, formatPrice, trendClass } from "../lib/format";
+import type { DailyReviewResponse } from "../types/market";
 import { validateSymbolCode } from "../lib/validation";
 import { toast } from "../stores/toast";
 
@@ -51,9 +52,13 @@ const MISTAKE_TAGS = [
 export function DailyReviewPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const [pendingDate, setPendingDate] = useState("");
+  const [availableDates, setAvailableDates] = useState<string[]>([]);
   const [selectedDate, setSelectedDate] = useState<string>("");
   const [note, setNote] = useState("");
   const [cleanNote, setCleanNote] = useState("");
+  const noteRequestPending = useRef(false);
+  const journalRequestPending = useRef(false);
   const [savingNote, setSavingNote] = useState(false);
   const [savedAt, setSavedAt] = useState("");
   const [pushing, setPushing] = useState(false);
@@ -71,41 +76,82 @@ export function DailyReviewPage() {
   const [jPlan, setJPlan] = useState("");
 
   const abortRef = useRef<AbortController | null>(null);
-  const syncedDateRef = useRef<string>("");
+  const [draftDate, setDraftDate] = useState("");
+  const currentReviewRef = useRef("");
 
   const reviewQuery = useQuery({
     queryKey: ["daily-review", selectedDate],
     queryFn: ({ signal }) => api.getDailyReview(selectedDate || undefined, { signal }),
-    placeholderData: keepPreviousData,
   });
 
-  const data = reviewQuery.data;
+  // 精确日期的交互只能消费该日期的响应。无归档时不保留上一日的可写表单。
+  const response = reviewQuery.data;
+  const data = !selectedDate || response?.trade_date === selectedDate ? response : undefined;
+  const loadedDate = data?.trade_date ?? "";
+  const canEdit = Boolean(loadedDate && loadedDate === draftDate);
 
-  useEffect(() => {
-    return () => abortRef.current?.abort();
+  const stopAI = useCallback(() => {
+    const prior = abortRef.current;
+    abortRef.current = null;
+    prior?.abort();
+    setStreaming(false);
   }, []);
 
-  // 切换交易日时立即中止未完成的旧 AI 流，杜绝跨日串写
-  useEffect(() => {
-    abortRef.current?.abort();
-    setStreaming(false);
-  }, [selectedDate]);
+  useEffect(() => () => abortRef.current?.abort(), []);
 
-  // 当加载到新的复盘交易日时同步本地编辑态（并将空键结果写入精确日期缓存避免重复二次拉取）
   useEffect(() => {
-    if (!data) return;
-    if (syncedDateRef.current !== data.trade_date) {
-      syncedDateRef.current = data.trade_date;
-      queryClient.setQueryData(["daily-review", data.trade_date], data);
-      setSelectedDate(data.trade_date);
-      setNote(data.user_note || "");
-      setCleanNote(data.user_note || "");
-      setAiText(data.ai_summary || "");
-      setSavedAt("");
+    currentReviewRef.current = loadedDate;
+    if (!data || draftDate === loadedDate) return;
+    // 首次打开时确定交易日，避免标签页恢复时默认日期自动跨日替换草稿。
+    if (!selectedDate) {
+      queryClient.setQueryData(["daily-review", loadedDate], data);
+      setSelectedDate(loadedDate);
     }
-  }, [data, queryClient]);
+    if (data.available_dates) setAvailableDates(data.available_dates);
+    setDraftDate(loadedDate);
+    setNote(data.user_note || "");
+    setCleanNote(data.user_note || "");
+    setAiText(data.ai_summary || "");
+    setSavedAt("");
+  }, [data, draftDate, loadedDate, queryClient, selectedDate]);
 
-  const isDirty = Boolean(data && note !== cleanNote);
+  const patchReviewCache = useCallback(async (
+    date: string,
+    change: Partial<Pick<DailyReviewResponse, "user_note" | "ai_summary">>
+  ) => {
+    const opts = {
+      predicate: (query: { queryKey: readonly unknown[] }) =>
+        query.queryKey[0] === "daily-review" &&
+        (query.queryKey[1] === date || query.queryKey[1] === ""),
+    };
+    // 旧读取不能在保存完成后把缓存覆盖回较早版本。
+    await queryClient.cancelQueries(opts);
+    queryClient.setQueriesData<DailyReviewResponse>(opts, (existing) =>
+      existing?.trade_date === date ? { ...existing, ...change } : existing
+    );
+  }, [queryClient]);
+
+  const changeDate = (date: string) => {
+    setPendingDate("");
+    stopAI();
+    currentReviewRef.current = "";
+    setDraftDate("");
+    setJSymbol("");
+    setJPnl("");
+    setJReflection("");
+    setJPlan("");
+    setSelectedDate(date);
+  };
+
+  const isDirty = canEdit && note !== cleanNote;
+  const requestDate = (date: string) => {
+    if (!date || date === (selectedDate || loadedDate) || noteRequestPending.current || journalRequestPending.current || pushing) return;
+    if (isDirty) {
+      setPendingDate(date);
+      return;
+    }
+    changeDate(date);
+  };
 
   // 未保存离开拦截（Data Router 原生支持）
   const blocker = useBlocker(isDirty);
@@ -120,14 +166,16 @@ export function DailyReviewPage() {
   }, [isDirty]);
 
   const handleSaveNote = useCallback(async () => {
-    if (!data) return false;
+    if (!canEdit || noteRequestPending.current) return false;
+    const date = loadedDate;
+    noteRequestPending.current = true;
     setSavingNote(true);
     try {
       await api.saveReviewNote({
-        trade_date: data.trade_date,
+        trade_date: date,
         user_note: note,
-        ai_summary: aiText || undefined,
       });
+      await patchReviewCache(date, { user_note: note });
       void queryClient.invalidateQueries({ queryKey: ["review-calendar"] });
       const nowStr = new Date().toLocaleTimeString("zh-CN", { hour12: false });
       setCleanNote(note);
@@ -138,9 +186,10 @@ export function DailyReviewPage() {
       toast.error((err as Error).message || "保存复盘手记失败");
       return false;
     } finally {
+      noteRequestPending.current = false;
       setSavingNote(false);
     }
-  }, [data, note, aiText]);
+  }, [canEdit, loadedDate, note, patchReviewCache, queryClient]);
 
   // 页面级 Ctrl+S / Cmd+S 保存手记
   useEffect(() => {
@@ -155,9 +204,10 @@ export function DailyReviewPage() {
   }, [handleSaveNote]);
 
   const handlePushCard = async () => {
+    if (!canEdit || pushing) return;
     setPushing(true);
     try {
-      const res = await api.pushDailyReview();
+      const res = await api.pushDailyReview(loadedDate);
       const okCnt = res.results.filter((r) => r.status === "success").length;
       if (okCnt > 0) {
         toast.ok(`复盘简报推送完成：成功 ${okCnt} / ${res.results.length} 个渠道`);
@@ -172,8 +222,10 @@ export function DailyReviewPage() {
   };
 
   const handleStartAI = async () => {
-    if (!data) return;
+    if (!canEdit) return;
+    const date = loadedDate;
     abortRef.current?.abort();
+    let summary = "";
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setStreaming(true);
@@ -181,14 +233,16 @@ export function DailyReviewPage() {
 
     try {
       await streamDailyReviewAI(
-        { trade_date: data.trade_date, tier },
+        { trade_date: date, tier },
         {
           onDelta: (chunk) => {
             if (abortRef.current !== ctrl) return;
-            setAiText((prev) => prev + chunk);
+            summary += chunk;
+            setAiText(summary);
           },
           onDone: () => {
             if (abortRef.current !== ctrl) return;
+            if (summary.trim()) void patchReviewCache(date, { ai_summary: summary.trim() });
             setStreaming(false);
           },
           onError: (msg) => {
@@ -210,7 +264,8 @@ export function DailyReviewPage() {
 
   const handleAddJournal = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!data) return;
+    if (!canEdit || journalRequestPending.current) return;
+    const date = loadedDate;
     const symErr = validateSymbolCode(jSymbol);
     if (symErr) {
       toast.error(symErr);
@@ -226,9 +281,10 @@ export function DailyReviewPage() {
       }
       parsedPnl = n;
     }
+    journalRequestPending.current = true;
     try {
       await api.createJournalEntry({
-        trade_date: data.trade_date,
+        trade_date: date,
         symbol: jSymbol.trim(),
         direction: jDirection,
         mistake_tag: jTag,
@@ -236,19 +292,25 @@ export function DailyReviewPage() {
         reflection: jReflection.trim(),
         next_plan: jPlan.trim(),
       });
-      setJSymbol("");
-      setJPnl("");
-      setJReflection("");
-      setJPlan("");
-      await reviewQuery.refetch();
+      if (currentReviewRef.current === date) {
+        setJSymbol("");
+        setJPnl("");
+        setJReflection("");
+        setJPlan("");
+        await reviewQuery.refetch();
+      }
       void queryClient.invalidateQueries({ queryKey: ["review-calendar"] });
       toast.ok("已记入交易错题本");
     } catch (err) {
       toast.error((err as Error).message || "新增日志失败");
+    } finally {
+      journalRequestPending.current = false;
     }
   };
 
   const handleDeleteJournal = async (id: number) => {
+    if (!canEdit || journalRequestPending.current) return;
+    journalRequestPending.current = true;
     try {
       await api.deleteJournalEntry(id);
       await reviewQuery.refetch();
@@ -256,8 +318,16 @@ export function DailyReviewPage() {
       toast.ok("交易日志记录已删除");
     } catch (err) {
       toast.error((err as Error).message || "删除日志失败");
+    } finally {
+      journalRequestPending.current = false;
     }
   };
+
+  const displayDate = selectedDate || loadedDate;
+  const selectableDates = Array.from(new Set([
+    ...(displayDate ? [displayDate] : []),
+    ...(data?.available_dates ?? availableDates),
+  ])).sort((a, b) => b.localeCompare(a));
 
   const s = data?.sentiment;
   const liq = data?.liquidity;
@@ -274,30 +344,34 @@ export function DailyReviewPage() {
         }
         meta="支持历史任意交易日快照时空回放、次日竞价锚定与交易错题本盈亏归因"
       >
-        {data?.available_dates && data.available_dates.length > 0 && (
+        {selectableDates.length > 0 && (
           <Select
             aria-label="选择复盘交易日"
             controlSize="sm"
-            value={selectedDate}
-            onChange={(e) => {
-              syncedDateRef.current = "";
-              setSelectedDate(e.target.value);
-            }}
+            value={displayDate}
+            disabled={savingNote || pushing}
+            onChange={(e) => requestDate(e.target.value)}
             className="num w-36"
             title="选择已归档交易日回放当日复盘快照"
           >
-            {data.available_dates.map((dt) => (
+            {selectableDates.map((dt) => (
               <option key={dt} value={dt}>
                 {dt}
               </option>
             ))}
           </Select>
         )}
-        <Button size="sm" loading={pushing} onClick={() => void handlePushCard()}>
+        <Button
+          size="sm"
+          loading={pushing}
+          disabled={!canEdit}
+          onClick={() => void handlePushCard()}
+          title={canEdit ? `推送 ${loadedDate} 交易日市场摘要，不含个人手记` : "未加载复盘数据，暂不能推送"}
+        >
           {!pushing && <Send className="h-3 w-3" />}
           推送复盘至飞书/渠道
         </Button>
-        {data && (
+        {canEdit && data && (
           <>
             <Button
               size="sm"
@@ -343,38 +417,38 @@ export function DailyReviewPage() {
         </Button>
       </PageHeader>
 
-      {/* 未保存离开拦截提示 */}
-      {blocker.state === "blocked" && (
+      {/* 日期切换和路由切换共享未保存保护。 */}
+      {(pendingDate || blocker.state === "blocked") && (
         <div
           role="alertdialog"
-          aria-label="复盘手记未保存提醒"
+          aria-labelledby="review-note-discard-warning"
           className="overlay-surface flex flex-wrap items-center justify-between gap-3 border-l-2 border-l-[var(--color-warn)] px-4 py-3 text-sm"
         >
-          <span className="inline-flex items-center gap-2 text-fg-strong">
+          <span id="review-note-discard-warning" className="inline-flex items-center gap-2 text-fg-strong">
             <AlertTriangle className="h-4 w-4 shrink-0 text-warn" />
-            个人复盘手记有尚未保存的修改，是否先保存再离开？
+            {blocker.state === "blocked"
+              ? "个人复盘手记有尚未保存的修改，是否先保存再离开？"
+              : `个人复盘手记有尚未保存的修改，是否先保存再切换至 ${pendingDate}？`}
           </span>
-          <div className="flex items-center gap-2">
-            <Button size="sm" onClick={() => blocker.reset()}>
-              留在此页
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="sm" disabled={savingNote} onClick={() => {
+              setPendingDate("");
+              if (blocker.state === "blocked") blocker.reset();
+            }}>
+              {blocker.state === "blocked" ? "留在此页" : "留在当前日期"}
             </Button>
-            <Button
-              size="sm"
-              variant="danger"
-              onClick={() => blocker.proceed()}
-            >
-              放弃修改离开
+            <Button size="sm" variant="danger" disabled={savingNote} onClick={() => {
+              if (blocker.state === "blocked") blocker.proceed();
+              else changeDate(pendingDate);
+            }}>
+              {blocker.state === "blocked" ? "放弃修改离开" : "放弃修改并切换"}
             </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              loading={savingNote}
-              onClick={async () => {
-                const ok = await handleSaveNote();
-                if (ok) blocker.proceed();
-              }}
-            >
-              保存并离开
+            <Button size="sm" variant="primary" loading={savingNote} onClick={async () => {
+              if (!(await handleSaveNote())) return;
+              if (blocker.state === "blocked") blocker.proceed();
+              else changeDate(pendingDate);
+            }}>
+              {blocker.state === "blocked" ? "保存并离开" : "保存并切换"}
             </Button>
           </div>
         </div>
@@ -383,25 +457,22 @@ export function DailyReviewPage() {
       {/* v4.0 月度交易盈亏日历热力图与纪律体检：点击任意日期即可时空穿梭 */}
       <ErrorBoundary resetKey="review-calendar">
         <ReviewCalendarCard
-          selectedDate={selectedDate}
-          onSelectDate={(dt) => {
-            syncedDateRef.current = "";
-            setSelectedDate(dt);
-          }}
+          selectedDate={displayDate}
+          onSelectDate={requestDate}
         />
       </ErrorBoundary>
 
       {/* v5.0 跨日大盘走势、情绪周期背离与明日双情境推演剧本（跟随所选历史日时空回放） */}
-      <ErrorBoundary resetKey={`deep-insight-${selectedDate}`}>
-        <MarketDeepInsightCard tradeDate={selectedDate || undefined} />
+      <ErrorBoundary resetKey={`deep-insight-${displayDate}`}>
+        <MarketDeepInsightCard tradeDate={displayDate || undefined} />
       </ErrorBoundary>
 
       {/* OPT-25：盘前作战图一屏聚合面板（08:30–09:30 自动展开，其余时段一键切换） */}
-      <PreMarketBattlePlanPanel tradeDate={selectedDate || undefined} />
+      <PreMarketBattlePlanPanel tradeDate={displayDate || undefined} />
 
       <DataState
         loading={reviewQuery.isLoading && !data}
-        error={!data ? reviewQuery.error : null}
+        error={!data ? reviewQuery.error || (response ? "响应日期与所选复盘交易日不一致" : null) : null}
         onRetry={() => void reviewQuery.refetch()}
         skeleton={<SkeletonMetrics cols={5} />}
       >
@@ -598,6 +669,7 @@ export function DailyReviewPage() {
                   size="sm"
                   variant="primary"
                   loading={savingNote}
+                  disabled={!canEdit}
                   onClick={() => void handleSaveNote()}
                 >
                   {!savingNote && <Save className="h-3 w-3" />}
@@ -608,7 +680,9 @@ export function DailyReviewPage() {
             >
               <textarea
                 rows={5}
-                value={note}
+                aria-label="个人复盘手记"
+                disabled={!canEdit || savingNote}
+                value={canEdit ? note : ""}
                 onChange={(e) => setNote(e.target.value)}
                 placeholder="记录今日主线演变、情绪拐点判断、次日开仓条件与风控底线（按 Ctrl+S 随时保存）…"
                 className="input"
@@ -637,16 +711,13 @@ export function DailyReviewPage() {
                 {streaming ? (
                   <Button
                     size="sm"
-                    onClick={() => {
-                      abortRef.current?.abort();
-                      setStreaming(false);
-                    }}
+                    onClick={stopAI}
                   >
                     <Square className="h-3 w-3 text-danger" />
                     停止
                   </Button>
                 ) : (
-                  <Button size="sm" variant="primary" onClick={() => void handleStartAI()}>
+                  <Button size="sm" variant="primary" disabled={!canEdit} onClick={() => void handleStartAI()}>
                     <Play className="h-3 w-3" />
                     生成复盘
                   </Button>
@@ -655,7 +726,7 @@ export function DailyReviewPage() {
             }
             bodyClassName="p-3.5 text-base leading-[1.7] text-fg"
           >
-            {aiText ? (
+            {canEdit && aiText ? (
               <div>
                 <MarkdownLite text={aiText} />
                 {streaming && <span className="caret" />}
@@ -748,7 +819,7 @@ export function DailyReviewPage() {
                 aria-label="次日执行纪律"
                 className="flex-1"
               />
-              <Button type="submit" variant="primary" className="shrink-0">
+              <Button type="submit" variant="primary" disabled={!canEdit} className="shrink-0">
                 <Plus className="h-3.5 w-3.5" />
                 记入日志
               </Button>

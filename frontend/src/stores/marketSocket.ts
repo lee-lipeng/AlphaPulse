@@ -70,6 +70,27 @@ let pendingAlerts: LiveAlertEvent[] = [];
 let pendingMeta: Partial<MarketSocketState> = {};
 let rafId: number | undefined;
 
+function sameLevels(a?: QuoteSnapshot["bids"], b?: QuoteSnapshot["bids"]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  return a.every((level, i) => level.price === b[i].price && level.volume_lots === b[i].volume_lots);
+}
+
+function shouldUpdateQuote(old: QuoteSnapshot | undefined, next: QuoteSnapshot): boolean {
+  if (!old) return true;
+  const stamp = Date.parse(next.updated_at);
+  const prevStamp = Date.parse(old.updated_at);
+  if (Number.isFinite(prevStamp) && (!Number.isFinite(stamp) || stamp < prevStamp)) return false;
+  if (!sameLevels(old.bids, next.bids) || !sameLevels(old.asks, next.asks)) return true;
+  const a = old.sparkline;
+  const b = next.sparkline;
+  if (a !== b && (!a || !b || a.length !== b.length || a.some((value, i) => value !== b[i]))) return true;
+  return Object.keys({ ...old, ...next }).some((key) => {
+    const f = key as keyof QuoteSnapshot;
+    return f !== "bids" && f !== "asks" && f !== "sparkline" && !Object.is(old[f], next[f]);
+  });
+}
+
 function activeSymbols(): string[] {
   return Array.from(refCounts.keys()).slice(0, MAX_SUBSCRIPTIONS);
 }
@@ -89,13 +110,7 @@ function flushPending() {
       const merged: Record<string, QuoteSnapshot> = { ...prev.quotes };
       for (const q of quotes) {
         const old = merged[q.symbol];
-        if (
-          !old ||
-          old.price !== q.price ||
-          old.pct_chg !== q.pct_chg ||
-          old.amount !== q.amount ||
-          old.volume !== q.volume
-        ) {
+        if (shouldUpdateQuote(old, q)) {
           merged[q.symbol] = q;
           changed = true;
         }
@@ -211,6 +226,7 @@ function connect() {
   lastSentKey = "";
 
   socket.onopen = () => {
+    if (ws !== socket) return;
     attempt = 0;
     lastRawMessageAt = Date.now();
     useMarketSocketStore.setState({ connected: true, warning: "", lastMessageAt: lastRawMessageAt });
@@ -219,6 +235,7 @@ function connect() {
   };
 
   socket.onmessage = (event) => {
+    if (ws !== socket) return;
     let data: {
       type: string;
       topic?: string;
@@ -270,15 +287,23 @@ function connect() {
   };
 
   socket.onclose = () => {
-    if (ws === socket) ws = null;
+    if (ws !== socket) return;
+    ws = null;
     window.clearInterval(heartbeatTimer);
-    useMarketSocketStore.setState({ connected: false });
+    resetSocketQuotes();
     scheduleReconnect();
   };
 
   socket.onerror = () => {
     // 统一在 onclose 处理退避重连
   };
+}
+
+function resetSocketQuotes() {
+  // 清空上一连接未发布的行情，防止断线回退到 REST 后又被旧帧覆盖。
+  pendingQuotes = [];
+  pendingMeta = {};
+  useMarketSocketStore.setState({ connected: false, isLive: false, source: "", quotes: {} });
 }
 
 function disconnect() {
@@ -291,7 +316,7 @@ function disconnect() {
   const socket = ws;
   ws = null;
   socket?.close();
-  useMarketSocketStore.setState({ connected: false });
+  resetSocketQuotes();
 }
 
 if (typeof document !== "undefined") {

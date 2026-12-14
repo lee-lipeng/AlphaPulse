@@ -8,7 +8,7 @@ import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Eye, Plus, ShieldAlert, X } from "lucide-react";
-import { useMarketSocket } from "../../hooks/useMarketSocket";
+import { preferSocketQuote, useMarketSocket } from "../../hooks/useMarketSocket";
 import { api } from "../../lib/api";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { useQuickPeek } from "../../stores/quickPeek";
@@ -134,7 +134,7 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
             </div>
           ) : (
             watchItems.map((w) => {
-              const q = ws.quotes[w.symbol] || w.quote;
+              const q = preferSocketQuote(ws.quotes[w.symbol], w.quote);
               const digits = priceDigitsOf(w.symbol);
               const pctCls = trendClass(q?.pct_chg);
               const hitAlert =

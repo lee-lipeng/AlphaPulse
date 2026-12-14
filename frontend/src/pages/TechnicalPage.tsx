@@ -1,15 +1,15 @@
 /**
  * 个股技术分析、多周期共振、五档盘口、巨潮公告排雷与以损定仓工作台（TechnicalPage · v2.0）：
  * - 接入全局单连接 WebSocket 实时行情（useQuote + TickCell 跳动闪烁）并动态更新窗口标题；
- * - TanStack Query + keepPreviousData 防竞态切换：快速切标的不闪白、不清空上一帧 K 线；
+ * - 切换标的时隔离交易表单及请求，只有同一标的和复权口径可暂留上一帧 K 线；
  * - 顶部三栏精简合并为双行紧凑工具头，K 线主图首屏上移约 80px；
  * - 风险徽章与盈亏比全面切换为系统语义色（ok / warn / danger），消除与行情涨跌色混淆；
  * - 预警价与以损定仓接入表单级输入校验与全局 Toast 反馈。
  */
 
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bell,
   Bot,
@@ -50,7 +50,7 @@ import {
   Segmented,
   TickCell,
 } from "../components/ui/primitives";
-import { useMarketConnection, useQuote } from "../hooks/useMarketSocket";
+import { preferSocketQuote, useMarketConnection, useQuote } from "../hooks/useMarketSocket";
 import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
 import { api } from "../lib/api";
 
@@ -74,12 +74,7 @@ import { useRecents } from "../stores/recents";
 import { scheduleUndoable, toast } from "../stores/toast";
 import type { KlinePeriod, PositionSizeResult } from "../types/market";
 
-export function TechnicalPage() {
-  const navigate = useNavigate();
-  const queryClient = useQueryClient();
-  const { symbol = "600519.SH" } = useParams();
-  const recordSecurity = useRecents((s) => s.recordSecurity);
-
+function useChartControls() {
   const [period, setPeriod] = useState<KlinePeriod>("day");
   const [adjust, setAdjust] = useState<"qfq" | "hfq" | "none">("qfq");
   const [overlay, setOverlay] = useState<MainOverlayMode>("ma");
@@ -88,10 +83,38 @@ export function TechnicalPage() {
   const [showChipFlame, setShowChipFlame] = useState(true);
   const [splitView, setSplitView] = useState(false);
   const [secondaryPeriod, setSecondaryPeriod] = useState<KlinePeriod>("60m");
-  const [replayOpen, setReplayOpen] = useState(false);
   const [tapeTab, setTapeTab] = useState<"orderbook" | "ticks">("orderbook");
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<"rhymes" | "ai">("rhymes");
+  return {
+    period, setPeriod, adjust, setAdjust, overlay, setOverlay, subChart, setSubChart,
+    subChart2, setSubChart2, showChipFlame, setShowChipFlame, splitView, setSplitView,
+    secondaryPeriod, setSecondaryPeriod, tapeTab, setTapeTab, inspectorOpen,
+    setInspectorOpen, inspectorTab, setInspectorTab,
+  };
+}
+
+export function TechnicalPage() {
+  const { symbol = "600519.SH" } = useParams();
+  const normalized = symbol.trim().toUpperCase();
+  const controls = useChartControls();
+  return <TechnicalWorkspace key={normalized} symbol={normalized} controls={controls} />;
+}
+
+function TechnicalWorkspace({ symbol, controls }: {
+  symbol: string;
+  controls: ReturnType<typeof useChartControls>;
+}) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const recordSecurity = useRecents((s) => s.recordSecurity);
+  const {
+    period, setPeriod, adjust, setAdjust, overlay, setOverlay, subChart, setSubChart,
+    subChart2, setSubChart2, showChipFlame, setShowChipFlame, splitView, setSplitView,
+    secondaryPeriod, setSecondaryPeriod, tapeTab, setTapeTab, inspectorOpen,
+    setInspectorOpen, inspectorTab, setInspectorTab,
+  } = controls;
+  const [replayOpen, setReplayOpen] = useState(false);
   const [themeModalConcept, setThemeModalConcept] = useState("");
   const [adoptingPlan, setAdoptingPlan] = useState(false);
   const capitalEditedRef = useRef(false);
@@ -115,14 +138,25 @@ export function TechnicalPage() {
   }>({});
   const [sizerError, setSizerError] = useState<string | null>(null);
   const [sizerBusy, setSizerBusy] = useState(false);
+  const sizerRequest = useRef<AbortController | null>(null);
   const [sizerResult, setSizerResult] = useState<PositionSizeResult | null>(null);
+
+  const resetSizerResult = useCallback(() => {
+    sizerRequest.current?.abort();
+    sizerRequest.current = null;
+    setSizerBusy(false);
+    setSizerResult(null);
+    setSizerError(null);
+  }, []);
+
+  useEffect(() => () => sizerRequest.current?.abort(), []);
 
   const techRefresh = useRefreshPolicy("technical");
 
   const klineQuery = useQuery({
     queryKey: ["kline", symbol, period, adjust, 240],
     queryFn: ({ signal }) => api.getKline(symbol, adjust, 240, false, period, { signal }),
-    placeholderData: keepPreviousData,
+    placeholderData: (prior) => prior?.adjust === adjust ? prior : undefined,
     staleTime: period === "1m" ? 5_000 : 20_000,
     refetchInterval: techRefresh.intervalMs,
   });
@@ -131,7 +165,7 @@ export function TechnicalPage() {
     queryKey: ["kline", symbol, secondaryPeriod, adjust, 180],
     queryFn: ({ signal }) => api.getKline(symbol, adjust, 180, false, secondaryPeriod, { signal }),
     enabled: splitView && secondaryPeriod !== period,
-    placeholderData: keepPreviousData,
+    placeholderData: (prior) => prior?.adjust === adjust ? prior : undefined,
     staleTime: secondaryPeriod === "1m" ? 5_000 : 25_000,
     refetchInterval: splitView && secondaryPeriod !== period ? techRefresh.intervalMs : false,
   });
@@ -139,7 +173,6 @@ export function TechnicalPage() {
   const fundQuery = useQuery({
     queryKey: ["fundamentals", symbol],
     queryFn: ({ signal }) => api.getFundamentals(symbol, { signal }),
-    placeholderData: keepPreviousData,
     staleTime: 120_000,
     retry: 0,
   });
@@ -147,7 +180,6 @@ export function TechnicalPage() {
   const resonanceQuery = useQuery({
     queryKey: ["resonance", symbol],
     queryFn: ({ signal }) => api.getResonance(symbol, { signal }),
-    placeholderData: keepPreviousData,
     staleTime: 25_000,
     retry: 0,
   });
@@ -156,7 +188,6 @@ export function TechnicalPage() {
     queryKey: ["intraday-ticks", symbol],
     queryFn: ({ signal }) => api.getIntradayTicks(symbol, 50, { signal }),
     enabled: Boolean(symbol) && (tapeTab === "ticks" || period === "1m"),
-    placeholderData: keepPreviousData,
     staleTime: 5_000,
     refetchInterval:
       (tapeTab === "ticks" || period === "1m") && techRefresh.intervalMs
@@ -176,14 +207,14 @@ export function TechnicalPage() {
   useEffect(() => {
     const cap = portfolioQuery.data?.total_capital;
     if (cap && cap > 0 && !capitalEditedRef.current) {
+      resetSizerResult();
       setSizerCapital(String(Math.round(cap)));
     }
-  }, [portfolioQuery.data?.total_capital]);
+  }, [portfolioQuery.data?.total_capital, resetSizerResult]);
 
   const tradePlanQuery = useQuery({
     queryKey: ["stock-trade-plan", symbol],
     queryFn: ({ signal }) => api.getStockTradePlan(symbol, { signal }),
-    placeholderData: keepPreviousData,
     staleTime: 30_000,
     retry: 0,
   });
@@ -196,36 +227,25 @@ export function TechnicalPage() {
 
   const recentSecurities = useRecents((s) => s.securities);
 
-  const data = klineQuery.data;
-  const fundamentals = fundQuery.data;
-  const normRouteSym = symbol.trim().toUpperCase();
-  const isCurrentData = Boolean(
-    data &&
-      (data.symbol.toUpperCase() === normRouteSym ||
-        (normRouteSym.length === 6 && data.symbol.toUpperCase().startsWith(normRouteSym)))
-  );
-  // keepPreviousData 在同股切换周期（如 日K -> 分时）期间可能短暂保留旧周期响应，
-  // 必须以响应自身声明的 period 渲染，防止把日K数据塞入 1m 分时槽位过滤为空而塌陷闪烁。
-  const effectivePeriod: KlinePeriod = isCurrentData && data?.period ? data.period : period;
-  const secondaryData = secondaryKlineQuery.data;
-  const isCurrentSecondaryData = Boolean(
-    secondaryData &&
-      (secondaryData.symbol.toUpperCase() === normRouteSym ||
-        (normRouteSym.length === 6 && secondaryData.symbol.toUpperCase().startsWith(normRouteSym)))
-  );
-  const effectiveSecondaryPeriod: KlinePeriod =
-    isCurrentSecondaryData && secondaryData?.period ? secondaryData.period : secondaryPeriod;
-  const currentSymbol = isCurrentData && data ? data.symbol : normRouteSym;
+  const matchesSymbol = (value?: string) =>
+    value?.toUpperCase() === symbol ||
+    (symbol.length === 6 && value?.toUpperCase().startsWith(`${symbol}.`));
+  const data = matchesSymbol(klineQuery.data?.symbol) ? klineQuery.data : undefined;
+  const isCurrentData = Boolean(data);
+  const fundamentals = matchesSymbol(fundQuery.data?.symbol) ? fundQuery.data : undefined;
+  // 同一标的切换周期时，保留的 K 线必须按响应自身的周期渲染。
+  const effectivePeriod: KlinePeriod = data?.period ?? period;
+  const secondaryData = matchesSymbol(secondaryKlineQuery.data?.symbol)
+    ? secondaryKlineQuery.data
+    : undefined;
+  const effectiveSecondaryPeriod: KlinePeriod = secondaryData?.period ?? secondaryPeriod;
+  const currentSymbol = data?.symbol ?? symbol;
+  const canEditAlert = Boolean(data && !klineQuery.isPlaceholderData && watchlistQuery.isSuccess);
 
-  // 实时行情推送覆盖快照，盯盘时现价与五档实时跳动
   const wsConn = useMarketConnection();
   const wsQuote = useQuote(currentSymbol);
-  const q =
-    wsQuote && wsQuote.symbol === currentSymbol
-      ? wsQuote
-      : isCurrentData
-        ? data?.quote
-        : undefined;
+  const q = preferSocketQuote(wsConn.warning ? undefined : wsQuote, data?.quote);
+  const liveQuote = Boolean(q && q === wsQuote && wsConn.connected && wsConn.isLive && !wsConn.warning);
 
   const matchedWatch = watchlistQuery.data?.items.find((i) => i.symbol === currentSymbol);
   const matchedRecent = recentSecurities.find((r) => r.symbol === currentSymbol);
@@ -240,17 +260,6 @@ export function TechnicalPage() {
     setAlertAbove(matchedWatch?.alert_above != null ? String(matchedWatch.alert_above) : "");
     setAlertBelow(matchedWatch?.alert_below != null ? String(matchedWatch.alert_below) : "");
   }, [currentSymbol, matchedWatch?.id, matchedWatch?.alert_above, matchedWatch?.alert_below]);
-
-  // 切换证券时重置手动止损/目标位编辑标记、测算结果与输入框，杜绝旧股价格串用及 15s 轮询清空测算
-  useEffect(() => {
-    sizerEditedRef.current = false;
-    setSizerResult(null);
-    setSizerError(null);
-    setSizerEntry("");
-    setSizerStop("");
-    setSizerTarget("");
-    setDebouncedChecklistParams({});
-  }, [currentSymbol]);
 
   // 400ms 防抖再触发买前 6 项体检接口，绑定标的符号杜绝切股瞬间串用旧股价格
   useEffect(() => {
@@ -270,7 +279,7 @@ export function TechnicalPage() {
 
   // 新标的首次加载完成后：记录最近访问、回填以损定仓默认参数，15s 轮询不重复覆写
   useEffect(() => {
-    if (!data || data.symbol !== currentSymbol) return;
+    if (!data || klineQuery.isPlaceholderData) return;
     if (lastHydratedSymbolRef.current === data.symbol) return;
     lastHydratedSymbolRef.current = data.symbol;
     recordSecurity({ symbol: data.symbol, name: data.name, board: data.board });
@@ -302,7 +311,7 @@ export function TechnicalPage() {
       setSizerStop(autoStop.toFixed(digits));
       setSizerTarget(autoTarget.toFixed(digits));
     }
-  }, [data?.symbol, currentSymbol, data, tradePlanQuery.data, recordSecurity]);
+  }, [data, klineQuery.isPlaceholderData, tradePlanQuery.data, recordSecurity]);
 
   // 实时更新窗口标题，Tauri 窗口栏与多标签一目了然
   useEffect(() => {
@@ -326,8 +335,9 @@ export function TechnicalPage() {
   };
 
   const handleToggleWatchlist = async () => {
-    const activeSym = currentSymbol;
-    const activeName = data?.name || symbol;
+    if (!canEditAlert || !data) return;
+    const activeSym = data.symbol;
+    const activeName = data.name;
 
     if (matchedWatch) {
       const prevData = watchlistQuery.data;
@@ -365,7 +375,7 @@ export function TechnicalPage() {
 
   const handleSetPriceAlert = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!data) return;
+    if (!canEditAlert || !data) return;
 
     const check = validatePriceAlertInput({
       above: alertAbove,
@@ -410,6 +420,8 @@ export function TechnicalPage() {
 
   const handleRunSizer = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!data || klineQuery.isPlaceholderData) return;
+    resetSizerResult();
     const errMsg = validateSizerInput({
       capital: sizerCapital,
       riskPct: sizerRiskPct,
@@ -420,6 +432,8 @@ export function TechnicalPage() {
     setSizerError(errMsg);
     if (errMsg) return;
 
+    const ctrl = new AbortController();
+    sizerRequest.current = ctrl;
     setSizerBusy(true);
     try {
       const res = await api.calculatePositionSize({
@@ -429,17 +443,25 @@ export function TechnicalPage() {
         entry_price: Number(sizerEntry),
         stop_loss_price: Number(sizerStop),
         target_price: sizerTarget.trim() ? Number(sizerTarget) : null,
-      });
+      }, { signal: ctrl.signal });
+      if (sizerRequest.current !== ctrl || ctrl.signal.aborted) return;
+      if (res.symbol !== currentSymbol) throw new Error("测算响应标的与当前标的不一致");
       setSizerResult(res);
     } catch (err) {
-      toast.error((err as Error).message || "头寸测算失败");
+      if (sizerRequest.current === ctrl && !ctrl.signal.aborted) {
+        toast.error((err as Error).message || "头寸测算失败");
+      }
     } finally {
-      setSizerBusy(false);
+      if (sizerRequest.current === ctrl && !ctrl.signal.aborted) {
+        sizerRequest.current = null;
+        setSizerBusy(false);
+      }
     }
   };
 
   const handleAddSizerToPortfolio = async () => {
-    if (!sizerResult || sizerResult.suggested_shares <= 0) return;
+    if (!data || klineQuery.isPlaceholderData || !sizerResult ||
+      sizerResult.symbol !== currentSymbol || sizerResult.suggested_shares <= 0) return;
     try {
       const next = await api.upsertPortfolioPosition({
         symbol: sizerResult.symbol,
@@ -466,6 +488,8 @@ export function TechnicalPage() {
     addToPortfolio?: boolean;
     thesis?: string;
   }) => {
+    if (!data || klineQuery.isPlaceholderData || adoptingPlan) return;
+    const currentPlan = tradePlanQuery.data?.symbol === currentSymbol ? tradePlanQuery.data : undefined;
     const entry = opts?.entry ?? Number(sizerEntry);
     const stop = opts?.stop ?? Number(sizerStop);
     const targetRaw = opts?.target !== undefined ? opts.target : Number(sizerTarget);
@@ -483,11 +507,11 @@ export function TechnicalPage() {
         entry_price: entry,
         stop_loss: stop,
         target_price: target,
-        shares: opts?.shares ?? sizerResult?.suggested_shares ?? 0,
-        thesis: opts?.thesis || tradePlanQuery.data?.verdict_label || "技术结构观察计划",
-        strategy_tag: tradePlanQuery.data?.theme_position || "决策舱计划",
+        shares: opts?.shares ?? 0,
+        thesis: opts?.thesis || currentPlan?.verdict_label || "技术结构观察计划",
+        strategy_tag: currentPlan?.theme_position || "决策舱计划",
         add_to_watchlist: true,
-        add_to_portfolio: Boolean(opts?.addToPortfolio && (opts?.shares ?? sizerResult?.suggested_shares ?? 0) > 0),
+        add_to_portfolio: Boolean(opts?.addToPortfolio && (opts?.shares ?? 0) > 0),
         record_journal: true,
       });
       await Promise.all([
@@ -605,7 +629,7 @@ export function TechnicalPage() {
                 )}
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-faint">
-                <span>数据源：{wsQuote?.source || data?.bar_source || "—"}</span>
+                <span>数据源：{q?.source || data?.bar_source || "—"}</span>
                 {q?.updated_at && (
                   <span className="num">
                     · 行情时间 {q.updated_at.replace("T", " ").slice(0, 16)}
@@ -614,7 +638,10 @@ export function TechnicalPage() {
                 {data?.news_events && data.news_events.length > 0 && (
                   <span>· K线叠加 {data.news_events.length} 个催化事件</span>
                 )}
-                <FreshnessBadge updatedAt={klineQuery.dataUpdatedAt} isLive={Boolean(wsConn.isLive)} />
+                <FreshnessBadge
+                  updatedAt={liveQuote && q?.updated_at ? Date.parse(q.updated_at) : klineQuery.dataUpdatedAt}
+                  isLive={liveQuote}
+                />
               </div>
             </div>
 
@@ -645,6 +672,7 @@ export function TechnicalPage() {
             <Button
               size="sm"
               variant={watchlistId !== null ? "primary" : "default"}
+              disabled={!canEditAlert}
               onClick={() => void handleToggleWatchlist()}
               title={watchlistId !== null ? "点击移出自选（支持撤销）" : "加入自选观察"}
             >
@@ -955,6 +983,7 @@ export function TechnicalPage() {
                 value={alertAbove}
                 onChange={setAlertAbove}
                 placeholder="上破价"
+                disabled={!canEditAlert}
                 aria-label="盘中上破预警价"
                 className="w-20"
               />
@@ -965,10 +994,11 @@ export function TechnicalPage() {
                 value={alertBelow}
                 onChange={setAlertBelow}
                 placeholder="下穿价"
+                disabled={!canEditAlert}
                 aria-label="盘中下穿止损价"
                 className="w-20"
               />
-              <Button type="submit" size="sm">
+              <Button type="submit" size="sm" disabled={!canEditAlert}>
                 设预警
               </Button>
             </form>
@@ -1268,7 +1298,7 @@ export function TechnicalPage() {
                       <div className="panel flex h-[540px] items-center justify-center text-xs text-faint">
                         请选择与主周期不同的副屏周期以开启联屏对照
                       </div>
-                    ) : isCurrentSecondaryData && secondaryData ? (
+                    ) : secondaryData && secondaryData.bars.length > 0 ? (
                       <CandlestickWorkspace
                         symbol={currentSymbol}
                         bars={secondaryData.bars}
@@ -1290,9 +1320,20 @@ export function TechnicalPage() {
                         refreshing={secondaryKlineQuery.isFetching}
                       />
                     ) : (
-                      <div className="panel flex h-[540px] items-center justify-center text-xs text-faint">
-                        正在加载副屏 ({secondaryPeriod}) K 线与技术指标…
-                      </div>
+                      <DataState
+                        loading={secondaryKlineQuery.isPending}
+                        error={secondaryKlineQuery.error}
+                        empty
+                        emptyText="当前标的暂无该副屏周期 K 线数据"
+                        onRetry={() => void secondaryKlineQuery.refetch()}
+                        skeleton={
+                          <div className="panel flex h-[540px] items-center justify-center text-xs text-faint">
+                            正在加载副屏 ({secondaryPeriod}) K 线与技术指标…
+                          </div>
+                        }
+                      >
+                        {null}
+                      </DataState>
                     )}
                   </div>
                 )}
@@ -1335,6 +1376,7 @@ export function TechnicalPage() {
                       size="sm"
                       variant="primary"
                       loading={adoptingPlan}
+                      disabled={!data || klineQuery.isPlaceholderData}
                       onClick={() =>
                         void handleAdoptTradePlan({
                           entry: q?.price || plan.pullback_zone[1] || plan.breakout_trigger.price,
@@ -1882,6 +1924,7 @@ export function TechnicalPage() {
                         value={sizerCapital}
                         onChange={(v) => {
                           capitalEditedRef.current = true;
+                          resetSizerResult();
                           setSizerCapital(v);
                         }}
                       />
@@ -1894,7 +1937,10 @@ export function TechnicalPage() {
                         min={0.1}
                         max={20}
                         value={sizerRiskPct}
-                        onChange={setSizerRiskPct}
+                        onChange={(v) => {
+                          resetSizerResult();
+                          setSizerRiskPct(v);
+                        }}
                       />
                     </label>
                     <label className="space-y-0.5">
@@ -1906,6 +1952,7 @@ export function TechnicalPage() {
                         value={sizerEntry}
                         onChange={(v) => {
                           sizerEditedRef.current = true;
+                          resetSizerResult();
                           setSizerEntry(v);
                         }}
                       />
@@ -1919,6 +1966,7 @@ export function TechnicalPage() {
                         value={sizerStop}
                         onChange={(v) => {
                           sizerEditedRef.current = true;
+                          resetSizerResult();
                           setSizerStop(v);
                         }}
                       />
@@ -1934,11 +1982,12 @@ export function TechnicalPage() {
                         value={sizerTarget}
                         onChange={(v) => {
                           sizerEditedRef.current = true;
+                          resetSizerResult();
                           setSizerTarget(v);
                         }}
                       />
                     </label>
-                    <Button type="submit" size="sm" variant="primary" loading={sizerBusy}>
+                    <Button type="submit" size="sm" variant="primary" loading={sizerBusy} disabled={klineQuery.isPlaceholderData}>
                       测算头寸
                     </Button>
                   </div>
@@ -1982,6 +2031,7 @@ export function TechnicalPage() {
                           <Button
                             size="sm"
                             onClick={() => void handleAddSizerToPortfolio()}
+                            disabled={klineQuery.isPlaceholderData}
                             className="justify-center"
                           >
                             记入模拟持仓
@@ -1990,6 +2040,7 @@ export function TechnicalPage() {
                             size="sm"
                             variant="primary"
                             loading={adoptingPlan}
+                            disabled={klineQuery.isPlaceholderData}
                             onClick={() =>
                               void handleAdoptTradePlan({
                                 entry: sizerResult.entry_price,

@@ -9,41 +9,45 @@ import { AlertCircle, Inbox, RefreshCw } from "lucide-react";
 import { useRefreshPolicy, type RefreshPageKey } from "../../hooks/useRefreshPolicy";
 import { Button } from "./Button";
 
-function formatClock(ts: number): string {
-  if (!ts) return "—";
-  const d = new Date(ts);
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
+const marketClock = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+  timeZone: "Asia/Shanghai",
+});
 
 export function FreshnessBadge({
   updatedAt,
   staleAfterMs = 120_000,
   isLive = false,
+  monitorStaleness = isLive,
 }: {
   updatedAt?: number;
   staleAfterMs?: number;
   isLive?: boolean;
+  monitorStaleness?: boolean;
 }) {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
-    if (!updatedAt || !isLive) return;
+    if (!updatedAt || !monitorStaleness) return;
     const t = window.setInterval(() => setNow(Date.now()), 5_000);
     return () => window.clearInterval(t);
-  }, [updatedAt, isLive]);
+  }, [updatedAt, monitorStaleness]);
 
-  if (!updatedAt) return null;
-  const isStale = isLive && now - updatedAt > staleAfterMs;
+  if (!updatedAt || !Number.isFinite(updatedAt)) return null;
+  const isStale = monitorStaleness && now - updatedAt > staleAfterMs;
+  const time = marketClock.format(updatedAt);
 
   return (
     <span
       className={`num inline-flex items-center gap-1 text-xs ${
         isStale ? "text-warn" : "text-faint"
       }`}
-      title={isStale ? "盘中数据超过预期刷新窗口，可能存在延迟" : "本地最后一次拉取同步时刻"}
+      title={isStale ? "数据超过预期刷新窗口（北京时间）" : isLive ? "行情推送时刻（北京时间）" : "最近一次拉取时间（北京时间）"}
     >
-      <span>{isLive ? `${formatClock(updatedAt)} 实时` : `拉取 ${formatClock(updatedAt)}`}</span>
+      <span>{isLive ? (isStale ? `行情 ${time}` : `${time} 实时`) : `拉取 ${time}`}</span>
       {isStale && <span>(可能过期)</span>}
     </span>
   );
@@ -77,7 +81,7 @@ export function AutoRefreshControl({
       <FreshnessBadge
         updatedAt={updatedAt}
         staleAfterMs={intervalMs ? Math.max(90_000, intervalMs * 3) : 180_000}
-        isLive={Boolean(policyMs)}
+        monitorStaleness={Boolean(intervalMs)}
       />
 
       <div className="inline-flex items-center gap-1">

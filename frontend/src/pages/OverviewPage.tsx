@@ -34,7 +34,7 @@ import {
   interactiveRowProps,
   useTableSort,
 } from "../components/ui/primitives";
-import { useMarketSocket } from "../hooks/useMarketSocket";
+import { preferSocketQuote, useMarketSocket } from "../hooks/useMarketSocket";
 import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
 import { api } from "../lib/api";
 import { readFileAsBase64 } from "../lib/exportDoc";
@@ -214,8 +214,8 @@ export function OverviewPage() {
   const liveIndices = useMemo(
     () =>
       indices.map((item) => {
-        const live = ws.quotes[item.symbol];
-        return live ? { ...item, ...live, sparkline: item.sparkline } : item;
+        const quote = preferSocketQuote(ws.quotes[item.symbol], item);
+        return quote !== item && quote ? { ...quote, sparkline: item.sparkline } : item;
       }),
     [indices, ws.quotes]
   );
@@ -224,7 +224,7 @@ export function OverviewPage() {
     () =>
       watchlist.map((item) => ({
         ...item,
-        quote: ws.quotes[item.symbol] || item.quote,
+        quote: preferSocketQuote(ws.quotes[item.symbol], item.quote) ?? item.quote,
       })),
     [watchlist, ws.quotes]
   );

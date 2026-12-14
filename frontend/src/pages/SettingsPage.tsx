@@ -33,6 +33,10 @@ import {
 } from "../stores/settings";
 import { toast } from "../stores/toast";
 
+function getProviderPrefix(model: string): string {
+  return model.includes("/") ? model.split("/")[0].trim() || "openai" : "openai";
+}
+
 export function SettingsPage() {
   const queryClient = useQueryClient();
 
@@ -57,12 +61,13 @@ export function SettingsPage() {
   const [defaultModel, setDefaultModel] = useState("deepseek/deepseek-chat");
   const [fastModel, setFastModel] = useState("");
   const [reasoningModel, setReasoningModel] = useState("");
-  const [directKey, setDirectKey] = useState("");
-  const [directBase, setDirectBase] = useState("");
+  // 草稿按提供商分别存储，不能随主力模型切换误写到其它供应商。
+  const [keyDraft, setKeyDraft] = useState<{ provider: string; value: string } | null>(null);
+  const [baseDraft, setBaseDraft] = useState<{ provider: string; value: string } | null>(null);
   const [magpieModels, setMagpieModels] = useState<string[]>([]);
   const [manualModelInput, setManualModelInput] = useState(false);
   const [hydratedLlm, setHydratedLlm] = useState(false);
-  const prevProviderPrefixRef = useRef<string>("");
+
 
   const [busyAction, setBusyAction] = useState<string>("");
   const [settingsTab, setSettingsTab] = useState<"appearance" | "llm" | "data" | "plugins">(
@@ -130,8 +135,11 @@ export function SettingsPage() {
   const toMagpieModelValue = (rawId: string) =>
     rawId.startsWith("openai/") ? rawId : `openai/${rawId}`;
 
-  const getProviderPrefix = (model: string) =>
-    model.includes("/") ? model.split("/")[0].trim() || "openai" : "openai";
+  const providerPrefix = getProviderPrefix(defaultModel);
+  const directKey = keyDraft?.provider === providerPrefix ? keyDraft.value : "";
+  const directBase = baseDraft?.provider === providerPrefix
+    ? baseDraft.value
+    : llmQuery.data?.config.direct_providers?.[providerPrefix]?.api_base ?? "";
 
   // 首次获取后端 LLM 配置时同步至表单状态
   useEffect(() => {
@@ -144,9 +152,6 @@ export function SettingsPage() {
     setFastModel(cfg.fast_model);
     setReasoningModel(cfg.reasoning_model);
     setMagpieModels(cfg.available_models_snapshot || []);
-    const initPrefix = getProviderPrefix(cfg.default_model);
-    prevProviderPrefixRef.current = initPrefix;
-    setDirectBase(cfg.direct_providers?.[initPrefix]?.api_base || "");
 
     if (
       cfg.gateway_mode === "magpie" &&
@@ -163,24 +168,14 @@ export function SettingsPage() {
     }
   }, [llmQuery.data?.config, hydratedLlm]);
 
-  // LiteLLM 直连切换模型供应商前缀时同步切换对应的 api_base，防止旧供应商地址残留污染
-  useEffect(() => {
-    if (!hydratedLlm || gatewayMode !== "litellm_direct") return;
-    const nextPrefix = getProviderPrefix(defaultModel);
-    if (nextPrefix !== prevProviderPrefixRef.current) {
-      prevProviderPrefixRef.current = nextPrefix;
-      setDirectBase(llmQuery.data?.config.direct_providers?.[nextPrefix]?.api_base || "");
-    }
-  }, [hydratedLlm, gatewayMode, defaultModel, llmQuery.data?.config.direct_providers]);
-
   const saveLLMConfig = useCallback(async () => {
-    if (!defaultModel.trim()) {
+    if (!hydratedLlm || busyAction) return;
+    if (!defaultModel.trim() || (defaultModel.includes("/") && !defaultModel.split("/")[0].trim())) {
       toast.error("主力模型名称不能为空");
       return;
     }
     setBusyAction("save-llm");
     try {
-      const providerPrefix = defaultModel.includes("/") ? defaultModel.split("/")[0] : "openai";
       const directProviders =
         gatewayMode === "litellm_direct"
           ? {
@@ -202,7 +197,7 @@ export function SettingsPage() {
         direct_providers: directProviders,
         ...(existingBudget ? { daily_token_budget: existingBudget } : {}),
       });
-      setDirectKey("");
+      setKeyDraft((prev) => prev === keyDraft && prev?.provider === providerPrefix ? null : prev);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["llm-config"] }),
         queryClient.invalidateQueries({ queryKey: ["system-health"] }),
@@ -213,7 +208,10 @@ export function SettingsPage() {
     } finally {
       setBusyAction("");
     }
-  }, [defaultModel, gatewayMode, directKey, directBase, magpieUrl, fastModel, reasoningModel, queryClient]);
+  }, [
+    hydratedLlm, busyAction, defaultModel, providerPrefix, gatewayMode, directKey, directBase,
+    keyDraft, magpieUrl, fastModel, reasoningModel, llmQuery.data?.config.daily_token_budget, queryClient,
+  ]);
 
   // 仅在模型网关页签已水合完成时支持 Ctrl+S 保存模型配置
   useEffect(() => {
@@ -347,6 +345,7 @@ export function SettingsPage() {
         <Segmented<"appearance" | "llm" | "data" | "plugins">
           size="sm"
           ariaLabel="系统设置分组"
+          wrap
           value={settingsTab}
           onChange={setSettingsTab}
           options={[
@@ -572,6 +571,11 @@ export function SettingsPage() {
           )}
         </section>
       )}
+      {!hydratedLlm && (
+        <p role="status" className="text-sm text-muted">
+          {llmQuery.isError ? "无法读取现有模型配置，暂不能保存。" : "正在读取现有模型配置…"}
+        </p>
+      )}
       <section className="panel">
         <div className="panel-head flex-wrap py-1.5">
           <div className="flex items-center gap-3">
@@ -602,7 +606,7 @@ export function SettingsPage() {
               disabled={Boolean(busyAction)}
               onClick={() => void handleTestLLM()}
             >
-              连通测试
+              测试已保存配置
             </Button>
           </div>
         </div>
@@ -641,7 +645,7 @@ export function SettingsPage() {
                 <Field label="直连供应商 API Key（按主力模型前缀匹配，留空沿用已存密钥）">
                   <SecretInput
                     value={directKey}
-                    onChange={(e) => setDirectKey(e.target.value)}
+                    onChange={(e) => setKeyDraft({ provider: providerPrefix, value: e.target.value })}
                     placeholder="Ollama 本地模型可留空"
                   />
                 </Field>
@@ -649,7 +653,7 @@ export function SettingsPage() {
                   <Input
                     mono
                     value={directBase}
-                    onChange={(e) => setDirectBase(e.target.value)}
+                    onChange={(e) => setBaseDraft({ provider: providerPrefix, value: e.target.value })}
                     placeholder="例如本地 Ollama：http://127.0.0.1:11434"
                   />
                 </Field>
@@ -806,7 +810,7 @@ export function SettingsPage() {
                       type="submit"
                       variant="primary"
                       loading={busyAction === "save-llm"}
-                      disabled={Boolean(busyAction)}
+                      disabled={!hydratedLlm || Boolean(busyAction)}
                     >
                       {busyAction !== "save-llm" && <Save className="h-3 w-3" />}
                       保存配置 <Kbd className="ml-1">Ctrl+S</Kbd>

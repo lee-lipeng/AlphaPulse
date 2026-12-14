@@ -39,15 +39,25 @@ export function CommandDeckHero({ refetchInterval }: { refetchInterval: number |
   });
 
   const d = deckQuery.data;
+  if (!d && deckQuery.isError) {
+    return (
+      <section role="status" className="panel-hero flex flex-wrap items-center justify-between gap-3 p-4">
+        <span className="text-xs text-muted">暂无法获取交易驾驶舱，请检查行情服务。</span>
+        <Button size="sm" onClick={() => void deckQuery.refetch()} loading={deckQuery.isFetching}>
+          重试驾驶舱
+        </Button>
+      </section>
+    );
+  }
   if (!d) {
     return (
       <section className="panel-hero p-4">
-        <div className="flex items-center justify-between gap-3">
-          <div className="space-y-2">
-            <div className="skeleton-block h-5 w-44" />
-            <div className="skeleton-block h-3.5 w-80" />
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 max-w-full space-y-2">
+            <div className="skeleton-block h-5 w-44 max-w-full" />
+            <div className="skeleton-block h-3.5 w-80 max-w-full" />
           </div>
-          <div className="flex gap-2">
+          <div className="flex max-w-full flex-wrap gap-2">
             <div className="skeleton-block h-8 w-28" />
             <div className="skeleton-block h-8 w-24" />
           </div>

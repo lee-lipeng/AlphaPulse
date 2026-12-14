@@ -470,10 +470,10 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  pushDailyReview: () =>
+  pushDailyReview: (tradeDate: string) =>
     requestJson<{ results: Array<{ channel_id: number; status: string; error: string }> }>(
       "/api/v1/short-term/review/push",
-      { method: "POST" }
+      { method: "POST", body: JSON.stringify({ trade_date: tradeDate }) }
     ),
 
   createJournalEntry: (payload: Record<string, unknown>) =>
@@ -603,8 +603,9 @@ export const api = {
     stop_loss_price: number;
     target_price?: number | null;
     max_single_weight_pct?: number;
-  }) =>
+  }, opts?: RequestOptions) =>
     requestJson<PositionSizeResult>("/api/v1/research/position-sizer", {
+      ...opts,
       method: "POST",
       body: JSON.stringify(payload),
     }),

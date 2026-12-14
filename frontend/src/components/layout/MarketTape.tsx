@@ -7,7 +7,7 @@
 import { useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { useMarketSocket } from "../../hooks/useMarketSocket";
+import { preferSocketQuote, useMarketSocket } from "../../hooks/useMarketSocket";
 import { api } from "../../lib/api";
 import { formatPct, formatPrice, trendClass } from "../../lib/format";
 import type { QuoteSnapshot } from "../../types/market";
@@ -32,14 +32,14 @@ export function MarketTape() {
     queryFn: ({ signal }) => api.getCoreIndices({ signal }),
     staleTime: 30_000,
     // WebSocket 在线推流时无需额外 HTTP 轮询，仅在断开且开盘时兜底拉取
-    refetchInterval: ws.connected ? false : ws.isLive ? 25_000 : false,
+    refetchInterval: (query) => ws.connected && !ws.warning ? false : query.state.data?.is_live ? 25_000 : 60_000,
   });
 
   const liveTape = useMemo(() => {
     const baseItems = indicesRes?.items || [];
     return TAPE_SYMBOLS.map((sym) => {
       const base = baseItems.find((s) => s.symbol === sym);
-      return ws.quotes[sym] || base || null;
+      return preferSocketQuote(ws.quotes[sym], base) ?? null;
     }).filter((x): x is QuoteSnapshot => x !== null);
   }, [indicesRes?.items, ws.quotes]);
 

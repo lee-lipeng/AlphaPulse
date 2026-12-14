@@ -44,6 +44,17 @@ export function useMarketConnection() {
   );
 }
 
+/** 丢弃较旧的推送，REST 与 WS 同时刻时保留含盘口的推送。 */
+export function preferSocketQuote(socket?: QuoteSnapshot, rest?: QuoteSnapshot | null) {
+  if (!socket) return rest ?? undefined;
+  if (!rest) return socket;
+  const snapshotTime = Date.parse(rest.updated_at);
+  const socketTime = Date.parse(socket.updated_at);
+  return Number.isFinite(snapshotTime) && (!Number.isFinite(socketTime) || socketTime < snapshotTime)
+    ? rest
+    : socket;
+}
+
 export function useMarketSocket(symbols: readonly string[]) {
   useQuotesSubscription(symbols);
   const conn = useMarketConnection();
