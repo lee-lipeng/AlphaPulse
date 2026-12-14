@@ -1,8 +1,8 @@
 """全链路市场数据自动入库与断档追平编排引擎（AutoLakeSyncService · v5.2）。
 
 解决痛点：
-- 告别纯 Cron 固定时刻触发导致的“15:12 没开机就漏同步”及用户手动点按钮同步的复杂度；
-- 在软件启动后静默自检、盘后 15:12/16:10 定时触发与每 30 分钟轻量巡检三路联动下，
+- 告别纯 Cron 固定时刻触发导致的“15:35 没开机就漏同步”及用户手动点按钮同步的复杂度；
+- 在软件启动后静默自检、盘后 15:35 定时触发与每 30 分钟轻量巡检三路联动下，
   自动按依赖顺序完成：
   1. 10 大核心指数日线 (`index_daily_bars`)
   2. 全市场 5300+ A 股收盘 OHLCV 与估值截面 (`daily_bars` + `daily_valuation_snapshot`，盘中严禁误写半日 K 线)
@@ -29,11 +29,11 @@ if TYPE_CHECKING:
 
 
 def latest_closed_trading_day(now: datetime | None = None) -> date:
-    """返回截至当前时刻已经完整收盘的最新交易日（交易日 15:00 前返回上一交易日，盘后及休市日返回最近交易日）。"""
+    """返回日线总量可完整结算的最近交易日；部分板块盘后定价交易至 15:30。"""
     dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
-    if trading_calendar.is_post_close_of_day(dt):
-        return trading_calendar.last_trading_day(dt.date())
-    return trading_calendar.previous_trading_day(dt.date())
+    if trading_calendar.is_trading_day(dt.date()) and dt.time() < time(15, 30):
+        return trading_calendar.previous_trading_day(dt.date())
+    return trading_calendar.last_trading_day(dt.date())
 
 
 def compute_market_breadth_from_lake(
@@ -246,13 +246,15 @@ class AutoLakeSyncService:
         async with self._lock:
             target_dt = latest_closed_trading_day(now_cn)
             t_str = target_dt.isoformat()
-            is_post_close = trading_calendar.is_post_close_of_day(now_cn)
+            can_settle = (
+                not trading_calendar.is_trading_day(now_cn.date()) or target_dt == now_cn.date()
+            )
             cov = await self._c.lake.run_async(
                 lambda: self._c.lake.get_lake_freshness_summary(target_dt)
             )
 
             need_indices = force or (cov["indices_date"] < t_str)
-            need_full_eod = is_post_close and (
+            need_full_eod = can_settle and (
                 force or cov["daily_bars_target_count"] < 3500
             )
             need_breadth = force or need_full_eod or (

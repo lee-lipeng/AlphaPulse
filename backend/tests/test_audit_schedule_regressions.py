@@ -1,12 +1,14 @@
 """验证 APScheduler 登记的回调，不启动网络或盘后定时器。"""
 
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.container import AppContainer
-from app.core.calendar import trading_calendar
+from app.core.calendar import CN_TZ, trading_calendar
+from app.engines.auto_sync import latest_closed_trading_day
 
 
 @pytest.mark.asyncio
@@ -45,7 +47,7 @@ async def test_schedule_refreshes_review_and_respects_market_auto_sync_switch(
     container.settings.auto_sync_enabled = True
     await scheduled["daily_eod_full_market_lake_sync"].args[0]()
     await scheduled["background_lake_history_hydrator"].args[0]()
-    auto_sync.run_catchup_cycle.assert_awaited_once_with(force=False, reason="eod_1512")
+    auto_sync.run_catchup_cycle.assert_awaited_once_with(force=False, reason="eod_1535")
     market_sync.hydrate_lake_batch.assert_awaited_once_with(batch_size=60)
 
     await scheduled["daily_review_post_lhb_sync"].args[0]()
@@ -55,3 +57,9 @@ async def test_schedule_refreshes_review_and_respects_market_auto_sync_switch(
     assert price_alert_job.kwargs["seconds"] == 15
     assert price_alert_job.args[0] is automation.run_watchlist_price_alerts
     assert scheduled["auto_intraday_alerts_poll"].kwargs["kwargs"] == {"include_price_alerts": False}
+
+
+def test_lake_cutoff_accounts_for_post_close_fixed_price_trading() -> None:
+    assert latest_closed_trading_day(datetime(2026, 12, 14, 15, 29, tzinfo=CN_TZ)) == date(2026, 12, 11)
+    assert latest_closed_trading_day(datetime(2026, 12, 14, 15, 30, tzinfo=CN_TZ)) == date(2026, 12, 14)
+    assert latest_closed_trading_day(datetime(2026, 12, 13, 14, 0, tzinfo=CN_TZ)) == date(2026, 12, 11)

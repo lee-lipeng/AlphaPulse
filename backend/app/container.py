@@ -539,7 +539,7 @@ class AppContainer:
             if not self.settings.auto_sync_enabled or not trading_calendar.is_trading_day():
                 return
             try:
-                await self.auto_sync.run_catchup_cycle(force=False, reason="eod_1512")
+                await self.auto_sync.run_catchup_cycle(force=False, reason="eod_1535")
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"盘后全链路自动入库失败: {exc}")
 
@@ -571,7 +571,7 @@ class AppContainer:
             _daily_eod_lake_persist,
             trigger="cron",
             hour=15,
-            minute=12,
+            minute=35,
             id="daily_eod_full_market_lake_sync",
             replace_existing=True,
         )

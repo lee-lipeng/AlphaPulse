@@ -1041,7 +1041,12 @@ class TechnicalEngine:
         if n < period:
             return cmf
         hl = highs - lows
-        mfm = np.where(hl > 1e-9, ((closes - lows) - (highs - closes)) / hl, 0.0)
+        mfm = np.divide(
+            (closes - lows) - (highs - closes),
+            hl,
+            out=np.zeros_like(hl, dtype=np.float64),
+            where=hl > 1e-9,
+        )
         mfv = mfm * np.maximum(volumes, 0.0)
         for i in range(period - 1, n):
             v_sum = float(np.sum(volumes[i - period + 1 : i + 1]))
