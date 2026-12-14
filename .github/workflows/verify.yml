@@ -40,3 +40,9 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: Offline Chromium regressions
+        if: runner.os == 'Linux'
+        working-directory: frontend
+        run: |
+          uvx --python 3.12 --from playwright==1.62.0 playwright install --with-deps chromium
+          uv run --python 3.12 --no-project --with playwright==1.62.0 python tests/offline_ui_regressions.py
