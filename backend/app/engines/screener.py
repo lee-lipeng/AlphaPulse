@@ -19,7 +19,7 @@ import math
 import uuid
 from bisect import bisect_right
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
@@ -1011,6 +1011,29 @@ class ScreenerEngine:
                     selected.append(items[min(len(items) - 1, int(idx * step))])
         return selected
 
+    @classmethod
+    def select_stratified_symbols(cls, symbols: list[str], target_size: int) -> list[str]:
+        """Stable allocation across covered exchanges, not the alphabetically first lot."""
+        empty = pl.DataFrame()
+        bundles = [(symbol, "", "", empty) for symbol in sorted(set(symbols))]
+        return [symbol for symbol, *_ in cls.select_stratified_bundles(bundles, target_size=target_size)]
+
+    @staticmethod
+    def historical_limit_prices(
+        prev_close: float, symbol: str, name: str, td: str, scale: float = 1.0
+    ) -> tuple[float, float]:
+        """Round to the market tick in raw price units, then put on the replay series scale."""
+        up, down = calc_limit_prices(prev_close / scale, symbol, name, trade_date=date.fromisoformat(td))
+        return round(up * scale, 4), round(down * scale, 4)
+
+    @staticmethod
+    def historical_price_scales(df: pl.DataFrame) -> list[float]:
+        """Batch market lake bars use qfq on read and retain the applied source factors."""
+        if "adj_factor" not in df.columns:
+            return [1.0] * len(df)
+        factors = [float(f) if f is not None and f > 0 else 1.0 for f in df["adj_factor"].to_list()]
+        return [f / factors[-1] for f in factors] if factors else []
+
     @staticmethod
     def _average_rank_scores(
         items: list[tuple[Any, float]], *, lower_is_better: bool = False, rps: bool = False
@@ -1268,6 +1291,7 @@ class ScreenerEngine:
                 else [0.0] * len(closes)
             )
             n = len(closes)
+            scales = self.historical_price_scales(df)
 
             start_i = max(60, n - 180)
             end_i = n - 13
@@ -1318,7 +1342,7 @@ class ScreenerEngine:
                 # 日线不含开盘排队信息，开盘涨停保守跳过，不能使用当日最低价反推开盘可买性。
                 entry_idx = i + 1
                 entry_open = opens[entry_idx]
-                up_lim_t1, _ = calc_limit_prices(closes[i], sym, st_name)
+                up_lim_t1, _ = self.historical_limit_prices(closes[i], sym, st_name, dates[entry_idx], scales[entry_idx])
                 if entry_open <= 0 or (up_lim_t1 > 0 and entry_open >= up_lim_t1 - 1e-8):
                     skipped_unbuyable += 1
                     continue
@@ -1341,7 +1365,9 @@ class ScreenerEngine:
                         exit_st = st_name
                         if hist_idx >= 0:
                             exit_st = "ST" if valuation_history[sym][hist_idx][1].get("is_st") else ""
-                        _, dn_lim = calc_limit_prices(closes[exit_idx - 1], sym, exit_st)
+                        _, dn_lim = self.historical_limit_prices(
+                            closes[exit_idx - 1], sym, exit_st, dates[exit_idx], scales[exit_idx]
+                        )
                         # Closing execution unavailable if the closing print is pinned at limit-down.
                         if dn_lim > 0 and closes[exit_idx] <= dn_lim + 1e-8:
                             exit_idx += 1

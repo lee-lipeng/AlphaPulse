@@ -18,7 +18,7 @@ from typing import Any
 
 from app.core.calendar import CN_TZ
 from app.core.plugin_manager import PluginCategory
-from app.core.symbol import MarketBoard, calc_limit_prices, normalize_symbol
+from app.core.symbol import MarketBoard, normalize_symbol
 from app.engines.screener import BUILTIN_STRATEGIES, ScreenerEngine
 from app.storage.lake import MarketDataLake
 from app.strategies.base import BaseStrategy
@@ -81,13 +81,14 @@ class PortfolioBacktestEngine:
 
         sim_days = max(40, min(int(days), 500))
         mature_syms = await asyncio.to_thread(
-            self._lake.list_mature_symbols, 90, max(universe_limit * 2, 300)
+            self._lake.list_mature_symbols, 90, 6000
         )
         if not mature_syms:
             mature_syms = await asyncio.to_thread(self._lake.list_covered_symbols)
-        selected_syms = [
-            s for s in mature_syms if not s.startswith(("8", "4", "92"))
-        ][: max(30, min(int(universe_limit), 300))]
+        selected_syms = ScreenerEngine.select_stratified_symbols(
+            [s for s in mature_syms if not s.startswith(("8", "4", "92"))],
+            max(30, min(int(universe_limit), 300)),
+        )
 
         if not selected_syms:
             return {
@@ -163,6 +164,7 @@ class PortfolioBacktestEngine:
                     "dates": dates,
                     "date_idx": {d: i for i, d in enumerate(dates)},
                     "opens": [float(x) for x in df["open"].to_list()],
+                    "price_scales": ScreenerEngine.historical_price_scales(df),
                     "highs": [float(x) for x in df["high"].to_list()],
                     "lows": [float(x) for x in df["low"].to_list()],
                     "closes": [float(x) for x in df["close"].to_list()],
@@ -437,7 +439,8 @@ class PortfolioBacktestEngine:
                     )
                     is_st_flag = bool(val_info.get("is_st")) if val_info else False
                     st_name = "ST" if is_st_flag else ""
-                    up_lim, _ = calc_limit_prices(prev_c, sym, st_name)
+                    scales = sd.get("price_scales")
+                    up_lim, _ = ScreenerEngine.historical_limit_prices(prev_c, sym, st_name, td, scales[idx] if scales else 1.0)
                     # Cannot infer the opening queue from the future low of the session.
                     if up_lim > 0 and open_px >= up_lim - 1e-8:
                         rejected_open_limit += 1
@@ -486,7 +489,8 @@ class PortfolioBacktestEngine:
                 current_val = _lookup_val_as_of(sym, prev_td) if prev_td else None
                 is_st = current_val.get("is_st") if current_val is not None else pos.get("is_st")
                 st_name = "ST" if is_st else ""
-                _, down_lim = calc_limit_prices(prev_c, sym, st_name)
+                scales = sd.get("price_scales")
+                _, down_lim = ScreenerEngine.historical_limit_prices(prev_c, sym, st_name, td, scales[idx] if scales else 1.0)
                 open_px = sd["opens"][idx]
                 exit_reason = pos.get("pending_exit")
                 if exit_reason and open_px > down_lim + 1e-8:
@@ -632,6 +636,7 @@ class PortfolioBacktestEngine:
                 "valuation_covered_symbols": sum(1 for s in stock_series if s in val_hist_map),
                 "capital_flow_covered_symbols": sum(1 for s in stock_series if s in flow_hist_map),
                 "cross_sectional_rps": True,
+                "universe_basis": "分层抽样当前本地覆盖池，不代表点时上市股票全量与退市历史。",
                 "board_aware_limits": True,
                 "max_positions": max_pos,
                 "stop_loss_pct": stop_pct,

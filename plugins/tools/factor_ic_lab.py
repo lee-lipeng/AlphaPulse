@@ -15,6 +15,7 @@ from typing import Any, ClassVar
 
 from app.core.calendar import CN_TZ
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
+from app.engines.screener import ScreenerEngine
 from app.tools.base import BaseDataTool
 
 FACTOR_LABELS: dict[str, tuple[str, str]] = {
@@ -100,19 +101,22 @@ def evaluate_factors_panel(
         }
 
     eval_dates = timeline[22 : len(timeline) - fwd : step]
+    timeline_idx = {d: i for i, d in enumerate(timeline)}
     ic_series: dict[str, list[float]] = {k: [] for k in FACTOR_LABELS}
     ls_series: dict[str, list[float]] = {k: [] for k in FACTOR_LABELS}
 
     for td in eval_dates:
         bucket: dict[str, list[tuple[float, float]]] = {k: [] for k in FACTOR_LABELS}
+        target = timeline[timeline_idx[td] + fwd]
         for sd in series_map.values():
             idx = sd["date_idx"].get(td)
             closes = sd["closes"]
             vols = sd["vols"]
-            if idx is None or idx < 21 or idx + fwd >= len(closes):
+            end_idx = sd["date_idx"].get(target)
+            if idx is None or idx < 21 or end_idx is None:
                 continue
             c0 = closes[idx]
-            cf = closes[idx + fwd]
+            cf = closes[end_idx]
             if c0 <= 0 or cf <= 0:
                 continue
             fwd_ret = (cf / c0 - 1.0) * 100.0
@@ -130,7 +134,11 @@ def evaluate_factors_panel(
                     gains += diff
                 else:
                     losses += -diff
-            rsi14 = 100.0 if losses <= 1e-12 else 100.0 - 100.0 / (1.0 + gains / losses)
+            rsi14 = (
+                (100.0 if gains > 1e-12 else 50.0)
+                if losses <= 1e-12
+                else 100.0 - 100.0 / (1.0 + gains / losses)
+            )
 
             v5 = sum(vols[idx - 4 : idx + 1]) / 5.0
             v20 = sum(vols[idx - 19 : idx + 1]) / 20.0
@@ -162,12 +170,17 @@ def evaluate_factors_panel(
             if len(pairs) < 8:
                 continue
             ic = spearman_rank_ic([p[0] for p in pairs], [p[1] for p in pairs])
-            if ic is not None:
-                ic_series[fk].append(ic)
+            if ic is None:
+                continue
+            ic_series[fk].append(ic)
             pairs_sorted = sorted(pairs, key=lambda x: x[0])
             q = max(1, len(pairs_sorted) // 5)
-            bot_mean = sum(p[1] for p in pairs_sorted[:q]) / q
-            top_mean = sum(p[1] for p in pairs_sorted[-q:]) / q
+            if pairs_sorted[q - 1][0] == pairs_sorted[-q][0]:
+                continue
+            bottom = [p[1] for p in pairs_sorted if p[0] <= pairs_sorted[q - 1][0]]
+            top = [p[1] for p in pairs_sorted if p[0] >= pairs_sorted[-q][0]]
+            bot_mean = sum(bottom) / len(bottom)
+            top_mean = sum(top) / len(top)
             ls_series[fk].append(top_mean - bot_mean)
 
     report_rows: list[dict[str, Any]] = []
@@ -184,7 +197,10 @@ def evaluate_factors_panel(
         avg_ls = sum(lss) / len(lss) if lss else 0.0
 
         abs_ic = abs(mean_ic)
-        if abs_ic >= 0.04 and abs(ic_ir) >= 0.35:
+        if len(ics) < 5:
+            verdict = "有效截面不足"
+            suggested_dir = "desc" if mean_ic >= 0 else "asc"
+        elif abs_ic >= 0.04 and abs(ic_ir) >= 0.35:
             verdict = "正向强因子" if mean_ic > 0 else "反向反转强因子"
             suggested_dir = "desc" if mean_ic > 0 else "asc"
         elif abs_ic >= 0.02:
@@ -267,10 +283,12 @@ class FactorIcLabTool(BaseDataTool):
         if lake is None:
             return {"available": False, "message": "数据湖未初始化", "factors": []}
 
-        mature = await asyncio.to_thread(lake.list_mature_symbols, 60, limit_u * 2)
+        mature = await asyncio.to_thread(lake.list_mature_symbols, 60, 6000)
         if not mature:
             mature = await asyncio.to_thread(lake.list_covered_symbols)
-        selected = [s for s in mature if not s.startswith(("8", "4", "92"))][:limit_u]
+        selected = ScreenerEngine.select_stratified_symbols(
+            [s for s in mature if not s.startswith(("8", "4", "92"))], limit_u
+        )
         if not selected:
             return {"available": False, "message": "本地 DuckDB 暂无成熟日线池", "factors": []}
 
