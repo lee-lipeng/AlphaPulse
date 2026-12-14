@@ -1876,6 +1876,29 @@ class MarketDataLake:
             )
         return out
 
+    def get_session_prices(
+        self, sessions: list[tuple[str, str]]
+    ) -> dict[tuple[str, str], tuple[float, float, float, float | None]]:
+        """Fetch exact sessions and their stored adjustment factors, never a substitute date."""
+        if not sessions:
+            return {}
+        symbols, dates = zip(*dict.fromkeys(sessions), strict=True)
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                WITH requested AS (
+                    SELECT UNNEST(?::VARCHAR[]) AS symbol, UNNEST(?::DATE[]) AS trade_date
+                )
+                SELECT b.symbol, b.trade_date, b.open, b.high, b.close, b.adj_factor
+                FROM daily_bars b JOIN requested r USING (symbol, trade_date)
+                """,
+                [list(symbols), list(dates)],
+            ).fetchall()
+        return {
+            (str(sym), str(td)): (float(op), float(hi), float(cl), float(factor) if factor else None)
+            for sym, td, op, hi, cl, factor in rows
+        }
+
     def get_qfq_closes_from_date(
         self, symbols: list[str], start_date: str
     ) -> dict[str, list[tuple[str, float]]]:

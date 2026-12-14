@@ -565,11 +565,19 @@ class IntradayStrategyEngine:
             (r for r in (macro.get("futures_basis") or []) if r.get("contract") == "IF0"),
             None,
         )
-        return self.gate.evaluate(
-            sentiment_score=float(s_obj.get("score") or 50.0),
+        breadth_value = dist.get("up_ratio")
+        if breadth_value is None:
+            breadth_value = s_obj.get("up_ratio")
+        sentiment = s_obj.get("score")
+        has_market_inputs = all(
+            val is not None
+            for val in (sentiment, breadth_value, s_obj.get("broken_board_rate"), s_obj.get("limit_down_count"))
+        ) and dist.get("sample_count") != 0
+        result = self.gate.evaluate(
+            sentiment_score=float(sentiment) if sentiment is not None else 0.0,
             broken_board_rate=float(s_obj.get("broken_board_rate") or 0.0),
             limit_down_count=int(s_obj.get("limit_down_count") or 0),
-            up_ratio=float(dist.get("up_ratio") or s_obj.get("up_ratio") or 50.0),
+            up_ratio=float(breadth_value) if breadth_value is not None else 0.0,
             median_pct=float(dist.get("median_pct") or 0.0),
             yellow_white_diff=float(dist.get("scissors_diff") or 0.0),
             im_basis_annualized_pct=(
@@ -584,6 +592,15 @@ class IntradayStrategyEngine:
             cffex_im_net_chg=d_obj.get("cffex_im_net_chg"),
             now=now,
         )
+        result["market_inputs_available"] = has_market_inputs
+        if not has_market_inputs:
+            result.update(
+                mode="DEFENSIVE_FREEZE",
+                position_cap_pct=0,
+                allowed_strategies=list(DEFENSIVE_ALLOWED_STRATEGIES),
+                action_headline="缺少有效市场情绪/宽度样本，暂无法判断市场阶段，暂停开新仓信号。",
+            )
+        return result
 
     def _build_signal(
         self,
@@ -881,6 +898,13 @@ class IntradayStrategyEngine:
         eod_review_only = False
         replay_trade_date = td_str
         replay_timeline: list[dict[str, Any]] = []
+        allowed_set = set(gate_status["allowed_strategies"])
+
+        if not is_post_or_closed:
+            # Keep risk-only alerts, but don't return or record opening signals that are prohibited.
+            for sid in ALL_INTRADAY_STRATEGIES:
+                if sid not in allowed_set:
+                    by_strategy[sid] = []
 
         if is_pre_open:
             for sid in ALL_INTRADAY_STRATEGIES:
@@ -928,7 +952,6 @@ class IntradayStrategyEngine:
                         sig["post_trigger_pnl_pct"] = None
 
         tail_stats = await self.get_signal_history(strategy_id="strat_05_tail_t1", days=20)
-        allowed_set = set(gate_status["allowed_strategies"])
 
         strategy_tabs: list[dict[str, Any]] = []
         for sid in ALL_INTRADAY_STRATEGIES:
@@ -1199,36 +1222,52 @@ class IntradayStrategyEngine:
         return count
 
     async def backfill_signal_realizations(self) -> int:
-        """基于 DuckDB 真实次日日线自动核算历史盘中信号 T+1 开盘/最高冲高/收盘兑现收益。"""
+        """回填真实次一交易日已收盘的信号收益；缺少当日 K 线不得借用后续交易日。"""
+        completed = trading_calendar.latest_completed_trading_day()
         async with self._db.session() as sess:
             pending = (
                 await sess.execute(
                     select(IntradaySignalLog)
-                    .where(IntradaySignalLog.t1_close_ret_pct.is_(None))
-                    .order_by(desc(IntradaySignalLog.trade_date))
-                    .limit(120)
+                    .where(
+                        IntradaySignalLog.t1_calculation_version < 1,
+                        IntradaySignalLog.trade_date < completed.isoformat(),
+                    )
                 )
             ).scalars().all()
-            if not pending:
-                return 0
-
-            syms = list({r.symbol for r in pending})
-            bars_map = self._lake.get_daily_bars_batch(syms, limit_per_symbol=40)
-            updated = 0
+            due: list[tuple[IntradaySignalLog, str]] = []
+            sessions: list[tuple[str, str]] = []
             for row in pending:
-                df = bars_map.get(row.symbol)
-                if df is None or df.is_empty() or row.trigger_price <= 0:
+                try:
+                    session = date.fromisoformat(row.trade_date) + timedelta(days=1)
+                except ValueError:
                     continue
-                next_bars = [
-                    b for b in df.to_dicts() if str(b["trade_date"])[:10] > row.trade_date
-                ]
-                if not next_bars:
+                for _ in range(30):
+                    if trading_calendar.is_trading_day(session):
+                        break
+                    session += timedelta(days=1)
+                else:
                     continue
-                nb = next_bars[0]
-                base = row.trigger_price
-                row.t1_open_ret_pct = round((float(nb["open"]) / base - 1.0) * 100.0, 2)
-                row.t1_high_ret_pct = round((float(nb["high"]) / base - 1.0) * 100.0, 2)
-                row.t1_close_ret_pct = round((float(nb["close"]) / base - 1.0) * 100.0, 2)
+                if session > completed or row.trigger_price <= 0:
+                    continue
+                target = session.isoformat()
+                due.append((row, target))
+                sessions.extend(((row.symbol, row.trade_date), (row.symbol, target)))
+
+            bars = await self._lake.run_async(self._lake.get_session_prices, sessions)
+            updated = 0
+            for row, target in due:
+                signal_bar = bars.get((row.symbol, row.trade_date))
+                next_bar = bars.get((row.symbol, target))
+                if signal_bar is None or next_bar is None:
+                    continue
+                trigger_adj, next_adj = signal_bar[3], next_bar[3]
+                if not trigger_adj or trigger_adj <= 0 or not next_adj or next_adj <= 0:
+                    continue
+                base = row.trigger_price * trigger_adj
+                row.t1_open_ret_pct, row.t1_high_ret_pct, row.t1_close_ret_pct = (
+                    round((px * next_adj / base - 1.0) * 100.0, 2) for px in next_bar[:3]
+                )
+                row.t1_calculation_version = 1
                 row.updated_at = datetime.now(UTC)
                 updated += 1
         return updated
@@ -1250,7 +1289,7 @@ class IntradayStrategyEngine:
                 stmt = stmt.where(IntradaySignalLog.strategy_id == strategy_id)
             rows = (await sess.execute(stmt)).scalars().all()
 
-        realized = [r for r in rows if r.t1_close_ret_pct is not None]
+        realized = [r for r in rows if r.t1_calculation_version >= 1 and r.t1_close_ret_pct is not None]
         high_rets = [float(r.t1_high_ret_pct or 0.0) for r in realized]
         close_rets = [float(r.t1_close_ret_pct or 0.0) for r in realized]
         win_cnt = sum(1 for v in close_rets if v > 0)
@@ -1283,9 +1322,9 @@ class IntradayStrategyEngine:
                     "dist_vwap_pct": r.dist_vwap_pct,
                     "confidence_score": r.confidence_score,
                     "stop_loss_price": r.stop_loss_price,
-                    "t1_open_ret_pct": r.t1_open_ret_pct,
-                    "t1_high_ret_pct": r.t1_high_ret_pct,
-                    "t1_close_ret_pct": r.t1_close_ret_pct,
+                    "t1_open_ret_pct": r.t1_open_ret_pct if r.t1_calculation_version >= 1 else None,
+                    "t1_high_ret_pct": r.t1_high_ret_pct if r.t1_calculation_version >= 1 else None,
+                    "t1_close_ret_pct": r.t1_close_ret_pct if r.t1_calculation_version >= 1 else None,
                     "reasons": json.loads(r.reasons_json or "[]"),
                 }
                 for r in rows

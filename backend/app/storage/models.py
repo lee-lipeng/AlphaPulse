@@ -302,6 +302,7 @@ class IntradaySignalLog(Base):
     t1_open_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     t1_high_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     t1_close_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    t1_calculation_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
 

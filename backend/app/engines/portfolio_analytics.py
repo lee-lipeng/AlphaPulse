@@ -15,7 +15,7 @@ import io
 import math
 import re
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import desc, select
@@ -292,12 +292,16 @@ class PortfolioAnalyticsEngine:
         clean_side = side.strip().lower()
         if clean_side not in ("buy", "sell", "t_buy", "t_sell"):
             raise ValueError("side 必须为 buy / sell / t_buy / t_sell")
-        if price <= 0 or shares <= 0:
+        if not math.isfinite(price) or price <= 0 or shares <= 0:
             raise ValueError("成交价与股数必须大于 0")
 
         norm = normalize_symbol(symbol)
         std = norm.standard
-        td = (trade_date or trading_calendar.last_trading_day(datetime.now(CN_TZ).date()).isoformat()).strip()[:10]
+        td = (trade_date or trading_calendar.last_trading_day(datetime.now(CN_TZ).date()).isoformat()).strip()
+        try:
+            td = date.fromisoformat(td).isoformat()
+        except ValueError as exc:
+            raise ValueError("成交日期须为有效的 YYYY-MM-DD") from exc
         fee = estimate_a_share_fee(price * shares, clean_side, norm.board)
 
         realized_pnl: float | None = None
@@ -354,8 +358,10 @@ class PortfolioAnalyticsEngine:
                         pos.updated_at = datetime.now(CN_TZ)
                 else:
                     # sell / t_sell
-                    if pos is not None and pos.shares > 0:
-                        sell_qty = min(int(shares), int(pos.shares))
+                    if pos is None or int(shares) > int(pos.shares):
+                        raise ValueError(f"卖出数量超过本地持仓：{std} 仅有 {int(pos.shares) if pos else 0} 股")
+                    if pos.shares > 0:
+                        sell_qty = int(shares)
                         realized_pnl = round((price - pos.avg_cost) * sell_qty - fee, 2)
                         denom = pos.avg_cost * sell_qty
                         realized_pct = round(realized_pnl / denom * 100.0, 2) if denom > 0 else 0.0
@@ -474,6 +480,7 @@ class PortfolioAnalyticsEngine:
                     )
 
         imported = 0
+        import_errors = list(parsed["errors"])
         skipped_duplicates = 0
         for rec in records:
             key = (
@@ -486,19 +493,23 @@ class PortfolioAnalyticsEngine:
             if deduplicate and key in existing_keys:
                 skipped_duplicates += 1
                 continue
-            await self.record_execution(
-                symbol=rec["symbol"],
-                side=rec["side"],
-                price=rec["price"],
-                shares=rec["shares"],
-                trade_date=rec["trade_date"],
-                name=rec["name"],
-                strategy_tag=rec["strategy_tag"],
-                market_stage=rec["market_stage"],
-                thesis=rec["thesis"],
-                stop_loss=rec["stop_loss"],
-                sync_position=sync_position,
-            )
+            try:
+                await self.record_execution(
+                    symbol=rec["symbol"],
+                    side=rec["side"],
+                    price=rec["price"],
+                    shares=rec["shares"],
+                    trade_date=rec["trade_date"],
+                    name=rec["name"],
+                    strategy_tag=rec["strategy_tag"],
+                    market_stage=rec["market_stage"],
+                    thesis=rec["thesis"],
+                    stop_loss=rec["stop_loss"],
+                    sync_position=sync_position,
+                )
+            except ValueError as exc:
+                import_errors.append(f"{rec['trade_date']} {rec['symbol']}: {exc}")
+                continue
             existing_keys.add(key)
             imported += 1
 
@@ -507,9 +518,9 @@ class PortfolioAnalyticsEngine:
             "parsed_total": len(records),
             "skipped_duplicates": skipped_duplicates,
             "skipped_non_trade": parsed["skipped_non_trade"],
-            "skipped_invalid": parsed["skipped_invalid"],
+            "skipped_invalid": parsed["skipped_invalid"] + len(import_errors) - len(parsed["errors"]),
             "detected_columns": parsed["detected_columns"],
-            "errors": parsed["errors"],
+            "errors": import_errors,
         }
 
     async def export_executions_csv(self) -> str:
@@ -646,6 +657,8 @@ class PortfolioAnalyticsEngine:
         closed_trades: list[dict[str, Any]] = []
         equity_curve: list[dict[str, Any]] = []
         peak_eq = float(total_cap)
+        unmatched_sell_count = 0
+        unmatched_sell_shares = 0
         max_dd = 0.0
         bench_base: float | None = None
 
@@ -679,21 +692,28 @@ class PortfolioAnalyticsEngine:
                         if e.initial_stop_loss is not None and e.initial_stop_loss > 0:
                             h["initial_stop_loss"] = e.initial_stop_loss
                 else:
-                    cash += e.price * e.shares - e.fee_yuan
                     h = holdings.get(sym)
-                    if h and h["shares"] > 0:
-                        sell_sh = min(e.shares, h["shares"])
+                    sell_sh = min(e.shares, h["shares"]) if h else 0
+                    if sell_sh < e.shares:
+                        unmatched_sell_count += 1
+                        unmatched_sell_shares += e.shares - sell_sh
+                    if h and sell_sh > 0:
+                        sell_fee = (
+                            e.fee_yuan if sell_sh == e.shares else
+                            estimate_a_share_fee(e.price * sell_sh, e.side, normalize_symbol(sym).board)
+                        )
+                        cash += e.price * sell_sh - sell_fee
                         rem_sh = h["shares"] - sell_sh
                         # 做 T 减仓（仍有底仓）将本次做 T 盈亏直接摊薄进剩余持仓成本，避免与最终清仓重复计入已实现盈亏
                         if e.side == "t_sell" and rem_sh > 0:
                             rem_cost = (
-                                h["avg_cost"] * h["shares"] - (e.price * sell_sh - e.fee_yuan)
+                                h["avg_cost"] * h["shares"] - (e.price * sell_sh - sell_fee)
                             ) / rem_sh
                             h["avg_cost"] = max(0.01, rem_cost)
                             h["shares"] = rem_sh
                         else:
                             entry_px = h["avg_cost"]
-                            pnl_yuan = round((e.price - entry_px) * sell_sh - e.fee_yuan, 2)
+                            pnl_yuan = round((e.price - entry_px) * sell_sh - sell_fee, 2)
                             pnl_pct = round(pnl_yuan / max(entry_px * sell_sh, 1e-6) * 100.0, 2)
                             # 计算持有期 [open_date, td] 内的 MAE（最大浮亏%）与 MFE（最大浮盈%）
                             s_bars = px_by_sym_date.get(sym) or {}
@@ -784,14 +804,14 @@ class PortfolioAnalyticsEngine:
         win_rate = round(len(wins) / len(closed_trades) * 100.0, 1) if closed_trades else 0.0
         avg_win = sum(t["pnl_pct"] for t in wins) / len(wins) if wins else 0.0
         avg_loss = abs(sum(t["pnl_pct"] for t in losses) / len(losses)) if losses else 0.0
-        pl_ratio = round(avg_win / avg_loss, 2) if avg_loss > 1e-6 else (round(avg_win, 2) if avg_win > 0 else None)
+        pl_ratio = round(avg_win / avg_loss, 2) if avg_loss > 1e-6 else None
         total_realized = round(sum(t["pnl_yuan"] for t in closed_trades), 2)
         gross_profit = sum(t["pnl_yuan"] for t in wins)
         gross_loss = abs(sum(t["pnl_yuan"] for t in losses))
         profit_factor = (
             round(gross_profit / gross_loss, 2)
             if gross_loss > 1e-6
-            else (round(gross_profit, 2) if gross_profit > 0 else None)
+            else None
         )
         expectancy_pct = (
             round(sum(t["pnl_pct"] for t in closed_trades) / len(closed_trades), 2)
@@ -879,12 +899,16 @@ class PortfolioAnalyticsEngine:
                 if std_r > 1e-9:
                     sharpe = round((mean_r - 0.02 / 252.0) / std_r * math.sqrt(252.0), 2)
 
+        if unmatched_sell_count:
+            diagnostics.insert(0, f"有 {unmatched_sell_count} 笔卖出缺少可对账的期初/买入流水（共 {unmatched_sell_shares} 股），未对账数量及其回款已排除，请补齐流水。")
         return {
             "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
             "initial_capital": round(total_cap, 2),
             "has_executions": True,
             "summary": {
                 "execution_count": len(execs),
+                "unmatched_sell_count": unmatched_sell_count,
+                "unmatched_sell_shares": unmatched_sell_shares,
                 "closed_trades": len(closed_trades),
                 "win_rate_pct": win_rate,
                 "profit_loss_ratio": pl_ratio,

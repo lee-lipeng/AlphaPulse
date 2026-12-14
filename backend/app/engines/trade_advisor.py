@@ -368,7 +368,7 @@ class TradeAdvisorEngine:
         gate_score = float(gate.get("gate_score") if gate.get("gate_score") is not None else 55.0)
         im_basis = gate.get("im_basis_annualized_pct")
 
-        risk_level = str((risk_radar or {}).get("risk_level") or "green")
+        risk_level = str((risk_radar or {}).get("risk_level") or "unknown")
         red_flags = list((risk_radar or {}).get("red_flags") or [])
 
         reg_hit = next((r for r in reg_list if r.get("symbol") == symbol), None)
@@ -447,7 +447,7 @@ class TradeAdvisorEngine:
 
         if (
             risk_level == "red"
-            or (gate_mode == "DEFENSIVE_FREEZE" and not is_mainline_core)
+            or gate_mode == "DEFENSIVE_FREEZE"
             or (is_broken_down and not has_bottom_div)
         ):
             verdict_code = "forbidden"
@@ -456,7 +456,7 @@ class TradeAdvisorEngine:
             if risk_level == "red":
                 reasons.append(f"公告/交易排雷红灯：{red_flags[0] if red_flags else '存在高危风险项'}")
             if gate_mode == "DEFENSIVE_FREEZE":
-                reasons.append(f"大盘总闸门处于退潮防守局（{gate_score:.0f}分），冻结普通标的左侧抄底")
+                reasons.append(f"大盘总闸门处于退潮防守局（{gate_score:.0f}分），冻结开新仓")
             if is_broken_down:
                 reasons.append(f"日线空头破位（现价低于 MA20 ¥{ma20:.2f} 且均线空排），防接飞刀")
         elif (is_mainline_core or (lu_hit is not None and not high_reg_danger)) and gate_mode != "DEFENSIVE_FREEZE":
@@ -1042,13 +1042,16 @@ class TradeAdvisorEngine:
             if not sym:
                 continue
             name_by_sym[sym] = str(p.get("name") or sym)
-            weight_by_sym[sym] = float(p.get("market_value") or 0.0) / cap
-            if sym in bars_map:
+            weight_by_sym[sym] = weight_by_sym.get(sym, 0.0) + float(p.get("market_value") or 0.0) / cap
+            if sym in bars_map and sym not in ret_by_sym:
                 rs = cls._extract_return_series(bars_map[sym])
                 if len(rs) >= 15:
                     ret_by_sym[sym] = rs
 
-        corr_syms = [str(p["symbol"]) for p in positions if str(p.get("symbol") or "") in ret_by_sym]
+        corr_syms = [sym for sym in weight_by_sym if sym in ret_by_sym]
+        total_weight = sum(weight_by_sym.values())
+        covered_weight = sum(weight_by_sym[sym] for sym in corr_syms)
+        history_coverage_pct = 100.0 * covered_weight / total_weight if total_weight > 0 else 0.0
         corr_names = [name_by_sym[s] for s in corr_syms]
         corr_matrix: list[list[float | None]] = []
         high_corr_pairs: list[dict[str, Any]] = []
@@ -1106,7 +1109,8 @@ class TradeAdvisorEngine:
                     if rv is not None:
                         day_r += weight_by_sym[s] * rv
                         covered_w += weight_by_sym[s]
-                if covered_w > 0:
+                # Missing positive-weight histories are not cash; only use coverage-complete days.
+                if total_weight > 0 and covered_w >= total_weight - 1e-9:
                     port_rets_by_date[d] = day_r
             if len(port_rets_by_date) >= 15:
                 method = "duckdb_realized"
@@ -1171,6 +1175,7 @@ class TradeAdvisorEngine:
         return {
             "method": method,
             "window_days": 60,
+            "history_coverage_pct": round(history_coverage_pct, 1),
             "portfolio_heat_pct": portfolio_heat_pct,
             "total_risk_yuan": round(total_risk_yuan, 2),
             "heat_level": heat_level,
@@ -1251,6 +1256,7 @@ class TradeAdvisorEngine:
             else {}
         )
         chip = analysis.get("chip_summary") or {}
+        has_overhead = chip.get("overhead_supply_pct") is not None
         overhead_pct = float(chip.get("overhead_supply_pct") or 0.0)
         overhead_peak = chip.get("max_overhead_peak_price")
         ind = analysis.get("indicators") or {}
@@ -1263,9 +1269,12 @@ class TradeAdvisorEngine:
 
         # 1. 大盘红绿灯总闸门与仓位上限
         gate = (cached_intraday or {}).get("gate") or {}
-        gate_mode = str(gate.get("mode") or plan.get("gate_mode") or "STRUCTURAL_DIVERGENCE")
-        gate_cap = int(gate.get("position_cap_pct") or (80 if gate_mode == "OFFENSIVE" else (15 if gate_mode == "DEFENSIVE_FREEZE" else 50)))
-        if gate_mode == "DEFENSIVE_FREEZE":
+        gate_mode = str(gate.get("mode") or plan.get("gate_mode") or "UNKNOWN")
+        cap_raw = gate.get("position_cap_pct")
+        gate_cap = int(cap_raw) if cap_raw is not None else {"OFFENSIVE": 80, "DEFENSIVE_FREEZE": 15, "STRUCTURAL_DIVERGENCE": 50}.get(gate_mode, 0)
+        if gate_mode == "UNKNOWN":
+            checks.append({"id": "market_gate", "title": "大盘红绿灯", "status": "warn", "summary": "盘面数据不足，未评估开仓许可"})
+        elif gate_mode == "DEFENSIVE_FREEZE":
             checks.append(
                 {
                     "id": "market_gate",
@@ -1294,8 +1303,10 @@ class TradeAdvisorEngine:
             )
 
         # 2. 巨潮公告排雷与异常波动红线
-        risk_lv = str(plan.get("risk_level") or "green")
-        if risk_lv == "red":
+        risk_lv = str(plan.get("risk_level") or "unknown")
+        if risk_lv not in ("green", "yellow", "red"):
+            checks.append({"id": "risk_radar", "title": "公告排雷与监管红线", "status": "warn", "summary": "排雷数据不可用，未评估"})
+        elif risk_lv == "red":
             checks.append(
                 {
                     "id": "risk_radar",
@@ -1330,7 +1341,11 @@ class TradeAdvisorEngine:
             else None
         )
         rr_ok = rr is not None and rr >= 2.0
-        if (rr is not None and rr < 1.2) or overhead_pct >= 32.0:
+        if rr is None:
+            checks.append({"id": "rr_overhead", "title": "盈亏比与上方套牢盘", "status": "block", "summary": "价位无效，需满足 0 < 止损价 < 入场价 < 目标价"})
+        elif not has_overhead:
+            checks.append({"id": "rr_overhead", "title": "盈亏比与上方套牢盘", "status": "warn", "summary": f"盈亏比 {rr:.2f}:1；K 线/筹码数据不足，未评估抛压"})
+        elif rr < 1.2 or overhead_pct >= 32.0:
             checks.append(
                 {
                     "id": "rr_overhead",
@@ -1357,7 +1372,7 @@ class TradeAdvisorEngine:
                 {
                     "id": "rr_overhead",
                     "title": "盈亏比与上方套牢盘",
-                    "status": "pass" if rr_ok or overhead_pct < 18.0 else "warn",
+                    "status": "pass" if rr_ok and overhead_pct < 18.0 else "warn",
                     "summary": (
                         f"盈亏比 {rr:.2f}:1" if rr is not None else "赔率尚可"
                     )
@@ -1400,7 +1415,9 @@ class TradeAdvisorEngine:
                 max_corr_peer = (hp["name_a"], float(hp["corr"]))
                 break
 
-        if sim_heat >= 6.0 or conc["risk_level"] == "red":
+        if pf_data is None:
+            checks.append({"id": "concentration", "title": "组合相关性与在险风险 (Heat)", "status": "warn", "summary": "持仓快照不可用，未评估组合风险"})
+        elif sim_heat >= 6.0 or conc["risk_level"] == "red":
             heat_note = (
                 f"组合总止损在险风险将升至 {sim_heat:.1f}%（超 6% 红线）"
                 if sim_heat >= 6.0
@@ -1431,6 +1448,8 @@ class TradeAdvisorEngine:
                     ),
                 }
             )
+        elif existing_positions and sim_quant.get("method") != "duckdb_realized":
+            checks.append({"id": "concentration", "title": "组合相关性与在险风险 (Heat)", "status": "warn", "summary": "持仓日线覆盖不足，未评估组合相关性"})
         else:
             checks.append(
                 {
@@ -1445,10 +1464,10 @@ class TradeAdvisorEngine:
             )
 
         # 5. 个股两融与期权/机构多空画像
-        if isinstance(opt_fusion, dict):
+        if isinstance(opt_fusion, dict) and opt_fusion.get("fusion") and opt_fusion["fusion"].get("score") is not None:
             f_obj = opt_fusion.get("fusion") or {}
             cp_obj = opt_fusion.get("capital_profile") or {}
-            f_score = float(f_obj.get("score") or 50.0)
+            f_score = float(f_obj["score"]) if f_obj.get("score") is not None else 50.0
             cp_code = str(cp_obj.get("profile_code") or "")
             if cp_code == "retail_leverage_baghold" or f_score <= 35.0:
                 checks.append(
@@ -1482,14 +1501,16 @@ class TradeAdvisorEngine:
                 {
                     "id": "derivatives_capital",
                     "title": "两融机构与期权多空",
-                    "status": "pass",
-                    "summary": "暂未检出明显机构/两融背离红灯",
+                    "status": "warn",
+                    "summary": "衍生品数据不可用，未评估",
                 }
             )
 
         # 6. 个人 Tilt 情绪与连亏熔断检查
         tilt = (cached_intraday or {}).get("tilt_alert") or {}
-        if tilt.get("triggered"):
+        if "triggered" not in tilt:
+            checks.append({"id": "tilt_guard", "title": "账户连亏与情绪熔断", "status": "warn", "summary": "熔断状态不可用，未评估"})
+        elif tilt.get("triggered"):
             checks.append(
                 {
                     "id": "tilt_guard",
@@ -1564,7 +1585,7 @@ class TradeAdvisorEngine:
             verdict = "满足基本风控，按计划严格执行止损"
             verdict_tone = "accent"
         else:
-            verdict = "六维风控全部通过，高胜率出手窗口"
+            verdict = "已通过当前规则检查，不代表未来胜率"
             verdict_tone = "ok"
 
         return {

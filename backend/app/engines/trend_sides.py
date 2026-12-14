@@ -688,8 +688,9 @@ class TrendAndSidesEngine:
 
         # 【防接飞刀硬熔断规则（量价急跌 + 均线空头加速 + OPT-15 基本面/公告红灯一票否决）】
         knife_reasons: list[str] = []
-        if risk_radar and risk_radar.get("risk_level") == "red":
-            for rf in risk_radar.get("red_flags", [])[:2]:
+        has_regulatory_block = (risk_radar or {}).get("risk_level") == "red"
+        if has_regulatory_block:
+            for rf in ((risk_radar or {}).get("red_flags") or ["近期有高风险警示"])[:2]:
                 knife_reasons.append(f"公告/基本面红灯熔断：{rf}")
         if ret_5d <= -8.5 and vol_ratio_today >= 1.15:
             knife_reasons.append(f"近5日急跌 {ret_5d:.1f}% 且今日放量（{vol_ratio_today:.2f}x），恐慌盘尚未出清")
@@ -804,7 +805,10 @@ class TrendAndSidesEngine:
         reward = max(0.0, target_price - close)
         rr_ratio = round(reward / risk, 2)
 
-        if right_score >= 72.0:
+        if has_regulatory_block:
+            trend_stage = "公告/基本面红灯"
+            right_action = "风险红灯优先，技术分数只描述趋势，不代表满足右侧开仓条件。"
+        elif right_score >= 72.0:
             trend_stage = "右侧多头主升"
             right_action = f"右侧趋势确立：顺势依托 MA10({ma10:.2f})/MA20({ma20:.2f}) 持有或回踩低吸，硬止损设于 {stop_loss:.2f}（盈亏比 {rr_ratio}:1）。"
         elif right_score >= 52.0:
@@ -817,7 +821,10 @@ class TrendAndSidesEngine:
         # ---------------------------------------------------------------------
         # 3. 双视角综合结论与 6 维雷达对照数据
         # ---------------------------------------------------------------------
-        if right_score >= 70.0 and left_score < 55.0:
+        if knife_risk:
+            verdict = "红灯风险回避" if has_regulatory_block else "防飞刀观望期"
+            verdict_detail = "已触发风险熔断，左右侧均不满足开仓条件。"
+        elif right_score >= 70.0 and left_score < 55.0:
             verdict = "右侧趋势优选"
             verdict_detail = "量价与均线处于多头右侧通道，宜遵循趋势跟踪与移动止损纪律，不猜顶。"
         elif left_score >= 65.0 and not knife_risk and right_score < 55.0:
@@ -826,9 +833,6 @@ class TrendAndSidesEngine:
         elif right_score >= 58.0 and left_score >= 55.0 and not knife_risk:
             verdict = "左右侧共振切换点"
             verdict_detail = "刚走出底部缩量区并初步确立多头拐点，赔率与胜率兼具，重点跟踪量能持续性。"
-        elif knife_risk:
-            verdict = "防飞刀观望期"
-            verdict_detail = "下跌动能尚未衰竭，左右侧均不满足开仓条件，耐心等待企稳结构。"
         else:
             verdict = "中性震荡观察"
             verdict_detail = "价格处于箱体中枢区间，上方有阻、下方安全边际一般，建议等待方向选择。"
@@ -844,7 +848,7 @@ class TrendAndSidesEngine:
 
         # OPT-19：默认按 50 万参考本金与 1.5% 单笔风控预算生成「以损定仓」测算预览
         position_sizing: dict[str, Any] | None = None
-        if not is_idx and close > 0 and 0 < stop_loss < close:
+        if not knife_risk and not is_idx and close > 0 and 0 < stop_loss < close:
             try:
                 position_sizing = RiskRadarEngine.calculate_position_size(
                     capital=500_000.0,

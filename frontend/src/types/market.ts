@@ -1369,8 +1369,10 @@ export interface ScreenerRunResponse {
       win_rate: number;
       avg_return: number;
       gross_return?: number;
-      alpha_vs_hs300?: number;
-      profit_loss_ratio?: number;
+      alpha_vs_hs300?: number | null;
+      benchmark_samples?: number;
+      unclosed_samples?: number;
+      profit_loss_ratio?: number | null;
       max_drawdown: number;
     }>;
     regime_slices?: Array<{
@@ -1491,6 +1493,7 @@ export interface ThemeLifecycleItem {
 export interface PortfolioQuantRiskReport {
   method: "duckdb_realized" | "insufficient_history" | string;
   window_days: number;
+  history_coverage_pct?: number;
   portfolio_heat_pct: number;
   total_risk_yuan: number;
   heat_level: "green" | "yellow" | "red";
@@ -2600,12 +2603,14 @@ export interface StrategyBacktestResponse {
   summary: {
     total_return_pct: number;
     benchmark_return_pct: number | null;
-    excess_return_pct: number;
+    excess_return_pct: number | null;
     annualized_return_pct: number;
     max_drawdown_pct: number;
     sharpe_ratio: number | null;
     calmar_ratio: number | null;
     total_trades: number;
+    open_positions?: number;
+    skipped_open_limit?: number;
     win_rate_pct: number;
     profit_loss_ratio: number | null;
     avg_win_pct: number;
@@ -2626,7 +2631,7 @@ export interface BacktestHeatmapCell {
   stop_loss_pct: number;
   max_hold_days: number;
   total_return_pct: number;
-  excess_return_pct: number;
+  excess_return_pct: number | null;
   max_drawdown_pct: number;
   sharpe_ratio: number | null;
   win_rate_pct: number;
@@ -2644,7 +2649,7 @@ export interface BacktestHeatmapResponse {
   positive_cell_ratio_pct?: number;
   avg_return_pct?: number;
   best_cell?: BacktestHeatmapCell;
-  robustness?: "high" | "medium" | "low";
+  robustness?: "high" | "medium" | "low" | "insufficient_evidence";
   diagnosis?: string;
   cells: BacktestHeatmapCell[];
 }
@@ -2676,7 +2681,7 @@ export interface BacktestWalkForwardResponse {
     avg_oos_return_pct: number;
     oos_compounded_return_pct: number;
     oos_max_drawdown_pct: number;
-    overfit_risk: "low" | "medium" | "high";
+    overfit_risk: "low" | "medium" | "high" | "insufficient_evidence";
     verdict: string;
   };
   folds: BacktestWalkForwardFold[];

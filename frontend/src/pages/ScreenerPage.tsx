@@ -731,7 +731,7 @@ export function ScreenerPage() {
                       <span className="num">{h.samples} 样本</span>
                     </div>
                     <div className="num mt-1.5 text-md font-semibold text-accent">
-                      胜率 {h.win_rate.toFixed(1)}%
+                      胜率 {h.samples > 0 ? `${h.win_rate.toFixed(1)}%` : "—"}
                     </div>
                     <div className="num mt-1 flex items-center justify-between text-xs">
                       <span className={trendClass(h.avg_return)}>
@@ -740,11 +740,13 @@ export function ScreenerPage() {
                       {h.alpha_vs_hs300 != null ? (
                         <span className={trendClass(h.alpha_vs_hs300)}>
                           超额 {formatPct(h.alpha_vs_hs300)}
+                          {h.benchmark_samples != null && h.benchmark_samples < h.samples && ` (${h.benchmark_samples}/${h.samples})`}
                         </span>
                       ) : (
-                        <span className="down">最大回撤 {h.max_drawdown.toFixed(1)}%</span>
+                        <span className="text-faint">基准不足</span>
                       )}
                     </div>
+                    {!!h.unclosed_samples && <div className="text-2xs text-warn">期末未平仓 {h.unclosed_samples} 笔</div>}
                     <div className="num mt-0.5 flex items-center justify-between text-2xs text-faint">
                       <span>赔率 {h.profit_loss_ratio ?? "—"}:1</span>
                       <span className="down">回撤 {h.max_drawdown.toFixed(1)}%</span>

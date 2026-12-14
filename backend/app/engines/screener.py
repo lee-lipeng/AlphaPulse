@@ -17,6 +17,7 @@ import asyncio
 import json
 import math
 import uuid
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
@@ -708,11 +709,7 @@ class ScreenerEngine:
                     out[idx_i] = round(max(0.0, min(100.0, 50.0 + z * 16.6667)), 2)
                 return out
             # 默认横截面百分位 Rank 标准化（对极端值天然稳健）
-            ordered = sorted(items, key=lambda x: x[1], reverse=(direction == "asc"))
-            out_r: dict[int, float] = {}
-            for rk, (idx_i, _) in enumerate(ordered):
-                out_r[idx_i] = round(rk / (n - 1) * 100.0, 2)
-            return out_r
+            return ScreenerEngine._average_rank_scores(items, lower_is_better=direction == "asc")
 
         # 按因子执行全局或行业内中性化标准化
         factor_scores: list[dict[int, float]] = []
@@ -726,6 +723,8 @@ class ScreenerEngine:
                     continue
                 val = float(raw)
                 # PE/PB 选低估时过滤负值亏损股，避免亏损股排到“最低PE”第一名
+                if not math.isfinite(val):
+                    continue
                 if field in ("pe_ttm", "pb") and direction == "asc" and val <= 0:
                     continue
                 valid_all.append((idx_i, val))
@@ -1013,16 +1012,33 @@ class ScreenerEngine:
         return selected
 
     @staticmethod
+    def _average_rank_scores(
+        items: list[tuple[Any, float]], *, lower_is_better: bool = False, rps: bool = False
+    ) -> dict[Any, float]:
+        """Shared, permutation-invariant ranking for current and historical snapshots."""
+        if len(items) < 2:
+            return {key: 50.0 for key, _ in items}
+        ordered = sorted(items, key=lambda item: item[1], reverse=lower_is_better)
+        scores: dict[Any, float] = {}
+        i, n = 0, len(ordered)
+        while i < n:
+            j = i + 1
+            while j < n and ordered[j][1] == ordered[i][1]:
+                j += 1
+            rank = (i + j - 1) / 2.0
+            score = round((rank + 1) / n * 100.0, 1) if rps else round(rank / (n - 1) * 100.0, 2)
+            for key, _ in ordered[i:j]:
+                scores[key] = score
+            i = j
+        return scores
+
+    @staticmethod
     def _assign_cross_sectional_rps(snaps: list[dict[str, Any]]) -> None:
-        """为当前横截面全部有效股票精确计算欧奈尔 RPS20 与 RPS60 百分位排名 (0-100)（OPT-16）。"""
-        n = len(snaps)
-        if n == 0:
-            return
+        """为当前横截面有效股票统一计算同值同秩的 RPS20 / RPS60。"""
         for key_ret, key_rps in (("ret_20d", "rps20"), ("ret_60d", "rps60")):
-            ordered = sorted(range(n), key=lambda idx: float(snaps[idx].get(key_ret, 0.0)))
-            for rank_pos, orig_idx in enumerate(ordered):
-                pctile = round((rank_pos + 1) / n * 100.0, 1) if n > 1 else 50.0
-                snaps[orig_idx][key_rps] = pctile
+            items = [(idx, float(snap[key_ret])) for idx, snap in enumerate(snaps) if snap.get(key_ret) is not None]
+            for idx, rank in ScreenerEngine._average_rank_scores(items, rps=True).items():
+                snaps[idx][key_rps] = rank
 
     async def _resolve_universe(
         self, scope: str, exclude_st: bool = True, exclude_bse: bool = False
@@ -1148,12 +1164,28 @@ class ScreenerEngine:
         )
         return True, score, reasons
 
+    def _load_validation_histories(
+        self, bundles: list[tuple[str, str, str, pl.DataFrame]],
+        dsl: dict[str, Any] | None, plugin_strategy: BaseStrategy | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        symbols = [sym for sym, *_ in bundles]
+        fields = {r.get("field") for r in (dsl or {}).get("rules", [])}
+        valuations = getattr(self._lake, "get_valuations_history_batch", None)
+        flows = getattr(self._lake, "get_capital_flows_history_batch", None)
+        return (
+            valuations(symbols) if valuations and (plugin_strategy or fields & {"pe_ttm", "pb", "total_mv_yi"}) else {},
+            flows(symbols) if flows and (plugin_strategy or fields & {"main_net_5d_wan", "main_net_ratio"}) else {},
+        )
+
     def _run_realistic_t1_validation(
         self,
         bundles: list[tuple[str, str, str, pl.DataFrame]],
         dsl: dict[str, Any] | None,
         plugin_strategy: BaseStrategy | None,
         bench_df: pl.DataFrame,
+        *,
+        valuation_history: dict[str, Any] | None = None,
+        capital_flow_history: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """执行 A 股真实撮合与摩擦成本历史回测验证（OPT-17）：
         - T 日收盘出信号 → T+1 日开盘价买入（若 T+1 一字涨停封死买不进则自动剔除并计数）；
@@ -1185,14 +1217,37 @@ class ScreenerEngine:
                     else "震荡分化期"
                 )
                 bench_map[d_str] = (b_opens[bi], b_closes[bi], reg)
-                bench_ret20_map[d_str] = (
-                    round((b_closes[bi] / b_closes[bi - 20] - 1.0) * 100.0, 2)
-                    if bi >= 20 and b_closes[bi - 20] > 0
-                    else 0.0
-                )
+                if bi >= 20 and b_closes[bi - 20] > 0 and b_closes[bi] > 0:
+                    bench_ret20_map[d_str] = round((b_closes[bi] / b_closes[bi - 20] - 1.0) * 100.0, 2)
 
+        if valuation_history is None and capital_flow_history is None and hasattr(self, "_lake"):
+            valuation_history, capital_flow_history = self._load_validation_histories(bundles, dsl, plugin_strategy)
+        valuation_history = valuation_history or {}
+        capital_flow_history = capital_flow_history or {}
+        val_dates = {sym: [item[0] for item in history] for sym, history in valuation_history.items()}
+        flow_dates = {sym: [item[0] for item in history] for sym, history in capital_flow_history.items()}
+        # Build historical ranks before evaluating individual conditions. Using bars dated
+        # after the signal to construct a return would change the strategy being verified.
+        cross_secs: dict[str, tuple[list[tuple[str, float]], list[tuple[str, float]]]] = {}
+        for sym, _, _, df in bundles:
+            if df.is_empty():
+                continue
+            prev = df["close"].to_list()
+            for idx, td in enumerate(df["trade_date"].to_list()):
+                if idx < 20 or prev[idx - 20] <= 0:
+                    continue
+                short, long = cross_secs.setdefault(str(td), ([], []))
+                r20 = (prev[idx] / prev[idx - 20] - 1.0) * 100.0
+                r60 = (prev[idx] / prev[idx - 60] - 1.0) * 100.0 if idx >= 60 and prev[idx - 60] > 0 else r20
+                short.append((sym, round(r20, 2)))
+                long.append((sym, round(r60, 2)))
+        ranks = {
+            d: (self._average_rank_scores(short, rps=True), self._average_rank_scores(long, rps=True))
+            for d, (short, long) in cross_secs.items()
+        }
         sample_signals = 0
         skipped_unbuyable = 0
+        unclosed: dict[int, int] = dict.fromkeys(horizons, 0)
 
         for sym, name, theme, df in bundles:
             if len(df) < 75:
@@ -1218,7 +1273,7 @@ class ScreenerEngine:
             end_i = n - 13
             last_hit = -10
             for i in range(start_i, end_i):
-                if i - last_hit < 5:
+                if i - last_hit < 5 or closes[i] <= 0:
                     continue
                 snap = self._fast_historical_snapshot(
                     sym,
@@ -1234,6 +1289,24 @@ class ScreenerEngine:
                     i,
                     bench_ret20=bench_ret20_map.get(dates[i], 0.0),
                 )
+                td = dates[i]
+                rank20, rank60 = ranks.get(td, ({}, {}))
+                snap["rps20"] = rank20.get(sym)
+                snap["rps60"] = rank60.get(sym)
+                snap["rs_excess_20d"] = (
+                    round(snap["ret_20d"] - bench_ret20_map[td], 2) if td in bench_ret20_map else None
+                )
+                val_idx = bisect_right(val_dates.get(sym, []), td) - 1
+                st_name = name
+                if val_idx >= 0:
+                    val = valuation_history[sym][val_idx][1]
+                    snap.update({f: val.get(f) for f in ("pe_ttm", "pb", "total_mv_yi")})
+                    st_name = "ST" if val.get("is_st") else ""
+                flow_idx = bisect_right(flow_dates.get(sym, []), td) - 1
+                if flow_idx >= 0:
+                    recent = capital_flow_history[sym][max(0, flow_idx - 4): flow_idx + 1]
+                    snap["main_net_5d_wan"] = round(sum(x[1] for x in recent) / 1e4, 2)
+                    snap["main_net_ratio"] = recent[-1][2]
                 if plugin_strategy is not None:
                     ok, _, _ = plugin_strategy.evaluate(snap)
                 else:
@@ -1242,55 +1315,56 @@ class ScreenerEngine:
                 if not ok:
                     continue
 
-                # T+1 日开盘入场可买性校验：若 T+1 开盘即封涨停且全天最低价 == 涨停价（一字涨停板），实盘无法成交，予以剔除
+                # 日线不含开盘排队信息，开盘涨停保守跳过，不能使用当日最低价反推开盘可买性。
                 entry_idx = i + 1
                 entry_open = opens[entry_idx]
-                up_lim_t1, _ = calc_limit_prices(closes[i], sym, name)
-                if entry_open <= 0 or (
-                    up_lim_t1 > 0
-                    and entry_open >= up_lim_t1 - 0.01
-                    and lows[entry_idx] >= up_lim_t1 - 0.01
-                ):
+                up_lim_t1, _ = calc_limit_prices(closes[i], sym, st_name)
+                if entry_open <= 0 or (up_lim_t1 > 0 and entry_open >= up_lim_t1 - 1e-8):
                     skipped_unbuyable += 1
                     continue
 
                 last_hit = i
                 sample_signals += 1
                 entry_dt = dates[entry_idx]
-                b_entry_open, _, entry_regime = bench_map.get(
-                    entry_dt, (1.0, 1.0, "震荡分化期")
-                )
+                b_entry = bench_map.get(entry_dt)
+                signal_index = bench_map.get(td)
+                entry_regime = signal_index[2] if signal_index else "未知行情"
 
                 for h in horizons:
                     raw_exit_idx = entry_idx + h
                     if raw_exit_idx >= n:
                         continue
-                    # T+1 锁定期后若出场日一字跌停封死（最高价 <= 跌停价），顺延至首个开板日卖出
+                    # T+1 锁定期后只在可执行的收盘价平仓，末日仍封跌停则单列未平仓。
                     exit_idx = raw_exit_idx
-                    while exit_idx < n - 1:
-                        _, dn_lim = calc_limit_prices(closes[exit_idx - 1], sym, name)
-                        if dn_lim > 0 and highs[exit_idx] <= dn_lim + 0.01:
+                    while exit_idx < n:
+                        hist_idx = bisect_right(val_dates.get(sym, []), dates[exit_idx - 1]) - 1
+                        exit_st = st_name
+                        if hist_idx >= 0:
+                            exit_st = "ST" if valuation_history[sym][hist_idx][1].get("is_st") else ""
+                        _, dn_lim = calc_limit_prices(closes[exit_idx - 1], sym, exit_st)
+                        # Closing execution unavailable if the closing print is pinned at limit-down.
+                        if dn_lim > 0 and closes[exit_idx] <= dn_lim + 1e-8:
                             exit_idx += 1
                         else:
                             break
+                    if exit_idx >= n:
+                        unclosed[h] += 1
+                        continue
 
                     exit_p = closes[exit_idx]
                     gross_r = (exit_p / entry_open - 1.0) * 100.0
                     net_r = gross_r - friction_pct
-                    min_low = min(lows[entry_idx : exit_idx + 1])
-                    dd = (min_low / entry_open - 1.0) * 100.0
+                    peak, dd = entry_open, 0.0
+                    for close in closes[entry_idx: exit_idx + 1]:
+                        peak = max(peak, close)
+                        dd = min(dd, (close / peak - 1.0) * 100.0)
 
-                    exit_dt = dates[exit_idx]
-                    _, b_exit_close, _ = bench_map.get(exit_dt, (1.0, b_entry_open, entry_regime))
-                    bench_r = (
-                        (b_exit_close / b_entry_open - 1.0) * 100.0
-                        if b_entry_open > 0
-                        else 0.0
-                    )
+                    b_exit = bench_map.get(dates[exit_idx])
+                    if b_entry and b_exit and b_entry[0] > 0 and b_exit[1] > 0:
+                        alphas[h].append(net_r - (b_exit[1] / b_entry[0] - 1.0) * 100.0)
 
                     gross_rets[h].append(gross_r)
                     net_rets[h].append(net_r)
-                    alphas[h].append(net_r - bench_r)
                     drawdowns[h].append(dd)
                     if h == 5:
                         regime_rets5.setdefault(entry_regime, []).append(net_r)
@@ -1311,8 +1385,10 @@ class ScreenerEngine:
                         "win_rate": 0.0,
                         "avg_return": 0.0,
                         "gross_return": 0.0,
-                        "alpha_vs_hs300": 0.0,
-                        "profit_loss_ratio": 0.0,
+                        "alpha_vs_hs300": None,
+                        "benchmark_samples": 0,
+                        "unclosed_samples": unclosed[h],
+                        "profit_loss_ratio": None,
                         "max_drawdown": 0.0,
                     }
                 )
@@ -1320,8 +1396,8 @@ class ScreenerEngine:
                 wins = [r for r in rets if r > 0]
                 losses = [abs(r) for r in rets if r < 0]
                 avg_win = sum(wins) / len(wins) if wins else 0.0
-                avg_loss = sum(losses) / len(losses) if losses else 1.0
-                plr = round(avg_win / max(0.01, avg_loss), 2) if wins else 0.0
+                avg_loss = sum(losses) / len(losses) if losses else None
+                plr = round(avg_win / avg_loss, 2) if avg_loss else None
                 horizon_stats.append(
                     {
                         "horizon": f"T+{h}",
@@ -1330,7 +1406,9 @@ class ScreenerEngine:
                         "win_rate": round(len(wins) / cnt * 100.0, 1),
                         "avg_return": round(sum(rets) / cnt, 2),
                         "gross_return": round(sum(grets) / cnt, 2),
-                        "alpha_vs_hs300": round(sum(alps) / cnt, 2),
+                        "alpha_vs_hs300": round(sum(alps) / len(alps), 2) if alps else None,
+                        "benchmark_samples": len(alps),
+                        "unclosed_samples": unclosed[h],
                         "profit_loss_ratio": plr,
                         "max_drawdown": round(min(dds), 2),
                     }
@@ -1353,8 +1431,8 @@ class ScreenerEngine:
             "horizons": horizon_stats,
             "regime_slices": regime_breakdown,
             "note": (
-                f"真实撮合口径：T+1开盘买入（已自动剔除 {skipped_unbuyable} 次一字涨停不可买信号，跌停封死顺延开板卖出），"
-                "已实扣卖出印花税 0.05%(ETF免) + 双向佣金 0.04% + 滑点 0.10%。"
+                f"保守撮合：T+1开盘买入（跳过 {skipped_unbuyable} 次开盘涨停或无开盘价信号）；收盘跌停顺延，期末未平仓单列。回撤为收盘权益峰谷跌幅。横截面来自回测样本，不代表当日全市场。"
+                " 已实扣卖出印花税 0.05%(ETF免) + 双向佣金 0.04% + 滑点 0.10%。"
             ),
         }
 

@@ -48,6 +48,8 @@ def classify_verdict_stance(verdict_text: str) -> Literal["bullish", "avoid", "n
     t = (verdict_text or "").strip()
     if any(k in t for k in ("回避", "禁接", "高危", "破位", "空头", "偏空", "看空", "清仓", "冻结", "飞刀", "警惕")):
         return "avoid"
+    if any(k in t for k in ("中性", "观望", "待确认")):
+        return "neutral"
     if any(k in t for k in ("看多", "偏多", "低吸", "主升", "强势", "右侧", "进攻", "重点关注", "潜伏", "机会", "多头")):
         return "bullish"
     return "neutral"
@@ -90,7 +92,7 @@ def extract_structured_verdict(
     if parsed.get("confidence") is not None:
         try:
             conf_val = max(0, min(100, int(round(float(parsed["confidence"])))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             conf_val = None
 
     return clean_md, {
@@ -193,8 +195,6 @@ class MultiAgentResearchService:
         }
 
         analyst_reports: dict[str, str] = {}
-        engine_mode = "llm" if use_llm else "quant"
-
         async def _run_one(
             role_id: str, role_name: str, mandate: str
         ) -> tuple[str, str, str, str, bool]:
@@ -242,8 +242,6 @@ class MultiAgentResearchService:
         ]
         for coro in asyncio.as_completed(tasks):
             role_id, role_name, content, used_mode, is_plugin = await coro
-            if used_mode != "llm":
-                engine_mode = "quant_fallback" if use_llm else "quant"
             analyst_reports[role_id] = content
             yield {
                 "type": "agent_report",
@@ -316,7 +314,8 @@ class MultiAgentResearchService:
         yield {"type": "stage", "stage": "verdict", "message": "首席策略风控官正在综合多空证据出具终审策略..."}
 
         chief_fallback = self._deterministic_chief_verdict(dossier)
-        if use_llm:
+        risk_block = (dossier.get("risk_radar") or {}).get("risk_level") == "red"
+        if use_llm and not risk_block:
             chief_text_raw, chief_mode = await self._call_llm_with_fallback(
                 system_prompt=(
                     "你是 AlphaPulse 【首席策略风控官】。\n"
@@ -353,12 +352,17 @@ class MultiAgentResearchService:
                 tier="reasoning" if tier == "reasoning" else tier,
             )
         else:
-            chief_text_raw, chief_mode = chief_fallback, "quant"
+            chief_text_raw, chief_mode = chief_fallback, "quant_fallback" if use_llm else "quant"
 
         chief_text, parsed_verdict = extract_structured_verdict(
             chief_text_raw,
             fallback_verdict=str(dossier["left_right"]["verdict"]),
         )
+
+        if risk_block:
+            parsed_verdict.update(verdict="红灯风险回避", stance="avoid", confidence=None)
+        if DISCLAIMER not in chief_text:
+            chief_text = f"{chief_text}\n\n> {DISCLAIMER}"
 
         yield {
             "type": "agent_report",
@@ -368,7 +372,7 @@ class MultiAgentResearchService:
             "mode": chief_mode,
             "content": chief_text,
         }
-        final_mode = engine_mode if chief_mode != "llm" else "llm"
+        final_mode = chief_mode
         report_id = await self._archive_research_report(
             dossier, chief_text, final_mode, parsed_verdict=parsed_verdict
         )
@@ -1066,10 +1070,18 @@ class MultiAgentResearchService:
         lr = d["left_right"]
         m = lr["metrics"]
         if side == "bull":
+            sector_match = next(
+                (row for row in d.get("top_sectors") or [] if row.get("theme") == d.get("theme")),
+                None,
+            )
+            flow = (
+                f"所属【{d['theme']}】出现在当前资金前排清单，仍需观察后续承接。"
+                if sector_match else "现有板块快照未证实该标的属于资金主线。"
+            )
             return (
                 f"- **结构与相对强弱**：{d['name']} 当前右侧评分 {lr['right_side']['score']} 分，20日相对沪深300超额 {m['rel_strength_20d']:+.2f}%，具备趋势弹性基础。\n"
                 f"- **赔率与关键位**：若站稳 20 日均线 {m['ma20']} 并将硬止损严控在 {lr['right_side']['stop_loss_price']}，理论盈亏比达 {lr['right_side']['risk_reward_ratio']}:1。\n"
-                f"- **流动性支撑**：当前所属【{d['theme']}】为市场高关注度主线，具备资金承接与轮动修复基础。"
+                f"- **流动性核验**：{flow}"
             )
         rr = d.get("risk_radar") or {}
         risk_line = (
@@ -1092,6 +1104,11 @@ class MultiAgentResearchService:
     def _deterministic_chief_verdict(d: dict[str, Any]) -> str:
         lr = d["left_right"]
         s = d["sentiment"]
+        if (d.get("risk_radar") or {}).get("risk_level") == "red":
+            return (
+                f"### 综合定性\n**{d['name']} ({d['symbol']})**：**【红灯风险回避】**。"
+                f"风险红灯优先，技术评分不构成开仓依据。\n\n> {DISCLAIMER}"
+            )
         return (
             f"### 综合定性\n"
             f"**{d['name']} ({d['symbol']})** 最新价 **{d['price']}**（{d['pct_chg']:+.2f}%），"

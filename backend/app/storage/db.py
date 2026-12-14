@@ -97,6 +97,11 @@ class DatabaseManager:
             await conn.run_sync(Base.metadata.create_all)
             if self._database_url.startswith("sqlite"):
                 await self._ensure_sqlite_columns(conn)
+            elif conn.dialect.name == "postgresql":
+                await conn.execute(text(
+                    "ALTER TABLE intraday_signal_logs ADD COLUMN IF NOT EXISTS "
+                    "t1_calculation_version INTEGER NOT NULL DEFAULT 0"
+                ))
 
         await self._seed_defaults()
         logger.info("SQLite/SQLAlchemy 业务数据库初始化完成")
@@ -106,6 +111,7 @@ class DatabaseManager:
         """为存量 SQLite 数据库轻量幂等补齐新增可选列，避免升级时丢弃本地数据。"""
         migrations: list[tuple[str, str, str]] = [
             ("trade_executions", "initial_stop_loss", "REAL"),
+            ("intraday_signal_logs", "t1_calculation_version", "INTEGER NOT NULL DEFAULT 0"),
         ]
         for table, col, col_type in migrations:
             res = await conn.execute(text(f"PRAGMA table_info({table})"))

@@ -129,7 +129,7 @@ class PortfolioBacktestEngine:
             for i, td in enumerate(bench_dates):
                 if i < 20:
                     bench_regime_map[td] = "震荡"
-                    bench_gate_allow[td] = True
+                    bench_gate_allow[td] = False
                     continue
                 ma20 = sum(bench_closes[i - 19 : i + 1]) / 20.0
                 ret20 = (
@@ -227,11 +227,9 @@ class PortfolioBacktestEngine:
                     n_p = len(pairs)
                     if n_p == 0:
                         continue
-                    pairs.sort(key=lambda x: x[1])
-                    target_map[td] = {
-                        sym: (round(rk / (n_p - 1) * 99.0 + 1.0, 1) if n_p > 1 else 50.0)
-                        for rk, (sym, _) in enumerate(pairs)
-                    }
+                    target_map[td] = ScreenerEngine._average_rank_scores(
+                        [(sym, round(ret, 2)) for sym, ret in pairs], rps=True
+                    )
 
             daily_candidates: dict[str, list[tuple[str, float]]] = {}
             for td in timeline:
@@ -329,7 +327,11 @@ class PortfolioBacktestEngine:
                     gains += diff
                 else:
                     losses += -diff
-            rsi14 = 100.0 if losses <= 1e-12 else 100.0 - 100.0 / (1.0 + gains / losses)
+            rsi14 = (
+                (100.0 if gains > 1e-12 else 50.0)
+                if losses <= 1e-12
+                else 100.0 - 100.0 / (1.0 + gains / losses)
+            )
             if rsi14 >= 80.0:
                 return "RSI14 超买(≥80) 止盈"
         return None
@@ -381,14 +383,15 @@ class PortfolioBacktestEngine:
         equity_curve: list[dict[str, Any]] = []
         peak_eq = cap_init
         max_dd = 0.0
-        bench_base: float | None = None
+        bench_base = bench_close_map.get(timeline[0]) if timeline else None
+        rejected_open_limit = 0
 
         for t_i, td in enumerate(timeline):
             prev_td = timeline[t_i - 1] if t_i > 0 else None
             regime_today = bench_regime_map.get(td, "震荡结构")
             # W1-07：td 早盘开盘撮合昨日收盘生成的 pending_buys，大盘闸门与估值/ST 快照严格滞后 1 个交易日（prev_td），消除未来函数
             open_gate_ok = (
-                bench_gate_allow.get(prev_td, True)
+                bench_gate_allow.get(prev_td, False)
                 if (use_market_gate and prev_td is not None)
                 else True
             )
@@ -435,9 +438,11 @@ class PortfolioBacktestEngine:
                     is_st_flag = bool(val_info.get("is_st")) if val_info else False
                     st_name = "ST" if is_st_flag else ""
                     up_lim, _ = calc_limit_prices(prev_c, sym, st_name)
-                    if open_px >= up_lim * 0.997 and sd["lows"][idx] >= up_lim * 0.995:
+                    # Cannot infer the opening queue from the future low of the session.
+                    if up_lim > 0 and open_px >= up_lim - 1e-8:
+                        rejected_open_limit += 1
                         continue
-                    buy_px = open_px * (1.0 + slip)
+                    buy_px = min(up_lim, open_px * (1.0 + slip)) if up_lim > 0 else open_px * (1.0 + slip)
                     budget = min(cash * 0.98, per_slot_budget)
                     lots = int(budget / (buy_px * 100.0))
                     if lots < 1:
@@ -461,7 +466,7 @@ class PortfolioBacktestEngine:
                     slots -= 1
             pending_buys = []
 
-            to_close: list[tuple[str, float, str]] = []
+            to_close: list[tuple[str, float, float, str]] = []
             for sym, pos in positions.items():
                 sd = stock_series.get(sym)
                 if not sd:
@@ -478,9 +483,16 @@ class PortfolioBacktestEngine:
                 if pos["hold_days"] <= 1:
                     continue
                 prev_c = sd["closes"][idx - 1] if idx > 0 else cl
-                st_name = "ST" if pos.get("is_st") else ""
+                current_val = _lookup_val_as_of(sym, prev_td) if prev_td else None
+                is_st = current_val.get("is_st") if current_val is not None else pos.get("is_st")
+                st_name = "ST" if is_st else ""
                 _, down_lim = calc_limit_prices(prev_c, sym, st_name)
-                if cl <= down_lim * 1.003 and hi <= down_lim * 1.005:
+                open_px = sd["opens"][idx]
+                exit_reason = pos.get("pending_exit")
+                if exit_reason and open_px > down_lim + 1e-8:
+                    to_close.append((sym, open_px, down_lim, exit_reason))
+                    continue
+                if cl <= down_lim + 1e-8 and hi <= down_lim + 1e-8:
                     continue
 
                 entry_px = pos["entry_px"]
@@ -488,22 +500,28 @@ class PortfolioBacktestEngine:
                 peak_ret = (prev_peak / entry_px - 1.0) * 100.0
                 trail_px = prev_peak * (1.0 - trail_dd / 100.0)
 
-                if lo <= stop_px:
-                    exit_trigger = max(down_lim, min(sd["opens"][idx], stop_px))
-                    to_close.append((sym, exit_trigger, "硬止损离场"))
-                elif peak_ret >= trail_trig and lo <= trail_px:
-                    exit_trigger = max(down_lim, min(sd["opens"][idx], trail_px))
-                    to_close.append((sym, exit_trigger, "移动追踪止盈"))
-                else:
+                trail_active = peak_ret >= trail_trig and trail_px > stop_px
+                threshold = trail_px if trail_active else stop_px
+                if not exit_reason and lo <= threshold and threshold > down_lim + 1e-8 and open_px > down_lim + 1e-8:
+                    exit_trigger = max(down_lim, min(open_px, threshold))
+                    to_close.append((sym, exit_trigger, down_lim, "移动追踪止盈" if trail_active else "硬止损离场"))
+                elif not exit_reason:
                     ind_reason = self._check_indicator_exit(sd, idx, exit_indicator_rule)
-                    if ind_reason:
-                        to_close.append((sym, cl, ind_reason))
+                    if lo <= threshold:
+                        pos["pending_exit"] = "移动追踪止盈" if trail_active else "硬止损离场"
+                    elif ind_reason:
+                        # Closing indicators cannot be executed at the same closing print.
+                        pos["pending_exit"] = ind_reason
                     elif pos["hold_days"] >= hold_cap:
-                        to_close.append((sym, cl, f"满 {hold_cap} 日周期轮换"))
+                        # Time-based execution is known in advance, unlike an indicator exit.
+                        if cl > down_lim + 1e-8:
+                            to_close.append((sym, cl, down_lim, f"满 {hold_cap} 日周期轮换"))
+                        else:
+                            pos["pending_exit"] = f"满 {hold_cap} 日周期轮换"
 
-            for sym, raw_exit_px, reason in to_close:
+            for sym, raw_exit_px, down_lim, reason in to_close:
                 pos = positions.pop(sym)
-                exit_px = max(0.01, raw_exit_px * (1.0 - slip))
+                exit_px = max(0.01, down_lim, raw_exit_px * (1.0 - slip))
                 amt = exit_px * pos["shares"]
                 is_etf = normalize_symbol(sym).board == MarketBoard.ETF
                 fee = max(5.0, amt * 0.00025) + (0.0 if is_etf else amt * 0.0005)
@@ -528,7 +546,7 @@ class PortfolioBacktestEngine:
                     }
                 )
 
-            close_gate_ok = bench_gate_allow.get(td, True) if use_market_gate else True
+            close_gate_ok = bench_gate_allow.get(td, False) if use_market_gate else True
             if close_gate_ok and len(positions) < max_pos:
                 pending_buys = [
                     (sym, sc)
@@ -550,9 +568,7 @@ class PortfolioBacktestEngine:
                 max_dd = dd
 
             bc = bench_close_map.get(td)
-            if bc and bc > 0 and bench_base is None:
-                bench_base = bc
-            b_ret = round((bc / bench_base - 1.0) * 100.0, 2) if (bc and bench_base) else None
+            b_ret = round((bc / bench_base - 1.0) * 100.0, 2) if (bc and bc > 0 and bench_base and bench_base > 0) else None
 
             equity_curve.append(
                 {
@@ -566,22 +582,16 @@ class PortfolioBacktestEngine:
             )
 
         total_ret = equity_curve[-1]["return_pct"] if equity_curve else 0.0
-        bench_ret = next(
-            (p["benchmark_return_pct"] for p in reversed(equity_curve) if p["benchmark_return_pct"] is not None),
-            0.0,
-        )
+        bench_ret = equity_curve[-1]["benchmark_return_pct"] if equity_curve else None
         n_days = max(1, len(equity_curve))
-        ann_ret = (
-            round(((1.0 + total_ret / 100.0) ** (252.0 / n_days) - 1.0) * 100.0, 2)
-            if total_ret > -99.0
-            else -99.0
-        )
+        final_equity = equity_curve[-1]["equity"] if equity_curve else cap_init
+        ann_ret = round(((final_equity / cap_init) ** (252.0 / n_days) - 1.0) * 100.0, 2)
         wins = [t for t in trades if t["pnl_yuan"] > 0]
         losses = [t for t in trades if t["pnl_yuan"] <= 0]
         win_rate = round(len(wins) / len(trades) * 100.0, 1) if trades else 0.0
         avg_w = sum(t["pnl_pct"] for t in wins) / len(wins) if wins else 0.0
         avg_l = abs(sum(t["pnl_pct"] for t in losses) / len(losses)) if losses else 0.0
-        pl_ratio = round(avg_w / avg_l, 2) if avg_l > 1e-6 else (round(avg_w, 2) if avg_w > 0 else None)
+        pl_ratio = round(avg_w / avg_l, 2) if avg_l > 1e-6 else None
 
         daily_rets = [
             (equity_curve[i]["equity"] / equity_curve[i - 1]["equity"] - 1.0)
@@ -635,7 +645,9 @@ class PortfolioBacktestEngine:
             "summary": {
                 "total_return_pct": total_ret,
                 "benchmark_return_pct": bench_ret,
-                "excess_return_pct": round(total_ret - (bench_ret or 0.0), 2),
+                "excess_return_pct": round(total_ret - bench_ret, 2) if bench_ret is not None else None,
+                "open_positions": len(positions),
+                "skipped_open_limit": rejected_open_limit,
                 "annualized_return_pct": ann_ret,
                 "max_drawdown_pct": round(max_dd, 2),
                 "sharpe_ratio": sharpe,
@@ -645,7 +657,7 @@ class PortfolioBacktestEngine:
                 "profit_loss_ratio": pl_ratio,
                 "avg_win_pct": round(avg_w, 2),
                 "avg_loss_pct": round(avg_l, 2),
-                "final_equity": equity_curve[-1]["equity"] if equity_curve else cap_init,
+                "final_equity": final_equity,
             },
             "equity_curve": equity_curve,
             "regime_breakdown": regime_breakdown,
@@ -781,8 +793,12 @@ class PortfolioBacktestEngine:
                 ),
             )
             avg_ret = round(sum(c["total_return_pct"] for c in cells) / max(1, len(cells)), 2)
+            trade_cells = sum(1 for c in cells if c["total_trades"] > 0)
 
-            if pos_ratio >= 70.0 and (best_cell["total_return_pct"] - avg_ret) <= 15.0:
+            if not trade_cells:
+                robustness = "insufficient_evidence"
+                diagnosis = "所有网格组合均无已平仓交易，无法判断参数稳健性。"
+            elif pos_ratio >= 70.0 and (best_cell["total_return_pct"] - avg_ret) <= 15.0:
                 robustness = "high"
                 diagnosis = (
                     f"【稳健参数高原】{pos_ratio:.0f}% 网格参数组合录得正收益（均值 {avg_ret:+.1f}%），"
@@ -871,6 +887,8 @@ class PortfolioBacktestEngine:
             oos_curve: list[dict[str, Any]] = []
             compounded_nav = 1.0
             peak_nav = 1.0
+            global_bench_base: float | None = None
+            cap_init = max(10_000.0, float(initial_capital))
 
             prev_oos_end = -1
             for f_idx in range(k_folds):
@@ -926,22 +944,30 @@ class PortfolioBacktestEngine:
                 oos_sm = oos_res["summary"]
 
                 base_nav = compounded_nav
+                if not oos_curve:
+                    global_bench_base = ctx["bench_close_map"].get(oos_slice[0])
                 for pt in oos_res["equity_curve"]:
-                    cur_nav = base_nav * (1.0 + pt["return_pct"] / 100.0)
+                    cur_nav = base_nav * (pt["equity"] / cap_init)
+                    bench_px = ctx["bench_close_map"].get(pt["trade_date"])
+                    bench_ret = (
+                        round((bench_px / global_bench_base - 1.0) * 100.0, 2)
+                        if bench_px and bench_px > 0 and global_bench_base and global_bench_base > 0
+                        else None
+                    )
                     if cur_nav > peak_nav:
                         peak_nav = cur_nav
                     dd = (cur_nav / max(peak_nav, 1e-6) - 1.0) * 100.0
                     oos_curve.append(
                         {
                             "trade_date": pt["trade_date"],
-                            "equity": round(initial_capital * cur_nav, 2),
+                            "equity": round(cap_init * cur_nav, 2),
                             "return_pct": round((cur_nav - 1.0) * 100.0, 2),
                             "drawdown_pct": round(dd, 2),
-                            "benchmark_return_pct": pt["benchmark_return_pct"],
+                            "benchmark_return_pct": bench_ret,
                         }
                     )
                 if oos_res["equity_curve"]:
-                    compounded_nav = base_nav * (1.0 + oos_sm["total_return_pct"] / 100.0)
+                    compounded_nav = base_nav * (oos_sm["final_equity"] / cap_init)
 
                 fold_reports.append(
                     {
@@ -964,15 +990,19 @@ class PortfolioBacktestEngine:
             avg_oos = round(sum(f["oos_return_pct"] for f in fold_reports) / max(1, len(fold_reports)), 2)
             total_oos_ret = round((compounded_nav - 1.0) * 100.0, 2)
             oos_max_dd = round(min((pt["drawdown_pct"] for pt in oos_curve), default=0.0), 2)
-            oos_win_folds = sum(1 for f in fold_reports if f["oos_return_pct"] >= 0)
+            traded_folds = [f for f in fold_reports if f["oos_trades"] > 0]
+            oos_win_folds = sum(1 for f in traded_folds if f["oos_return_pct"] > 0)
 
-            if avg_oos > 0 and (avg_is <= 0 or avg_oos >= avg_is * 0.5):
+            if len(traded_folds) < 2:
+                overfit_risk = "insufficient_evidence"
+                verdict = f"【样本不足】仅 {len(traded_folds)} 折出现已平仓交易，无法判断样本外稳健性。"
+            elif total_oos_ret > 0 and oos_max_dd >= -15.0 and avg_oos > 0 and (avg_is <= 0 or avg_oos >= avg_is * 0.5):
                 overfit_risk = "low"
                 verdict = (
                     f"【样本外稳健通过】{len(fold_reports)} 折滚动 OOS 累计收益 {total_oos_ret:+.2f}%（均折 IS {avg_is:+.2f}% → OOS {avg_oos:+.2f}%），"
                     "样本外收益保留度良好，未发现明显参数过拟合衰减。"
                 )
-            elif total_oos_ret >= -2.0 and oos_win_folds >= max(1, len(fold_reports) // 2):
+            elif total_oos_ret >= -2.0 and oos_max_dd >= -20.0 and oos_win_folds >= max(1, len(traded_folds) // 2):
                 overfit_risk = "medium"
                 verdict = (
                     f"【存在温和衰减】样本内均折 {avg_is:+.2f}%，样本外均折 {avg_oos:+.2f}%（OOS 累计 {total_oos_ret:+.2f}%），"
@@ -981,8 +1011,9 @@ class PortfolioBacktestEngine:
             else:
                 overfit_risk = "high"
                 verdict = (
-                    f"【高过拟合风险】样本内均折 {avg_is:+.2f}% 但在样本外显著回撤至 {avg_oos:+.2f}%（OOS 累计 {total_oos_ret:+.2f}%），"
-                    "策略可能过度拟合历史局部噪音，切忌直接实盘套用。"
+                    f"【样本外未通过】OOS 累计 {total_oos_ret:+.2f}%、最大回撤 {oos_max_dd:.2f}%"
+                    f"（样本内均折 {avg_is:+.2f}% → 样本外均折 {avg_oos:+.2f}%）。"
+                    "该结果不能单独证明参数过拟合。"
                 )
 
             return {
