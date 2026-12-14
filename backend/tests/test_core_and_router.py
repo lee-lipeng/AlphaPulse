@@ -448,3 +448,33 @@ def test_global_v8_lock_reentrant_after_mini_racer_patch() -> None:
     assert done.wait(timeout=5.0), "外层持 GLOBAL_V8_LOCK 调用 MiniRacer 发生同线程死锁"
     assert not error_box, f"MiniRacer 调用异常: {error_box[0]!r}"
     assert result_box == [42]
+
+
+@pytest.mark.asyncio
+async def test_verified_alert_quote_falls_back_without_tripping_standard_feed() -> None:
+    reference = datetime(2026, 12, 14, 10, 15, tzinfo=CN_TZ)
+
+    class AuthoritativeFallback(_HealthyFallbackProvider):
+        provider_id = "verified"
+        priority = 30
+
+        async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
+            return [
+                q.model_copy(update={"exchange_timestamp": reference})
+                for q in await super().fetch_spot_quotes(symbols)
+            ]
+
+    pm = PluginManager()
+    for provider in (_HealthyFallbackProvider(), AuthoritativeFallback()):
+        pm.register(PluginDescriptor(
+            plugin_id=provider.provider_id, name=provider.display_name,
+            category=PluginCategory.PROVIDER, instance=provider,
+        ))
+    router = DataRouter(pm)
+    for _ in range(4):
+        quotes, source = await router.fetch_verified_spot_quotes(
+            ["600519.SH"], accept=lambda q: q.exchange_timestamp == reference,
+        )
+        assert source == "verified" and len(quotes) == 1
+    _, source = await router.fetch_spot_quotes(["600519.SH"])
+    assert source == "mock_fallback"

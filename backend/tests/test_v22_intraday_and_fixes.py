@@ -1113,9 +1113,9 @@ async def test_opt26_dynamic_structural_alerts_and_tilt_breaker(tmp_path: Path) 
 
         # 在 t0 前喂入两帧（间距 60s），不能让 t0 的巡检看到 t1 的未来报价。
         prev = t0 - timedelta(seconds=60)
-        q_hold_0.updated_at = t0
-        q_lu_0.updated_at = prev
-        q_lu_1.updated_at = t0
+        q_hold_0.updated_at = q_hold_0.exchange_timestamp = t0
+        q_lu_0.updated_at = q_lu_0.exchange_timestamp = prev
+        q_lu_1.updated_at = q_lu_1.exchange_timestamp = t0
         env["universe"].push_snapshot_frame([q_hold_0, q_lu_0], wall_dt=prev)
         env["universe"].push_snapshot_frame([q_hold_0, q_lu_1], wall_dt=t0)
 
@@ -1158,8 +1158,8 @@ async def test_opt26_dynamic_structural_alerts_and_tilt_breaker(tmp_path: Path) 
         assert "holding_below_vwap" not in types1
 
         # 第 2 次巡检 (t1=10:12，已过 12 分钟)：触发持续跌破 VWAP 预警，而其余 3 项因 30 分钟冷却不重复触发
-        q_hold_1 = q_hold_0.model_copy(update={"updated_at": t1, "amount": q_hold_0.amount + 1000})
-        q_lu_2 = q_lu_1.model_copy(update={"updated_at": t1})
+        q_hold_1 = q_hold_0.model_copy(update={"updated_at": t1, "exchange_timestamp": t1, "amount": q_hold_0.amount + 1000})
+        q_lu_2 = q_lu_1.model_copy(update={"updated_at": t1, "exchange_timestamp": t1})
         env["universe"].push_snapshot_frame([q_hold_1, q_lu_2], wall_dt=t1)
         res2 = await auto_eng.run_intraday_alerts(force=True, now=t1)
         types2 = {x["type"] for x in res2["triggered"]}

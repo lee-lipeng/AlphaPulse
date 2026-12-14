@@ -730,6 +730,10 @@ async def test_automation_v4_rules_derivatives_alerts_and_personal_brief(tmp_pat
         alert_time = datetime(2026, 11, 27, 10, 0, tzinfo=CN_TZ)
 
         class _StubRouter:
+            async def fetch_verified_spot_quotes(self, symbols, *, accept):
+                quotes, source = await self.fetch_spot_quotes(symbols)
+                return [q for q in quotes if accept(q)], source
+
             async def fetch_spot_quotes(self, symbols: list[str]) -> tuple[list[QuoteSnapshot], str]:
                 out = []
                 for sym in symbols:
@@ -749,6 +753,7 @@ async def test_automation_v4_rules_derivatives_alerts_and_personal_brief(tmp_pat
                             amount=1e8,
                             source="stub",
                             updated_at=alert_time,
+                            exchange_timestamp=alert_time,
                         )
                     )
                 return out, "stub"

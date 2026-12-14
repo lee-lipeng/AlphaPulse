@@ -1,7 +1,7 @@
 """Offline regressions for columnar screening and fresh automated alerts."""
 
 from datetime import date, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 
 import polars as pl
 import pytest
@@ -23,7 +23,7 @@ YESTERDAY = NOW - timedelta(days=3)
 
 def quote(price, timestamp):
     return QuoteSnapshot(
-        symbol=SYMBOL, name="fixture", price=price, prev_close=10, updated_at=timestamp
+        symbol=SYMBOL, name="fixture", price=price, prev_close=10, updated_at=timestamp, exchange_timestamp=timestamp
     )
 
 
@@ -85,9 +85,9 @@ async def alert_engine(market):
 async def test_watchlist_refetches_yesterdays_snapshot(alert_engine, old, new, hit):
     engine, universe, router, _, notifier = alert_engine
     universe.push_snapshot_frame([quote(old, YESTERDAY)], wall_dt=YESTERDAY)
-    router.fetch_spot_quotes.return_value = ([quote(new, NOW)], "fixture")
+    router.fetch_verified_spot_quotes.return_value = ([quote(new, NOW)], "fixture")
     out = await engine.run_watchlist_price_alerts(now=NOW)
-    router.fetch_spot_quotes.assert_awaited_once_with([SYMBOL])
+    router.fetch_verified_spot_quotes.assert_awaited_once_with([SYMBOL], accept=ANY)
     assert out["triggered_count"] == int(hit)
     if hit:
         assert "10.20" in notifier.dispatch.await_args.args[0].summary
@@ -100,16 +100,26 @@ async def test_alert_is_unavailable_when_fallback_quote_is_stale(alert_engine):
     engine, universe, router, _, notifier = alert_engine
     old = quote(10.2, NOW - timedelta(minutes=2))
     universe.push_snapshot_frame([old], wall_dt=old.updated_at)
-    router.fetch_spot_quotes.return_value = ([old], "memory_last_good")
+    router.fetch_verified_spot_quotes.return_value = ([old], "memory_last_good")
     out = await engine.run_watchlist_price_alerts(now=NOW)
     assert out["quote_unavailable_symbols"] == [SYMBOL]
     assert out["triggered"] == []
     notifier.dispatch.assert_not_awaited()
 
 
+async def test_synthetic_timestamp_does_not_trigger_a_price_alert(alert_engine):
+    engine, universe, router, _, notifier = alert_engine
+    quote_without_timestamp = quote(10.2, NOW).model_copy(update={"exchange_timestamp": None})
+    universe.push_snapshot_frame([quote_without_timestamp], wall_dt=NOW)
+    router.fetch_verified_spot_quotes.return_value = ([quote_without_timestamp], "fixture")
+    out = await engine.run_watchlist_price_alerts(now=NOW)
+    assert out["quote_unavailable_symbols"] == [SYMBOL]
+    notifier.dispatch.assert_not_awaited()
+
+
 async def test_systemic_threshold_uses_persisted_value(alert_engine):
     engine, _, router, short, notifier = alert_engine
-    router.fetch_spot_quotes.return_value = ([quote(9.9, NOW)], "fixture")
+    router.fetch_verified_spot_quotes.return_value = ([quote(9.9, NOW)], "fixture")
     await engine.upsert_alert_rule(rule_type="market_systemic_risk", threshold=80.0)
     out = await engine.run_intraday_alerts(now=NOW, include_price_alerts=False)
     assert out["triggered"] == []

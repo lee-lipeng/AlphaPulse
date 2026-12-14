@@ -524,15 +524,24 @@ class AutomationAlertEngine:
         *,
         max_cached_age: timedelta = _ALERT_QUOTE_MAX_AGE,
     ) -> tuple[dict[str, QuoteSnapshot], set[str]]:
-        """Reuse only recent same-session quotes; expiry never counts as crossing a threshold."""
+        """仅采用带可核验交易所时刻的新鲜行情，抓取或推算时间不能触发告警。"""
+        def is_fresh(
+            quote: QuoteSnapshot, reference: datetime, max_age: timedelta = _ALERT_QUOTE_MAX_AGE
+        ) -> bool:
+            timestamp = quote.exchange_timestamp
+            return (
+                quote.price > 0
+                and timestamp is not None
+                and timestamp.tzinfo is not None
+                and _alert_timestamp_is_fresh(timestamp, reference, max_age)
+            )
+
         quotes: dict[str, QuoteSnapshot] = {}
         if symbols and self._universe is not None:
             quotes.update({
                 symbol: quote
                 for symbol, quote in self._universe.get_latest_quotes_map().items()
-                if symbol in symbols
-                and quote.price > 0
-                and _alert_timestamp_is_fresh(quote.updated_at, as_of, max_cached_age)
+                if symbol in symbols and is_fresh(quote, as_of, max_cached_age)
             })
         from_frame = set(quotes)
         missing = sorted(symbols - from_frame)
@@ -540,15 +549,17 @@ class AutomationAlertEngine:
             try:
                 clock = asyncio.get_running_loop().time
                 requested_at = clock()
-                fetched, _ = await self._router.fetch_spot_quotes(missing)
-                # Account for time spent awaiting the upstream call while keeping tests deterministic.
-                received_at = as_of + timedelta(seconds=clock() - requested_at)
+
+                def accept(quote: QuoteSnapshot) -> bool:
+                    reference = as_of + timedelta(seconds=clock() - requested_at)
+                    return is_fresh(quote, reference)
+
+                fetched, _ = await self._router.fetch_verified_spot_quotes(missing, accept=accept)
                 missing_set = set(missing)
                 for q in fetched:
                     if (
                         q.symbol in missing_set
-                        and q.price > 0
-                        and _alert_timestamp_is_fresh(q.updated_at, received_at)
+                        and accept(q)
                     ):
                         quotes[q.symbol] = q
             except Exception as exc:  # noqa: BLE001

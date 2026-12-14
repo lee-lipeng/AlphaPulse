@@ -347,6 +347,32 @@ class DataRouter:
         self._spot_inflight[dedup_key] = task
         return await asyncio.shield(task)
 
+    async def fetch_verified_spot_quotes(
+        self, symbols: list[str], *, accept: Callable[[QuoteSnapshot], bool]
+    ) -> tuple[list[QuoteSnapshot], str]:
+        """告警专用行情：验证交易所时刻后才采用，绝不回退未验证的普通盘口缓存。"""
+        requested = set(symbols)
+        if not requested:
+            return [], "none"
+
+        async def load(provider: BaseDataProvider) -> list[QuoteSnapshot]:
+            verified = {
+                q.symbol: q for q in await provider.fetch_spot_quotes(symbols)
+                if q.symbol in requested and accept(q)
+            }
+            if not verified:
+                # 停牌或缺乏权威时间并不代表普通行情能力故障。
+                raise ProviderUnsupportedError("没有符合告警时效要求的行情")
+            return list(verified.values())
+
+        return await self._execute_with_failover(
+            DataCapability.SPOT_QUOTE,
+            load,
+            timeout_sec=4.5,
+            hedge_after_sec=1.1,
+            exclude_ids={"fuyao", "tdx", "akshare"},  # 这些现价接口没有可靠交易所时刻
+        )
+
     async def fetch_full_market_snapshot(
         self, symbols: list[str], *, required_session: date | None = None
     ) -> tuple[list[QuoteSnapshot], str]:
