@@ -45,8 +45,8 @@
 
 ```bash
 # 1. 复制环境变量模板并按需修改
-#    公网部署建议设置 ALPHAPULSE_ENABLE_DOCS=false，
-#    并将实际访问地址（如 http://<server-ip>:15173 或域名）写入 ALPHAPULSE_WEB_BASE_URL 与 ALPHAPULSE_CORS_ORIGINS
+#    需要远程访问时先配置私有 VPN 或带认证的 HTTPS 反向代理；
+#    将实际访问地址写入 ALPHAPULSE_WEB_BASE_URL 与 ALPHAPULSE_CORS_ORIGINS
 cp .env.example .env
 
 # 2. 构建并后台启动（如当前用户未加入 docker 组，在命令前加 sudo）
@@ -57,7 +57,7 @@ docker compose ps
 docker compose logs -f backend
 ```
 
-默认访问地址：`http://<server-ip>:15173`；全链路反代健康探针：`http://127.0.0.1:15173/api/v1/system/health`（本机后端环回探针：`http://127.0.0.1:18000/api/v1/system/health`）。
+默认访问地址：`http://127.0.0.1:15173`。Web 和后端宿主机端口默认仅绑定环回。不要把工作台直接开到公网；隐藏 API 文档或配置 CORS 不能替代身份认证。远程使用时，应在受信网络内访问，或在宿主机上用带认证的 HTTPS 反向代理保护页面和 API（包括 SSE / WebSocket）。健康探针：`http://127.0.0.1:15173/api/v1/system/health`（本机后端：`http://127.0.0.1:18000/api/v1/system/health`）。
 
 日常版本升级（容器默认配置 `20s` 优雅停机窗口，保障 DuckDB / SQLite 安全落盘）：
 
@@ -134,7 +134,8 @@ uv run alphapulse --host 127.0.0.1 --port 18000
 | `ALPHAPULSE_DATABASE_URL` | 空（默认本地 SQLite） | 可选切换外部 PostgreSQL 异步连接串 |
 | `ALPHAPULSE_STATIC_DIR` | 空 | 可选指向 `frontend/dist` 启用单进程一体化静态托管 |
 | `ALPHAPULSE_AUTO_SYNC_ENABLED` | `true` | 是否启用启动自检与盘后静默全市场数据湖自动追赶同步 |
-| `ALPHAPULSE_EXTERNAL_API_KEY` | 空 | 可选开启高危管理接口、MCP 与 Open Tool Gateway (`/api/v1/tools/*`) 的 Bearer / `X-API-Key` 鉴权；远程通过 Web 端访问时可在「系统配置 → 远程外部访问密钥」填入以自动随 REST/SSE 注入 |
+| `ALPHAPULSE_EXTERNAL_API_KEY` | 空 | 可选为管理、组合、自选、复盘、MCP 与工具网关开启 Bearer / `X-API-Key` 鉴权；不是完整的远程用户认证；远程通过 Web 端访问时可在「系统配置 → 远程外部访问密钥」填入以自动随 REST/SSE 注入 |
+| `ALPHAPULSE_WEB_BIND_HOST` | `127.0.0.1` | Docker Compose 宿主机 Web 绑定地址，默认不对外开放 |
 | `ALPHAPULSE_WEB_PORT` | `15173` | Docker Compose 宿主机 Web 访问端口映射 |
 | `ALPHAPULSE_BACKEND_BIND_PORT` | `18000` | Docker Compose 宿主机本机环回后端调试/MCP 端口映射 |
 | `ALPHAPULSE_DATA_VOLUME` | `./data` | Docker Compose 宿主机持久化数据湖挂载目录（NAS 可指向独立大容量存储卷） |

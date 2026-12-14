@@ -50,7 +50,7 @@ services:
     container_name: alphapulse-frontend
     restart: unless-stopped
     ports:
-      - "${ALPHAPULSE_WEB_PORT:-15173}:80"
+      - "${ALPHAPULSE_WEB_BIND_HOST:-127.0.0.1}:${ALPHAPULSE_WEB_PORT:-15173}:80"
     depends_on:
       backend:
         condition: service_healthy

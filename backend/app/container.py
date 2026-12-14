@@ -523,12 +523,20 @@ class AppContainer:
             self.automation_engine.run_intraday_alerts,
             trigger="interval",
             seconds=60,
+            kwargs={"include_price_alerts": False},
             id="auto_intraday_alerts_poll",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            self.automation_engine.run_watchlist_price_alerts,
+            trigger="interval",
+            seconds=15,
+            id="auto_watchlist_price_alerts_poll",
             replace_existing=True,
         )
 
         async def _daily_eod_lake_persist() -> None:
-            if not trading_calendar.is_trading_day():
+            if not self.settings.auto_sync_enabled or not trading_calendar.is_trading_day():
                 return
             try:
                 await self.auto_sync.run_catchup_cycle(force=False, reason="eod_1512")
@@ -646,11 +654,14 @@ class AppContainer:
             replace_existing=True,
         )
         # DATA-FIX-02：后台渐进式历史日线水合（每 2 分钟静默补齐 60 只活跃股完整历史日线，扩展数据湖成熟池）
+        async def _background_history_hydrator() -> None:
+            if self.settings.auto_sync_enabled and self.settings.env != "test":
+                await self.market_sync.hydrate_lake_batch(batch_size=60)
+
         self.scheduler.add_job(
-            self.market_sync.hydrate_lake_batch,
+            _background_history_hydrator,
             trigger="interval",
             minutes=2,
-            kwargs={"batch_size": 60},
             id="background_lake_history_hydrator",
             replace_existing=True,
         )

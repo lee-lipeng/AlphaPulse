@@ -63,6 +63,10 @@ if TYPE_CHECKING:
     from app.engines.macro_timing import MacroTimingEngine
     from app.engines.risk_radar import RiskRadarEngine
 
+class ReviewUnavailableError(LookupError):
+    """所选日期没有可核验的复盘快照。"""
+
+
 # 著名游资营业部开源映射字典（用于对真实龙虎榜营业部做客观标签归类）
 HOT_MONEY_SEAT_DICT: dict[str, str] = {
     "拉萨团结路": "东财散户大本营",
@@ -164,6 +168,7 @@ class ShortTermEngine:
         # 并发单飞锁：避免并发请求重复穿透慢速外网资金流与两融接口
         self._cap_flow_lock = asyncio.Lock()
         self._nb_macro_lock = asyncio.Lock()
+        self._review_write_lock = asyncio.Lock()
 
     async def _get_name_industry_maps(self) -> tuple[dict[str, str], dict[str, str]]:
         if self._universe is not None:
@@ -1589,27 +1594,33 @@ class ShortTermEngine:
     # FR-12 & OPT-21 & FIX-04: 每日自动化复盘快照写保护、历史时空回放与错题本归因
     # =========================================================================
     async def get_daily_review(
-        self, trade_date_str: str | None = None, now: datetime | None = None
+        self,
+        trade_date_str: str | None = None,
+        now: datetime | None = None,
+        *,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """生成或回放指定交易日的全景复盘工作台数据（FIX-04：盘前/盘中严禁覆盖正式归档表）。"""
+        """今日生成，历史只读；仅在收盘缓冲期结束后归档今日。"""
         dt_now = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
-        today_dt = dt_now.date()
-        is_td_today = trading_calendar.is_trading_day(today_dt)
-        latest_completed_td = trading_calendar.latest_completed_trading_day(dt_now).isoformat()
-        is_intraday_window = is_td_today and time(9, 30) <= dt_now.time() < time(15, 0)
-
-        requested_date = (trade_date_str or "").strip()
-        if requested_date:
-            target_date = requested_date
-            is_intraday_preview = (
-                target_date == today_dt.isoformat() and is_td_today and dt_now.time() < time(15, 5)
-            )
-        elif is_intraday_window:
-            target_date = today_dt.isoformat()
-            is_intraday_preview = True
-        else:
-            target_date = latest_completed_td
-            is_intraday_preview = False
+        today = dt_now.date().isoformat()
+        latest_completed = trading_calendar.latest_completed_trading_day(dt_now).isoformat()
+        can_build_today = (
+            trading_calendar.is_trading_day(dt_now.date()) and dt_now.time() >= time(9, 25)
+        )
+        target_date = (
+            trade_date_str if trade_date_str is not None
+            else (today if can_build_today else latest_completed)
+        )
+        try:
+            parsed_date = date.fromisoformat(target_date)
+            if parsed_date.isoformat() != target_date:
+                raise ValueError
+        except ValueError as exc:
+            raise ReviewUnavailableError("请选择有效的交易日期（YYYY-MM-DD）。") from exc
+        if target_date > today or not trading_calendar.is_trading_day(parsed_date):
+            raise ReviewUnavailableError(f"{target_date} 不是可用的复盘交易日。")
+        is_today = target_date == today and can_build_today
+        is_intraday_preview = is_today and dt_now.time() < time(15, 5)
 
         async with self._db.session() as sess:
             snap = await sess.scalar(
@@ -1618,6 +1629,7 @@ class ShortTermEngine:
             all_dates_rows = (
                 await sess.execute(
                     select(DailyReviewSnapshot.trade_date)
+                    .where(DailyReviewSnapshot.summary_json != "{}")
                     .order_by(DailyReviewSnapshot.trade_date.desc())
                     .limit(120)
                 )
@@ -1629,9 +1641,13 @@ class ShortTermEngine:
                     .order_by(TradeJournalEntry.id.desc())
                 )
             ).scalars().all()
-            all_journals = (await sess.execute(select(TradeJournalEntry))).scalars().all()
+            all_journals = (
+                await sess.execute(
+                    select(TradeJournalEntry).where(TradeJournalEntry.trade_date <= target_date)
+                )
+            ).scalars().all()
 
-        available_dates = sorted(set([latest_completed_td, target_date, *all_dates_rows]), reverse=True)
+        available_dates = sorted({target_date, *all_dates_rows}, reverse=True)
         journal_attribution = self._compute_journal_attribution(all_journals)
         journal_items = [
             {
@@ -1649,20 +1665,24 @@ class ShortTermEngine:
             for j in journals
         ]
 
-        # 若目标日不是今日盘中实时预览且库内已有固化快照，直接精准还原当日盘面快照（时空穿梭）
-        if (
-            not is_intraday_preview
-            and snap
-            and snap.summary_json
-            and snap.summary_json != "{}"
-            and (target_date != today_dt.isoformat() or dt_now.time() < time(15, 5))
-        ):
-            saved_summary = json.loads(snap.summary_json)
+        saved_summary = None
+        if snap and snap.summary_json:
+            try:
+                parsed_summary = json.loads(snap.summary_json)
+            except json.JSONDecodeError:
+                parsed_summary = None
+            if isinstance(parsed_summary, dict) and parsed_summary.get("trade_date") == target_date:
+                saved_summary = parsed_summary
+        if not is_intraday_preview and saved_summary is not None and (not is_today or not force_refresh):
+            try:
+                watch_pool = json.loads(snap.watch_pool_json or "[]")
+            except json.JSONDecodeError:
+                watch_pool = []
             saved_watch = [
                 {**w, "theme": normalize_theme_name(str(w.get("theme") or ""))}
                 if isinstance(w, dict)
                 else w
-                for w in json.loads(snap.watch_pool_json or "[]")
+                for w in (watch_pool if isinstance(watch_pool, list) else [])
             ]
             prev_realization = await self._evaluate_prev_watch_pool_realization(
                 target_td=target_date,
@@ -1671,7 +1691,7 @@ class ShortTermEngine:
             saved_summary.update(
                 {
                     "trade_date": target_date,
-                    "is_historical_replay": True,
+                    "is_historical_replay": not is_today,
                     "is_intraday_preview": False,
                     "available_dates": available_dates,
                     "next_day_watch_pool": saved_watch,
@@ -1683,6 +1703,9 @@ class ShortTermEngine:
                 }
             )
             return saved_summary
+
+        if not is_today:
+            raise ReviewUnavailableError(f"{target_date} 尚无已归档的复盘快照。")
 
         auction_data, anom_cap_data, sent_ladder_data = await asyncio.gather(
             self.get_auction_analysis(now=dt_now),
@@ -1729,6 +1752,7 @@ class ShortTermEngine:
             "is_intraday_preview": is_intraday_preview,
             "available_dates": available_dates,
             "session": trading_calendar.get_session(dt_now).value,
+            "auction_benchmark": auction_data["benchmark"],
             "indices": [q.model_dump(mode="json") for q in idx_quotes],
             "liquidity": anom_cap_data["liquidity_overview"],
             "post_northbound": anom_cap_data["post_northbound_macro"],
@@ -1739,13 +1763,8 @@ class ShortTermEngine:
             "broad_etfs": [q.model_dump(mode="json") for q in etf_quotes],
         }
 
-        # FIX-04 复盘快照严格写保护：
-        # 仅在（交易日 >= 15:05 针对今日）或（非交易日回填最近已完成交易日）时才写入正式表，严禁盘前/盘中误覆盖！
-        can_persist_snapshot = (
-            (is_td_today and dt_now.time() >= time(15, 5) and target_date == today_dt.isoformat())
-            or ((not is_td_today) and target_date == latest_completed_td)
-        )
-        if can_persist_snapshot:
+        # 往日不得用当前行情补写；15:05 前的今日数据也只作预览。
+        if not is_intraday_preview:
             await self._upsert_review_snapshot(target_date, core_payload, watch_candidates)
 
         prev_realization = await self._evaluate_prev_watch_pool_realization(
@@ -1757,7 +1776,6 @@ class ShortTermEngine:
             **core_payload,
             "next_day_watch_pool": watch_candidates,
             "prev_watch_pool_realization": prev_realization,
-            "auction_benchmark": auction_data["benchmark"],
             "user_note": snap.user_note if snap else "",
             "ai_summary": snap.ai_summary if snap else "",
             "journals": journal_items,
@@ -1775,16 +1793,10 @@ class ShortTermEngine:
         quotes_map: dict[str, QuoteSnapshot] | None = None,
     ) -> dict[str, Any]:
         """读取上一已归档交易日复盘观察池，关联当日实时开盘、09:25 竞价与盘中高低点核算胜率与溢价（OPT-25）。"""
+        target_day = date.fromisoformat(target_td)
+        previous_day = trading_calendar.previous_trading_day(target_day)
         async with self._db.session() as sess:
-            prev_snap = await sess.scalar(
-                select(DailyReviewSnapshot)
-                .where(
-                    DailyReviewSnapshot.trade_date < target_td,
-                    DailyReviewSnapshot.watch_pool_json != "[]",
-                )
-                .order_by(DailyReviewSnapshot.trade_date.desc())
-                .limit(1)
-            )
+            prev_snap = await sess.get(DailyReviewSnapshot, previous_day.isoformat())
         if prev_snap is None:
             return {
                 "source_trade_date": None,
@@ -1841,37 +1853,40 @@ class ShortTermEngine:
                         except Exception:  # noqa: BLE001
                             pass
             else:
-                # 历史指定复盘日：从 DuckDB 本地日线精确提取 target_td 当日表现，杜绝用最新交易日快照串日污染
-                try:
-                    td_date = date.fromisoformat(target_td)
-                    hist_map = self._lake.get_daily_bars_batch(watch_syms, limit_per_symbol=30)
-                    for s, bdf in hist_map.items():
-                        if bdf.is_empty():
+                # 截止目标日计算前复权；避免未来拆股改变历史报价或只查最近 30 天而漏掉旧复盘。
+                def load_historical_quotes() -> dict[str, QuoteSnapshot]:
+                    historical: dict[str, QuoteSnapshot] = {}
+                    for symbol in watch_syms:
+                        bars = self._lake.get_daily_bars(
+                            symbol, limit=2, start_date=previous_day, end_date=target_day,
+                        )
+                        if bars.height != 2:
                             continue
-                        rows_list = bdf.to_dicts()
-                        for idx_r, r_row in enumerate(rows_list):
-                            if str(r_row.get("trade_date"))[:10] == td_date.isoformat():
-                                prev_c = (
-                                    float(rows_list[idx_r - 1]["close"])
-                                    if idx_r > 0 and float(rows_list[idx_r - 1].get("close") or 0) > 0
-                                    else 0.0
-                                )
-                                c_px = float(r_row.get("close") or 0.0)
-                                q_map[s] = QuoteSnapshot(
-                                    symbol=s,
-                                    name=UNIVERSE_NAME_MAP.get(s, s),
-                                    price=c_px,
-                                    open=float(r_row.get("open") or c_px),
-                                    high=float(r_row.get("high") or c_px),
-                                    low=float(r_row.get("low") or c_px),
-                                    prev_close=prev_c,
-                                    volume=float(r_row.get("volume") or 0.0),
-                                    amount=float(r_row.get("amount") or 0.0),
-                                    pct_chg=float(r_row.get("pct_chg") or 0.0),
-                                )
-                                break
-                except Exception:  # noqa: BLE001
-                    q_map = {}
+                        previous, current = bars.to_dicts()
+                        if previous["trade_date"] != previous_day or current["trade_date"] != target_day:
+                            continue
+                        prev_close = float(previous["close"] or 0)
+                        price = float(current["close"] or 0)
+                        if prev_close <= 0 or price <= 0:
+                            continue
+                        historical[symbol] = QuoteSnapshot(
+                            symbol=symbol,
+                            name=UNIVERSE_NAME_MAP.get(symbol, symbol),
+                            price=price,
+                            open=float(current["open"] or 0),
+                            high=float(current["high"] or 0),
+                            low=float(current["low"] or 0),
+                            prev_close=prev_close,
+                            volume=float(current["volume"] or 0),
+                            amount=float(current["amount"] or 0),
+                            pct_chg=round((price / prev_close - 1) * 100, 4),
+                        )
+                    return historical
+
+                try:
+                    q_map = await asyncio.to_thread(load_historical_quotes)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("读取历史观察池兑现行情失败: {}", exc)
 
         # 读取目标兑现日真实 09:25 竞价定格切片（若存在）
         auction_0925: dict[str, dict[str, Any]] = {}
@@ -2212,7 +2227,7 @@ class ShortTermEngine:
     ) -> None:
         summary_txt = json.dumps(summary_obj, ensure_ascii=False)
         watch_txt = json.dumps(watch_pool, ensure_ascii=False)
-        async with self._db.session() as sess:
+        async with self._review_write_lock, self._db.session() as sess:
             snap = await sess.scalar(
                 select(DailyReviewSnapshot).where(DailyReviewSnapshot.trade_date == trade_date_str)
             )
@@ -2275,7 +2290,7 @@ class ShortTermEngine:
         ai_summary: str | None = None,
     ) -> dict[str, Any]:
         """保存个人复盘笔记与 AI 复盘总结（仅更新传入的非 None 字段，防止流式 AI 覆盖最新用户笔记）。"""
-        async with self._db.session() as sess:
+        async with self._review_write_lock, self._db.session() as sess:
             snap = await sess.scalar(
                 select(DailyReviewSnapshot).where(DailyReviewSnapshot.trade_date == trade_date_str)
             )
@@ -2336,9 +2351,15 @@ class ShortTermEngine:
             )
             return (res.rowcount or 0) > 0
 
-    async def push_review_notification(self, web_base_url: str) -> list[dict[str, Any]]:
-        """将当日核心复盘摘要一键推送到飞书/微信/钉钉/邮箱。"""
-        review = await self.get_daily_review()
+    async def push_review_notification(
+        self,
+        web_base_url: str,
+        *,
+        trade_date: str | None = None,
+        include_notes: bool = False,
+    ) -> list[dict[str, Any]]:
+        """推送指定交易日复盘；仅在明确选择时包含该日个人笔记。"""
+        review = await self.get_daily_review(trade_date)
         sent = review["sentiment"]
         liq = review["liquidity"]
         sh = next((i for i in review["indices"] if i["symbol"] == "000001.SH"), None)
@@ -2357,7 +2378,7 @@ class ShortTermEngine:
                 f"{w['name']}({w['role']})" for w in review["next_day_watch_pool"][:3]
             )
             md_lines.append(f"- **次日锚定观察**：{anchors}")
-        if review["user_note"]:
+        if include_notes and review["user_note"]:
             md_lines.append(f"\n**个人复盘笔记**：\n{review['user_note'][:300]}")
 
         payload = NotificationPayload(

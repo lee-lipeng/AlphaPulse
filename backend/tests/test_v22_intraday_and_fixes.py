@@ -18,7 +18,7 @@ from app.engines.macro_timing import MacroTimingEngine, _days_to_cffex_settlemen
 from app.engines.news_catalyst import NewsCatalystEngine
 from app.engines.risk_radar import RiskRadarEngine
 from app.engines.screener import ScreenerEngine
-from app.engines.short_term import ShortTermEngine
+from app.engines.short_term import ReviewUnavailableError, ShortTermEngine
 from app.engines.universe import MarketUniverseEngine, compute_adaptive_vwap
 from app.notifiers.dispatcher import NotifierDispatcher
 from app.providers.base import OrderBookLevel, QuoteSnapshot
@@ -146,8 +146,8 @@ async def test_calendar_pre_market_isolation(tmp_path: Path) -> None:
     env = await _build_env(tmp_path, quotes)
     try:
         # 盘前 09:10 与盘中 10:30 调用 get_daily_review() 均禁止写入 daily_review_snapshots
-        res_pre = await env["short_term"].get_daily_review(now=t_0910)
-        assert res_pre["trade_date"] == "2026-11-26"
+        with pytest.raises(ReviewUnavailableError, match="2026-11-26"):
+            await env["short_term"].get_daily_review(now=t_0910)
         res_intra = await env["short_term"].get_daily_review(now=t_1030)
         assert res_intra["trade_date"] == "2026-11-27"
         assert res_intra["is_intraday_preview"] is True
@@ -163,6 +163,108 @@ async def test_calendar_pre_market_isolation(tmp_path: Path) -> None:
             rows_after = (await sess.execute(select(DailyReviewSnapshot))).scalars().all()
         assert len(rows_after) == 1
         assert rows_after[0].trade_date == "2026-11-27"
+    finally:
+        await env["db"].close()
+        env["lake"].close()
+
+
+@pytest.mark.asyncio
+async def test_review_uses_only_saved_history_and_refreshes_only_today(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    env = await _build_env(tmp_path, [])
+    engine: ShortTermEngine = env["short_term"]
+    day = "2026-11-27"
+    old = "2026-11-26"
+    now = datetime(2026, 11, 27, 18, 30, tzinfo=CN_TZ)
+    auction = AsyncMock(return_value={"benchmark": {"version": 2}})
+    monkeypatch.setattr(engine, "get_auction_analysis", auction)
+    monkeypatch.setattr(engine, "get_anomaly_and_capital_flow", AsyncMock(return_value={
+        "liquidity_overview": {}, "post_northbound_macro": {}, "sector_flows": [], "stock_inflow_top": [],
+    }))
+    monkeypatch.setattr(engine, "get_sentiment_and_ladder", AsyncMock(return_value={
+        "pools": {"limit_up": []}, "sentiment": {}, "ladder": [], "dragon_tiger": [],
+    }))
+    monkeypatch.setattr(engine, "_fetch_active_pool_quotes", AsyncMock(return_value=([], [], [], "stub")))
+    monkeypatch.setattr(engine, "_evaluate_prev_watch_pool_realization", AsyncMock(return_value={}))
+    try:
+        await engine.save_review_note(old, "草稿不能充当历史行情")
+        for target in [old, "2026-11-28", "2026-11-30", "20261127"]:
+            with pytest.raises(ReviewUnavailableError):
+                await engine.get_daily_review(target, now=now, force_refresh=True)
+        auction.assert_not_awaited()
+        await engine._upsert_review_snapshot(old, {"trade_date": old, "indices": []}, [])
+        archived = await engine.get_daily_review(old, now=now, force_refresh=True)
+        assert archived["is_historical_replay"] and archived["trade_date"] == old
+        assert archived["user_note"] == "草稿不能充当历史行情"
+        auction.assert_not_awaited()
+
+        await engine._upsert_review_snapshot(day, {"trade_date": day, "auction_benchmark": {"version": 1}}, [])
+        assert (await engine.get_daily_review(day, now=now))["auction_benchmark"] == {"version": 1}
+        await engine.save_review_note(day, "今日笔记")
+        refreshed = await engine.get_daily_review(now=now, force_refresh=True)
+        auction.assert_awaited_once()
+        assert refreshed["auction_benchmark"] == {"version": 2}
+        assert refreshed["user_note"] == "今日笔记"
+        assert (await engine.get_daily_review(day, now=now))["auction_benchmark"] == {"version": 2}
+    finally:
+        await env["db"].close()
+        env["lake"].close()
+
+
+@pytest.mark.asyncio
+async def test_review_push_api_keeps_selected_date_and_omits_notes_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import httpx
+    from fastapi import FastAPI
+
+    from app.api.v1 import short_term
+
+    env = await _build_env(tmp_path, [])
+    engine: ShortTermEngine = env["short_term"]
+    captured = AsyncMock(return_value=[{"status": "ok"}])
+    monkeypatch.setattr(engine._notifier, "dispatch", captured)
+    review = {
+        "trade_date": "2026-11-25",
+        "indices": [],
+        "sentiment": {
+            "stage": "中性", "score": 50, "position_advice": "观察", "limit_up_count": 0,
+            "limit_down_count": 0, "max_continuous_board": 0, "broken_board_rate": 0,
+            "promotion_rate": 0,
+        },
+        "liquidity": {"predicted_full_day_amount": 0, "vs_baseline_pct": 0},
+        "top_sectors": [],
+    }
+    monkeypatch.setattr(short_term, "get_container", lambda: SimpleNamespace(
+        short_term_engine=engine, settings=SimpleNamespace(web_base_url="http://127.0.0.1"),
+    ))
+    app = FastAPI()
+    app.include_router(short_term.router, prefix="/api/v1")
+    try:
+        await engine._upsert_review_snapshot(review["trade_date"], review, [])
+        await engine.save_review_note(review["trade_date"], "不可默认推送的私人笔记")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            url = "/api/v1/short-term/review"
+            response = await client.post(url + "/push", json={"trade_date": review["trade_date"]})
+            assert response.status_code == 200, response.text
+            payload = captured.await_args.args[0]
+            assert review["trade_date"] in payload.title
+            assert "私人笔记" not in payload.markdown_body
+            assert (await client.post(url + "/push", json={
+                "trade_date": review["trade_date"], "include_notes": True,
+            })).status_code == 200
+            assert "私人笔记" in captured.await_args.args[0].markdown_body
+            missing = {"trade_date": "2026-11-24"}
+            assert (await client.get(url, params=missing)).status_code == 404
+            assert (await client.post(url + "/push", json=missing)).status_code == 404
+            assert (await client.post(url + "/ai-stream", json=missing)).status_code == 404
+            assert captured.await_count == 2
     finally:
         await env["db"].close()
         env["lake"].close()

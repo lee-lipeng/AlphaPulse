@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from app.api.sse_utils import safe_json_dumps
 from app.container import get_container
 from app.engines.market_insight import build_deep_market_insight
+from app.engines.short_term import ReviewUnavailableError
 from app.providers.router import AllProvidersFailedError
 
 router = APIRouter(prefix="/short-term", tags=["短线盘中与情绪复盘"])
@@ -30,6 +31,11 @@ class ReviewNoteSaveRequest(BaseModel):
     trade_date: str
     user_note: str = ""
     ai_summary: str | None = None
+
+
+class ReviewPushRequest(BaseModel):
+    trade_date: str | None = None
+    include_notes: bool = False
 
 
 class ReviewAIStreamRequest(BaseModel):
@@ -92,6 +98,8 @@ async def get_daily_review(
     c = get_container()
     try:
         return await c.short_term_engine.get_daily_review(trade_date)
+    except ReviewUnavailableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except AllProvidersFailedError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
@@ -118,10 +126,20 @@ async def save_daily_review_note(req: ReviewNoteSaveRequest) -> dict[str, Any]:
 
 
 @router.post("/review/push")
-async def push_daily_review() -> dict[str, Any]:
-    """将当日复盘核心摘要卡片推送至所有已启用的社交渠道（飞书优先）。"""
+async def push_daily_review(req: ReviewPushRequest | None = None) -> dict[str, Any]:
+    """将指定交易日复盘摘要推送至已订阅的渠道，默认不包含个人笔记。"""
     c = get_container()
-    results = await c.short_term_engine.push_review_notification(c.settings.web_base_url)
+    request = req or ReviewPushRequest()
+    try:
+        results = await c.short_term_engine.push_review_notification(
+            c.settings.web_base_url,
+            trade_date=request.trade_date,
+            include_notes=request.include_notes,
+        )
+    except ReviewUnavailableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not results:
         raise HTTPException(
             status_code=400,
@@ -136,6 +154,8 @@ async def stream_ai_daily_review(req: ReviewAIStreamRequest) -> StreamingRespons
     c = get_container()
     try:
         review_data = await c.short_term_engine.get_daily_review(req.trade_date)
+    except ReviewUnavailableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except AllProvidersFailedError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 

@@ -629,6 +629,19 @@ async def test_p0_fixes_and_v4_workbench_endpoints_e2e(
         async with AsyncClient(transport=ASGITransport(app=secured_app), base_url="http://test") as sclient:
             r_unauth = await sclient.get("/api/v1/notify/channels")
             assert r_unauth.status_code == 401
+            for method, path in [
+                ("GET", "/api/v1/research/portfolio"),
+                ("POST", "/api/v1/research/trade-plan/adopt"),
+                ("POST", "/api/v1/research/portfolio/executions/import"),
+                ("GET", "/api/v1/short-term/review"),
+                ("POST", "/api/v1/short-term/review/push"),
+                ("GET", "/api/v1/watchlist"),
+            ]:
+                assert (await sclient.request(method, path)).status_code == 401
+            assert (await sclient.get(
+                "/api/v1/research/portfolio",
+                headers={"X-API-Key": "super-secret-admin-key"},
+            )).status_code == 200
             r_auth = await sclient.get(
                 "/api/v1/notify/channels",
                 headers={"X-API-Key": "super-secret-admin-key"},

@@ -80,6 +80,13 @@ def create_app() -> FastAPI:
         "/api/v1/notify/channels",
         "/api/v1/notify/automation",
         "/api/v1/notify/alert-rules",
+        "/api/v1/research/portfolio",
+        "/api/v1/research/trade-plan",
+        "/api/v1/research/review/calendar",
+        "/api/v1/short-term/review",
+        "/api/v1/short-term/journal",
+        "/api/v1/short-term/pre-market-plan",
+        "/api/v1/watchlist",
     )
 
     @app.middleware("http")
@@ -91,7 +98,7 @@ def create_app() -> FastAPI:
         expected_key = (settings.external_api_key or "").strip()
         if expected_key and request.method != "OPTIONS":
             path = request.url.path
-            if any(path.startswith(p) for p in _PROTECTED_PREFIXES):
+            if any(path == p or path.startswith(f"{p}/") for p in _PROTECTED_PREFIXES):
                 if not check_external_api_key(
                     expected_key,
                     authorization=request.headers.get("authorization"),

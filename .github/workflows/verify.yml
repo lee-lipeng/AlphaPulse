@@ -1,0 +1,42 @@
+name: Verify
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: Source verification (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      ALPHAPULSE_ENV: test
+      ALPHAPULSE_AUTO_SYNC_ENABLED: "false"
+      ALPHAPULSE_HOME_DIR: ${{ github.workspace }}/.ci-state/home
+      ALPHAPULSE_DATA_DIR: ${{ github.workspace }}/.ci-state/data
+      ALPHAPULSE_PLUGINS_DIR: ${{ github.workspace }}/.ci-state/plugins
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - name: Backend tests
+        working-directory: backend
+        run: uv run --locked --python 3.12 pytest -q
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: frontend/.node-version
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Frontend production build
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
