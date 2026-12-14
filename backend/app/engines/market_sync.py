@@ -331,6 +331,39 @@ class MarketSyncService:
         )
         return df, source_used
 
+    def fill_missing_settled_amount(
+        self, df: pl.DataFrame, quote: Any, *, is_index: bool = False, persist: bool = False
+    ) -> pl.DataFrame:
+        """仅当行情确认为同日终盘，且价格与成交量吻合时补日线缺项。"""
+        if df.is_empty() or "symbol" not in df.columns or df["amount"][-1] is not None:
+            return df
+        target = trading_calendar.effective_data_trading_day()
+        if (
+            df["trade_date"][-1] != target
+            or not trading_calendar.is_post_close_of_day()
+            or not getattr(quote, "is_final_for", lambda _day: False)(target)
+            or df["symbol"][-1] != quote.symbol
+        ):
+            return df
+        final_row = {
+            "symbol": quote.symbol, "trade_date": target, "amount": quote.amount, "volume": quote.volume,
+            "open": quote.open, "high": quote.high, "low": quote.low, "close": quote.price,
+        }
+        if (
+            quote.amount <= 0 or quote.volume <= 0 or not self._lake.valid_daily_bar(final_row)
+            or any(abs(float(df[k][-1]) - final_row[k]) > 0.0001 for k in ("open", "high", "low", "close"))
+            or abs(float(df["volume"][-1]) - quote.volume) > 1
+        ):
+            return df
+        if persist:
+            self._lake.fill_missing_bar_amount(final_row, is_index=is_index)
+        return df.with_columns(
+            pl.when(pl.col("trade_date") == target)
+            .then(pl.lit(quote.amount))
+            .otherwise(pl.col("amount"))
+            .alias("amount")
+        )
+
     def fuse_live_quote_into_df(
         self,
         df: pl.DataFrame,
@@ -364,7 +397,9 @@ class MarketSyncService:
             return df
         # 已有同日历史 K 线时保留已结算数据，不让快照覆盖历史价格和真实成交额。
         if settled and not df.is_empty() and df["trade_date"][-1] >= eff_td:
-            return df
+            return self.fill_missing_settled_amount(
+                df, quote, is_index=is_index, persist=persist_post_market
+            )
         if not is_index and not df.is_empty():
             expected_prev = float(getattr(quote, "prev_close", 0.0) or 0.0)
             previous = df.filter(pl.col("trade_date") < eff_td)
@@ -380,7 +415,7 @@ class MarketSyncService:
             "low": round(lo, 4),
             "close": round(px, 4),
             "volume": vol,
-            "amount": amt,
+            "amount": amt if amt > 0 else None,
             "pct_chg": round(pct, 2),
         }
         if not is_index:
@@ -562,7 +597,7 @@ class MarketSyncService:
                 "low": float(r["low"]),
                 "close": float(r["close"]),
                 "volume": float(r.get("volume") or 0.0),
-                "amount": float(r.get("amount") or 0.0),
+                "amount": float(r["amount"]) if r.get("amount") is not None else None,
             }
             if has_vwap:
                 item["vwap"] = float(r.get("vwap") or r["close"])
@@ -588,7 +623,7 @@ class MarketSyncService:
                     pl.col("low").min().alias("low"),
                     pl.col("close").last().alias("close"),
                     pl.col("volume").sum().alias("volume"),
-                    pl.col("amount").sum().alias("amount"),
+                    pl.when(pl.col("amount").null_count() == 0).then(pl.col("amount").sum()).alias("amount"),
                 ]
             )
             .sort("bar_date")

@@ -125,7 +125,7 @@ class TechnicalEngine:
         lows = df["low"].to_numpy().astype(np.float64)
         closes = df["close"].to_numpy().astype(np.float64)
         volumes = df["volume"].to_numpy().astype(np.float64)
-        amounts = df["amount"].to_numpy().astype(np.float64)
+        amounts = df["amount"].to_list()
         turnovers = (
             df["turnover_rate"].fill_null(0.0).to_numpy().astype(np.float64)
             if "turnover_rate" in df.columns
@@ -291,7 +291,7 @@ class TechnicalEngine:
                 "low": round(float(lows[i]), 4),
                 "close": round(float(closes[i]), 4),
                 "volume": round(float(volumes[i]), 2),
-                "amount": round(float(amounts[i]), 2),
+                "amount": round(float(amounts[i]), 2) if amounts[i] is not None else None,
             }
             for i in range(n)
         ]

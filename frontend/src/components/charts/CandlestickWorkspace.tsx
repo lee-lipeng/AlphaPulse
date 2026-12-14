@@ -948,9 +948,11 @@ export function CandlestickWorkspace({
         let barColor = isUp ? palette.upVol : palette.downVol;
         if (!isMinuteLine && flag === "double_vol") barColor = tokens.accent;
         else if (!isMinuteLine && flag === "ground_vol") barColor = palette.ma60;
+        const value = volMetric === "amount" ? b.amount : Math.round(b.volume / 100);
+        if (value == null) return { time: t };
         return {
           time: t,
-          value: volMetric === "amount" ? b.amount : Math.round(b.volume / 100),
+          value,
           color: barColor,
         };
       })
@@ -1377,10 +1379,8 @@ export function CandlestickWorkspace({
     for (let i = 0; i < safeBars.length; i++) {
       const tk = String(chartTimes[i]);
       mainValMap.set(tk, safeBars[i].close);
-      volValMap.set(
-        tk,
-        volMetric === "amount" ? safeBars[i].amount : Math.round(safeBars[i].volume / 100)
-      );
+      const val = volMetric === "amount" ? safeBars[i].amount : Math.round(safeBars[i].volume / 100);
+      if (val != null) volValMap.set(tk, val);
     }
 
     const sub1Target = renderSubIndicator(subChartApi, subChart);

@@ -88,7 +88,7 @@ class MarketDataLake:
                     low           DOUBLE  NOT NULL,
                     close         DOUBLE  NOT NULL,
                     volume        DOUBLE  NOT NULL,
-                    amount        DOUBLE  NOT NULL,
+                    amount        DOUBLE,
                     pct_chg       DOUBLE,
                     turnover_rate DOUBLE,
                     adj_factor    DOUBLE  DEFAULT 1.0,
@@ -114,12 +114,15 @@ class MarketDataLake:
                     low        DOUBLE  NOT NULL,
                     close      DOUBLE  NOT NULL,
                     volume     DOUBLE  NOT NULL,
-                    amount     DOUBLE  NOT NULL,
+                    amount     DOUBLE,
                     pct_chg    DOUBLE,
                     PRIMARY KEY (symbol, trade_date)
                 );
                 """
             )
+            # Schema-only migration; historic non-null values cannot be classified without source metadata.
+            for bar_table in ("daily_bars", "index_daily_bars"):
+                self._conn.execute(f"ALTER TABLE {bar_table} ALTER COLUMN amount DROP NOT NULL")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sentiment_daily (
@@ -427,14 +430,15 @@ class MarketDataLake:
     def valid_daily_bar(row: dict[str, Any]) -> bool:
         """拒绝非有限或不自洽的 OHLC/成交数据，不用金额阈值猜测单位。"""
         try:
-            open_, high, low, close, volume, amount = (
-                float(row[k]) for k in ("open", "high", "low", "close", "volume", "amount")
+            open_, high, low, close, volume = (
+                float(row[k]) for k in ("open", "high", "low", "close", "volume")
             )
+            amount = float(row["amount"]) if row.get("amount") is not None else None
             optional = (row.get(k) for k in ("pct_chg", "turnover_rate", "adj_factor"))
             return (
-                all(math.isfinite(x) for x in (open_, high, low, close, volume, amount))
+                all(math.isfinite(x) for x in (open_, high, low, close, volume))
                 and low > 0 and low <= min(open_, close) <= max(open_, close) <= high
-                and volume >= 0 and amount >= 0
+                and volume >= 0 and (amount is None or (math.isfinite(amount) and amount >= 0))
                 and all(x is None or math.isfinite(float(x)) for x in optional)
             )
         except (KeyError, ValueError, TypeError, OverflowError):
@@ -481,7 +485,7 @@ class MarketDataLake:
                     float(r["low"]),
                     float(r["close"]),
                     float(r["volume"]),
-                    float(r["amount"]),
+                    float(r["amount"]) if r.get("amount") is not None else None,
                     float(r["pct_chg"]) if r.get("pct_chg") is not None else None,
                 )
                 for r in valid_rows
@@ -504,7 +508,7 @@ class MarketDataLake:
                         td_k,
                         float(r["close"]),
                         float(r["volume"]),
-                        float(r["amount"]),
+                        float(r.get("amount") or 0.0),
                     )
             batch_confirmed_shares: set[str] = set()
             for sym_k, (_, lc, lv, la) in latest_by_sym.items():
@@ -521,9 +525,9 @@ class MarketDataLake:
                 low_v = float(r["low"])
                 close_v = float(r["close"])
                 vol_v = float(r["volume"])
-                amt_v = float(r["amount"])
+                amt_v = float(r["amount"]) if r.get("amount") is not None else None
                 # 仅在非已确认股数批次且量纲精确偏离 100 倍（对应换算均价落入当日 [low, high] 区间）时校准，防止高分红老股 qfq 误放大
-                if sym_str not in batch_confirmed_shares and close_v > 0 and amt_v > 0 and vol_v > 0:
+                if sym_str not in batch_confirmed_shares and close_v > 0 and amt_v is not None and amt_v > 0 and vol_v > 0:
                     est_shares = amt_v / close_v
                     ratio = est_shares / vol_v
                     inv_ratio = vol_v / est_shares
@@ -561,6 +565,27 @@ class MarketDataLake:
                 params_list,
                 keep_existing=keep_existing,
             )
+
+    def fill_missing_bar_amount(self, row: dict[str, Any], *, is_index: bool = False) -> bool:
+        """原子地补同一根日K的缺失成交额，保护已存在的真实值及复权基准。"""
+        if not self.valid_daily_bar(row) or not (row.get("amount") or 0) > 0:
+            return False
+        table = "index_daily_bars" if is_index else "daily_bars"
+        with self._lock:
+            result = self.conn.execute(
+                f"""
+                UPDATE {table} SET amount = ?
+                WHERE symbol = ? AND trade_date = ? AND amount IS NULL
+                  AND ABS(open - ?) <= 0.0001 AND ABS(high - ?) <= 0.0001
+                  AND ABS(low - ?) <= 0.0001 AND ABS(close - ?) <= 0.0001
+                  AND ABS(volume - ?) <= 1
+                RETURNING 1
+                """,
+                [row[k] for k in ("amount", "symbol", "trade_date", "open", "high", "low", "close", "volume")],
+            ).fetchone()
+            if result is not None:
+                self._stats_cache = None
+            return result is not None
 
     def get_session_close_map(self, trade_date: date) -> dict[str, float]:
         with self._lock:

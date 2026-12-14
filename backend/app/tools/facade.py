@@ -303,6 +303,10 @@ async def query_kline_with_indicators(
             persist_post_market=True,
         )
 
+    elif period == "day" and quote_obj is not None:
+        # 原始/后复权价格不覆盖历史。只补同日、价格成交量完全吻合的缺失额。
+        df = container.market_sync.fill_missing_settled_amount(df, quote_obj, is_index=norm.is_index)
+
     quote_dict: dict[str, Any] | None = (
         quote_obj.model_dump(mode="json") if quote_obj is not None else None
     )

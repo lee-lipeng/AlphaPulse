@@ -445,8 +445,7 @@ class TencentQuoteProvider(BaseDataProvider):
                                 "low": l_p,
                                 "close": c_p,
                                 "volume": vol_sh,
-                                "amount": _to_float(sr.get("amount"))
-                                or round(vol_sh * ((o_p + c_p) / 2.0), 2),
+                                "amount": safe_opt_float(sr.get("amount")),
                             }
                         )
                     if out_sina:
@@ -488,7 +487,7 @@ class TencentQuoteProvider(BaseDataProvider):
                         "low": l_p,
                         "close": c_p,
                         "volume": vol_sh,
-                        "amount": round(vol_sh * ((o_p + c_p) / 2.0), 2),
+                        "amount": None,
                     }
                 )
             return out_min
@@ -581,7 +580,7 @@ class TencentQuoteProvider(BaseDataProvider):
                     volume_shares = vol_hands * 100.0
             else:
                 volume_shares = vol_hands if is_star else vol_hands * 100.0
-                real_amount = 0.0 if is_idx else round(volume_shares * ((open_p + close_p) / 2.0), 2)
+                real_amount = None
             bars.append(
                 DailyBar(
                     symbol=std_symbol,

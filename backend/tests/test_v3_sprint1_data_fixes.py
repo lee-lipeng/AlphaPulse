@@ -31,7 +31,7 @@ def test_data_fix_01_star_board_kline_unit_and_lake_guard(tmp_path: Path) -> Non
     star_bars = TencentQuoteProvider._parse_kline_rows("688981.SH", star_rows)
     assert len(star_bars) == 1
     assert star_bars[0].volume == pytest.approx(91_500_000.0)
-    assert 10_000_000_000.0 < star_bars[0].amount < 15_000_000_000.0  # ~118 亿，绝非 1.22 万亿
+    assert star_bars[0].amount is None  # 六字段响应没有公布真实成交额
 
     # 主板 600519.SH qfqday 无 row[8]：row[5] 为手数 (40_000 手 = 4_000_000 股 ≈ 58 亿)
     main_rows = [["2026-11-27", "1450.00", "1469.00", "1475.00", "1445.00", "40000"]]

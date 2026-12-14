@@ -169,7 +169,7 @@ class PortfolioBacktestEngine:
                     "lows": [float(x) for x in df["low"].to_list()],
                     "closes": [float(x) for x in df["close"].to_list()],
                     "vols": [float(x) for x in df["volume"].to_list()],
-                    "amounts": [float(x) for x in df["amount"].to_list()],
+                    "amounts": [float(x or 0.0) for x in df["amount"].to_list()],
                     "turns": (
                         [float(x) if x is not None else 0.0 for x in df["turnover_rate"].to_list()]
                         if "turnover_rate" in df.columns

@@ -312,10 +312,10 @@ class NationalEtfEngine:
                 if not df.is_empty()
                 else []
             )
-            bar_amts = [float(x) for x in df["amount"].tail(20).to_list()] if not df.is_empty() else []
+            bar_amts = [float(x) for x in df["amount"].tail(20).to_list() if x is not None and x > 0] if not df.is_empty() else []
             base_amts = hist_amts or bar_amts
             avg_amt_20d = sum(base_amts) / len(base_amts) if base_amts else 1.0
-            today_amt = q.amount if (q and q.amount > 0) else (bar_amts[-1] if bar_amts else 0.0)
+            today_amt = q.amount if (q and q.amount > 0) else (float(df["amount"][-1] or 0.0) if not df.is_empty() else 0.0)
             elapsed_min = trading_calendar.elapsed_trading_minutes()
             proj_today_amt = (
                 today_amt * (240.0 / max(5, elapsed_min))

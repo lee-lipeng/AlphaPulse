@@ -96,7 +96,7 @@ class DailyBar(BaseModel):
     low: float
     close: float
     volume: float
-    amount: float
+    amount: float | None = None  # 元，未知时缺失而非价格乘成交量的估算
     pct_chg: float | None = None
     turnover_rate: float | None = None
     adj_factor: float = 1.0

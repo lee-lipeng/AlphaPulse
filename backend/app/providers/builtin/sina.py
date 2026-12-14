@@ -16,7 +16,13 @@ from typing import Any
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.http import create_direct_async_client
-from app.core.symbol import CORE_INDICES, MarketBoard, NormalizedSymbol, normalize_symbol
+from app.core.symbol import (
+    CORE_INDICES,
+    MarketBoard,
+    NormalizedSymbol,
+    normalize_symbol,
+    safe_opt_float,
+)
 from app.providers.base import (
     BaseDataProvider,
     DailyBar,
@@ -249,7 +255,7 @@ class SinaQuoteProvider(BaseDataProvider):
             pct = round((c_p - prev_c) / prev_c * 100.0, 2) if prev_c and prev_c > 0 else None
             prev_c = c_p
             vol = _to_f(r.get("volume"))
-            amt = _to_f(r.get("amount")) or (0.0 if eff_index else round(vol * ((o_p + c_p) / 2.0), 2))
+            amt = safe_opt_float(r.get("amount"))
             bars.append(
                 DailyBar(
                     symbol=norm.standard,
@@ -259,7 +265,7 @@ class SinaQuoteProvider(BaseDataProvider):
                     low=_to_f(r.get("low")),
                     close=c_p,
                     volume=vol,
-                    amount=amt,
+                    amount=amt if amt is not None and amt >= 0 else None,
                     pct_chg=pct,
                 )
             )
@@ -304,7 +310,7 @@ class SinaQuoteProvider(BaseDataProvider):
             if not ts_fmt or c_p <= 0:
                 continue
             vol = _to_f(r.get("volume"))
-            amt = _to_f(r.get("amount")) or round(vol * ((o_p + c_p) / 2.0), 2)
+            amt = safe_opt_float(r.get("amount"))
             out.append(
                 {
                     "time": ts_fmt,
@@ -313,7 +319,7 @@ class SinaQuoteProvider(BaseDataProvider):
                     "low": _to_f(r.get("low")),
                     "close": c_p,
                     "volume": vol,
-                    "amount": amt,
+                    "amount": amt if amt is not None and amt >= 0 else None,
                 }
             )
         return out

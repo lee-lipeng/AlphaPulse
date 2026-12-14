@@ -424,7 +424,7 @@ class DataRouter:
                     lambda p: p.fetch_daily_bars(
                         symbol, start_date, end_date, is_index=is_index, adjust=adjust
                     ),
-                    validator=lambda res: len(res) > 0 and any(b.amount > 0 for b in res[-5:]),
+                    validator=lambda res: len(res) > 0 and any(b.amount is not None and b.amount > 0 for b in res[-5:]),
                     timeout_sec=6.5,
                     hedge_after_sec=1.8,
                 )

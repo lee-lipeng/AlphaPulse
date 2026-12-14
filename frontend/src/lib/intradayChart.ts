@@ -72,7 +72,9 @@ function mergeIntradaySlot(
       low: lowCandidates.length > 0 ? Math.min(...lowCandidates) : closePx,
       close: closePx,
       volume: (earlier.bar.volume || 0) + (later.bar.volume || 0),
-      amount: (earlier.bar.amount || 0) + (later.bar.amount || 0),
+      amount: earlier.bar.amount == null || later.bar.amount == null
+        ? null
+        : earlier.bar.amount + later.bar.amount,
     },
   };
 }

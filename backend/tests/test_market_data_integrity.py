@@ -14,8 +14,10 @@ from app.core.calendar import CN_TZ, MarketSession, trading_calendar
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
 from app.core.symbol import calc_limit_prices, normalize_symbol
 from app.engines.market_sync import MarketSyncService
+from app.engines.technical import TechnicalEngine
 from app.engines.universe import MarketUniverseEngine
 from app.providers.base import BaseDataProvider, DailyBar, DataCapability, QuoteSnapshot
+from app.providers.builtin.sina import SinaQuoteProvider
 from app.providers.builtin.tencent import TencentQuoteProvider
 from app.providers.router import AllProvidersFailedError, DataRouter
 from app.storage.cache import MemoryTTLCache
@@ -234,3 +236,77 @@ async def test_star_daily_does_not_persist_incomplete_after_hours(lake, post_clo
     assert router.fetch_daily_bars.await_args.kwargs["end_date"] == PREVIOUS
     assert df["trade_date"].to_list() == [PREVIOUS]
     assert lake.get_qfq_verified_through(sym) == PREVIOUS
+
+
+async def test_provider_turnover_never_guesses_volume_times_price():
+    # 实盘新浪、腾讯六字段负载的 OHLCV，不含成交额。
+    payload = [{
+        "day": "2026-12-14 15:00:00", "open": "120.59", "high": "121.01",
+        "low": "119.17", "close": "120.75", "volume": "35777474",
+    }]
+    provider = SinaQuoteProvider.__new__(SinaQuoteProvider)
+    provider._bucket = SimpleNamespace(acquire=AsyncMock())
+    response = SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+    provider._client = SimpleNamespace(get=AsyncMock(return_value=response))
+    day, = await provider.fetch_daily_bars("688981.SH", PREVIOUS, TRADE_DATE, adjust="none")
+    minute, = await provider.fetch_period_bars("688981.SH")
+    assert day.amount is None and minute["amount"] is None
+    payload[0]["amount"] = "4294661591"
+    day, = await provider.fetch_daily_bars("688981.SH", PREVIOUS, TRADE_DATE, adjust="none")
+    assert day.amount == 4_294_661_591
+    tencent, = TencentQuoteProvider._parse_kline_rows(
+        "688981.SH", [["2026-12-14", "120.59", "120.75", "121.01", "119.17", "35777474"]]
+    )
+    assert tencent.amount is None and tencent.volume == 35_777_474
+
+
+def test_reconcile_missing_only_from_matching_final_ohlcv(lake, post_close):
+    symbol = "688981.SH"
+    yesterday = {**_bar(symbol, PREVIOUS, 119.34), "amount": None}
+    latest = {
+        **_bar(symbol, TRADE_DATE, 120.75), "open": 120.59, "high": 121.01,
+        "low": 119.17, "volume": 35_777_474, "amount": None,
+    }
+    assert lake.upsert_daily_bars([yesterday, latest]) == 2
+    service = MarketSyncService(None, lake, None)
+    quote = _quote(symbol, datetime(2026, 12, 14, 15, 40, tzinfo=CN_TZ), price=120.75).model_copy(
+        update={"open": 120.59, "high": 121.01, "low": 119.17, "volume": 35_777_474, "amount": 4_294_661_591.0}
+    )
+    existing = lake.get_daily_bars(symbol)
+    for update in (
+        {"volume": 35_700_000}, {"symbol": "688256.SH"}, {"high": 121.02},
+        {"exchange_timestamp": datetime(2026, 12, 11, 15, 40, tzinfo=CN_TZ)},
+        {"exchange_timestamp": datetime(2026, 12, 14, 14, 59, tzinfo=CN_TZ)},
+        {"exchange_timestamp": None},
+    ):
+        rejected = service.fill_missing_settled_amount(existing, quote.model_copy(update=update), persist=True)
+        assert rejected["amount"].to_list() == [None, None]
+    derived = service.fill_missing_settled_amount(existing, quote, persist=False)
+    assert derived["amount"].to_list() == [None, 4_294_661_591.0]
+    assert lake.get_daily_bars(symbol)["amount"].to_list() == [None, None]
+
+    # qfq 图表调用融合并持久化；已经有实值的日线不能被其他供货源改写。
+    filled = service.fuse_live_quote_into_df(existing, quote, persist_post_market=True)
+    assert filled["amount"].to_list() == lake.get_daily_bars(symbol)["amount"].to_list()
+    output = TechnicalEngine().analyze(filled, symbol=symbol)["bars"]
+    assert [bar["amount"] for bar in output] == [None, 4_294_661_591.0]
+    assert not lake.fill_missing_bar_amount({**latest, "amount": 4_500_000_000.0})
+
+
+def test_period_unknown_amount_survives_aggregation():
+    df = MarketSyncService._rows_to_period_df(
+        [{
+            "time": "2026-12-14 14:55", "open": 10., "high": 11., "low": 9.,
+            "close": 10., "volume": 1000., "amount": None,
+        }],
+        limit=10, period="5m",
+    )
+    assert df["amount"].to_list() == [None]
+    summary = MarketSyncService._resample_daily_to_period(
+        pl.DataFrame([
+            _bar("688981.SH", date(2026, 12, 14), 10.),
+            {**_bar("688981.SH", date(2026, 12, 15), 10.), "amount": None},
+        ]),
+        period="week",
+    )
+    assert summary["amount"].to_list() == [None]
