@@ -310,3 +310,23 @@ def test_period_unknown_amount_survives_aggregation():
         period="week",
     )
     assert summary["amount"].to_list() == [None]
+
+
+async def test_akshare_index_fallback_uses_market_prefix_and_supported_keywords(monkeypatch):
+    import akshare as ak
+    import pandas as pd
+
+    from app.providers.builtin.akshare_provider import AkShareProvider
+
+    def fetch_index(*, symbol, start_date, end_date):
+        assert (symbol, start_date, end_date) == ("sh000001", "20261211", "20261214")
+        return pd.DataFrame([{
+            "date": "2026-12-14", "open": 3200.0, "high": 3260.0, "low": 3190.0,
+            "close": 3240.0, "volume": 1e7, "amount": 3e10,
+        }])
+
+    monkeypatch.setattr(ak, "index_zh_daily_em", fetch_index)
+    provider = AkShareProvider()
+    bars = await provider.fetch_daily_bars("000001.SH", PREVIOUS, TRADE_DATE, is_index=True)
+    assert len(bars) == 1
+    assert bars[0].close == 3240 and bars[0].amount == 3e10

@@ -101,8 +101,7 @@ class AkShareProvider(BaseDataProvider):
                 fn = getattr(ak, "index_zh_daily_em", None)
                 if callable(fn):
                     return fn(
-                        symbol=norm.code,
-                        period="daily",
+                        symbol=norm.tencent_code,
                         start_date=start_str,
                         end_date=end_str,
                     )
