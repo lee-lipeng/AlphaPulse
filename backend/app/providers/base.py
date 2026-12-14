@@ -6,13 +6,14 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, time
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from app.core.calendar import CN_TZ
+from app.core.symbol import daily_turnover_final_time
 
 
 class DataCapability(StrEnum):
@@ -77,7 +78,12 @@ class QuoteSnapshot(BaseModel):
         if ts is None or ts.tzinfo is None:
             return False
         local_ts = ts.astimezone(CN_TZ)
-        return local_ts.date() == trade_date and local_ts.time() >= time(15, 0)
+        if local_ts.date() != trade_date:
+            return False
+        try:
+            return local_ts.time() >= daily_turnover_final_time(self.symbol)
+        except ValueError:
+            return False
 
 
 class DailyBar(BaseModel):

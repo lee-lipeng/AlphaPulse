@@ -25,7 +25,12 @@ if TYPE_CHECKING:
     import polars as pl
 else:
     pl = lazy_module("polars")
-from app.core.symbol import MarketBoard, is_index_symbol, normalize_symbol
+from app.core.symbol import (
+    MarketBoard,
+    daily_turnover_final_time,
+    is_index_symbol,
+    normalize_symbol,
+)
 from app.providers.base import SecurityInfo
 from app.providers.router import AllProvidersFailedError, DataRouter
 from app.storage.cache import MemoryTTLCache, hot_cache
@@ -200,6 +205,12 @@ class MarketSyncService:
             if (is_post_close or eff_day < today_cn)
             else trading_calendar.previous_trading_day(today_cn)
         )
+        # 收盘价已定格，不代表盘后定价单已计入当日总量/总额。
+        if (
+            target_end == today_cn and norm.board in (MarketBoard.STAR, MarketBoard.CHINEXT)
+            and datetime.now(CN_TZ).time() < daily_turnover_final_time(norm.standard)
+        ):
+            target_end = trading_calendar.previous_trading_day(today_cn)
         (latest_local, row_count), verified = await self._lake.run_async(
             lambda: (
                 self._lake.get_bar_stats(norm.standard, is_index=norm.is_index),

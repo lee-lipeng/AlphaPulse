@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, time
 from enum import StrEnum
 from typing import Any
 
@@ -126,6 +126,12 @@ def infer_exchange(code: str, is_index: bool = False) -> Exchange:
     if code.startswith(("4", "8", "92")):
         return Exchange.BJ
     raise ValueError(f"无法从代码 {code!r} 自动推断交易所，请显式附带 .SH/.SZ/.BJ 后缀")
+
+
+def daily_turnover_final_time(symbol: str) -> time:
+    """独立于 15:00 收盘价，科创板与创业板的盘后定价成交额在 15:30 才结算。"""
+    board = normalize_symbol(symbol).board
+    return time(15, 30) if board in (MarketBoard.STAR, MarketBoard.CHINEXT) else time(15, 0)
 
 
 def safe_float(val: Any, default: float = 0.0) -> float:

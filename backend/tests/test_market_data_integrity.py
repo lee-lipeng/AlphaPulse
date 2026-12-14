@@ -207,3 +207,28 @@ def test_warehouse_rejects_inconsistent_ohlc_and_does_not_scale_turnover(lake):
     row = lake.get_daily_bars("688981.SH").tail(1).row(0, named=True)
     assert row["amount"] == 61e9
     assert row["volume"] == 61e6
+
+
+@pytest.mark.parametrize("symbol", ["688981.SH", "300750.SZ"])
+def test_star_and_chinext_turnover_is_not_final_at_regular_close(symbol):
+    assert not _quote(symbol, datetime(2026, 12, 14, 15, 0, tzinfo=CN_TZ)).is_final_for(TRADE_DATE)
+    assert not _quote(symbol, datetime(2026, 12, 14, 15, 29, 59, tzinfo=CN_TZ)).is_final_for(TRADE_DATE)
+    assert _quote(symbol, datetime(2026, 12, 14, 15, 30, tzinfo=CN_TZ)).is_final_for(TRADE_DATE)
+    assert _quote("600000.SH", datetime(2026, 12, 14, 15, 0, tzinfo=CN_TZ)).is_final_for(TRADE_DATE)
+
+
+async def test_star_daily_does_not_persist_incomplete_after_hours(lake, post_close, monkeypatch):
+    class BeforeFinal(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 14, 15, 12, tzinfo=tz)
+    monkeypatch.setattr("app.engines.market_sync.datetime", BeforeFinal)
+    sym = "688981.SH"
+    router = SimpleNamespace(fetch_daily_bars=AsyncMock(return_value=(
+        [DailyBar(**_bar(sym, d, 10.0)) for d in (PREVIOUS, TRADE_DATE)], "provider"
+    )))
+    service = MarketSyncService(router, lake, None, MemoryTTLCache())
+    df, _ = await service.ensure_daily_bars(sym, limit=2)
+    assert router.fetch_daily_bars.await_args.kwargs["end_date"] == PREVIOUS
+    assert df["trade_date"].to_list() == [PREVIOUS]
+    assert lake.get_qfq_verified_through(sym) == PREVIOUS
