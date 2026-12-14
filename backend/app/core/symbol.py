@@ -9,8 +9,11 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from datetime import date
 from enum import StrEnum
 from typing import Any
+
+from app.core.calendar import trading_calendar
 
 
 class Exchange(StrEnum):
@@ -24,7 +27,7 @@ class Exchange(StrEnum):
 class MarketBoard(StrEnum):
     """A 股细分区块/品种类型。"""
 
-    MAIN = "main"          # 主板 (10% / ST 5%)
+    MAIN = "main"          # 主板 (10%；旧规风险警示股 5%)
     CHINEXT = "chinext"    # 创业板 (20%)
     STAR = "star"          # 科创板 (20%)
     BSE = "bse"            # 北交所 (30%)
@@ -215,12 +218,14 @@ def normalize_symbol(raw: str, is_index: bool = False) -> NormalizedSymbol:
 _TWENTY_PCT_ETF_CODES: frozenset[str] = frozenset(
     {
         "159915", "159949", "159952", "159977", "159781", "159782", "159783", "159780",
-        "159605", "159675", "159819", "159995", "159775",
+        "159605", "159675", "159775",
     }
 )
 
 
-def get_limit_pct(symbol: str, name: str = "") -> float:
+_MAINBOARD_ST_RULE_CHANGE = date(2026, 7, 6)
+
+def get_limit_pct(symbol: str, name: str = "", *, trade_date: date | None = None) -> float:
     """获取个股或场内 ETF 当日涨跌幅限制比例（如 0.10 / 0.20 / 0.30 / 0.05）。"""
     norm = normalize_symbol(symbol)
     upper_name = name.upper()
@@ -236,12 +241,16 @@ def get_limit_pct(symbol: str, name: str = "") -> float:
         ):
             return 0.20
         return 0.10
-    if "ST" in upper_name:
+    if upper_name.lstrip().startswith(("ST", "*ST")) and (
+        trade_date or trading_calendar.today_cn()
+    ) < _MAINBOARD_ST_RULE_CHANGE:
         return 0.05
     return 0.10
 
 
-def calc_limit_prices(prev_close: float, symbol: str, name: str = "") -> tuple[float, float]:
+def calc_limit_prices(
+    prev_close: float, symbol: str, name: str = "", *, trade_date: date | None = None
+) -> tuple[float, float]:
     """按 A 股最小变动价位四舍五入规则精确计算当日涨停价与跌停价（自动跳过 N/C 无涨跌幅限制新股）。"""
     if prev_close <= 0 or not math.isfinite(prev_close):
         return 0.0, 0.0
@@ -258,7 +267,7 @@ def calc_limit_prices(prev_close: float, symbol: str, name: str = "") -> tuple[f
     ):
         return 0.0, 0.0
     digits = 3 if norm.board == MarketBoard.ETF else 2
-    pct = get_limit_pct(symbol, name)
+    pct = get_limit_pct(symbol, name, trade_date=trade_date)
     # 加 1e-8 修正 IEEE 754 浮点半数截断（如 10.05 * 1.10 = 11.055 -> 11.06）
     up_limit = round(prev_close * (1.0 + pct) + 1e-8, digits)
     down_limit = round(prev_close * (1.0 - pct) + 1e-8, digits)

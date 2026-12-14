@@ -248,7 +248,7 @@ def _reconstruct_from_lake_ohlcv(
 
         # 仅在连续相邻交易日计算真实涨跌幅与连板（停牌复牌首日自动重置连板，防虚高）
         if prev_close > 0.0 and d_idx == prev_dt_idx + 1:
-            up_lim, dn_lim = calc_limit_prices(prev_close, sym, cur_name)
+            up_lim, dn_lim = calc_limit_prices(prev_close, sym, cur_name, trade_date=dt)
             real_pct = (cl_f / prev_close - 1.0) * 100.0
             is_zt = up_lim > 0.0 and cl_f >= up_lim - 0.01 and real_pct > 0.0
             is_zb = (not is_zt) and up_lim > 0.0 and hi_f >= up_lim - 0.01

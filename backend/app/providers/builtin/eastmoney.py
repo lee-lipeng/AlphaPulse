@@ -128,14 +128,16 @@ class EastmoneyDirectProvider(BaseDataProvider):
         asks = []
 
         quote_dt = now_dt
-        raw_epoch = row.get("f124")
+        exchange_timestamp = None
+        raw_epoch = _em_opt(row.get("f124"))
         if isinstance(raw_epoch, (int, float)) and raw_epoch > 1_000_000_000:
             try:
                 dt_cand = datetime.fromtimestamp(float(raw_epoch), tz=CN_TZ)
+                exchange_timestamp = dt_cand
                 if dt_cand.time() > datetime.strptime("15:00:00", "%H:%M:%S").time():
                     dt_cand = dt_cand.replace(hour=15, minute=0, second=0, microsecond=0)
                 quote_dt = dt_cand
-            except (ValueError, OSError):
+            except (ValueError, OSError, OverflowError):
                 quote_dt = now_dt
 
         return QuoteSnapshot(
@@ -165,6 +167,7 @@ class EastmoneyDirectProvider(BaseDataProvider):
             asks=asks,
             source=self.provider_id,
             updated_at=quote_dt,
+            exchange_timestamp=exchange_timestamp,
         )
 
     async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:

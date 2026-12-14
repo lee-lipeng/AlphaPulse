@@ -3,7 +3,7 @@
 核心升级：
 1. OPT-02 重叠窗口除权连续性自检（Overlap Continuity Guard）：
    - 增量同步时多拉取最近 10 日重叠窗口，自动比对重叠交易日收盘价与 DuckDB 已存收盘价；
-   - 若误差 > 0.15%（判定发生分红派息/送转除权），自动升级为全窗口幂等重拉覆盖，彻底根除前复权拼接断崖假缺口！
+   - 排除当日暂存快照后，对重叠窗口的价格变化执行全量复权重校准。
 2. OPT-13 全周期 K 线支持：
    - 统一支持 `1m(分时含VWAP均价线) / 5m / 15m / 30m / 60m / day / week / month` 多周期数据获取与热缓存。
 """
@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import time as monotonic_time
 from datetime import UTC, date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -90,6 +91,9 @@ class MarketSyncService:
         self._lake = lake
         self._db = db
         self._cache = cache if cache is not None else hot_cache
+        self._hydrate_lock = asyncio.Lock()
+        self._hydrate_cursor = ""
+        self._hydrate_next_attempt: dict[str, float] = {}
 
     async def sync_security_directory(self) -> dict[str, object]:
         """同步全市场 A 股与主流场内 ETF 代码、名称与拼音首字母缩写至 SQLite（FIX-08）。"""
@@ -196,8 +200,11 @@ class MarketSyncService:
             if (is_post_close or eff_day < today_cn)
             else trading_calendar.previous_trading_day(today_cn)
         )
-        latest_local, row_count = await self._lake.run_async(
-            lambda: self._lake.get_bar_stats(norm.standard, is_index=norm.is_index)
+        (latest_local, row_count), verified = await self._lake.run_async(
+            lambda: (
+                self._lake.get_bar_stats(norm.standard, is_index=norm.is_index),
+                None if norm.is_index else self._lake.get_qfq_verified_through(norm.standard),
+            )
         )
         source_used = "local_duckdb"
 
@@ -211,7 +218,11 @@ class MarketSyncService:
             and (limit >= 60 or (latest_local is not None and latest_local >= target_end))
         )
 
-        need_sync = force_refresh or latest_local is None or latest_local < target_end or needs_history_backfill
+        unverified = not norm.is_index and (verified is None or verified < target_end)
+        need_sync = (
+            force_refresh or latest_local is None or latest_local < target_end
+            or needs_history_backfill or unverified
+        )
         if need_sync:
             is_full_pull = latest_local is None or force_refresh or needs_history_backfill
             start_dt = (
@@ -221,7 +232,7 @@ class MarketSyncService:
             )
             old_closes = (
                 {}
-                if is_full_pull
+                if latest_local is None or norm.is_index
                 else await self._lake.run_async(
                     lambda: self._lake.get_close_map(norm.standard, limit=15, is_index=norm.is_index)
                 )
@@ -235,17 +246,22 @@ class MarketSyncService:
                     is_index=norm.is_index,
                     adjust="qfq",
                 )
+                bars = sorted(
+                    [b for b in bars if b.symbol == norm.standard and start_dt <= b.trade_date <= target_end],
+                    key=lambda b: b.trade_date,
+                )
                 # 若全量回拉返回条数依然少于预期，说明系次新股，缓存标记 6 小时避免重复全拉
                 if is_full_pull and bars and len(bars) < min_expected:
                     await self._cache.set(young_marker_key, True, ttl_seconds=21600.0)
-                # OPT-02 重叠窗口除权跳变守卫：若历史重叠日收盘价偏差 > 0.15%，说明期间发生除权派息，立即触发全量重拉覆盖
+                # 发现较早的重叠日价格变化时，必须覆盖整个已存序列再更新复权基准。
+                oldest_required = None
                 if bars and old_closes and not norm.is_index:
-                    today_dt = today_cn
                     discontinuity_detected = False
                     for b in bars:
-                        if b.trade_date < today_dt and b.trade_date in old_closes:
+                        if b.trade_date < target_end and b.trade_date in old_closes:
                             old_c = old_closes[b.trade_date]
-                            if old_c > 0 and abs(b.close - old_c) / old_c > 0.0015:
+                            # 不能把今日股票快照当作可信的历史基准，只比较更早的重叠日。
+                            if abs(b.close - old_c) > 1e-7:
                                 discontinuity_detected = True
                                 logger.info(
                                     f"[OPT-02 除权守卫] {norm.standard} 在 {b.trade_date} 检测到复权基准变化 "
@@ -253,26 +269,40 @@ class MarketSyncService:
                                 )
                                 break
                     if discontinuity_detected:
-                        bars, source_used = await self._router.fetch_daily_bars(
-                            norm.standard,
-                            start_date=today_cn - timedelta(days=lookback_days),
-                            end_date=target_end,
-                            is_index=False,
-                            adjust="qfq",
+                        oldest_required = await self._lake.run_async(
+                            self._lake.get_oldest_trade_date, norm.standard
                         )
+                        rebase_start = min(oldest_required or today_cn, today_cn - timedelta(days=lookback_days))
+                        if start_dt > rebase_start or not is_full_pull:
+                            bars, source_used = await self._router.fetch_daily_bars(
+                                norm.standard,
+                                start_date=rebase_start,
+                                end_date=target_end,
+                                is_index=False,
+                                adjust="qfq",
+                            )
                         source_used = f"{source_used}(recalibrated)"
 
-                # W1-01：非盘后严格过滤当日未收盘半日 K 线，仅将已收盘历史日线写入 DuckDB
-                bars_to_persist = (
-                    bars
-                    if is_post_close
-                    else [b for b in bars if b.trade_date < today_cn]
-                )
-                if bars_to_persist:
-                    bar_dicts = [b.model_dump() for b in bars_to_persist]
-                    await self._lake.run_async(
-                        lambda: self._lake.upsert_daily_bars(bar_dicts, is_index=norm.is_index)
-                    )
+                # 必须确实收到目标交易日的有效日线，不能把半日快照或缺行当作复权已核验。
+                bar_dicts = [
+                    b.model_dump() for b in bars
+                    if b.symbol == norm.standard and b.trade_date <= target_end
+                ]
+                dates = {
+                    row["trade_date"] for row in bar_dicts if self._lake.valid_daily_bar(row)
+                }
+                if oldest_required is not None and oldest_required not in dates:
+                    # 上游历史窗口不够深，保留原窗口并明确标记回退，不造混合复权价。
+                    raise AllProvidersFailedError("复权重校准未覆盖现存最早交易日")
+                if dates:
+                    def _write() -> None:
+                        self._lake.upsert_daily_bars(bar_dicts, is_index=norm.is_index)
+                        if not norm.is_index and target_end in dates:
+                            self._lake.mark_qfq_verified_through(norm.standard, target_end)
+
+                    await self._lake.run_async(_write)
+                if target_end not in dates:
+                    source_used = f"{source_used}(incomplete)"
             except AllProvidersFailedError as exc:
                 if latest_local is None:
                     raise exc
@@ -283,6 +313,7 @@ class MarketSyncService:
             lambda: self._lake.get_daily_bars(
                 norm.standard,
                 limit=limit,
+                end_date=target_end,
                 is_index=norm.is_index,
                 adjust=adjust if not norm.is_index else "none",
             )
@@ -314,6 +345,22 @@ class MarketSyncService:
             return df
 
         eff_td = trading_calendar.effective_data_trading_day()
+        ts = getattr(quote, "exchange_timestamp", None) or getattr(quote, "updated_at", None)
+        if ts is None or ts.tzinfo is None or ts.astimezone(CN_TZ).date() != eff_td:
+            return df
+        settled = trading_calendar.is_post_close_of_day()
+        if settled and not getattr(quote, "is_final_for", lambda _day: False)(eff_td):
+            return df
+        # 已有同日历史 K 线时保留已结算数据，不让快照覆盖历史价格和真实成交额。
+        if settled and not df.is_empty() and df["trade_date"][-1] >= eff_td:
+            return df
+        if not is_index and not df.is_empty():
+            expected_prev = float(getattr(quote, "prev_close", 0.0) or 0.0)
+            previous = df.filter(pl.col("trade_date") < eff_td)
+            if expected_prev > 0 and not previous.is_empty():
+                if abs(float(previous["close"][-1]) - expected_prev) / expected_prev > 0.0015:
+                    # 不把除权基准可能不同的快照拼到历史序列中。
+                    return df
         row_dict: dict[str, Any] = {
             "symbol": sym,
             "trade_date": eff_td,
@@ -330,9 +377,9 @@ class MarketSyncService:
             row_dict["adj_factor"] = 1.0
 
         # 仅在当日 15:00 收盘定格后（严禁在 11:30-13:00 午休时段）回写 DuckDB，防止半日量价永久污染日线
-        if persist_post_market and trading_calendar.is_post_close_of_day() and amt > 0 and sym:
+        if persist_post_market and settled and amt > 0 and sym:
             try:
-                self._lake.upsert_daily_bars([row_dict], is_index=is_index)
+                self._lake.upsert_daily_bars([row_dict], is_index=is_index, keep_existing=True)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -359,42 +406,48 @@ class MarketSyncService:
         return pl.concat([existing, today_df], how="vertical").sort("trade_date")
 
     async def hydrate_lake_batch(self, batch_size: int = 60) -> int:
-        """DATA-FIX-02：后台渐进式历史日线水合，自动补齐不足 60 根或近期存在断档的活跃标的日线。"""
+        """分页轮询有缺口的证券，失败退避，仅统计实际补齐的标的。"""
         now_t = datetime.now(CN_TZ).time()
-        # 避开 09:15-09:35 竞价高峰，优先把通道留给盘前与开盘行情
-        if time(9, 15) <= now_t <= time(9, 35):
+        if time(9, 15) <= now_t <= time(9, 35) or self._hydrate_lock.locked():
             return 0
-        today_cn = trading_calendar.today_cn()
-        target_dt = (
-            trading_calendar.last_trading_day(today_cn)
-            if trading_calendar.is_post_close_of_day()
-            else trading_calendar.previous_trading_day(today_cn)
-        )
-        candidates = await self._lake.run_async(
-            lambda: self._lake.list_stale_active_symbols(
-                target_date=target_dt, min_bars=60, limit=batch_size
+        target_dt = trading_calendar.latest_completed_trading_day()
+        async with self._hydrate_lock:
+            now_s = monotonic_time.monotonic()
+            self._hydrate_next_attempt = {
+                sym: retry for sym, retry in self._hydrate_next_attempt.items() if retry > now_s
+            }
+            page = await self._lake.run_async(
+                self._lake.list_daily_hydration_candidates,
+                target_dt, min_bars=60, after_symbol=self._hydrate_cursor, limit=batch_size,
             )
-        )
-        if not candidates:
-            return 0
-        sem = asyncio.Semaphore(6)
-        hydrated = 0
+            self._hydrate_cursor = page[-1] if len(page) == batch_size else ""
+            candidates = [sym for sym in page if sym not in self._hydrate_next_attempt]
+            sem = asyncio.Semaphore(6)
 
-        async def _sync_one(sym: str) -> bool:
-            async with sem:
-                try:
-                    await self.ensure_daily_bars(
-                        sym, lookback_days=360, limit=180, adjust="qfq", force_refresh=True
-                    )
-                    return True
-                except Exception:  # noqa: BLE001
-                    return False
+            async def _sync_one(sym: str) -> bool:
+                async with sem:
+                    try:
+                        if (await self._cache.get(f"kline:young_ipo:{sym}")) is True:
+                            return False
+                        df, source = await self.ensure_daily_bars(
+                            sym, lookback_days=360, limit=180, adjust="qfq", force_refresh=True
+                        )
+                        return (
+                            len(df) >= 60 and df["trade_date"][-1] == target_dt
+                            and source != "local_duckdb_fallback" and "(incomplete)" not in source
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(f"历史日线补齐失败 [{sym}]: {exc}")
+                        return False
 
-        results = await asyncio.gather(*[_sync_one(s) for s in candidates])
-        hydrated = sum(1 for ok in results if ok)
-        if hydrated > 0:
-            logger.info(f"[后台自动水合] 本批次静默补齐 {hydrated}/{len(candidates)} 只股票完整日线")
-        return hydrated
+            results = await asyncio.gather(*[_sync_one(sym) for sym in candidates])
+            for sym, ok in zip(candidates, results, strict=True):
+                if not ok:
+                    self._hydrate_next_attempt[sym] = now_s + 900.0
+            hydrated = sum(results)
+            if hydrated:
+                logger.info(f"[后台自动水合] 本批次补齐 {hydrated}/{len(candidates)} 只股票日线")
+            return hydrated
 
     async def ensure_period_bars(
         self,

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 import threading
 import time
@@ -92,6 +93,14 @@ class MarketDataLake:
                     turnover_rate DOUBLE,
                     adj_factor    DOUBLE  DEFAULT 1.0,
                     PRIMARY KEY (symbol, trade_date)
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_qfq_verified (
+                    symbol           VARCHAR PRIMARY KEY,
+                    last_verified    DATE NOT NULL
                 );
                 """
             )
@@ -328,13 +337,6 @@ class MarketDataLake:
                 self._conn.execute(
                     """
                     UPDATE daily_bars
-                    SET volume = volume / 100.0, amount = amount / 100.0
-                    WHERE (symbol LIKE '688%' OR symbol LIKE '689%') AND amount > 60000000000.0
-                    """
-                )
-                self._conn.execute(
-                    """
-                    UPDATE daily_bars
                     SET volume = volume * 100.0
                     WHERE close > 0 AND amount > 0 AND volume > 0
                       AND ((amount / close) / volume) BETWEEN 80.0 AND 125.0
@@ -383,11 +385,12 @@ class MarketDataLake:
         return self._conn
 
     def _bulk_upsert_tx(
-        self, table: str, columns: list[str], params_list: list[tuple[Any, ...]]
-    ) -> None:
+        self, table: str, columns: list[str], params_list: list[tuple[Any, ...]],
+        *, keep_existing: bool = False,
+    ) -> int:
         """在单个显式事务中使用分块多行 VALUES 参数化写入，支持 5000+ 行百毫秒级落盘。"""
         if not params_list:
-            return
+            return 0
         if table not in _ALLOWED_LAKE_TABLES:
             raise ValueError(f"非法的数据湖表名: {table}")
         if not columns or any(not _SQL_IDENT_RE.match(c) for c in columns):
@@ -395,6 +398,8 @@ class MarketDataLake:
         col_sql = ", ".join(columns)
         row_ph = "(" + ", ".join(["?"] * len(columns)) + ")"
         chunk_size = 250
+        insert_mode = "IGNORE" if keep_existing else "REPLACE"
+        written = 0
         with self._lock:
             self.conn.execute("BEGIN TRANSACTION")
             try:
@@ -402,10 +407,12 @@ class MarketDataLake:
                     chunk = params_list[start : start + chunk_size]
                     values_sql = ", ".join([row_ph] * len(chunk))
                     flat_params = [v for row in chunk for v in row]
-                    self.conn.execute(
-                        f"INSERT OR REPLACE INTO {table} ({col_sql}) VALUES {values_sql}",
+                    cursor = self.conn.execute(
+                        f"INSERT OR {insert_mode} INTO {table} ({col_sql}) VALUES {values_sql}"
+                        + (" RETURNING 1" if keep_existing else ""),
                         flat_params,
                     )
+                    written += len(cursor.fetchall()) if keep_existing else len(chunk)
                 self.conn.execute("COMMIT")
                 self._stats_cache = None
             except Exception:
@@ -414,21 +421,51 @@ class MarketDataLake:
                 except Exception:  # noqa: BLE001
                     pass
                 raise
+        return written
 
-    def upsert_daily_bars(self, rows: list[dict[str, Any]], is_index: bool = False) -> int:
+    @staticmethod
+    def valid_daily_bar(row: dict[str, Any]) -> bool:
+        """拒绝非有限或不自洽的 OHLC/成交数据，不用金额阈值猜测单位。"""
+        try:
+            open_, high, low, close, volume, amount = (
+                float(row[k]) for k in ("open", "high", "low", "close", "volume", "amount")
+            )
+            optional = (row.get(k) for k in ("pct_chg", "turnover_rate", "adj_factor"))
+            return (
+                all(math.isfinite(x) for x in (open_, high, low, close, volume, amount))
+                and low > 0 and low <= min(open_, close) <= max(open_, close) <= high
+                and volume >= 0 and amount >= 0
+                and all(x is None or math.isfinite(float(x)) for x in optional)
+            )
+        except (KeyError, ValueError, TypeError, OverflowError):
+            return False
+
+    def get_qfq_verified_through(self, symbol: str) -> date | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT last_verified FROM daily_qfq_verified WHERE symbol = ?", [symbol]
+            ).fetchone()
+        return row[0] if row else None
+
+    def mark_qfq_verified_through(self, symbol: str, trade_date: date) -> None:
+        with self._lock:
+            self.conn.execute(
+                """
+                INSERT INTO daily_qfq_verified VALUES (?, ?)
+                ON CONFLICT (symbol) DO UPDATE SET
+                    last_verified = GREATEST(daily_qfq_verified.last_verified, excluded.last_verified)
+                """,
+                [symbol, trade_date],
+            )
+
+    def upsert_daily_bars(
+        self, rows: list[dict[str, Any]], is_index: bool = False, *, keep_existing: bool = False
+    ) -> int:
         """幂等写入或更新日 K 线数据，自动过滤非法异常记录。"""
         if not rows:
             return 0
 
-        valid_rows = [
-            r
-            for r in rows
-            if r.get("open", 0) > 0
-            and r.get("high", 0) > 0
-            and r.get("low", 0) > 0
-            and r.get("close", 0) > 0
-            and r.get("volume", 0) >= 0
-        ]
+        valid_rows = [r for r in rows if self.valid_daily_bar(r)]
         if not valid_rows:
             return 0
 
@@ -449,10 +486,11 @@ class MarketDataLake:
                 )
                 for r in valid_rows
             ]
-            self._bulk_upsert_tx(
+            return self._bulk_upsert_tx(
                 table,
                 ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "pct_chg"],
                 params_list,
+                keep_existing=keep_existing,
             )
         else:
             # W1-04：按批次中每个标的最新交易日量纲识别已规范为『股』的 qfq 序列，避免高分红老股历史前复权因子过大时被误乘 100
@@ -484,14 +522,6 @@ class MarketDataLake:
                 close_v = float(r["close"])
                 vol_v = float(r["volume"])
                 amt_v = float(r["amount"])
-                # DATA-FIX-01 异常量纲守卫：科创板 >600 亿或普通个股 >5000 亿视为百倍单位异常
-                is_star_sym = sym_str.startswith(("688", "689"))
-                if is_star_sym and amt_v > 60_000_000_000.0:
-                    vol_v /= 100.0
-                    amt_v /= 100.0
-                elif amt_v > 500_000_000_000.0:
-                    logger.warning(f"[DATA-FIX-01 守卫] 拒绝异常巨额日线写入 {sym_str} {r['trade_date']} amount={amt_v}")
-                    continue
                 # 仅在非已确认股数批次且量纲精确偏离 100 倍（对应换算均价落入当日 [low, high] 区间）时校准，防止高分红老股 qfq 误放大
                 if sym_str not in batch_confirmed_shares and close_v > 0 and amt_v > 0 and vol_v > 0:
                     est_shares = amt_v / close_v
@@ -522,15 +552,23 @@ class MarketDataLake:
                 )
             if not params_list:
                 return 0
-            self._bulk_upsert_tx(
+            return self._bulk_upsert_tx(
                 table,
                 [
                     "symbol", "trade_date", "open", "high", "low", "close",
                     "volume", "amount", "pct_chg", "turnover_rate", "adj_factor",
                 ],
                 params_list,
+                keep_existing=keep_existing,
             )
-        return len(params_list) if not is_index else len(valid_rows)
+
+    def get_session_close_map(self, trade_date: date) -> dict[str, float]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT symbol, close FROM daily_bars WHERE trade_date = ?",
+                [trade_date],
+            ).fetchall()
+        return {symbol: float(close) for symbol, close in rows}
 
     def get_close_map(self, symbol: str, limit: int = 15, is_index: bool = False) -> dict[date, float]:
         """获取指定标的最近若干交易日的日期→收盘价映射（用于 OPT-02 除权跳变连续性校验）。"""
@@ -613,6 +651,13 @@ class MarketDataLake:
                 (pl.col("close") * ratio).round(4).alias("close"),
             ]
         )
+
+    def get_oldest_trade_date(self, symbol: str) -> date | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT MIN(trade_date) FROM daily_bars WHERE symbol = ?", [symbol]
+            ).fetchone()
+        return row[0] if row else None
 
     def get_latest_trade_date(self, symbol: str, is_index: bool = False) -> date | None:
         """获取指定标的在本地数据湖中的最新交易日，用于增量同步。"""
@@ -717,6 +762,38 @@ class MarketDataLake:
                 if len(out) >= limit:
                     break
         return out
+
+    def list_daily_hydration_candidates(
+        self, target_date: date, *, min_bars: int, after_symbol: str, limit: int
+    ) -> list[str]:
+        """按证券代码分页轮询，短历史、新股和临时失败不会阻塞其他股票。"""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                WITH recent AS (
+                    SELECT trade_date FROM index_daily_bars
+                    WHERE symbol = '000001.SH' AND trade_date <= ?
+                    ORDER BY trade_date DESC LIMIT 10
+                ),
+                ref AS (
+                    SELECT MIN(trade_date) AS first_date, COUNT(*) AS expected FROM recent
+                )
+                SELECT b.symbol
+                FROM daily_bars b
+                LEFT JOIN daily_qfq_verified q USING (symbol)
+                CROSS JOIN ref
+                WHERE b.symbol > ?
+                GROUP BY b.symbol
+                HAVING COUNT(*) < ? OR MAX(b.trade_date) < ?
+                    OR COALESCE(MAX(q.last_verified), DATE '1900-01-01') < ?
+                    OR SUM(CASE WHEN b.trade_date BETWEEN ref.first_date AND ? THEN 1 ELSE 0 END)
+                       < MAX(ref.expected)
+                ORDER BY b.symbol
+                LIMIT ?
+                """,
+                [target_date, after_symbol, min_bars, target_date, target_date, target_date, limit],
+            ).fetchall()
+        return [str(row[0]) for row in rows]
 
     def get_lake_freshness_summary(self, target_date: date) -> dict[str, Any]:
         """单次轻量扫描各核心行情表的最新覆盖日期，供自动入库编排器决定需要补齐的环节。"""

@@ -295,58 +295,13 @@ async def query_kline_with_indicators(
     )
 
     if period == "day" and quote_obj is not None and adjust == "qfq":
-        eff_td = trading_calendar.effective_data_trading_day()
-        px = float(getattr(quote_obj, "price", 0.0) or 0.0)
-        amt = float(getattr(quote_obj, "amount", 0.0) or 0.0)
-        had_settled_eff_td = (
-            not df.is_empty()
-            and "trade_date" in df.columns
-            and df["trade_date"][-1] == eff_td
-            and abs(float(df["close"][-1]) - round(px, 4)) <= 1e-4
-            and abs(float(df["amount"][-1]) - amt) <= 1.0
-        )
-        df = container.market_sync.fuse_live_quote_into_df(
+        df = await container.lake.run_async(
+            container.market_sync.fuse_live_quote_into_df,
             df,
             quote_obj,
             is_index=norm.is_index,
-            persist_post_market=False,
+            persist_post_market=True,
         )
-        sym = str(getattr(quote_obj, "symbol", "") or norm.standard)
-        if (
-            not had_settled_eff_td
-            and getattr(container, "lake", None) is not None
-            and trading_calendar.is_post_close_of_day()
-            and px > 0
-            and amt > 0
-            and sym
-        ):
-            op = float(getattr(quote_obj, "open", 0.0) or 0.0) or px
-            hi = max(float(getattr(quote_obj, "high", 0.0) or 0.0), op, px)
-            lo_raw = float(getattr(quote_obj, "low", 0.0) or 0.0)
-            lo = min(lo_raw, op, px) if lo_raw > 0 else min(op, px)
-            vol = float(getattr(quote_obj, "volume", 0.0) or 0.0)
-            pct = float(getattr(quote_obj, "pct_chg", 0.0) or 0.0)
-            turn = getattr(quote_obj, "turnover_rate", None)
-            row_dict: dict[str, Any] = {
-                "symbol": sym,
-                "trade_date": eff_td,
-                "open": round(op, 4),
-                "high": round(hi, 4),
-                "low": round(lo, 4),
-                "close": round(px, 4),
-                "volume": vol,
-                "amount": amt,
-                "pct_chg": round(pct, 2),
-            }
-            if not norm.is_index:
-                row_dict["turnover_rate"] = round(float(turn), 2) if turn is not None else None
-                row_dict["adj_factor"] = 1.0
-            try:
-                await container.lake.run_async(
-                    container.lake.upsert_daily_bars, [row_dict], is_index=norm.is_index
-                )
-            except Exception:  # noqa: BLE001
-                pass
 
     quote_dict: dict[str, Any] | None = (
         quote_obj.model_dump(mode="json") if quote_obj is not None else None

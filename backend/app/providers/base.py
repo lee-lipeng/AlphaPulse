@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from enum import StrEnum
 from typing import Any
 
@@ -69,6 +69,15 @@ class QuoteSnapshot(BaseModel):
     asks: list[OrderBookLevel] = Field(default_factory=list)
     source: str = ""
     updated_at: datetime = Field(default_factory=lambda: datetime.now(CN_TZ))
+    # 上游明确返回的行情时刻（不接受抓取时间或推算交易时刻作为收盘凭证）。
+    exchange_timestamp: datetime | None = None
+
+    def is_final_for(self, trade_date: date) -> bool:
+        ts = self.exchange_timestamp
+        if ts is None or ts.tzinfo is None:
+            return False
+        local_ts = ts.astimezone(CN_TZ)
+        return local_ts.date() == trade_date and local_ts.time() >= time(15, 0)
 
 
 class DailyBar(BaseModel):

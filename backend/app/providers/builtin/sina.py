@@ -122,10 +122,12 @@ class SinaQuoteProvider(BaseDataProvider):
             pct_chg = round(change / prev_close * 100.0, 2) if prev_close > 0 else 0.0
 
             quote_dt = trading_calendar.effective_quote_datetime(now_dt)
+            exchange_timestamp = None
             if len(fields) > 31 and len(fields[30].strip()) == 10 and len(fields[31].strip()) >= 8:
                 try:
                     d_str = fields[30].strip()
                     t_str = fields[31].strip()[:8]
+                    exchange_timestamp = datetime.fromisoformat(f"{d_str}T{t_str}").replace(tzinfo=CN_TZ)
                     if t_str > "15:00:00":
                         t_str = "15:00:00"
                     quote_dt = datetime.fromisoformat(f"{d_str}T{t_str}").replace(tzinfo=CN_TZ)
@@ -152,6 +154,7 @@ class SinaQuoteProvider(BaseDataProvider):
                     asks=asks,
                     source=self.provider_id,
                     updated_at=quote_dt,
+                    exchange_timestamp=exchange_timestamp,
                 )
             )
         return out

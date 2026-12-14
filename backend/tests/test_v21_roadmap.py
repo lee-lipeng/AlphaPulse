@@ -22,7 +22,7 @@ def test_limit_prices_and_regulatory_benchmarks() -> None:
     # 主板 10%
     assert calc_limit_prices(10.00, "600519.SH", "贵州茅台") == (11.0, 9.0)
     # ST 5%
-    assert calc_limit_prices(10.00, "600001.SH", "*ST测试") == (10.5, 9.5)
+    assert calc_limit_prices(10.00, "600001.SH", "*ST测试", trade_date=date(2026, 7, 3)) == (10.5, 9.5)
     # 科创板 20%
     assert calc_limit_prices(50.00, "688981.SH", "中芯国际") == (60.0, 40.0)
     # 北交所 30%

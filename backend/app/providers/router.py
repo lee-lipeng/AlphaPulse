@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Awaitable, Callable
 from datetime import date
@@ -22,6 +23,7 @@ from loguru import logger
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.plugin_manager import PluginCategory, PluginManager
+from app.core.symbol import normalize_symbol
 from app.providers.base import (
     BaseDataProvider,
     DailyBar,
@@ -346,18 +348,36 @@ class DataRouter:
         return await asyncio.shield(task)
 
     async def fetch_full_market_snapshot(
-        self, symbols: list[str]
+        self, symbols: list[str], *, required_session: date | None = None
     ) -> tuple[list[QuoteSnapshot], str]:
-        """拉取全市场 5000+ 股票实时横截面快照（优先走腾讯/TDX/新浪/东财高并发免配额通道）。"""
+        """只有满足所请求证券的最低覆盖要求才采用，收盘落库另要求可核实日期与时刻。"""
         if not symbols:
             return [], "none"
+        requested: set[str] = set()
+        for symbol in symbols:
+            try:
+                requested.add(normalize_symbol(symbol).standard)
+            except ValueError:
+                continue
+        if not requested:
+            return [], "none"
+        min_coverage = math.ceil(len(requested) * 0.90)
+
+        async def _load(provider: BaseDataProvider) -> list[QuoteSnapshot]:
+            result = await provider.fetch_spot_quotes(symbols)
+            return list({
+                q.symbol: q for q in result
+                if q.symbol in requested
+                and (required_session is None or q.is_final_for(required_session))
+            }.values())
+
         quotes, src = await self._execute_with_failover(
             DataCapability.SPOT_QUOTE,
-            lambda p: p.fetch_spot_quotes(symbols),
-            validator=lambda res: len(res) >= min(50, len(symbols) // 4),
+            _load,
+            validator=lambda res: len(res) >= min_coverage,
             timeout_sec=12.0,
             hedge_after_sec=3.2,
-            exclude_ids={"fuyao", "akshare"},
+            exclude_ids={"fuyao", "akshare", "tdx"} if required_session else {"fuyao", "akshare"},
         )
         return self._enrich_and_cache_quotes(quotes), src
 

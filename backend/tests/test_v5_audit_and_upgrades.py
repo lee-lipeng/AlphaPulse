@@ -112,7 +112,8 @@ def test_symbol_index_and_20pct_etf_limits() -> None:
     assert get_limit_pct("588000.SH", "科创50ETF") == pytest.approx(0.20)
     assert get_limit_pct("159915.SZ", "创业板ETF") == pytest.approx(0.20)
     assert get_limit_pct("510300.SH", "沪深300ETF") == pytest.approx(0.10)
-    assert get_limit_pct("600519.SH", "ST测试") == pytest.approx(0.05)
+    assert get_limit_pct("600519.SH", "ST测试", trade_date=date(2026, 7, 3)) == pytest.approx(0.05)
+    assert get_limit_pct("600519.SH", "ST测试", trade_date=date(2026, 7, 6)) == pytest.approx(0.10)
 
 
 def test_crypto_refuses_corrupted_master_key_without_overwrite(tmp_path: Path) -> None:
@@ -200,6 +201,7 @@ def test_market_sync_does_not_persist_daily_bar_during_lunch_break(
         amount=1_220_000_000.0,
         pct_chg=1.32,
         source="static",
+        exchange_timestamp=datetime(2026, 3, 2, 11, 30, tzinfo=CN_TZ),
     )
     fused = sync_svc.fuse_live_quote_into_df(base_df, quote, persist_post_market=True)
     assert fused.height == 2
@@ -1269,7 +1271,7 @@ async def test_auto_lake_sync_sql_breadth_and_intraday_guard(
         skip_res = await container.universe_engine.persist_eod_snapshot_to_lake(
             allow_intraday=False
         )
-        assert skip_res["source"] == "skipped_intraday"
+        assert skip_res["source"] in {"skipped_intraday", "skipped_pre_market"}
         assert skip_res["synced_bars"] == 0
 
         # 状态接口与新鲜度扫描校验

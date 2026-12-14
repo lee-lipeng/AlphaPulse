@@ -25,7 +25,8 @@ def test_symbol_normalization_and_board_rules() -> None:
     assert s1.eastmoney_secid == "1.600519"
     assert s1.board == MarketBoard.MAIN
     assert get_limit_pct("600519.SH", "贵州茅台") == 0.10
-    assert get_limit_pct("600519.SH", "*ST示例") == 0.05
+    assert get_limit_pct("600519.SH", "*ST示例", trade_date=date(2026, 7, 3)) == 0.05
+    assert get_limit_pct("600519.SH", "*ST示例", trade_date=date(2026, 7, 6)) == 0.10
 
     s2 = normalize_symbol("sz300750")
     assert s2.standard == "300750.SZ"

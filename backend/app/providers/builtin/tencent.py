@@ -20,6 +20,7 @@ from app.core.calendar import CN_TZ, trading_calendar
 from app.core.http import MultiHostRotator, create_direct_async_client, get_json_with_host_failover
 from app.core.symbol import (
     CORE_INDICES,
+    MarketBoard,
     NormalizedSymbol,
     normalize_symbol,
     safe_float,
@@ -122,9 +123,15 @@ class TencentQuoteProvider(BaseDataProvider):
 
             open_p = _to_float(parts[5])
             vol_raw = _to_float(parts[6])
-            volume = vol_raw * 100.0
+            # 腾讯个股科创板快照的成交量/内外盘以股计，其他已验证股票和 ETF 以手计。
+            is_star = norm.board == MarketBoard.STAR
+            volume = vol_raw if is_star else vol_raw * 100.0
             outer_vol = _to_opt_float(parts[7]) if len(parts) > 7 else None
             inner_vol = _to_opt_float(parts[8]) if len(parts) > 8 else None
+
+            if is_star:
+                outer_vol = outer_vol / 100.0 if outer_vol is not None else None
+                inner_vol = inner_vol / 100.0 if inner_vol is not None else None
 
             # 解析完整买一至买五 (parts[9..18]) 与卖一至卖五 (parts[19..28])
             bids: list[OrderBookLevel] = []
@@ -166,6 +173,7 @@ class TencentQuoteProvider(BaseDataProvider):
             )
 
             quote_dt = trading_calendar.effective_quote_datetime(now_dt)
+            exchange_timestamp = None
             if len(parts) > 30:
                 raw_ts = parts[30].strip()
                 digits_ts = "".join(ch for ch in raw_ts if ch.isdigit())
@@ -177,10 +185,13 @@ class TencentQuoteProvider(BaseDataProvider):
                         hh_s = digits_ts[8:10]
                         mm_s = digits_ts[10:12]
                         ss_s = digits_ts[12:14]
-                        if f"{hh_s}{mm_s}{ss_s}" > "150000":
-                            hh_s, mm_s, ss_s = "15", "00", "00"
-                        quote_dt = datetime(
+                        exchange_timestamp = datetime(
                             y_i, m_i, d_i, int(hh_s), int(mm_s), int(ss_s), tzinfo=CN_TZ
+                        )
+                        quote_dt = (
+                            exchange_timestamp.replace(hour=15, minute=0, second=0)
+                            if f"{hh_s}{mm_s}{ss_s}" > "150000"
+                            else exchange_timestamp
                         )
                     except ValueError:
                         pass
@@ -219,6 +230,7 @@ class TencentQuoteProvider(BaseDataProvider):
                     asks=asks,
                     source=self.provider_id,
                     updated_at=quote_dt,
+                    exchange_timestamp=exchange_timestamp,
                 )
             )
         return snapshots

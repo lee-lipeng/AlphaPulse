@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,7 @@ from sqlalchemy import select
 
 from app.api.sse_utils import safe_json_dumps, sanitize_json_value
 from app.api.ws import market_websocket, ws_hub
+from app.core.calendar import CN_TZ
 from app.container import AppContainer
 from app.core.config import Settings
 from app.core.plugin_manager import PluginCategory, PluginManager
@@ -629,7 +630,7 @@ async def test_w2_06_async_paths_offload_duckdb_via_run_async(
         assert r_sys.ok
         assert "get_stats_cached" in dispatched_fns
 
-        # 2. facade: query_kline_with_indicators 盘后融合使用 persist_post_market=False 并异步写湖 + 异步查基准指数
+        # 2. facade: query_kline_with_indicators 盘后融合和落湖在数据湖工作线程中执行。
         eff_td = date(2026, 12, 8)
         monkeypatch.setattr("app.tools.facade.trading_calendar.effective_data_trading_day", lambda: eff_td)
         monkeypatch.setattr("app.tools.facade.trading_calendar.is_post_close_of_day", lambda: True)
@@ -666,7 +667,8 @@ async def test_w2_06_async_paths_offload_duckdb_via_run_async(
                     symbol=symbols[0],
                     name="贵州茅台",
                     price=1600.0,
-                    prev_close=1560.0,
+                    prev_close=1534.0,
+                    exchange_timestamp=datetime(2026, 12, 8, 15, 0, tzinfo=CN_TZ),
                     open=1570.0,
                     high=1608.0,
                     low=1565.0,
@@ -692,8 +694,9 @@ async def test_w2_06_async_paths_offload_duckdb_via_run_async(
         dispatched_fns.clear()
         kline_res = await query_kline_with_indicators(container, "600519.SH", period="day", limit=60)
         assert kline_res["symbol"] == "600519.SH"
-        assert fuse_persist_flags == [False]
-        assert "upsert_daily_bars" in dispatched_fns
+        assert fuse_persist_flags == [True]
+        assert "_spy_fuse" in dispatched_fns
+        assert container.lake.get_latest_trade_date("600519.SH") == eff_td
         assert "get_daily_bars" in dispatched_fns
 
         # 3. facade: query_stock_fundamentals 缺失实时 PE 时通过 run_async 查 get_latest_valuations

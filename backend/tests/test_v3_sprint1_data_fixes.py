@@ -25,7 +25,7 @@ from app.storage.lake import MarketDataLake
 
 
 def test_data_fix_01_star_board_kline_unit_and_lake_guard(tmp_path: Path) -> None:
-    """DATA-FIX-01：科创板(688)腾讯日K股数不乘100，且数据湖拒绝/清洗 >5000亿 脏写。"""
+    """DATA-FIX-01：科创板(688)腾讯日K股数不乘100，且数据湖不按绝对成交额猜测股/手单位。"""
     # 科创板 688981.SH qfqday 无 row[8]：row[5] 已是股数 (91_500_000 股 ≈ 123 亿)
     star_rows = [["2026-11-27", "125.00", "134.42", "136.00", "124.00", "91500000"]]
     star_bars = TencentQuoteProvider._parse_kline_rows("688981.SH", star_rows)
@@ -39,7 +39,7 @@ def test_data_fix_01_star_board_kline_unit_and_lake_guard(tmp_path: Path) -> Non
     assert len(main_bars) == 1
     assert main_bars[0].volume == pytest.approx(4_000_000.0)
 
-    # 数据湖异常量纲守卫：688 异常 >5000 亿自动除以 100 清洗
+    # 同时将量额除以 100 不能由 VWAP 判断，合法量额应予保留。
     lake = MarketDataLake(tmp_path / "lake.duckdb", tmp_path / "parquet")
     lake.initialize()
     try:
@@ -52,14 +52,14 @@ def test_data_fix_01_star_board_kline_unit_and_lake_guard(tmp_path: Path) -> Non
                     "high": 136.0,
                     "low": 124.0,
                     "close": 134.42,
-                    "volume": 9_150_000_000.0,
-                    "amount": 1_220_000_000_000.0,
+                    "volume": 460_000_000.0,
+                    "amount": 61_000_000_000.0,
                 }
             ]
         )
         df = lake.get_daily_bars("688981.SH", limit=5)
         assert len(df) == 1
-        assert float(df["amount"][0]) == pytest.approx(12_200_000_000.0)
+        assert float(df["amount"][0]) == pytest.approx(61_000_000_000.0)
         latest_dt, cnt = lake.get_bar_stats("688981.SH")
         assert latest_dt == date(2026, 11, 27)
         assert cnt == 1
@@ -67,8 +67,10 @@ def test_data_fix_01_star_board_kline_unit_and_lake_guard(tmp_path: Path) -> Non
         lake.close()
 
 
-def test_data_fix_02_fuse_live_quote_into_df(tmp_path: Path) -> None:
+def test_data_fix_02_fuse_live_quote_into_df(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """DATA-FIX-02：实时/收盘快照无缝覆写日 K 最后一根，消除同页现价与 K 线打架。"""
+    monkeypatch.setattr("app.engines.market_sync.trading_calendar.is_post_close_of_day", lambda: False)
+    monkeypatch.setattr("app.engines.market_sync.trading_calendar.effective_data_trading_day", lambda: date(2026, 11, 27))
     lake = MarketDataLake(tmp_path / "lake2.duckdb", tmp_path / "parquet2")
     lake.initialize()
     try:
@@ -104,7 +106,7 @@ def test_data_fix_02_fuse_live_quote_into_df(tmp_path: Path) -> None:
             amount=12_370_000_000.0,
             turnover_rate=5.4,
             source="tencent",
-            updated_at=datetime.now(CN_TZ),
+            updated_at=datetime(2026, 11, 27, 14, 0, tzinfo=CN_TZ),
         )
         fused = svc.fuse_live_quote_into_df(base_df, live_q, is_index=False, persist_post_market=False)
         assert len(fused) == 2
@@ -278,7 +280,7 @@ def test_data_fix_08_news_semantic_dedup_and_nlp_guards() -> None:
 
 
 def test_v31_volume_lots_vs_shares_self_healing_and_theme_norm(tmp_path: Path) -> None:
-    """V3.1 回归：手/股百倍量纲自动校准、科创板 >600亿历史清洗、题材 4 字截断还原与 N/C 新股豁免涨停。"""
+    """V3.1 回归：手/股百倍量纲自动校准、科创板万元/股规范、题材 4 字截断还原与 N/C 新股豁免涨停。"""
     # 1. 扶摇手数自动校准为股数
     assert _normalize_volume_shares(968_365.0, 12_307_000_000.0, 134.42) == pytest.approx(96_836_500.0)
     assert _normalize_volume_shares(96_836_500.0, 12_307_000_000.0, 134.42) == pytest.approx(96_836_500.0)
@@ -293,7 +295,7 @@ def test_v31_volume_lots_vs_shares_self_healing_and_theme_norm(tmp_path: Path) -
     assert calc_limit_prices(20.0, "688999.SH", "C次新") == (0.0, 0.0)
     assert calc_limit_prices(20.0, "600519.SH", "贵州茅台") == (22.0, 18.0)
 
-    # 4. DuckDB 落湖与重连自愈清洗：科创板 3500亿(<5000亿)旧脏行 & 普通股手数混写自动校准为股数
+    # 4. DuckDB 不任意缩放科创板金额，仅在成交量有明确单位信号时修正。
     lake = MarketDataLake(tmp_path / "lake_v31.duckdb", tmp_path / "parquet_v31")
     lake.initialize()
     try:
@@ -322,8 +324,8 @@ def test_v31_volume_lots_vs_shares_self_healing_and_theme_norm(tmp_path: Path) -
             ]
         )
         df_star = lake.get_daily_bars("688981.SH", limit=5)
-        assert float(df_star["amount"][0]) == pytest.approx(3_500_000_000.0)
-        assert float(df_star["volume"][0]) == pytest.approx(38_000_000.0)
+        assert float(df_star["amount"][0]) == pytest.approx(350_000_000_000.0)
+        assert float(df_star["volume"][0]) == pytest.approx(3_800_000_000.0)
 
         df_main = lake.get_daily_bars("000158.SZ", limit=5)
         assert float(df_main["volume"][0]) == pytest.approx(24_066_700.0)

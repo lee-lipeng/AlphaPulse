@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -299,7 +300,7 @@ class TechnicalEngine:
         candle_tags = (
             [None] * n
             if is_intraday
-            else self._detect_candle_tags(highs, lows, closes, symbol=symbol, name=name)
+            else self._detect_candle_tags(highs, lows, closes, symbol=symbol, name=name, dates=dates)
         )
         unfilled_gaps = [] if is_intraday else self._detect_unfilled_gaps(dates, highs, lows)
         td_seq = self._calc_td_sequential(closes)
@@ -584,6 +585,7 @@ class TechnicalEngine:
         *,
         symbol: str = "",
         name: str = "",
+        dates: list[str] | None = None,
     ) -> list[str | None]:
         """识别 A 股历史日 K 线上的涨停板、炸板长上影与跌停板基因（IND-02）。"""
         n = len(closes)
@@ -598,7 +600,13 @@ class TechnicalEngine:
             if prev_c <= 0:
                 continue
             if upper_sym:
-                up_lim, dn_lim = calc_limit_prices(prev_c, upper_sym, name)
+                bar_day = None
+                if dates and i < len(dates):
+                    try:
+                        bar_day = date.fromisoformat(dates[i][:10])
+                    except ValueError:
+                        pass
+                up_lim, dn_lim = calc_limit_prices(prev_c, upper_sym, name, trade_date=bar_day)
             else:
                 up_lim = round(prev_c * 1.10, 2)
                 dn_lim = round(prev_c * 0.90, 2)

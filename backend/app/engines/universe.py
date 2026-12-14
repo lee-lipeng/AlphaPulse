@@ -306,10 +306,12 @@ class MarketUniverseEngine:
         await self._cache.set("universe:meta_maps", (name_map, ind_map), ttl_seconds=600.0)
         return name_map, ind_map
 
-    async def get_market_snapshot(self, force_refresh: bool = False) -> tuple[list[QuoteSnapshot], str]:
+    async def get_market_snapshot(
+        self, force_refresh: bool = False, *, require_settled: bool = False
+    ) -> tuple[list[QuoteSnapshot], str]:
         """获取全市场 A 股实时行情快照（采用 SWR 热缓存 + 后台静默保鲜，盘中 20s 新鲜 / 900s 容灾宽限）。"""
-        eff_day = trading_calendar.effective_data_trading_day().isoformat()
-        cache_key = f"universe:full_a_spot:{eff_day}"
+        eff_day = trading_calendar.effective_data_trading_day()
+        cache_key = f"universe:full_a_spot:{eff_day.isoformat()}"
         ttl = 20.0 if trading_calendar.is_market_live() else 300.0
 
         async def _load_full_spot() -> tuple[list[QuoteSnapshot], str]:
@@ -318,12 +320,20 @@ class MarketUniverseEngine:
                 symbols = [e.symbol for e in equities]
                 if not symbols:
                     return [], "unavailable"
-                quotes, src = await self._router.fetch_spot_quotes(symbols)
-                if quotes:
+                if require_settled and len(symbols) > 200:
+                    quotes, src = await self._router.fetch_full_market_snapshot(
+                        symbols, required_session=eff_day
+                    )
+                else:
+                    quotes, src = await self._router.fetch_spot_quotes(symbols)
+                if quotes and not require_settled:
                     self.push_snapshot_frame(quotes)
                 return quotes, src
 
         try:
+            if require_settled:
+                # 不允许收盘归档在刷新失败时回退到盘中 SWR 快照。
+                return await self._cache.singleflight(f"{cache_key}:settled", _load_full_spot)
             res = await self._cache.get_or_swr(
                 cache_key,
                 _load_full_spot,
@@ -685,9 +695,6 @@ class MarketUniverseEngine:
                 continue
             active.append(q)
 
-        if not active:
-            active = quotes
-
         bucket_counts = {b: 0 for b in HISTOGRAM_BUCKETS}
         up_cnt = 0
         flat_cnt = 0
@@ -841,14 +848,22 @@ class MarketUniverseEngine:
                 bucket_counts["跌停"] = ld_cnt
                 bucket_counts["<-7%"] = max(0, bucket_counts["<-7%"] - ld_delta)
 
+        today = trading_calendar.effective_data_trading_day()
+        observed_times = [
+            ts.astimezone(CN_TZ) for q in active
+            if (ts := q.exchange_timestamp) is not None and ts.tzinfo is not None
+        ]
+        oldest_observed = min(observed_times, default=None)
+        last_observed = max(observed_times, default=None)
+        fresh = (
+            is_live and oldest_observed is not None and len(observed_times) == len(active)
+            and oldest_observed.date() == today
+            and 0 <= (datetime.now(CN_TZ) - oldest_observed).total_seconds() <= 90
+        )
         payload = {
-            "data_status": "live" if is_live else "cached",
+            "data_status": "live" if fresh else "cached",
             "source": source,
-            "as_of": (
-                datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
-                if is_live
-                else f"{trading_calendar.effective_data_trading_day().isoformat()} 收盘"
-            ),
+            "as_of": last_observed.strftime("%Y-%m-%d %H:%M:%S") if last_observed else "行情时间未核实",
             "sample_count": n_total,
             "suspended_count": suspended_count,
             "up_count": up_cnt,
@@ -889,38 +904,23 @@ class MarketUniverseEngine:
 
     async def persist_eod_snapshot_to_lake(self, *, allow_intraday: bool = True) -> dict[str, Any]:
         """每日收盘后将全市场 5300+ 股票当日真实快照一次性增量写入 DuckDB 数据湖（OPT-01）。"""
-        if not allow_intraday and not trading_calendar.is_post_close_of_day():
+        # 保留 allow_intraday 入参兼容旧客户端，但绝不把半日 K 线写入收盘表。
+        if not trading_calendar.is_post_close_of_day():
+            session = trading_calendar.get_session()
             return {
                 "trade_date": str(trading_calendar.previous_trading_day(trading_calendar.today_cn())),
                 "synced_bars": 0,
                 "synced_valuations": 0,
                 "persisted_bars": 0,
                 "persisted_valuations": 0,
-                "source": "skipped_intraday",
-            }
-        # W1-20：交易日盘前（<09:30 尚未开盘）直接跳过，杜绝将昨日收盘快照误按今日日期落盘
-        if (
-            trading_calendar.is_trading_day()
-            and not trading_calendar.is_post_close_of_day()
-            and trading_calendar.get_session()
-            in {
-                MarketSession.CLOSED,
-                MarketSession.PRE_MARKET,
-                MarketSession.AUCTION_CANCEL,
-                MarketSession.AUCTION_LOCKED,
-                MarketSession.AUCTION_MATCH,
-            }
-        ):
-            return {
-                "trade_date": str(trading_calendar.effective_data_trading_day()),
-                "synced_bars": 0,
-                "synced_valuations": 0,
-                "persisted_bars": 0,
-                "persisted_valuations": 0,
-                "source": "skipped_pre_market",
+                "source": "skipped_pre_market" if session in {
+                    MarketSession.CLOSED, MarketSession.PRE_MARKET, MarketSession.AUCTION_CANCEL,
+                    MarketSession.AUCTION_LOCKED, MarketSession.AUCTION_MATCH,
+                } else "skipped_intraday",
             }
         trade_dt = trading_calendar.effective_data_trading_day()
-        quotes, source = await self.get_market_snapshot(force_refresh=True)
+        quotes, source = await self.get_market_snapshot(force_refresh=True, require_settled=True)
+        quotes = list({q.symbol: q for q in quotes if q.is_final_for(trade_dt)}.values())
         if not quotes:
             return {
                 "trade_date": str(trade_dt),
@@ -970,8 +970,25 @@ class MarketUniverseEngine:
                     }
                 )
 
-        n_bars = self._lake.upsert_daily_bars(bar_rows, is_index=False)
-        n_vals = self._lake.upsert_valuation_snapshots(val_rows)
+        prev_td = trading_calendar.previous_trading_day(trade_dt)
+        quoted_prev = {q.symbol: q.prev_close for q in quotes}
+
+        def _persist() -> tuple[int, int]:
+            prior = self._lake.get_session_close_map(prev_td)
+            compatible = [
+                row for row in bar_rows
+                if (sym := row["symbol"]) not in prior
+                or (
+                    quoted_prev[sym] > 0
+                    and abs(prior[sym] - quoted_prev[sym]) / quoted_prev[sym] < 0.0015
+                )
+            ]
+            return (
+                self._lake.upsert_daily_bars(compatible, keep_existing=True),
+                self._lake.upsert_valuation_snapshots(val_rows),
+            )
+
+        n_bars, n_vals = await self._lake.run_async(_persist)
         logger.info(
             f"[OPT-01 收盘全量落湖] {trade_dt}: 写入日K {n_bars} 只, 估值截面 {n_vals} 只 [source={source}]"
         )
