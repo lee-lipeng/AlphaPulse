@@ -255,8 +255,17 @@ async def test_phase2_short_term_endpoints_e2e(
             assert r_j.status_code == 200
             j_id = r_j.json()["id"]
 
-            r_rev = await client.get("/api/v1/short-term/review", params={"trade_date": "2026-11-23"})
+            review_url = "/api/v1/short-term/review"
+            date_params = {"trade_date": "2026-11-23"}
+            assert (await client.get(review_url, params=date_params)).status_code == 404
+            await container.short_term_engine._upsert_review_snapshot(
+                date_params["trade_date"],
+                {**date_params, "indices": [], "liquidity": anom["liquidity_overview"], "sentiment": sent["sentiment"]},
+                [],
+            )
+            r_rev = await client.get(review_url, params=date_params)
             assert r_rev.status_code == 200
+            assert r_rev.json()["is_historical_replay"] is True
             rev = r_rev.json()
             assert rev["user_note"] == "主线聚焦半导体与AI算力，严控追高。"
             assert len(rev["journals"]) == 1

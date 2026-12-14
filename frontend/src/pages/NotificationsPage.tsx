@@ -433,7 +433,7 @@ export function NotificationsPage() {
                     盘中价格预警与疑似护盘巡检
                   </div>
                   <div className="mt-0.5 text-xs text-faint">
-                    每 60 秒轮询自选股上下界预警及三因子护盘（≥
+                    自选股上下界每 15 秒检查；三因子护盘每 60 秒检查（≥
                     {automation.config.intervention_threshold}分）
                   </div>
                 </div>
