@@ -63,3 +63,53 @@ def test_lake_cutoff_accounts_for_post_close_fixed_price_trading() -> None:
     assert latest_closed_trading_day(datetime(2026, 12, 14, 15, 29, tzinfo=CN_TZ)) == date(2026, 12, 11)
     assert latest_closed_trading_day(datetime(2026, 12, 14, 15, 30, tzinfo=CN_TZ)) == date(2026, 12, 14)
     assert latest_closed_trading_day(datetime(2026, 12, 13, 14, 0, tzinfo=CN_TZ)) == date(2026, 12, 11)
+
+
+@pytest.mark.asyncio
+async def test_ws_resting_session_only_fetches_missing_quotes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from app.api import ws
+    from app.core.calendar import MarketSession
+    from app.providers.base import QuoteSnapshot
+
+    reference = datetime(2026, 12, 14, 12, 30, tzinfo=CN_TZ)
+
+    class LunchClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return reference
+
+    monkeypatch.setattr(ws, "datetime", LunchClock)
+    fetch = AsyncMock(side_effect=lambda symbols: (
+        [
+            QuoteSnapshot(
+                symbol=s, name=s, price=3, prev_close=2,
+                exchange_timestamp=reference.replace(hour=11),
+            )
+            for s in symbols
+        ],
+        "fixture",
+    ))
+    monkeypatch.setattr(ws, "get_container", lambda: SimpleNamespace(
+        data_router=SimpleNamespace(fetch_spot_quotes=fetch),
+    ))
+    monkeypatch.setattr(ws.trading_calendar, "get_session", lambda *_: MarketSession.LUNCH_BREAK)
+    monkeypatch.setattr(ws.trading_calendar, "is_market_live", lambda *_: False)
+    hub = ws.MarketBroadcastHub()
+    monkeypatch.setattr(hub, "_bus_subscribed", True)
+    cid, sub = await hub.register(Mock())
+    try:
+        await asyncio.wait_for(sub.queue.get(), 1)
+        assert fetch.await_count == 1
+        await hub.update_symbols(cid, ["000001.SH"])
+        assert not (await asyncio.wait_for(sub.queue.get(), 1))["is_live"]
+        assert fetch.await_count == 1
+        await hub.update_symbols(cid, ["688981.SH"])
+        assert (await asyncio.wait_for(sub.queue.get(), 1))["items"][0]["symbol"] == "688981.SH"
+        fetch.assert_awaited_with(["688981.SH"])
+        assert fetch.await_count == 2
+    finally:
+        await hub.unregister(cid)

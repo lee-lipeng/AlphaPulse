@@ -12,13 +12,14 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
+from datetime import datetime, time
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from loguru import logger
 
 from app.container import get_container
-from app.core.calendar import MarketSession, trading_calendar
+from app.core.calendar import CN_TZ, MarketSession, trading_calendar
 from app.core.event_bus import DomainEvent, event_bus
 from app.core.symbol import CORE_INDICES, normalize_symbol
 from app.providers.router import AllProvidersFailedError
@@ -141,37 +142,69 @@ class MarketBroadcastHub:
     async def _poll_loop(self) -> None:
         c = get_container()
         _, wake_event = self._ensure_loop_primitives()
+        loop = asyncio.get_running_loop()
+        idle_slot: tuple[str, MarketSession, bool] | None = None
+        idle_quotes: dict[str, Any] = {}
+        idle_last_attempt: dict[str, float] = {}
         try:
             while True:
                 wake_event.clear()
                 subs = list(self._clients.values())
                 if not subs:
                     break
-                union_set: set[str] = set()
-                for sub in subs:
-                    union_set.update(sub.symbols)
-                union_syms = sorted(union_set)
+                union_syms = sorted({symbol for sub in subs for symbol in sub.symbols})
+                dt = datetime.now(CN_TZ)
+                session = trading_calendar.get_session(dt)
+                is_live = trading_calendar.is_market_live(dt)
 
-                if union_syms:
+                if is_live:
+                    idle_slot = None
+                    wanted = union_syms
+                    quote_map: dict[str, Any] = {}
+                else:
+                    effective = trading_calendar.effective_data_trading_day(dt)
+                    # 15:00 收盘价和 15:30 盘后成交量是两个不同的静态快照。
+                    slot = (effective.isoformat(), session, dt.time() >= time(15, 30))
+                    if slot != idle_slot:
+                        idle_slot = slot
+                        idle_quotes.clear()
+                        idle_last_attempt.clear()
+                    now = loop.time()
+                    wanted = [
+                        s for s in union_syms
+                        if s not in idle_quotes and now - idle_last_attempt.get(s, -90.0) >= 45.0
+                    ]
+                    if len(idle_last_attempt) > 5_000:
+                        subscribed = set(union_syms)
+                        idle_quotes = {s: q for s, q in idle_quotes.items() if s in subscribed}
+                        idle_last_attempt = {
+                            s: t for s, t in idle_last_attempt.items() if s in subscribed
+                        }
+                    idle_last_attempt.update((s, now) for s in wanted)
+                    quote_map = idle_quotes
+
+                source = self._last_broadcast_source
+                if wanted:
                     try:
-                        quotes, source = await c.data_router.fetch_spot_quotes(union_syms)
+                        quotes, source = await c.data_router.fetch_spot_quotes(wanted)
+                        current_slot = trading_calendar.get_session()
+                        if current_slot != session:
+                            continue  # 响应跨时段时不把旧报价标记为新时段。
                         self._last_broadcast_source = source
-                        self._broadcast_count += 1
-                        quote_map = {q.symbol: q.model_dump(mode="json") for q in quotes}
-                        session_val = trading_calendar.get_session().value
-                        is_live_val = trading_calendar.is_market_live()
-                        for sub in list(self._clients.values()):
-                            picked = [quote_map[s] for s in sub.symbols if s in quote_map]
-                            self._enqueue_drop_oldest(
-                                sub,
-                                {
-                                    "type": "quotes",
-                                    "source": source,
-                                    "session": session_val,
-                                    "is_live": is_live_val,
-                                    "items": picked,
-                                },
-                            )
+                        rendered = {q.symbol: q.model_dump(mode="json") for q in quotes}
+                        if is_live:
+                            quote_map = rendered
+                        else:
+                            quote_map = {**idle_quotes, **rendered}
+                            if source != "memory_last_good":
+                                for q in quotes:
+                                    stamped = q.exchange_timestamp
+                                    if (
+                                        stamped is not None and stamped.tzinfo is not None
+                                        and stamped.astimezone(CN_TZ).date() == effective
+                                        and (not slot[2] or q.is_final_for(effective))
+                                    ):
+                                        idle_quotes[q.symbol] = rendered[q.symbol]
                     except AllProvidersFailedError as exc:
                         warn_msg = {"type": "warning", "message": f"行情源暂时不可用: {exc}"}
                         for sub in list(self._clients.values()):
@@ -179,13 +212,21 @@ class MarketBroadcastHub:
                     except Exception as exc:  # noqa: BLE001
                         logger.debug(f"WS 广播枢纽拉取异常: {exc}")
 
-                cur_sess = trading_calendar.get_session()
-                if trading_calendar.is_market_live():
-                    interval = 1.5
-                elif cur_sess == MarketSession.LUNCH_BREAK:
-                    interval = 10.0
-                else:
-                    interval = 20.0
+                if quote_map or not is_live:
+                    self._broadcast_count += 1
+                    for sub in list(self._clients.values()):
+                        self._enqueue_drop_oldest(
+                            sub,
+                            {
+                                "type": "quotes",
+                                "source": source,
+                                "session": session.value,
+                                "is_live": is_live,
+                                "items": [quote_map[s] for s in sub.symbols if s in quote_map],
+                            },
+                        )
+
+                interval = 1.5 if is_live else (10.0 if session == MarketSession.LUNCH_BREAK else 20.0)
                 try:
                     await asyncio.wait_for(wake_event.wait(), timeout=interval)
                 except TimeoutError:
