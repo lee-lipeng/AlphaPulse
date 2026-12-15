@@ -53,10 +53,8 @@ def lake(tmp_path: Path):
 
 
 @pytest.fixture
-def post_close(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(trading_calendar, "today_cn", lambda _=None: TRADE_DATE)
-    monkeypatch.setattr(trading_calendar, "effective_data_trading_day", lambda _=None: TRADE_DATE)
-    monkeypatch.setattr(trading_calendar, "is_post_close_of_day", lambda _=None: True)
+def post_close(freeze_market_clock):
+    freeze_market_clock(datetime(2026, 12, 14, 15, 35, tzinfo=CN_TZ))
 
 
 def test_live_tencent_star_volume_unit():

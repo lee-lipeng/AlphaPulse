@@ -39,7 +39,7 @@ from app.storage.lake import MarketDataLake
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_w1_01_ensure_daily_bars_blocks_intraday_persist_and_premarket_stampede(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, freeze_market_clock
 ) -> None:
     """盘中不得将当日未收盘半日 K 线写入 DuckDB，盘前/盘中已有昨日收盘数据时不得击穿缓存。"""
     lake = MarketDataLake(tmp_path / "lake_w101.duckdb", tmp_path / "parquet")
@@ -107,10 +107,7 @@ async def test_w1_01_ensure_daily_bars_blocks_intraday_persist_and_premarket_sta
         sync = MarketSyncService(router, lake, db, cache=cache)  # type: ignore[arg-type]
 
         # 1. 盘中（10:30）：首次拉取过滤掉 today 的半日 K 线，DuckDB 仅保留至 prev_td
-        monkeypatch.setattr("app.engines.market_sync.trading_calendar.today_cn", lambda _now=None: today)
-        monkeypatch.setattr("app.engines.market_sync.trading_calendar.is_post_close_of_day", lambda _now=None: False)
-        monkeypatch.setattr("app.engines.market_sync.trading_calendar.effective_data_trading_day", lambda _now=None: today)
-        monkeypatch.setattr("app.engines.market_sync.trading_calendar.previous_trading_day", lambda _d=None: prev_td)
+        freeze_market_clock(datetime(2026, 12, 8, 10, 30, tzinfo=CN_TZ))
 
         df_intraday, _ = await sync.ensure_daily_bars("600519.SH", limit=30)
         assert len(router.calls) == 1
@@ -125,16 +122,22 @@ async def test_w1_01_ensure_daily_bars_blocks_intraday_persist_and_premarket_sta
         assert len(df_intraday_2) == 2
 
         # 3. 盘前（08:45，effective_data_trading_day == prev_td）：直接命中本地缓存不请求外网
-        monkeypatch.setattr("app.engines.market_sync.trading_calendar.effective_data_trading_day", lambda _now=None: prev_td)
+        freeze_market_clock(datetime(2026, 12, 8, 8, 45, tzinfo=CN_TZ))
         _, src_pre = await sync.ensure_daily_bars("600519.SH", limit=30)
         assert len(router.calls) == 1
         assert src_pre == "local_duckdb"
 
-        # 4. 盘后（15:05，is_post_close_of_day == True）：放行拉取并持久化当日终盘日线
-        monkeypatch.setattr("app.engines.market_sync.trading_calendar.is_post_close_of_day", lambda _now=None: True)
-        monkeypatch.setattr("app.engines.market_sync.trading_calendar.effective_data_trading_day", lambda _now=None: today)
+        # 4. 15:05 已收盘，但盘后定价交易未结束，不能落盘当日半成品。
+        freeze_market_clock(datetime(2026, 12, 8, 15, 5, tzinfo=CN_TZ))
+        pending, source = await sync.ensure_daily_bars("600519.SH", limit=30)
+        assert len(router.calls) == 1
+        assert source == "local_duckdb"
+        assert today not in pending["trade_date"].to_list()
+
+        # 5. 15:30 定价交易结束后，才能拉取并持久化当日终盘日线。
+        freeze_market_clock(datetime(2026, 12, 8, 15, 30, tzinfo=CN_TZ))
         df_post, _ = await sync.ensure_daily_bars("600519.SH", limit=30)
-        assert len(router.calls) == 2
+        assert [end for _, end in router.calls] == [prev_td, today]
         assert lake.get_latest_trade_date("600519.SH") == today
         assert today in df_post["trade_date"].to_list()
     finally:

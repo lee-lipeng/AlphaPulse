@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.container import AppContainer
+from app.core.calendar import CN_TZ
 from app.core.config import Settings
 from app.core.plugin_manager import PluginCategory, PluginDescriptor
 from app.main import create_app
@@ -82,14 +84,24 @@ class _MockShortTermQuoteProvider(BaseDataProvider):
     async def fetch_daily_bars(
         self, symbol, start_date, end_date, is_index: bool = False, adjust: str = "qfq"
     ) -> list[DailyBar]:
-        return []
+        if not is_index:
+            return []
+        return [
+            DailyBar(
+                symbol=symbol, trade_date=day, open=close, high=close + 10,
+                low=close - 10, close=close, volume=100_000_000, amount=close * 100_000_000,
+            )
+            for day, close in [(date(2026, 11, 23), 3300.0), (date(2026, 11, 24), 3310.0)]
+            if start_date <= day <= end_date
+        ]
 
 
 @pytest.mark.asyncio
 async def test_phase2_short_term_endpoints_e2e(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, freeze_market_clock
 ) -> None:
     """验证集合竞价、异动资金、连板情绪、每日复盘与交易日志错题本端到端流程。"""
+    freeze_market_clock(datetime(2026, 11, 24, 15, 35, tzinfo=CN_TZ))
     test_settings = Settings(
         home_dir=tmp_path / "home",
         data_dir=tmp_path / "data",
@@ -98,7 +110,10 @@ async def test_phase2_short_term_endpoints_e2e(
     container = AppContainer(settings=test_settings)
     await container.startup()
 
-    # 注册高优先级 Mock 行情源，并屏蔽外部 AKShare 涨停池网络调用以保证测试毫秒级确定性
+    # 行情与指数历史只走 Mock 源，缺失数据也不能悄悄回退到真实网络。
+    for provider in container.plugin_manager.list_by_category(PluginCategory.PROVIDER):
+        container.plugin_manager.set_enabled(PluginCategory.PROVIDER, provider.plugin_id, False)
+    monkeypatch.setattr(container.short_term_engine, "_fuyao_mcp", None)
     container.plugin_manager.register(
         PluginDescriptor(
             plugin_id="mock_st",
@@ -227,7 +242,12 @@ async def test_phase2_short_term_endpoints_e2e(
             }
             assert len(sent["ladder"]) > 0
             assert len(sent["dragon_tiger"]) > 0
-            assert len(sent["history"]) >= 1
+            assert [(row["trade_date"], row["source"]) for row in sent["history"]] == [
+                ("2026-11-24", "live_eod")
+            ]
+            history = container.lake.get_sentiment_by_date(date(2026, 11, 24))
+            assert history is not None
+            assert history["score"] == sent["sentiment"]["score"]
 
             # 4. FR-12 每日复盘、笔记保存与交易日志错题本 CRUD
             r_note = await client.put(
