@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import date, datetime
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -214,27 +215,55 @@ async def query_core_indices(container: AppContainer) -> dict[str, Any]:
     return payload
 
 
+@lru_cache(maxsize=8192)
+def _security_full_pinyin(name: str) -> str:
+    from pypinyin import Style, lazy_pinyin
+
+    return "".join(ch for ch in "".join(lazy_pinyin(name, style=Style.NORMAL)).lower() if ch.isalnum())
+
+
+def _match_full_pinyin(candidates: list[Security], query: str) -> list[Security]:
+    # 精确全拼优先，其次是前缀和包含匹配；同级保留目录原有顺序。
+    matches: list[tuple[int, Security]] = []
+    for row in candidates:
+        pinyin = _security_full_pinyin(row.name)
+        if query in pinyin:
+            matches.append((0 if pinyin == query else 1 if pinyin.startswith(query) else 2, row))
+    return [row for _, row in sorted(matches, key=lambda hit: hit[0])]
+
+
 async def query_search_securities(
     container: AppContainer, q: str = "", limit: int = 20
 ) -> dict[str, Any]:
-    """全局极速证券目录检索（支持代码、中文名称或拼音首字母缩写）。"""
+    """全局证券检索：代码、中文简称、拼音首字母和全拼。"""
     keyword = q.strip()
     lim = max(1, min(int(limit), 50))
-    async with container.db.session() as sess:
-        stmt = select(Security)
+    pinyin_query = re.sub(r"[\s'-]+", "", keyword.lower())
+    use_full = re.fullmatch(r"[a-z]{2,40}", pinyin_query) is not None
+    candidates: list[Security] = []
+    async with container.db.read_session() as sess:
+        ordered = select(Security).order_by(Security.is_index.desc(), Security.code.asc())
+        stmt = ordered
         if keyword:
-            like_pat = f"%{keyword}%"
-            lower_pat = f"%{keyword.lower()}%"
             stmt = stmt.where(
                 or_(
-                    Security.symbol.ilike(like_pat),
-                    Security.code.ilike(like_pat),
-                    Security.name.ilike(like_pat),
-                    Security.pinyin_abbr.ilike(lower_pat),
+                    Security.symbol.icontains(keyword, autoescape=True),
+                    Security.code.icontains(keyword, autoescape=True),
+                    Security.name.icontains(keyword, autoescape=True),
+                    Security.pinyin_abbr.icontains(pinyin_query, autoescape=True) if use_full
+                    else Security.pinyin_abbr.icontains(keyword, autoescape=True),
                 )
             )
-        stmt = stmt.order_by(Security.is_index.desc(), Security.code.asc()).limit(lim)
-        rows = (await sess.execute(stmt)).scalars().all()
+        rows = list((await sess.execute(stmt.limit(lim))).scalars().all())
+        if use_full:
+            # 全拼的首字母一定出现在简称首字母中，先缩小需要转拼音的范围。
+            candidates = list((await sess.execute(
+                ordered.where(Security.pinyin_abbr.icontains(pinyin_query[0], autoescape=True))
+            )).scalars().all())
+
+    if candidates:
+        full_matches = await asyncio.to_thread(_match_full_pinyin, candidates, pinyin_query)
+        rows = list({row.symbol: row for row in [*rows, *full_matches]}.values())[:lim]
 
     return {
         "query": keyword,

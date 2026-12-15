@@ -44,10 +44,12 @@ async def test_api_core_endpoints_e2e(tmp_path: Path, monkeypatch: pytest.Monkey
             assert {"fuyao", "tencent", "akshare", "baostock"}.issubset(provider_ids)
 
             # 2. 拼音首字母证券检索（种子数据：gzmt -> 贵州茅台）
-            r_search = await client.get("/api/v1/market/search", params={"q": "gzmt"})
-            assert r_search.status_code == 200
-            items = r_search.json()["items"]
-            assert any(item["symbol"] == "600519.SH" for item in items)
+            for keyword in ("600519", "茅台", "GZMT", "guizhoumaotai", "gui zhou mao tai", "maotai"):
+                r_search = await client.get("/api/v1/market/search", params={"q": keyword})
+                assert r_search.status_code == 200
+                assert any(item["symbol"] == "600519.SH" for item in r_search.json()["items"]), keyword
+            literal = await client.get("/api/v1/market/search", params={"q": "%"})
+            assert literal.json()["items"] == []
 
             # 3. 推送渠道类型列表（飞书排第一位）
             r_types = await client.get("/api/v1/notify/types")

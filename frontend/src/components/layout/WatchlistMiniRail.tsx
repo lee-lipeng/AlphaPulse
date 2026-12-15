@@ -6,13 +6,13 @@
 
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Eye, Plus, ShieldAlert, X } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
+import { Eye, ShieldAlert, X } from "lucide-react";
 import { preferSocketQuote, useMarketSocket } from "../../hooks/useMarketSocket";
 import { api } from "../../lib/api";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { useQuickPeek } from "../../stores/quickPeek";
-import { toast } from "../../stores/toast";
+import { WatchlistAddForm } from "../widgets/WatchlistAddForm";
 import { Segmented, TickCell } from "../ui/primitives";
 
 interface Props {
@@ -22,11 +22,8 @@ interface Props {
 
 export function WatchlistMiniRail({ open, onClose }: Props) {
   const navigate = useNavigate();
-  const queryClient = useQueryClient();
   const openPeek = useQuickPeek((s) => s.openPeek);
   const [tab, setTab] = useState<"watch" | "portfolio">("watch");
-  const [quickCode, setQuickCode] = useState("");
-  const [adding, setAdding] = useState(false);
 
   const watchQuery = useQuery({
     queryKey: ["watchlist"],
@@ -60,23 +57,6 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
   const peekWatchList = watchItems.map((w) => ({ symbol: w.symbol, name: w.name }));
   const peekPfList = positions.map((p) => ({ symbol: p.symbol, name: p.name }));
 
-  const handleQuickAdd = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const code = quickCode.trim();
-    if (!code || adding) return;
-    setAdding(true);
-    try {
-      await api.addWatchlist({ symbol: code, group_name: "核心观察" });
-      setQuickCode("");
-      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
-      toast.ok(`已添加 ${code.toUpperCase()} 至自选`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "添加自选失败");
-    } finally {
-      setAdding(false);
-    }
-  };
-
   return (
     <aside
       aria-label="自选与持仓盯盘窄边栏"
@@ -106,31 +86,16 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
 
       {/* 自选快捷行内录入 */}
       {tab === "watch" && (
-        <form onSubmit={handleQuickAdd} className="flex items-center gap-1.5 border-b border-line px-2.5 py-2">
-          <input
-            type="text"
-            value={quickCode}
-            onChange={(e) => setQuickCode(e.target.value)}
-            placeholder="输入代码如 600519 快速加入…"
-            className="input input-sm flex-1"
-          />
-          <button
-            type="submit"
-            disabled={adding || !quickCode.trim()}
-            className="btn btn-sm btn-primary btn-icon shrink-0"
-            title="加入自选"
-            aria-label="加入自选"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-        </form>
+        <div className="border-b border-line px-2.5 py-2">
+          <WatchlistAddForm groupName="核心观察" compact />
+        </div>
       )}
 
       <div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
         {tab === "watch" ? (
           watchItems.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-faint">
-              暂无自选股，可在上方输入框直接键入代码添加
+              暂无自选股，可在上方搜索证券后添加
             </div>
           ) : (
             watchItems.map((w) => {

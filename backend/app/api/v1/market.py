@@ -125,7 +125,7 @@ async def get_batch_quotes(
 
 @router.get("/search")
 async def search_securities(
-    q: str = Query("", description="支持代码、中文名称或拼音首字母缩写，如 gzmt / 600519 / 茅台"),
+    q: str = Query("", description="支持代码、中文名称或拼音首字母或全拼，如 gzmt / guizhoumaotai / 600519 / 茅台"),
     limit: int = Query(20, ge=1, le=50),
 ) -> dict[str, Any]:
     """全局极速证券搜索接口（服务于 Ctrl+K 命令面板与自选添加）。"""

@@ -347,7 +347,93 @@ async def mobile(b):
         await p.close()
 
 
-TESTS = (review, missing_review, switch, sizer, socket, settings, mobile)
+async def watchlist_search(b):
+    class SearchQA(QA):
+        async def req(self, route):
+            url = urlparse(route.request.url)
+            if url.path.endswith("/watchlist") and route.request.method == "GET":
+                return await route.fulfill(json={"quote_source": "QA", "items": [
+                    dict(id=81, symbol="300750.SZ", name="宁德时代", group_name="核心观察"),
+                    dict(id=82, symbol="600036.SH", name="招商银行", group_name="其他分组"),
+                ]})
+            if url.path.endswith("/watchlist") and route.request.method == "POST":
+                payload = route.request.post_data_json
+                self.writes.append((url.path, payload))
+                return await route.fulfill(json=dict(id=3, symbol=payload["symbol"], name=payload["name"]))
+            if url.path.endswith("/watchlist/import"):
+                return await route.fulfill(json=dict(
+                    group_name="核心观察", parsed_count=1, added_count=1, skipped_count=0,
+                ))
+            if url.path.endswith("/market/search"):
+                key = parse_qs(url.query).get("q", [""])[0]
+                a = dict(sec(A), name="贵州茅台", pinyin_abbr="gzmt")
+                bank = dict(sec(B), name="平安银行", pinyin_abbr="payh")
+                index = dict(sec("000001.SH"), name="上证指数", is_index=True)
+                rows = {
+                    "茅台": [a], "gzmt": [a], "guizhoumaotai": [a],
+                    "600519": [a], "000001": [index, bank],
+                }.get(key, [])
+                return await route.fulfill(json={"query": key, "items": rows})
+            return await super().req(route)
+
+    m = SearchQA()
+    p = await m.setup(b, "/")
+    search = p.get_by_role("combobox", name="添加自选证券", exact=True)
+    add = p.get_by_role("button", name="添加", exact=True)
+    await expect(p.get_by_text("自选观察", exact=True)).to_be_visible()
+    await expect(p.get_by_role("row", name=re.compile("宁德时代"))).to_be_visible()
+    await expect(p.get_by_role("row", name=re.compile("招商银行"))).to_be_visible()
+    await expect(p.get_by_text(re.compile("核心观察|其他分组"))).to_have_count(0)
+    for fmt in ("ebk", "csv"):
+        href = await p.get_by_role("link", name="." + fmt, exact=True).get_attribute("href")
+        assert parse_qs(urlparse(href).query) == {"fmt": [fmt]}
+    await p.get_by_role("button", name="导入", exact=True).click()
+    await expect(p.get_by_placeholder("目标分组名")).to_have_count(0)
+    await p.get_by_placeholder(re.compile("或直接粘贴")).fill("600519")
+    await p.get_by_role("button", name="解析并导入").click()
+    await expect(p.get_by_text(re.compile("自选导入完成"))).to_be_visible()
+    await expect(p.get_by_text(re.compile("核心观察|其他分组"))).to_have_count(0)
+    for key in ("茅台", "gzmt", "guizhoumaotai", "600519"):
+        await search.fill(key)
+        await expect(p.get_by_role("option", name=re.compile("贵州茅台.*600519"))).to_be_visible()
+        await expect(add).to_be_enabled()
+    await search.fill("没有此股")
+    await expect(p.get_by_text("没有匹配的证券", exact=True)).to_be_visible()
+    await expect(add).to_be_disabled()
+    assert not m.payloads("/watchlist")
+
+    await search.fill("000001")
+    await expect(p.get_by_role("option", name=re.compile("平安银行"))).to_be_visible()
+    await expect(add).to_be_disabled()
+    await search.press("ArrowDown")
+    await search.press("ArrowDown")
+    await search.press("Enter")
+    await expect(search).to_have_value("平安银行 · 000001.SZ")
+    async with p.expect_response(lambda r: r.url.endswith("/watchlist") and r.request.method == "POST"):
+        await add.click()
+    await expect(p.get_by_text(re.compile("已将.*平安银行.*加入自选观察"))).to_be_visible()
+    await expect(p.get_by_text(re.compile("核心观察|其他分组"))).to_have_count(0)
+    assert m.payloads("/watchlist")[0] == {
+        "symbol": B, "name": "平安银行", "group_name": "核心观察",
+    }
+
+    await p.keyboard.press("]")
+    rail = p.get_by_role("combobox", name="窄栏添加自选证券", exact=True)
+    await rail.fill("gzmt")
+    await p.get_by_role("option", name=re.compile("贵州茅台")).click()
+    async with p.expect_response(lambda r: r.url.endswith("/watchlist") and r.request.method == "POST"):
+        await p.get_by_role("button", name="窄栏加入自选").click()
+    assert m.payloads("/watchlist")[1]["symbol"] == A
+
+    await p.keyboard.press("Control+k")
+    palette = p.get_by_role("dialog").get_by_role("combobox")
+    await palette.fill("guizhoumaotai")
+    await expect(p.get_by_role("dialog").get_by_role("option", name=re.compile("贵州茅台"))).to_be_visible()
+    assert not m.errors, m.errors
+    await p.close()
+
+
+TESTS = (review, missing_review, switch, sizer, socket, settings, mobile, watchlist_search)
 
 
 async def run():

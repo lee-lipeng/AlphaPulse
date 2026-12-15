@@ -8,15 +8,13 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
 import { CornerDownLeft, Loader2, Search, X } from "lucide-react";
-import { api } from "../../lib/api";
+import { useSecuritySearch } from "../../hooks/useSecuritySearch";
 import { boardLabel } from "../../lib/format";
 import { useFocusTrap, useOverlayDismiss } from "../../stores/overlayStack";
 import { useRecents } from "../../stores/recents";
 import { useSettings } from "../../stores/settings";
 import { toast } from "../../stores/toast";
-import type { SecuritySearchItem } from "../../types/market";
 import { Kbd } from "../ui/Tooltip";
 import type { NavItem } from "./navConfig";
 
@@ -67,7 +65,6 @@ export function CommandPalette({
   const userMovedRef = useRef(false);
 
   const [query, setQuery] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
 
   const recentSecurities = useRecents((s) => s.securities);
@@ -83,25 +80,12 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) {
       setQuery("");
-      setDebouncedQuery("");
       setActiveIdx(0);
       userMovedRef.current = false;
     }
   }, [open]);
 
-  useEffect(() => {
-    const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 85);
-    return () => window.clearTimeout(t);
-  }, [query]);
-
-  const { data: searchRes, isFetching } = useQuery({
-    queryKey: ["security-search", debouncedQuery],
-    queryFn: ({ signal }) => api.searchSecurities(debouncedQuery, 12, { signal }),
-    enabled: open && debouncedQuery.length > 0,
-    staleTime: 60_000,
-  });
-
-  const results: SecuritySearchItem[] = debouncedQuery ? searchRes?.items || [] : [];
+  const { results, isFetching } = useSecuritySearch(query, open);
 
   const allCommands = useMemo(() => {
     const cmds: Array<{

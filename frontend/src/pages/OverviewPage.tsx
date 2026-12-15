@@ -15,6 +15,7 @@ import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import { CommandDeckHero } from "../components/widgets/CommandDeckHero";
 import { MarketCycleResonanceCard } from "../components/widgets/MarketCycleResonanceCard";
 import { MarketDeepInsightCard } from "../components/widgets/MarketDeepInsightCard";
+import { WatchlistAddForm } from "../components/widgets/WatchlistAddForm";
 import {
   AutoRefreshControl,
   Button,
@@ -47,7 +48,7 @@ import {
   priceDigitsOf,
   trendClass,
 } from "../lib/format";
-import { validatePositionInput, validateSymbolCode } from "../lib/validation";
+import { validatePositionInput } from "../lib/validation";
 import { scheduleUndoable, toast } from "../stores/toast";
 import type { WatchlistEntry } from "../types/market";
 
@@ -112,14 +113,10 @@ export function OverviewPage() {
 
   const [distTab, setDistTab] = useState<"full" | "indices">("full");
   const [lowerDeckTab, setLowerDeckTab] = useState<"watch" | "portfolio" | "all">("watch");
-  const [groupFilter, setGroupFilter] = useState<string>("ALL");
   const [syncingEod, setSyncingEod] = useState(false);
 
-  const [newSymbol, setNewSymbol] = useState("");
-  const [addingWatch, setAddingWatch] = useState(false);
   const [showWatchImport, setShowWatchImport] = useState(false);
   const [watchImportText, setWatchImportText] = useState("");
-  const [watchImportGroup, setWatchImportGroup] = useState("核心观察");
   const [importingWatch, setImportingWatch] = useState(false);
   const watchFileRef = useRef<HTMLInputElement | null>(null);
 
@@ -229,26 +226,6 @@ export function OverviewPage() {
     [watchlist, ws.quotes]
   );
 
-  const groupOptions = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const w of liveWatchlist) {
-      const g = w.group_name || "默认分组";
-      counts.set(g, (counts.get(g) || 0) + 1);
-    }
-    return [
-      { value: "ALL", label: `全部 (${liveWatchlist.length})` },
-      ...Array.from(counts.entries()).map(([g, cnt]) => ({
-        value: g,
-        label: `${g} (${cnt})`,
-      })),
-    ];
-  }, [liveWatchlist]);
-
-  const groupFilteredWatchlist = useMemo(() => {
-    if (groupFilter === "ALL") return liveWatchlist;
-    return liveWatchlist.filter((w) => (w.group_name || "默认分组") === groupFilter);
-  }, [liveWatchlist, groupFilter]);
-
   const sortExtractors = useMemo<
     Record<WatchSortField, (row: WatchlistEntry) => number | null | undefined>
   >(
@@ -263,7 +240,7 @@ export function OverviewPage() {
   );
 
   const { sortedRows, sortKey, sortDir, toggleSort } = useTableSort(
-    groupFilteredWatchlist,
+    liveWatchlist,
     sortExtractors,
     null,
     "desc",
@@ -271,8 +248,8 @@ export function OverviewPage() {
   );
 
   const maxAmount = useMemo(
-    () => Math.max(1, ...groupFilteredWatchlist.map((r) => r.quote?.amount || 0)),
-    [groupFilteredWatchlist]
+    () => Math.max(1, ...liveWatchlist.map((r) => r.quote?.amount || 0)),
+    [liveWatchlist]
   );
 
   const maxBucketCount = useMemo(
@@ -301,38 +278,16 @@ export function OverviewPage() {
     ]);
   };
 
-  const handleAddWatchlist = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const symErr = validateSymbolCode(newSymbol);
-    if (symErr) {
-      toast.error(symErr);
-      return;
-    }
-    setAddingWatch(true);
-    try {
-      const targetGroup = groupFilter !== "ALL" ? groupFilter : "核心观察";
-      const res = await api.addWatchlist({ symbol: newSymbol.trim(), group_name: targetGroup });
-      setNewSymbol("");
-      await watchlistQuery.refetch();
-      toast.ok(`已将 ${res.name} (${res.symbol}) 加入「${targetGroup}」`);
-    } catch (err) {
-      toast.error((err as Error).message || "添加自选失败");
-    } finally {
-      setAddingWatch(false);
-    }
-  };
-
   const handleBatchImportWatchlist = async (payload: {
     raw_text?: string;
     content_base64?: string;
   }) => {
     setImportingWatch(true);
     try {
-      const grp = watchImportGroup.trim() || (groupFilter !== "ALL" ? groupFilter : "核心观察");
-      const res = await api.importWatchlistBatch({ ...payload, group_name: grp });
+      const res = await api.importWatchlistBatch({ ...payload, group_name: "核心观察" });
       await watchlistQuery.refetch();
       toast.ok(
-        `自选导入完成：识别 ${res.parsed_count} 只，新增 ${res.added_count} 只至「${res.group_name}」（跳过重复 ${res.skipped_count}）`
+        `自选导入完成：识别 ${res.parsed_count} 只，新增 ${res.added_count} 只（跳过重复 ${res.skipped_count}）`
       );
       setWatchImportText("");
       setShowWatchImport(false);
@@ -671,34 +626,9 @@ export function OverviewPage() {
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
         <section className="@container panel xl:col-span-8">
           <div className="panel-head flex-wrap gap-2 py-1.5">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <span className="panel-title">自选观察</span>
-              {groupOptions.length > 1 && (
-                <Segmented
-                  size="sm"
-                  ariaLabel="自选分组筛选"
-                  value={groupFilter}
-                  onChange={setGroupFilter}
-                  options={groupOptions}
-                />
-              )}
-            </div>
+            <span className="panel-title">自选观察</span>
             <div className="flex flex-wrap items-center gap-1.5">
-              <form onSubmit={(e) => void handleAddWatchlist(e)} className="flex items-center gap-1.5">
-                <Input
-                  controlSize="sm"
-                  mono
-                  value={newSymbol}
-                  onChange={(e) => setNewSymbol(e.target.value)}
-                  placeholder="代码如 600519 / 510300"
-                  aria-label="添加自选证券代码"
-                  className="w-44"
-                />
-                <Button type="submit" size="sm" variant="primary" loading={addingWatch}>
-                  {!addingWatch && <Plus className="h-3.5 w-3.5" />}
-                  添加
-                </Button>
-              </form>
+              <WatchlistAddForm groupName="核心观察" />
               <Button
                 size="sm"
                 variant={showWatchImport ? "primary" : "default"}
@@ -709,7 +639,7 @@ export function OverviewPage() {
                 导入
               </Button>
               <a
-                href={api.getWatchlistExportUrl("ebk", groupFilter)}
+                href={api.getWatchlistExportUrl("ebk")}
                 download="alphapulse_watchlist.ebk"
                 className="inline-flex h-7 items-center gap-1 rounded-[3px] border border-line bg-surface px-2 text-xs text-fg transition-colors hover:border-accent hover:text-fg-strong"
                 title="导出当前自选为通达信 .ebk 板块文件"
@@ -718,7 +648,7 @@ export function OverviewPage() {
                 .ebk
               </a>
               <a
-                href={api.getWatchlistExportUrl("csv", groupFilter)}
+                href={api.getWatchlistExportUrl("csv")}
                 download="alphapulse_watchlist.csv"
                 className="inline-flex h-7 items-center gap-1 rounded-[3px] border border-line bg-surface px-2 text-xs text-muted transition-colors hover:border-accent hover:text-fg-strong"
                 title="导出当前自选为带预警价的 CSV 表格"
@@ -735,13 +665,6 @@ export function OverviewPage() {
                   批量导入自选（支持通达信 .ebk / 同花顺文本 / CSV / 自由粘贴 6 位代码）
                 </span>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Input
-                    controlSize="sm"
-                    value={watchImportGroup}
-                    onChange={(e) => setWatchImportGroup(e.target.value)}
-                    placeholder="目标分组名"
-                    className="w-28"
-                  />
                   <input
                     ref={watchFileRef}
                     type="file"
