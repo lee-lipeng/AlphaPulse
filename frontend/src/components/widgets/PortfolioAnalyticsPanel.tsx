@@ -439,7 +439,11 @@ export function PortfolioAnalyticsPanel() {
             </div>
             <div className="rounded-[3px] border border-line bg-canvas p-2">
               <div className="text-2xs text-faint">最大回撤 / 夏普</div>
-              <div className="num mt-0.5 text-base font-semibold text-danger">
+              <div
+                className={`num mt-0.5 text-base font-semibold ${
+                  s.max_drawdown_pct != null && s.max_drawdown_pct !== 0 ? "text-down" : "text-muted"
+                }`}
+              >
                 {fmtFixed(s.max_drawdown_pct, 2, "", "%")}
               </div>
               <div className="num text-2xs text-muted">
@@ -491,7 +495,11 @@ export function PortfolioAnalyticsPanel() {
             </div>
             <div className="rounded-[3px] border border-line bg-canvas p-2">
               <div className="text-2xs text-faint">平均最大浮盈 (MFE)</div>
-              <div className="num mt-0.5 text-base font-semibold text-ok">
+              <div
+                className={`num mt-0.5 text-base font-semibold ${
+                  s.avg_mfe_pct != null && s.avg_mfe_pct !== 0 ? trendClass(s.avg_mfe_pct) : "text-muted"
+                }`}
+              >
                 {fmtFixed(s.avg_mfe_pct, 2, "+", "%")}
               </div>
               <div className="text-2xs text-faint">衡量止盈留存效率</div>
@@ -558,6 +566,67 @@ export function PortfolioAnalyticsPanel() {
                 </table>
               </div>
             )}
+
+            {/* P2：个人交易 × 市场环境交叉归因（情绪 / 宽度 / 全球 VIX） */}
+            {data?.environment_attribution &&
+              (data.environment_attribution.sentiment_regime.length > 0 ||
+                data.environment_attribution.breadth_regime.length > 0 ||
+                data.environment_attribution.global_vix_regime.length > 0) && (
+                <div className="pt-1">
+                  <div className="mb-1 text-2xs font-medium text-muted">
+                    市场环境交叉归因（情绪 / 宽度 / 全球 VIX）
+                  </div>
+                  <table className="dt w-full text-2xs">
+                    <thead>
+                      <tr>
+                        <th>环境分区</th>
+                        <th className="text-right">笔数</th>
+                        <th className="text-right">胜率</th>
+                        <th className="text-right">均收益</th>
+                        <th className="text-right">累计盈亏</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {[
+                        ...data.environment_attribution.sentiment_regime.map((r) => ({ ...r, _dim: "sent" })),
+                        ...data.environment_attribution.breadth_regime.map((r) => ({ ...r, _dim: "breadth" })),
+                        ...data.environment_attribution.global_vix_regime.map((r) => ({ ...r, _dim: "vix" })),
+                      ].map((r) => (
+                        <tr key={`env-${r._dim}-${r.label}`}>
+                          <td>{r.label}</td>
+                          <td className="num text-right">{r.trades}</td>
+                          <td
+                            className={`num text-right ${
+                              r.win_rate_pct >= 60
+                                ? "text-up"
+                                : r.win_rate_pct <= 40
+                                  ? "text-down"
+                                  : ""
+                            }`}
+                          >
+                            {fmtFixed(r.win_rate_pct, 0, "", "%")}
+                          </td>
+                          <td className={`num text-right ${trendClass(r.avg_pnl_pct ?? 0)}`}>
+                            {fmtFixed(
+                              r.avg_pnl_pct,
+                              1,
+                              (r.avg_pnl_pct ?? 0) >= 0 ? "+" : "",
+                              "%"
+                            )}
+                          </td>
+                          <td className={`num text-right ${trendClass(r.total_pnl_yuan ?? 0)}`}>
+                            {fmtFixed(
+                              r.total_pnl_yuan,
+                              0,
+                              (r.total_pnl_yuan ?? 0) >= 0 ? "+" : ""
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
           </div>
         </div>
 

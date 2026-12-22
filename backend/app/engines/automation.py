@@ -134,6 +134,92 @@ BUILTIN_STRUCTURAL_RULES: list[dict[str, Any]] = [
         "cooldown_minutes": 120,
         "note": "中金所 IF/IM 前20机构单日净空单暴增 >= 3000 手",
     },
+    # 全球宏观黑天鹅预警规则（支持 24×5 全球巡检，独立冷却防刷屏）
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "macro_hy_oas_surge",
+        "threshold": 5.0,
+        "cooldown_minutes": 360,
+        "note": "美国高收益债信用利差 HY OAS >= 5.0% 或 5 日急扩 >= 45bp（信用危机警报）",
+    },
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "macro_sahm_recession",
+        "threshold": 0.5,
+        "cooldown_minutes": 1440,
+        "note": "美国萨姆规则衰退指标 >= 0.50pp（劳动力市场非线性衰退红线）",
+    },
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "macro_real_yield_shock",
+        "threshold": 2.4,
+        "cooldown_minutes": 360,
+        "note": "美债 10Y 实际利率 DFII10 >= 2.40% 或 20 日急升 >= 28bp（科技成长杀估值预警）",
+    },
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "macro_liquidity_drain",
+        "threshold": -250.0,
+        "cooldown_minutes": 360,
+        "note": "美元净流动性 4 周骤降 >= 250B 或美联储贴现窗口/SRF 紧急救助脉冲",
+    },
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "macro_vix_stress",
+        "threshold": 28.0,
+        "cooldown_minutes": 240,
+        "note": "CBOE 恐慌指数 VIX 突破 28.0（全球波动率冲击警报）",
+    },
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "macro_cnh_stress",
+        "threshold": 0.8,
+        "cooldown_minutes": 240,
+        "note": "离岸人民币 USD/CNH 单日急贬 >= 0.80%（跨境资金与港A承压预警）",
+    },
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "macro_yen_carry_unwind",
+        "threshold": 75.0,
+        "cooldown_minutes": 360,
+        "note": "日元套息交易脆弱度 >= 75 或极端拥挤平仓（跨资产无差别去杠杆冲击警报）",
+    },
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "macro_fedwatch_repricing",
+        "threshold": 25.0,
+        "cooldown_minutes": 360,
+        "note": "自研 FedWatch 未来 12M 利率路径 7 日鹰鸽再定价突变 >= 25bp",
+    },
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "macro_open_rai_extreme",
+        "threshold": 1.5,
+        "cooldown_minutes": 720,
+        "note": "Open-RAI 风险偏好触及极值（<-1.5 极度恐慌左侧黄金窗口 或 >+1.5 拥挤回落警报）",
+    },
+    # P1 跨模块六层资金共振与事件护栏复合预警规则
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "cross_bottom_institutional_resonance",
+        "threshold": 1.0,
+        "cooldown_minutes": 360,
+        "note": "跨层底部共振：短线情绪冰点但国家队宽基 ETF 与期权/中金所机构同步托底转多",
+    },
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "cross_top_distribution_divergence",
+        "threshold": 1.0,
+        "cooldown_minutes": 240,
+        "note": "跨层高位背离：短线亢奋但衍生品机构加空/负Gamma或全球宏观显著转冷，防高位派发",
+    },
+    {
+        "symbol": "GLOBAL",
+        "rule_type": "cross_event_risk_guard",
+        "threshold": 20.0,
+        "cooldown_minutes": 360,
+        "note": "高危事件护栏触发（24h重磅央行/通胀日历 + 交割日 + 持仓红灯公告叠加仓位折扣 >= 20%）",
+    },
 ]
 
 DEFAULT_AUTOMATION_CONFIG: dict[str, Any] = {
@@ -145,6 +231,7 @@ DEFAULT_AUTOMATION_CONFIG: dict[str, Any] = {
     "intervention_threshold": 70.0,
     "daily_review_enabled": True,
     "daily_review_time": "15:35",
+    "macro_black_swan_enabled": True,
 }
 
 
@@ -165,6 +252,7 @@ class AutomationAlertEngine:
         intraday_engine: IntradayStrategyEngine | None = None,
         options_engine: OptionsDerivativesEngine | None = None,
         trade_advisor: TradeAdvisorEngine | None = None,
+        global_macro_engine: Any | None = None,
     ) -> None:
         self._router = router
         self._db = db
@@ -178,6 +266,8 @@ class AutomationAlertEngine:
         self._intraday = intraday_engine
         self._options = options_engine
         self._trade_advisor = trade_advisor
+        self._global_macro = global_macro_engine
+        self._fusion: Any | None = None
         self._last_runs: dict[str, str] = {}
         # OPT-26：追踪持仓股连续有效跌破 VWAP -1.5% 的起始时刻（>= 10 分钟才触发，跨日自动清空）
         self._below_vwap_since: dict[str, datetime] = {}
@@ -346,7 +436,7 @@ class AutomationAlertEngine:
                     "note": r.note,
                 }
                 for r in rules
-                if r.symbol == "*"
+                if r.symbol in ("*", "GLOBAL")
             ],
         }
 
@@ -410,6 +500,8 @@ class AutomationAlertEngine:
             clean_sym = "*"
         elif raw_sym.upper() == "MARKET":
             clean_sym = "MARKET"
+        elif raw_sym.upper() == "GLOBAL":
+            clean_sym = "GLOBAL"
         else:
             clean_sym = normalize_symbol(raw_sym).standard
         now_dt = datetime.now(UTC)
@@ -460,7 +552,7 @@ class AutomationAlertEngine:
             row = await sess.scalar(select(AlertRule).where(AlertRule.id == rule_id))
             if row is None:
                 return False
-            if row.symbol == "*" and any(b["rule_type"] == row.rule_type for b in BUILTIN_STRUCTURAL_RULES):
+            if row.symbol in ("*", "GLOBAL") and any(b["rule_type"] == row.rule_type for b in BUILTIN_STRUCTURAL_RULES):
                 row.enabled = False
                 row.updated_at = datetime.now(UTC)
                 return True
@@ -1458,3 +1550,96 @@ class AutomationAlertEngine:
         results = await self._short_term.push_review_notification(self._web_base)
         self._last_runs["daily_review"] = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
         return {"job": "daily_review", "results": results}
+
+    async def run_global_macro_black_swan_alerts(
+        self,
+        *,
+        push: bool = True,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """执行 6 项全球宏观黑天鹅红线巡检并按规则冷却去重推送至社交渠道（topic: `macro.black_swan`）。"""
+        now_cn = datetime.now(CN_TZ)
+        if self._global_macro is None:
+            return {"job": "global_macro_black_swan", "skipped": True, "reason": "GlobalMacroEngine 未装配", "alerts": []}
+
+        cfg = await self.get_config()
+        if not force and push and not cfg.get("macro_black_swan_enabled", True):
+            return {"job": "global_macro_black_swan", "skipped": True, "reason": "全局宏观黑天鹅推送已关闭", "alerts": []}
+
+        ov = await self._global_macro.get_overview(include_live_anchors=True, auto_bootstrap=False)
+        alerts: list[dict[str, Any]] = list(ov.get("black_swan_alerts") or [])
+        # P1：叠加六层跨市场共振与事件护栏复合预警
+        if self._fusion is not None:
+            try:
+                cl_res = await self._fusion.get_cross_layer_resonance()
+                for c_al in self._fusion.evaluate_cross_layer_alerts(cl_res):
+                    alerts.append(
+                        {
+                            "rule_type": c_al["rule_type"],
+                            "severity": "P0" if c_al.get("severity") == "high" else "P1",
+                            "title": c_al["title"],
+                            "metric": cl_res.get("regime_label", "跨层共振"),
+                            "threshold": "多维跨层复合红线",
+                            "impact": f"{c_al.get('detail', '')} {c_al.get('action', '')}".strip(),
+                        }
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"跨层复合预警评估降级: {exc}")
+        rules = await self._ensure_builtin_alert_rules()
+        rule_by_type = {r.rule_type: r for r in rules if r.symbol == "GLOBAL"}
+
+        dispatched: list[dict[str, Any]] = []
+        for item in alerts:
+            rtype = str(item.get("rule_type") or "")
+            rule_obj = rule_by_type.get(rtype)
+            if rule_obj is not None and not rule_obj.enabled and not force:
+                continue
+            if not push:
+                continue
+            if rule_obj is not None and not force:
+                can_fire = await self._check_and_mark_rule_cooldown(
+                    symbol="GLOBAL",
+                    rule_type=rtype,
+                    cooldown_minutes=int(rule_obj.cooldown_minutes or 360),
+                    threshold=float(rule_obj.threshold or 0.0),
+                    note=str(rule_obj.note or ""),
+                )
+                if not can_fire:
+                    continue
+            priority = NotifyPriority.P0 if item.get("severity") == "P0" else NotifyPriority.P1
+            payload = NotificationPayload(
+                topic="macro.black_swan",
+                priority=priority,
+                title=f"🌍 全球宏观黑天鹅预警：{item['title']}",
+                summary=f"{item['metric']}（红线：{item['threshold']}）",
+                metrics=[
+                    MetricItem(label="风险指标", value=str(item["metric"]), trend="down"),
+                    MetricItem(label="风控红线", value=str(item["threshold"]), trend="warn"),
+                    MetricItem(
+                        label="全球风险温度",
+                        value=f"{(ov.get('banner') or {}).get('risk_temperature', '-')}/100",
+                        trend="down",
+                    ),
+                ],
+                markdown_body=(
+                    f"**触发指标**：{item['metric']}\n\n"
+                    f"**风控红线**：{item['threshold']}\n\n"
+                    f"**跨市场影响与应对**：{item['impact']}\n\n"
+                    f"**当前宏观总定调**：{(ov.get('banner') or {}).get('cio_headline', '')}"
+                ),
+                tags=["全球宏观", "黑天鹅预警", str(item.get("severity") or "P1")],
+                action_url=f"{self._web_base}/global-macro",
+                action_label="打开全球宏观分析驾驶舱",
+            )
+            res = await self._notifier.dispatch(payload)
+            dispatched.append({"rule_type": rtype, "title": item["title"], "channels": res})
+
+        self._last_runs["global_macro_black_swan"] = now_cn.strftime("%Y-%m-%d %H:%M:%S")
+        return {
+            "job": "global_macro_black_swan",
+            "as_of": now_cn.strftime("%Y-%m-%d %H:%M:%S"),
+            "alert_count": len(alerts),
+            "alerts": alerts,
+            "pushed_count": len(dispatched),
+            "dispatched": dispatched,
+        }

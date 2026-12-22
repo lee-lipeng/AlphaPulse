@@ -41,6 +41,10 @@ _ALLOWED_LAKE_TABLES: frozenset[str] = frozenset(
         "daily_valuation_snapshot",
         "capital_flow_daily",
         "macro_market_daily",
+        "global_macro_series",
+        "cftc_cot_weekly",
+        "global_rate_path_snapshots",
+        "global_economic_calendar",
         "auction_ticks",
         "option_daily_stats",
         "cffex_inst_positions",
@@ -329,6 +333,80 @@ class MarketDataLake:
                 CREATE TABLE IF NOT EXISTS lake_meta (
                     key   VARCHAR PRIMARY KEY,
                     value VARCHAR NOT NULL
+                );
+                """
+            )
+            # 全球宏观经济分析模块（Phase 1 MVP + Phase 2 预留表结构，支持 Point-in-Time release_date 防前视偏差）
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS global_macro_series (
+                    series_id    VARCHAR NOT NULL,
+                    obs_date     DATE    NOT NULL,
+                    value        DOUBLE  NOT NULL,
+                    release_date DATE,
+                    region       VARCHAR DEFAULT 'GLOBAL',
+                    category     VARCHAR DEFAULT 'macro',
+                    frequency    VARCHAR DEFAULT 'daily',
+                    unit         VARCHAR DEFAULT '',
+                    source       VARCHAR DEFAULT '',
+                    updated_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (series_id, obs_date)
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cftc_cot_weekly (
+                    report_type       VARCHAR NOT NULL,
+                    market_code       VARCHAR NOT NULL,
+                    report_date       DATE    NOT NULL,
+                    market_name       VARCHAR DEFAULT '',
+                    asset_class       VARCHAR DEFAULT '',
+                    open_interest     DOUBLE  DEFAULT 0.0,
+                    asset_mgr_net     DOUBLE,
+                    lev_funds_net     DOUBLE,
+                    dealer_net        DOUBLE,
+                    managed_money_net DOUBLE,
+                    net_chg_1w        DOUBLE,
+                    cot_pctile_52w    DOUBLE,
+                    cot_zscore_156w   DOUBLE,
+                    source            VARCHAR DEFAULT 'cftc',
+                    PRIMARY KEY (report_type, market_code, report_date)
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS global_rate_path_snapshots (
+                    snapshot_date  DATE    NOT NULL,
+                    central_bank   VARCHAR NOT NULL,
+                    meeting_date   DATE    NOT NULL,
+                    current_rate   DOUBLE,
+                    implied_rate   DOUBLE,
+                    prob_cut_50bp  DOUBLE,
+                    prob_cut_25bp  DOUBLE,
+                    prob_hold      DOUBLE,
+                    prob_hike_25bp DOUBLE,
+                    cum_change_bp  DOUBLE,
+                    source         VARCHAR DEFAULT '',
+                    PRIMARY KEY (snapshot_date, central_bank, meeting_date)
+                );
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS global_economic_calendar (
+                    event_id    VARCHAR PRIMARY KEY,
+                    event_time  VARCHAR NOT NULL,
+                    country     VARCHAR DEFAULT '',
+                    event_name  VARCHAR NOT NULL,
+                    importance  VARCHAR DEFAULT 'B',
+                    previous    DOUBLE,
+                    consensus   DOUBLE,
+                    actual      DOUBLE,
+                    surprise_z  DOUBLE,
+                    source      VARCHAR DEFAULT '',
+                    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 );
                 """
             )
@@ -1479,6 +1557,493 @@ class MarketDataLake:
         return out
 
     # =========================================================================
+    # 全球宏观经济分析模块时序与财经日历读写（Point-in-Time）
+    # =========================================================================
+    def upsert_global_macro_series(self, rows: list[dict[str, Any]]) -> int:
+        """幂等写入全球宏观通用时序窄表（带 release_date 发布日防前视偏差）。"""
+        if not rows:
+            return 0
+        dedup: dict[tuple[str, date], tuple[Any, ...]] = {}
+        for r in rows:
+            sid = str(r.get("series_id") or "").strip()
+            obs = r.get("obs_date")
+            val = r.get("value")
+            if not sid or obs is None or val is None:
+                continue
+            if isinstance(obs, str):
+                try:
+                    obs = date.fromisoformat(obs[:10])
+                except ValueError:
+                    continue
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(fval):
+                continue
+            rel = r.get("release_date")
+            if isinstance(rel, str):
+                try:
+                    rel = date.fromisoformat(rel[:10])
+                except ValueError:
+                    rel = None
+            dedup[(sid, obs)] = (
+                sid,
+                obs,
+                fval,
+                rel,
+                str(r.get("region") or "GLOBAL")[:16],
+                str(r.get("category") or "macro")[:32],
+                str(r.get("frequency") or "daily")[:16],
+                str(r.get("unit") or "")[:32],
+                str(r.get("source") or "")[:32],
+            )
+        if not dedup:
+            return 0
+        return self._bulk_upsert_tx(
+            "global_macro_series",
+            [
+                "series_id", "obs_date", "value", "release_date",
+                "region", "category", "frequency", "unit", "source",
+            ],
+            list(dedup.values()),
+        )
+
+    def get_global_macro_series(self, series_id: str, limit: int = 500) -> list[dict[str, Any]]:
+        """按观测日期升序读取单条全球宏观时间序列。"""
+        query = """
+            SELECT * FROM (
+                SELECT series_id, obs_date, value, release_date, region, category, frequency, unit, source
+                FROM global_macro_series
+                WHERE series_id = ?
+                ORDER BY obs_date DESC
+                LIMIT ?
+            ) sub
+            ORDER BY obs_date ASC
+        """
+        with self._lock:
+            cur = self.conn.execute(query, [series_id, max(1, min(int(limit), 5000))])
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(zip(cols, row, strict=False))
+            item["obs_date"] = str(item["obs_date"])[:10]
+            item["release_date"] = str(item["release_date"])[:10] if item.get("release_date") else None
+            out.append(item)
+        return out
+
+    def get_global_macro_series_batch(
+        self, series_ids: list[str], limit_per_series: int = 260
+    ) -> dict[str, list[dict[str, Any]]]:
+        """批量查询多条全球宏观历史序列（单次窗口查询，供量化引擎毫秒级计算）。"""
+        clean_ids = [s.strip() for s in series_ids if s and s.strip()]
+        if not clean_ids:
+            return {}
+        placeholders = ", ".join(["?"] * len(clean_ids))
+        query = f"""
+            WITH ranked AS (
+                SELECT
+                    series_id, obs_date, value, release_date, region, category, frequency, unit, source,
+                    ROW_NUMBER() OVER (PARTITION BY series_id ORDER BY obs_date DESC) AS rn
+                FROM global_macro_series
+                WHERE series_id IN ({placeholders})
+            )
+            SELECT series_id, obs_date, value, release_date, region, category, frequency, unit, source
+            FROM ranked
+            WHERE rn <= ?
+            ORDER BY series_id ASC, obs_date ASC
+        """
+        with self._lock:
+            cur = self.conn.execute(query, [*clean_ids, max(1, min(int(limit_per_series), 2500))])
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            item = dict(zip(cols, row, strict=False))
+            item["obs_date"] = str(item["obs_date"])[:10]
+            item["release_date"] = str(item["release_date"])[:10] if item.get("release_date") else None
+            grouped.setdefault(str(item["series_id"]), []).append(item)
+        return grouped
+
+    def get_global_macro_latest(
+        self, series_ids: list[str] | None = None
+    ) -> dict[str, dict[str, Any]]:
+        """获取每条全球宏观序列的最新观测值与前一期值。"""
+        where_clause = ""
+        params: list[Any] = []
+        if series_ids:
+            clean = [s.strip() for s in series_ids if s and s.strip()]
+            if not clean:
+                return {}
+            where_clause = f"WHERE series_id IN ({', '.join(['?'] * len(clean))})"
+            params.extend(clean)
+        query = f"""
+            WITH ranked AS (
+                SELECT
+                    series_id, obs_date, value, release_date, region, category, frequency, unit, source,
+                    ROW_NUMBER() OVER (PARTITION BY series_id ORDER BY obs_date DESC) AS rn
+                FROM global_macro_series
+                {where_clause}
+            )
+            SELECT series_id, obs_date, value, release_date, region, category, frequency, unit, source, rn
+            FROM ranked
+            WHERE rn <= 2
+            ORDER BY series_id ASC, rn ASC
+        """
+        with self._lock:
+            cur = self.conn.execute(query, params)
+            rows = cur.fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for sid, obs, val, rel, reg, cat, freq, unit, src, rn in rows:
+            sid_s = str(sid)
+            if int(rn) == 1:
+                out[sid_s] = {
+                    "series_id": sid_s,
+                    "obs_date": str(obs)[:10],
+                    "value": float(val),
+                    "prev_value": None,
+                    "prev_date": None,
+                    "release_date": str(rel)[:10] if rel else None,
+                    "region": str(reg or ""),
+                    "category": str(cat or ""),
+                    "frequency": str(freq or ""),
+                    "unit": str(unit or ""),
+                    "source": str(src or ""),
+                }
+            elif int(rn) == 2 and sid_s in out:
+                out[sid_s]["prev_value"] = float(val)
+                out[sid_s]["prev_date"] = str(obs)[:10]
+        return out
+
+    def upsert_global_economic_calendar(self, rows: list[dict[str, Any]]) -> int:
+        """幂等写入全球重磅宏观财经日历事件。"""
+        if not rows:
+            return 0
+        dedup: dict[str, tuple[Any, ...]] = {}
+        for r in rows:
+            eid = str(r.get("event_id") or "").strip()
+            etime = str(r.get("event_time") or "").strip()
+            ename = str(r.get("event_name") or "").strip()
+            if not eid or not etime or not ename:
+                continue
+
+            def _opt_f(v: Any) -> float | None:
+                if v is None or v == "":
+                    return None
+                try:
+                    fv = float(v)
+                    return fv if math.isfinite(fv) else None
+                except (TypeError, ValueError):
+                    return None
+
+            dedup[eid] = (
+                eid[:96],
+                etime[:32],
+                str(r.get("country") or "")[:32],
+                ename[:240],
+                str(r.get("importance") or "B")[:4],
+                _opt_f(r.get("previous")),
+                _opt_f(r.get("consensus")),
+                _opt_f(r.get("actual")),
+                _opt_f(r.get("surprise_z")),
+                str(r.get("source") or "")[:32],
+            )
+        if not dedup:
+            return 0
+        return self._bulk_upsert_tx(
+            "global_economic_calendar",
+            [
+                "event_id", "event_time", "country", "event_name", "importance",
+                "previous", "consensus", "actual", "surprise_z", "source",
+            ],
+            list(dedup.values()),
+        )
+
+    def get_global_economic_calendar(
+        self,
+        *,
+        start_iso: str | None = None,
+        end_iso: str | None = None,
+        limit: int = 120,
+    ) -> list[dict[str, Any]]:
+        """读取全球重磅宏观事件日历（按时间升序）。"""
+        conds: list[str] = []
+        params: list[Any] = []
+        if start_iso:
+            conds.append("event_time >= ?")
+            params.append(start_iso)
+        if end_iso:
+            conds.append("event_time <= ?")
+            params.append(end_iso)
+        where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
+        query = f"""
+            SELECT event_id, event_time, country, event_name, importance,
+                   previous, consensus, actual, surprise_z, source
+            FROM global_economic_calendar
+            {where_sql}
+            ORDER BY event_time ASC
+            LIMIT ?
+        """
+        params.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            cur = self.conn.execute(query, params)
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        return [dict(zip(cols, r, strict=False)) for r in rows]
+
+    def upsert_cftc_cot_weekly(self, rows: list[dict[str, Any]]) -> int:
+        """幂等写入 CFTC COT 周度机构持仓（TFF 金融期货 + Disaggregated 商品期货）。"""
+        if not rows:
+            return 0
+        dedup: dict[tuple[str, str, date], tuple[Any, ...]] = {}
+
+        def _opt_f(v: Any) -> float | None:
+            if v is None or v == "":
+                return None
+            try:
+                fv = float(v)
+                return fv if math.isfinite(fv) else None
+            except (TypeError, ValueError):
+                return None
+
+        for r in rows:
+            rtype = str(r.get("report_type") or "").strip()[:16]
+            mcode = str(r.get("market_code") or "").strip()[:24]
+            rdate = r.get("report_date")
+            if not rtype or not mcode or not rdate:
+                continue
+            if isinstance(rdate, str):
+                try:
+                    rdate = date.fromisoformat(rdate[:10])
+                except ValueError:
+                    continue
+            dedup[(rtype, mcode, rdate)] = (
+                rtype,
+                mcode,
+                rdate,
+                str(r.get("market_name") or "")[:96],
+                str(r.get("asset_class") or "")[:32],
+                float(_opt_f(r.get("open_interest")) or 0.0),
+                _opt_f(r.get("asset_mgr_net")),
+                _opt_f(r.get("lev_funds_net")),
+                _opt_f(r.get("dealer_net")),
+                _opt_f(r.get("managed_money_net")),
+                _opt_f(r.get("net_chg_1w")),
+                _opt_f(r.get("cot_pctile_52w")),
+                _opt_f(r.get("cot_zscore_156w")),
+                str(r.get("source") or "cftc")[:32],
+            )
+        if not dedup:
+            return 0
+        return self._bulk_upsert_tx(
+            "cftc_cot_weekly",
+            [
+                "report_type", "market_code", "report_date", "market_name", "asset_class",
+                "open_interest", "asset_mgr_net", "lev_funds_net", "dealer_net",
+                "managed_money_net", "net_chg_1w", "cot_pctile_52w", "cot_zscore_156w", "source",
+            ],
+            list(dedup.values()),
+        )
+
+    def get_cftc_cot_latest(self) -> list[dict[str, Any]]:
+        """读取每个追踪期货品种最新一期 CFTC COT 持仓分位与 Z-Score。"""
+        query = """
+            WITH ranked AS (
+                SELECT
+                    report_type, market_code, report_date, market_name, asset_class,
+                    open_interest, asset_mgr_net, lev_funds_net, dealer_net,
+                    managed_money_net, net_chg_1w, cot_pctile_52w, cot_zscore_156w, source,
+                    ROW_NUMBER() OVER (PARTITION BY report_type, market_code ORDER BY report_date DESC) AS rn
+                FROM cftc_cot_weekly
+            )
+            SELECT
+                report_type, market_code, report_date, market_name, asset_class,
+                open_interest, asset_mgr_net, lev_funds_net, dealer_net,
+                managed_money_net, net_chg_1w, cot_pctile_52w, cot_zscore_156w, source
+            FROM ranked
+            WHERE rn = 1
+            ORDER BY asset_class ASC, market_code ASC
+        """
+        with self._lock:
+            cur = self.conn.execute(query)
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(zip(cols, row, strict=False))
+            item["report_date"] = str(item["report_date"])[:10]
+            out.append(item)
+        return out
+
+    def get_cftc_cot_history(self, market_code: str, limit: int = 156) -> list[dict[str, Any]]:
+        """按日期升序查询单个期货品种近 N 周 CFTC COT 持仓历史。"""
+        query = """
+            SELECT * FROM (
+                SELECT
+                    report_type, market_code, report_date, market_name, asset_class,
+                    open_interest, asset_mgr_net, lev_funds_net, dealer_net,
+                    managed_money_net, net_chg_1w, cot_pctile_52w, cot_zscore_156w, source
+                FROM cftc_cot_weekly
+                WHERE market_code = ?
+                ORDER BY report_date DESC
+                LIMIT ?
+            ) sub
+            ORDER BY report_date ASC
+        """
+        with self._lock:
+            cur = self.conn.execute(query, [market_code.strip(), max(1, min(int(limit), 520))])
+            cols = [d[0] for d in cur.description] if cur.description else []
+            rows = cur.fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(zip(cols, row, strict=False))
+            item["report_date"] = str(item["report_date"])[:10]
+            out.append(item)
+        return out
+
+    def upsert_global_rate_path_snapshots(self, rows: list[dict[str, Any]]) -> int:
+        """幂等写入央行市场隐含利率路径快照（支持 T-0 / T-7D / T-30D 鹰鸽再定价对比）。"""
+        if not rows:
+            return 0
+        dedup: dict[tuple[date, str, date], tuple[Any, ...]] = {}
+
+        def _opt_f(v: Any) -> float | None:
+            if v is None or v == "":
+                return None
+            try:
+                fv = float(v)
+                return fv if math.isfinite(fv) else None
+            except (TypeError, ValueError):
+                return None
+
+        for r in rows:
+            sdate = r.get("snapshot_date")
+            cb = str(r.get("central_bank") or "FED").strip().upper()[:16]
+            mdate = r.get("meeting_date")
+            if not sdate or not mdate:
+                continue
+            if isinstance(sdate, str):
+                try:
+                    sdate = date.fromisoformat(sdate[:10])
+                except ValueError:
+                    continue
+            if isinstance(mdate, str):
+                try:
+                    mdate = date.fromisoformat(mdate[:10])
+                except ValueError:
+                    continue
+            dedup[(sdate, cb, mdate)] = (
+                sdate,
+                cb,
+                mdate,
+                _opt_f(r.get("current_rate")),
+                _opt_f(r.get("implied_rate")),
+                _opt_f(r.get("prob_cut_50bp")),
+                _opt_f(r.get("prob_cut_25bp")),
+                _opt_f(r.get("prob_hold")),
+                _opt_f(r.get("prob_hike_25bp")),
+                _opt_f(r.get("cum_change_bp")),
+                str(r.get("source") or "")[:32],
+            )
+        if not dedup:
+            return 0
+        return self._bulk_upsert_tx(
+            "global_rate_path_snapshots",
+            [
+                "snapshot_date", "central_bank", "meeting_date", "current_rate", "implied_rate",
+                "prob_cut_50bp", "prob_cut_25bp", "prob_hold", "prob_hike_25bp", "cum_change_bp", "source",
+            ],
+            list(dedup.values()),
+        )
+
+    def get_global_rate_path_snapshots(self, central_bank: str = "FED") -> dict[str, Any]:
+        """读取最新一期及 T-7D / T-30D 市场隐含利率路径快照用于再定价分析。"""
+        cb = central_bank.strip().upper()
+        with self._lock:
+            dt_rows = self.conn.execute(
+                """
+                SELECT DISTINCT snapshot_date
+                FROM global_rate_path_snapshots
+                WHERE central_bank = ?
+                ORDER BY snapshot_date DESC
+                LIMIT 60
+                """,
+                [cb],
+            ).fetchall()
+            if not dt_rows:
+                return {"latest_date": None, "date_7d": None, "date_30d": None, "latest": [], "snap_7d": [], "snap_30d": []}
+
+            dates = [r[0] for r in dt_rows]
+            latest_dt = dates[0]
+            dt_7d = next((d for d in dates[1:] if (latest_dt - d).days >= 6), dates[1] if len(dates) > 1 else None)
+            dt_30d = next((d for d in dates[1:] if (latest_dt - d).days >= 25), dates[-1] if len(dates) > 1 else None)
+
+            def _fetch(target_dt: date | None) -> list[dict[str, Any]]:
+                if target_dt is None:
+                    return []
+                cur = self.conn.execute(
+                    """
+                    SELECT snapshot_date, central_bank, meeting_date, current_rate, implied_rate,
+                           prob_cut_50bp, prob_cut_25bp, prob_hold, prob_hike_25bp, cum_change_bp, source
+                    FROM global_rate_path_snapshots
+                    WHERE central_bank = ? AND snapshot_date = ?
+                    ORDER BY meeting_date ASC
+                    """,
+                    [cb, target_dt],
+                )
+                cols = [d[0] for d in cur.description] if cur.description else []
+                res = []
+                for row in cur.fetchall():
+                    item = dict(zip(cols, row, strict=False))
+                    item["snapshot_date"] = str(item["snapshot_date"])[:10]
+                    item["meeting_date"] = str(item["meeting_date"])[:10]
+                    res.append(item)
+                return res
+
+            return {
+                "latest_date": str(latest_dt)[:10],
+                "date_7d": str(dt_7d)[:10] if dt_7d else None,
+                "date_30d": str(dt_30d)[:10] if dt_30d else None,
+                "latest": _fetch(latest_dt),
+                "snap_7d": _fetch(dt_7d),
+                "snap_30d": _fetch(dt_30d),
+            }
+
+    def get_global_macro_stats(self) -> dict[str, Any]:
+        """返回全球宏观数据湖覆盖统计（总行数、指标数、来源分布、COT 与利率路径快照数）。"""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT series_id), MIN(obs_date), MAX(obs_date) FROM global_macro_series"
+            ).fetchone()
+            src_rows = self.conn.execute(
+                "SELECT source, COUNT(DISTINCT series_id), MAX(obs_date) FROM global_macro_series GROUP BY source"
+            ).fetchall()
+            cal_cnt = self.conn.execute("SELECT COUNT(*) FROM global_economic_calendar").fetchone()
+            cot_row = self.conn.execute(
+                "SELECT COUNT(*), COUNT(DISTINCT market_code), MAX(report_date) FROM cftc_cot_weekly"
+            ).fetchone()
+            rp_row = self.conn.execute(
+                "SELECT COUNT(DISTINCT snapshot_date), MAX(snapshot_date) FROM global_rate_path_snapshots"
+            ).fetchone()
+        return {
+            "row_count": int(row[0] or 0) if row else 0,
+            "series_count": int(row[1] or 0) if row else 0,
+            "earliest_date": str(row[2])[:10] if (row and row[2]) else None,
+            "latest_date": str(row[3])[:10] if (row and row[3]) else None,
+            "calendar_events": int(cal_cnt[0] or 0) if cal_cnt else 0,
+            "cot_rows": int(cot_row[0] or 0) if cot_row else 0,
+            "cot_markets": int(cot_row[1] or 0) if cot_row else 0,
+            "cot_latest_date": str(cot_row[2])[:10] if (cot_row and cot_row[2]) else None,
+            "rate_path_snapshots": int(rp_row[0] or 0) if rp_row else 0,
+            "rate_path_latest_date": str(rp_row[1])[:10] if (rp_row and rp_row[1]) else None,
+            "sources": [
+                {"source": str(s or ""), "series_count": int(c or 0), "latest_date": str(d)[:10] if d else None}
+                for s, c, d in src_rows
+            ],
+        }
+
+    # =========================================================================
     # 股票期权日度统计、中金所机构多空单与期权龙虎榜落湖读写
     # =========================================================================
     def upsert_option_daily_stats(self, rows: list[dict[str, Any]]) -> int:
@@ -2042,32 +2607,34 @@ class MarketDataLake:
 
     def get_health_dashboard(self) -> dict[str, Any]:
         """汇总数据湖各核心时序表的覆盖度、最新日期与成熟度体检报告。"""
-        table_specs: list[tuple[str, str, str | None]] = [
-            ("daily_bars", "全市场个股日K线", "symbol"),
-            ("index_daily_bars", "核心指数日K线", "symbol"),
-            ("daily_valuation_snapshot", "全市场估值横截面", "symbol"),
-            ("capital_flow_daily", "个股主力资金流", "symbol"),
-            ("sentiment_daily", "情绪周期日度史", None),
-            ("market_breadth_daily", "市场宽度日度史", None),
-            ("etf_share_daily", "宽基ETF官方份额", "symbol"),
-            ("macro_market_daily", "宏观ERP与基差史", None),
-            ("auction_ticks", "集合竞价三时点切片", "symbol"),
-            ("option_daily_stats", "9大股票期权日统计", "underlying"),
-            ("cffex_inst_positions", "中金所机构多空单", "product"),
-            ("option_lhb_daily", "ETF期权机构龙虎榜", "underlying"),
+        table_specs: list[tuple[str, str, str | None, str]] = [
+            ("daily_bars", "全市场个股日K线", "symbol", "trade_date"),
+            ("index_daily_bars", "核心指数日K线", "symbol", "trade_date"),
+            ("daily_valuation_snapshot", "全市场估值横截面", "symbol", "trade_date"),
+            ("capital_flow_daily", "个股主力资金流", "symbol", "trade_date"),
+            ("sentiment_daily", "情绪周期日度史", None, "trade_date"),
+            ("market_breadth_daily", "市场宽度日度史", None, "trade_date"),
+            ("etf_share_daily", "宽基ETF官方份额", "symbol", "trade_date"),
+            ("macro_market_daily", "宏观ERP与基差史", None, "trade_date"),
+            ("global_macro_series", "全球宏观时序序列", "series_id", "obs_date"),
+            ("global_economic_calendar", "全球宏观重磅日历", None, "event_time"),
+            ("auction_ticks", "集合竞价三时点切片", "symbol", "trade_date"),
+            ("option_daily_stats", "9大股票期权日统计", "underlying", "trade_date"),
+            ("cffex_inst_positions", "中金所机构多空单", "product", "trade_date"),
+            ("option_lhb_daily", "ETF期权机构龙虎榜", "underlying", "trade_date"),
         ]
         tables: list[dict[str, Any]] = []
         with self._lock:
-            for tbl, label, entity_col in table_specs:
+            for tbl, label, entity_col, date_col in table_specs:
                 if tbl not in _ALLOWED_LAKE_TABLES:
                     continue
                 if entity_col:
                     row = self.conn.execute(
-                        f"SELECT COUNT(*), COUNT(DISTINCT {entity_col}), MIN(trade_date), MAX(trade_date) FROM {tbl}"
+                        f"SELECT COUNT(*), COUNT(DISTINCT {entity_col}), MIN({date_col}), MAX({date_col}) FROM {tbl}"
                     ).fetchone()
                 else:
                     row = self.conn.execute(
-                        f"SELECT COUNT(*), COUNT(DISTINCT trade_date), MIN(trade_date), MAX(trade_date) FROM {tbl}"
+                        f"SELECT COUNT(*), COUNT(DISTINCT {date_col}), MIN({date_col}), MAX({date_col}) FROM {tbl}"
                     ).fetchone()
                 cnt = int(row[0] or 0) if row else 0
                 entities = int(row[1] or 0) if row else 0

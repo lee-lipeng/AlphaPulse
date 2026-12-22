@@ -162,6 +162,7 @@ class ShortTermEngine:
         self._market_sync = market_sync
         self._macro = macro_engine
         self._risk = risk_engine
+        self._fusion: Any | None = None
         self._trial_auction_cache: dict[tuple[str, str], QuoteSnapshot] = {}
         # FIX-02：盘中异动首次触发时间戳与 10 分钟冷却去重字典 (trade_date, symbol, event_type) -> (HH:MM:SS, epoch_ts)
         self._anomaly_events: dict[tuple[str, str, str], tuple[str, float]] = {}
@@ -2191,6 +2192,62 @@ class ShortTermEngine:
             tone_label = "结构分化择优"
             tone_headline = "隔夜外盘与竞价整体中性分化，重点观察昨日观察池 09:25 达标率与主线前排封单强度，去弱留强。"
 
+        # 5. P1 机构联席晨报融合（全球宏观四象限/TIPS/VIX + 最新 Macro IC 共识 + 72h 事件风险护栏 + 6 层资金共振）
+        institutional_brief: dict[str, Any] | None = None
+        if self._fusion is not None:
+            try:
+                gm_snap, ic_cons, ev_guard, cl_res = await asyncio.gather(
+                    self._fusion.get_global_macro_snapshot_fast(),
+                    self._fusion.get_latest_macro_ic_consensus(),
+                    self._fusion.get_event_risk_guard(now=dt_now),
+                    self._fusion.get_cross_layer_resonance(),
+                )
+                gm_banner = (gm_snap or {}).get("banner") or {}
+                gm_rates = ((gm_snap or {}).get("rates") or {}).get("us10y_decomposition") or {}
+                gm_rc = ((gm_snap or {}).get("cycle_risk") or {}).get("recession_credit_radar") or {}
+                institutional_brief = {
+                    "global_macro": {
+                        "quadrant": gm_banner.get("cycle_quadrant_label") or "",
+                        "dollar_smile": gm_banner.get("dollar_smile_label") or "",
+                        "open_rai_score": gm_banner.get("open_rai_score"),
+                        "real_10y_tips": gm_rates.get("real_10y_tips"),
+                        "vix": gm_rc.get("vix"),
+                        "yen_carry_score": gm_banner.get("yen_carry_score"),
+                        "black_swan_count": len((gm_snap or {}).get("black_swan_alerts") or []),
+                    },
+                    "latest_macro_ic": ic_cons,
+                    "event_risk_guard": ev_guard,
+                    "cross_layer_resonance": {
+                        "composite_score": cl_res.get("composite_score"),
+                        "regime_label": cl_res.get("regime_label"),
+                        "headline": cl_res.get("headline"),
+                        "divergences": (cl_res.get("divergences") or [])[:2],
+                        "layers": [
+                            {
+                                "short_name": x.get("short_name"),
+                                "score": x.get("score"),
+                                "stance": x.get("stance"),
+                                "key_value": x.get("key_value"),
+                                "available": x.get("available"),
+                            }
+                            for x in (cl_res.get("layers") or [])
+                        ],
+                    },
+                }
+                if ev_guard.get("level") == "high_alert":
+                    bullets.append(
+                        f"事件护栏触发（建议仓位折扣 -{ev_guard.get('position_penalty_pct', 0)}%）："
+                        + "；".join((ev_guard.get("reasons") or [])[:2])
+                    )
+                    if tone_level == "offensive":
+                        tone_level = "neutral"
+                        tone_label = "事件窗口控仓择优"
+                if cl_res.get("divergences"):
+                    top_div = cl_res["divergences"][0]
+                    bullets.append(f"六层资金共振提示【{top_div['title']}】：{top_div['action']}")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"盘前作战图机构联席晨报融合降级: {exc}")
+
         return {
             "data_status": "live" if (global_anchors or prev_watch["total_count"] > 0 or scan_syms) else "partial",
             "as_of": (
@@ -2220,6 +2277,7 @@ class ShortTermEngine:
                 "headline": tone_headline,
                 "bullets": bullets,
             },
+            "institutional_brief": institutional_brief,
         }
 
     async def _upsert_review_snapshot(

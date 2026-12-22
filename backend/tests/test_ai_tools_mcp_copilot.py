@@ -311,7 +311,7 @@ async def test_tool_registry_plugin_extensibility_and_compaction(
             "get_page_snapshot",
             "query_fuyao_mcp",
         }.issubset(builtin_names)
-        assert len(container.tool_registry.list_page_mappings()) == 15
+        assert len(container.tool_registry.list_page_mappings()) == 16
 
         # 2. 验证中文简称/拼音/代码统一解析
         sym1, _ = await resolve_symbol_or_name(container, "贵州茅台")
@@ -607,7 +607,7 @@ async def test_mcp_protocol_resources_prompts_and_open_rest_gateway(
 
             r_pages = await client.get("/api/v1/tools/pages", headers=auth_headers)
             assert r_pages.status_code == 200
-            assert len(r_pages.json()["items"]) == 15
+            assert len(r_pages.json()["items"]) == 16
 
             # 单工具调用（X-API-Key 同样生效）
             r_invoke = await client.post(

@@ -120,6 +120,7 @@ class MultiAgentResearchService:
         lake: MarketDataLake | None = None,
         fundamentals_fetcher: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
         memory_service: Any | None = None,
+        global_macro_engine: Any | None = None,
     ) -> None:
         self._llm = llm_gateway
         self._short_term = short_term
@@ -134,6 +135,7 @@ class MultiAgentResearchService:
         self._lake = lake
         self._fundamentals_fetcher = fundamentals_fetcher
         self._memory = memory_service
+        self._global_macro = global_macro_engine
 
     # =========================================================================
     # 1. 多智能体 7 节点多空辩论研判流（SSE）
@@ -964,7 +966,55 @@ class MultiAgentResearchService:
             except Exception:  # noqa: BLE001
                 return None
 
-        lr_data, sent_data, anom_data, news_data, etf_data, opt_fusion, fund_data = await asyncio.gather(
+        async def _safe_global_macro() -> dict[str, Any] | None:
+            if self._global_macro is None:
+                return None
+            try:
+                cached_ov = await self._global_macro._cache.get("global_macro:overview_v1")
+                ov = (
+                    cached_ov
+                    if isinstance(cached_ov, dict)
+                    else await asyncio.wait_for(
+                        self._global_macro.get_overview(include_live_anchors=False, auto_bootstrap=False),
+                        timeout=4.5,
+                    )
+                )
+                if not isinstance(ov, dict) or (ov.get("lake_stats") or {}).get("row_count", 0) == 0:
+                    return {"available": False}
+                banner = ov.get("banner") or {}
+                decomp = (ov.get("rates") or {}).get("us10y_decomposition") or {}
+                fw = (ov.get("rates") or {}).get("fedwatch") or {}
+                liq = (ov.get("liquidity") or {}).get("usd_net_liquidity") or {}
+                return {
+                    "available": True,
+                    "as_of": ov.get("as_of"),
+                    "data_mode": ov.get("data_mode"),
+                    "liquidity_regime": banner.get("liquidity_regime"),
+                    "liquidity_signal": banner.get("liquidity_signal"),
+                    "usd_net_liquidity_b": liq.get("net_liquidity_b"),
+                    "usd_net_liq_delta_13w_b": liq.get("delta_13w_b"),
+                    "cycle_quadrant": banner.get("cycle_quadrant"),
+                    "cycle_quadrant_label": banner.get("cycle_quadrant_label"),
+                    "dollar_smile_zone": banner.get("dollar_smile_zone"),
+                    "dollar_smile_label": banner.get("dollar_smile_label"),
+                    "risk_temperature": banner.get("risk_temperature"),
+                    "open_rai_score": banner.get("open_rai_score"),
+                    "open_rai_label": banner.get("open_rai_label"),
+                    "real_10y_tips": decomp.get("real_10y_tips"),
+                    "breakeven_10y": decomp.get("breakeven_10y"),
+                    "fedwatch_12m_bp": fw.get("cum_12m_change_bp"),
+                    "fedwatch_repricing_7d_bp": fw.get("repricing_7d_bp"),
+                    "yen_carry_score": banner.get("yen_carry_score"),
+                    "cio_headline": banner.get("cio_headline"),
+                    "black_swan_alerts": [
+                        {"severity": a.get("severity"), "title": a.get("title"), "metric": a.get("metric")}
+                        for a in (ov.get("black_swan_alerts") or [])[:4]
+                    ],
+                }
+            except Exception:  # noqa: BLE001
+                return None
+
+        lr_data, sent_data, anom_data, news_data, etf_data, opt_fusion, fund_data, global_macro_snap = await asyncio.gather(
             self._trend_sides.analyze_left_right(symbol),
             self._short_term.get_sentiment_and_ladder(),
             self._short_term.get_anomaly_and_capital_flow(),
@@ -972,6 +1022,7 @@ class MultiAgentResearchService:
             self._national_etf.get_overview(focus_symbol="510300.SH"),
             _safe_options(),
             _safe_fundamentals(),
+            _safe_global_macro(),
         )
         # 若该股无直接匹配电报，补充按题材匹配或最新 3 条市场快讯
         news_items = news_data["items"]
@@ -1015,6 +1066,7 @@ class MultiAgentResearchService:
                 "消息": {"source": news_scope, "date": (news_items[0].get("published_at") if news_items else None)},
             },
             "fundamentals": fund_data,
+            "global_macro": global_macro_snap,
             "risk_radar": lr_data.get("risk_radar"),
             "reflective_memory": reflective_mem,
             "order_book": lr_data.get("order_book"),

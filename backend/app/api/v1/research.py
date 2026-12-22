@@ -140,6 +140,9 @@ class MultiFactorScoreRequest(BaseModel):
     exclude_bse: bool = Field(default=False)
     min_amount_yi: float = Field(default=1.0, ge=0.0, le=500.0)
     top_n: int = Field(default=30, ge=5, le=120)
+    exclude_red_risk: bool = Field(default=False, description="剔除近30日触发红灯排雷公告标的")
+    only_rrg_strong: bool = Field(default=False, description="仅保留行业 RRG 处于领先/改善象限标的")
+    macro_tailwind_boost: bool = Field(default=False, description="叠加当前全球宏观顺逆风风格评分校准")
 
 
 class PositionSizerRequest(BaseModel):
@@ -209,9 +212,15 @@ async def run_screener(req: ScreenRunRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/screener/macro-adaptive-profile")
+async def get_macro_adaptive_screener_profile() -> dict[str, Any]:
+    """获取基于当前全球宏观四象限、10Y TIPS、国内 5 维周期与行业 RRG 的自适应多因子推荐方案（P3）。"""
+    return await get_container().fusion_engine.build_macro_adaptive_screener_profile()
+
+
 @router.post("/screener/multifactor")
 async def run_multifactor_screener(req: MultiFactorScoreRequest) -> dict[str, Any]:
-    """执行横截面多因子复合打分选股（支持 Rank 百分位 / Z-Score 标准化与行业中性化，P1-3）。"""
+    """执行横截面多因子复合打分选股（支持 Rank/Z-Score、行业中性化与 P3 排雷/RRG/宏观顺风跨模块过滤）。"""
     try:
         return await get_container().screener_engine.run_multifactor_score(
             factors=[f.model_dump() for f in req.factors],
@@ -223,6 +232,9 @@ async def run_multifactor_screener(req: MultiFactorScoreRequest) -> dict[str, An
             min_amount_yi=req.min_amount_yi,
             top_n=req.top_n,
             preset_name=req.preset_name,
+            exclude_red_risk=req.exclude_red_risk,
+            only_rrg_strong=req.only_rrg_strong,
+            macro_tailwind_boost=req.macro_tailwind_boost,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -409,6 +421,7 @@ class StrategyBacktestRequest(BaseModel):
     trailing_drawdown_pct: float = Field(default=5.0, ge=1.0, le=25.0)
     max_hold_days: int = Field(default=10, ge=2, le=60)
     use_market_gate: bool = Field(default=True, description="沪深300跌破MA20时是否禁止开新仓")
+    use_macro_vix_gate: bool = Field(default=False, description="跨市场宏观闸门：全球VIX≥26或国内情绪<25时禁止开新仓（P3）")
     exit_indicator_rule: str = Field(
         default="none",
         pattern="^(none|close_below_ma20|close_below_ma10|rsi_overbought_80)$",

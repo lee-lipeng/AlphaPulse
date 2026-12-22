@@ -276,6 +276,27 @@ class AiResearchReport(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
 
 
+class GlobalMacroICReport(Base):
+    """华尔街全球宏观 AI 投委会（Macro IC）策略书归档表（Phase 3）。"""
+
+    __tablename__ = "global_macro_ic_reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    as_of: Mapped[str] = mapped_column(String(32), index=True)
+    focus_question: Mapped[str] = mapped_column(String(512), default="")
+    verdict: Mapped[str] = mapped_column(String(96), default="")
+    stance: Mapped[str] = mapped_column(String(24), default="neutral")
+    confidence: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    engine_mode: Mapped[str] = mapped_column(String(24), default="quant")
+    data_mode: Mapped[str] = mapped_column(String(32), default="")
+    quadrant_label: Mapped[str] = mapped_column(String(96), default="")
+    open_rai_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    risk_temperature: Mapped[float | None] = mapped_column(Float, nullable=True)
+    report_md: Mapped[str] = mapped_column(Text, default="")
+    nodes_json: Mapped[str] = mapped_column(Text, default="[]")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+
+
 class IntradaySignalLog(Base):
     """盘中策略实时信号持久化与次日 T+1 兑现胜率追踪表（STRAT-01 ~ STRAT-07）。"""
 

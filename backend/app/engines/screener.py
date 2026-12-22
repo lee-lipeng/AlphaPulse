@@ -310,6 +310,7 @@ class ScreenerEngine:
         self._plugins = plugin_manager
         self._cache = cache
         self._universe = universe_engine
+        self._fusion: Any | None = None
         self._screen_lock = asyncio.Lock()
 
     async def list_strategies(self) -> dict[str, Any]:
@@ -818,8 +819,11 @@ class ScreenerEngine:
         min_amount_yi: float = 0.0,
         top_n: int = 30,
         preset_name: str = "自定义多因子打分",
+        exclude_red_risk: bool = False,
+        only_rrg_strong: bool = False,
+        macro_tailwind_boost: bool = False,
     ) -> dict[str, Any]:
-        """执行横截面多因子加权复合打分选股并返回按综合分排序的领跑清单。"""
+        """执行横截面多因子加权复合打分选股，并支持叠加排雷红灯剔除、RRG 强行业过滤与全球宏观顺风加权（P3）。"""
         async with self._screen_lock:
             return await self._run_multifactor_score_impl(
                 factors=factors,
@@ -831,6 +835,9 @@ class ScreenerEngine:
                 min_amount_yi=min_amount_yi,
                 top_n=top_n,
                 preset_name=preset_name,
+                exclude_red_risk=exclude_red_risk,
+                only_rrg_strong=only_rrg_strong,
+                macro_tailwind_boost=macro_tailwind_boost,
             )
 
     async def _run_multifactor_score_impl(
@@ -845,6 +852,9 @@ class ScreenerEngine:
         min_amount_yi: float,
         top_n: int,
         preset_name: str,
+        exclude_red_risk: bool = False,
+        only_rrg_strong: bool = False,
+        macro_tailwind_boost: bool = False,
     ) -> dict[str, Any]:
         universe = await self._resolve_universe(
             universe_scope, exclude_st=exclude_st, exclude_bse=exclude_bse
@@ -914,6 +924,68 @@ class ScreenerEngine:
                 snap["main_net_5d_wan"] = cf["main_net_5d_wan"]
                 snap["main_net_ratio"] = cf["main_net_ratio"]
 
+        # P3 跨模块复合过滤：排雷红灯剔除 + RRG 强行业过滤 + 全球宏观顺风加权
+        red_excluded = 0
+        rrg_filtered = 0
+        rrg_quad_map: dict[str, str] = {}
+        if exclude_red_risk:
+            try:
+                from datetime import timedelta
+
+                from app.storage.models import CorporateAnnouncement
+
+                cutoff_30 = (trading_calendar.last_trading_day() - timedelta(days=30)).isoformat()
+                async with self._db.read_session() as sess:
+                    red_syms = set(
+                        (
+                            await sess.execute(
+                                select(CorporateAnnouncement.symbol).where(
+                                    CorporateAnnouncement.risk_level == "red",
+                                    CorporateAnnouncement.publish_date >= cutoff_30,
+                                )
+                            )
+                        ).scalars().all()
+                    )
+                if red_syms:
+                    before_n = len(snaps)
+                    snaps = [s for s in snaps if s["symbol"] not in red_syms]
+                    red_excluded = before_n - len(snaps)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"多因子选股红灯排雷过滤降级: {exc}")
+
+        rrg_applied = False
+        rrg_note = ""
+        if only_rrg_strong or macro_tailwind_boost:
+            cached_rrg = await self._cache.get("trend_sides:industry_rrg")
+            if not isinstance(cached_rrg, list) and only_rrg_strong and self._fusion is not None:
+                ts_eng = getattr(self._fusion, "_trend_sides", None)
+                if ts_eng is not None:
+                    try:
+                        cached_rrg = await asyncio.wait_for(
+                            ts_eng.compute_industry_rrg_and_breadth(), timeout=4.5
+                        )
+                    except Exception:  # noqa: BLE001
+                        cached_rrg = None
+            if isinstance(cached_rrg, list):
+                rrg_quad_map = {
+                    str(r.get("industry") or "").strip(): str(r.get("quadrant") or "")
+                    for r in cached_rrg
+                    if r.get("industry")
+                }
+            if only_rrg_strong:
+                if rrg_quad_map:
+                    before_n = len(snaps)
+                    strong_set = {k for k, q in rrg_quad_map.items() if q in {"leading", "improving"}}
+                    filtered = [s for s in snaps if str(s.get("theme") or "").strip() in strong_set]
+                    snaps = filtered
+                    rrg_filtered = before_n - len(snaps)
+                    rrg_applied = True
+                    if not snaps:
+                        rrg_note = "当前样本池中暂无命中 RRG 领先/改善象限行业的标的"
+                else:
+                    rrg_note = "行业 RRG 数据尚未同步，本次未执行强行业收窄"
+
+        max_out = max(1, min(int(top_n), 120))
         matches = await asyncio.to_thread(
             self.score_snapshots_multifactor,
             snaps,
@@ -921,8 +993,58 @@ class ScreenerEngine:
             standardize=standardize,
             industry_neutral=industry_neutral,
             min_amount_yi=min_amount_yi,
-            top_n=top_n,
+            top_n=max_out if not macro_tailwind_boost else min(120, max_out * 2),
         )
+
+        # 为匹配标的叠加 RRG 象限标签与宏观顺逆风评分校准
+        gm_quad_label = ""
+        if macro_tailwind_boost and self._fusion is not None and matches:
+            try:
+                gm_snap = await self._fusion.get_global_macro_snapshot_fast()
+                gm_banner = (gm_snap or {}).get("banner") or {}
+                gm_quad = str(gm_banner.get("cycle_quadrant") or "").lower()
+                gm_quad_label = str(gm_banner.get("cycle_quadrant_label") or "")
+                real_tips = (((gm_snap or {}).get("rates") or {}).get("us10y_decomposition") or {}).get("real_10y_tips")
+                for m in matches:
+                    prof = self._fusion.classify_stock_macro_sensitivity(
+                        symbol=m["symbol"],
+                        name=m["name"],
+                        industry=m.get("theme") or "",
+                    )
+                    bkt = prof["bucket"]
+                    adj = 0.0
+                    tag = "宏观中性"
+                    if any(k in gm_quad for k in ("stagflation", "deflation", "recession")) or (real_tips is not None and float(real_tips) >= 2.4):
+                        if bkt in {"value_dividend", "gold_hedge", "rate_bond"}:
+                            adj = 5.5
+                            tag = "宏观防御顺风"
+                        elif bkt == "high_beta_growth":
+                            adj = -4.5
+                            tag = "高利率估值逆风"
+                    elif "goldilocks" in gm_quad or "recovery" in gm_quad:
+                        if bkt in {"high_beta_growth", "cyclical_commodity"}:
+                            adj = 5.0
+                            tag = "宏观顺风主线"
+                    elif "reflation" in gm_quad or "overheat" in gm_quad:
+                        if bkt == "cyclical_commodity":
+                            adj = 5.5
+                            tag = "再通胀资源顺风"
+                    m["score"] = round(max(0.0, min(100.0, float(m["score"]) + adj)), 1)
+                    m["macro_alignment"] = tag
+                    if adj > 0:
+                        m["reasons"] = [f"{tag}(+{adj:.1f})", *(m.get("reasons") or [])][:4]
+                matches.sort(key=lambda x: (x["score"], x["rps20"], x["ret_20d"]), reverse=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"多因子宏观顺风加权降级: {exc}")
+
+        # 无论是否发生异常或 fusion 未装配，始终确保最终截断至用户请求的 top_n
+        matches = matches[:max_out]
+
+        for m in matches:
+            ind_k = str(m.get("theme") or "").strip()
+            if ind_k in rrg_quad_map:
+                m["rrg_quadrant"] = rrg_quad_map[ind_k]
+
         return {
             "as_of": trading_calendar.effective_data_trading_day().isoformat(),
             "source": source,
@@ -932,6 +1054,16 @@ class ScreenerEngine:
             "universe_scope": universe_scope,
             "scanned_count": len(snaps),
             "matched_count": len(matches),
+            "cross_module_filters": {
+                "exclude_red_risk": exclude_red_risk,
+                "red_risk_excluded_count": red_excluded,
+                "only_rrg_strong": only_rrg_strong,
+                "rrg_applied": rrg_applied,
+                "rrg_filtered_count": rrg_filtered,
+                "rrg_note": rrg_note,
+                "macro_tailwind_boost": macro_tailwind_boost,
+                "global_quadrant": gm_quad_label,
+            },
             "matches": matches,
         }
 

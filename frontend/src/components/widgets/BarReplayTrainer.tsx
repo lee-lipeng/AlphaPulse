@@ -26,7 +26,7 @@ import {
 import { getChartTokens, getDynamicChartPalette } from "../../lib/chartTokens";
 import { buildLwChartOptions } from "../../lib/lwChartOptions";
 import { formatPct, formatPrice, trendClass } from "../../lib/format";
-import { useSettings } from "../../stores/settings";
+import { getThemeSignature, useSettings } from "../../stores/settings";
 import { toast } from "../../stores/toast";
 import type { KlineBar } from "../../types/market";
 import { Button } from "../ui/primitives";
@@ -60,8 +60,14 @@ function calcTrainingCapital(refPrice: number | undefined): number {
 }
 
 export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }: Props) {
-  const theme = useSettings((s) => s.theme);
-  const quoteColorMode = useSettings((s) => s.quoteColorMode);
+  const themeKey = useSettings(getThemeSignature);
+  const [previewTick, setPreviewTick] = useState(0);
+
+  useEffect(() => {
+    const onTheme = () => setPreviewTick((v) => v + 1);
+    window.addEventListener("alphapulse:theme-change", onTheme);
+    return () => window.removeEventListener("alphapulse:theme-change", onTheme);
+  }, []);
 
   const safeBars = useMemo(() => {
     const seenDates = new Set<string>();
@@ -334,7 +340,7 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
       ma5Ref.current = null;
       ma20Ref.current = null;
     };
-  }, [canTrain, theme, quoteColorMode, precision, blindMode]);
+  }, [canTrain, themeKey, previewTick, precision, blindMode]);
 
   // 随着 cursorIdx 推进增量更新可见 K 线、均线与 B/S 买卖标记
   useEffect(() => {
@@ -386,7 +392,7 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
       );
     candleRef.current.setMarkers(markers);
     chartApiRef.current?.timeScale().scrollToRealTime();
-  }, [canTrain, safeBars, startIdx, cursorIdx, blindMode, trades, precision, theme, quoteColorMode]);
+  }, [canTrain, safeBars, startIdx, cursorIdx, blindMode, trades, precision, themeKey, previewTick]);
 
   if (!canTrain) {
     return (

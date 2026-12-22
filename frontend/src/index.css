@@ -372,6 +372,14 @@
       transition-duration: 1ms !important;
     }
   }
+
+  /* 主题皮肤切换瞬间临时抑制 CSS 颜色过渡，避免按钮/卡片背景变量在深浅主题切换时滞后或残影 */
+  .theme-switching,
+  .theme-switching *,
+  .theme-switching *::before,
+  .theme-switching *::after {
+    transition: none !important;
+  }
 }
 
 /* 组件层：精工金融仪器质感（克制表面层级 + 1px 结构细线 + 统一圆角令牌） */

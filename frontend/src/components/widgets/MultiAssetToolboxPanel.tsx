@@ -8,7 +8,7 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Compass, Layers, RefreshCw, Search, ShieldAlert, Star } from "lucide-react";
+import { AlertTriangle, ArrowRight, Compass, Globe, Layers, RefreshCw, Search, ShieldAlert, Star } from "lucide-react";
 import { api } from "../../lib/api";
 import { formatPct, trendClass } from "../../lib/format";
 import { toast } from "../../stores/toast";
@@ -45,6 +45,29 @@ interface EtfRotationItem {
   above_ma20: boolean | null;
   rsrs_slope: number | null;
   timing_state: string;
+  macro_fit?: "tailwind" | "neutral" | "headwind" | string;
+  macro_badge?: string;
+  macro_reason?: string;
+}
+
+interface EtfMacroOverlay {
+  available: boolean;
+  as_of?: string;
+  quadrant_code?: string;
+  quadrant_label?: string;
+  liquidity_signal?: string;
+  dollar_smile_zone?: string;
+  dollar_smile_label?: string;
+  open_rai_score?: number | null;
+  real_10y_tips?: number | null;
+  favored_assets?: string[];
+  black_swan_count?: number;
+  resonance_picks?: Array<{
+    symbol: string;
+    name: string;
+    macro_badge: string;
+    momentum_score: number | null;
+  }>;
 }
 
 interface EtfRotationResult {
@@ -52,6 +75,7 @@ interface EtfRotationResult {
   lookback_days: number;
   regime: string;
   allocation_hint: string;
+  macro_overlay?: EtfMacroOverlay;
   top_picks: Array<{
     symbol: string;
     name: string;
@@ -59,6 +83,8 @@ interface EtfRotationResult {
     momentum_score: number | null;
     r2: number | null;
     timing_state: string;
+    macro_fit?: string;
+    macro_badge?: string;
   }>;
   cross_border_alerts: Array<{
     symbol: string;
@@ -298,6 +324,19 @@ export function MultiAssetToolboxPanel() {
                         >
                           <span className="num font-semibold text-accent">#{idx + 1}</span>
                           <span>{p.name}</span>
+                          {p.macro_badge && (
+                            <span
+                              className={`rounded-[2px] px-1 py-0.5 text-[10px] font-medium ${
+                                p.macro_fit === "tailwind"
+                                  ? "bg-up/15 text-up"
+                                  : p.macro_fit === "headwind"
+                                    ? "bg-down/15 text-down"
+                                    : "bg-surface text-muted"
+                              }`}
+                            >
+                              {p.macro_badge}
+                            </span>
+                          )}
                           <span className="num text-2xs text-muted">
                             动量 {p.momentum_score != null ? p.momentum_score.toFixed(1) : "—"} · R²{" "}
                             {p.r2 != null ? p.r2.toFixed(2) : "—"}
@@ -334,6 +373,50 @@ export function MultiAssetToolboxPanel() {
                   )}
                 </div>
               </div>
+
+              {/* Phase 3: 全球宏观象限 Top-Down × ETF 动量 Bottom-Up 双共振横幅 */}
+              {etfData.macro_overlay?.available && (
+                <div className="panel flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-fg-strong">
+                      <Globe className="h-3.5 w-3.5 text-accent" />
+                      全球宏观象限共振
+                    </span>
+                    <span className="rounded-[2px] border border-accent/40 bg-accent/10 px-1.5 py-0.5 text-2xs font-medium text-accent">
+                      {(etfData.macro_overlay.quadrant_label || "").split("（")[0]}
+                    </span>
+                    {etfData.macro_overlay.real_10y_tips != null && (
+                      <span className="num text-2xs text-muted">
+                        10Y TIPS {etfData.macro_overlay.real_10y_tips.toFixed(2)}%
+                      </span>
+                    )}
+                    {etfData.macro_overlay.open_rai_score != null && (
+                      <span className="num text-2xs text-muted">
+                        Open-RAI {etfData.macro_overlay.open_rai_score > 0 ? "+" : ""}
+                        {etfData.macro_overlay.open_rai_score.toFixed(2)}
+                      </span>
+                    )}
+                    {(etfData.macro_overlay.resonance_picks?.length ?? 0) > 0 ? (
+                      <span className="text-2xs text-up">
+                        宏观×动量双共振：
+                        {etfData.macro_overlay.resonance_picks!.map((r) => r.name).join(" · ")}
+                      </span>
+                    ) : (
+                      <span className="text-2xs text-muted">
+                        象限占优：{(etfData.macro_overlay.favored_assets || []).join(" · ")}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => navigate("/global-macro")}
+                    className="inline-flex items-center gap-1 text-2xs text-accent hover:underline"
+                  >
+                    查看全球宏观终端
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
 
               {/* 17 只全天候 ETF 排行表 */}
               <Panel
@@ -386,6 +469,20 @@ export function MultiAssetToolboxPanel() {
                                 <div className="flex items-center gap-1.5">
                                   <span className="font-medium text-fg-strong">{it.name}</span>
                                   <span className="num text-2xs text-faint">{it.symbol}</span>
+                                  {it.macro_badge && (
+                                    <span
+                                      title={it.macro_reason || it.macro_badge}
+                                      className={`rounded-[2px] px-1.5 py-0.5 text-[10px] font-medium ${
+                                        it.macro_fit === "tailwind"
+                                          ? "bg-up/15 text-up"
+                                          : it.macro_fit === "headwind"
+                                            ? "bg-down/15 text-down"
+                                            : "bg-surface text-muted"
+                                      }`}
+                                    >
+                                      {it.macro_badge}
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-2xs text-muted">{it.asset_class}</div>
                               </div>

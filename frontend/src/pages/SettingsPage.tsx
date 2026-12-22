@@ -25,8 +25,12 @@ import { api } from "../lib/api";
 import { getExternalApiKey, setExternalApiKey } from "../lib/env";
 import { downloadTextFile } from "../lib/exportDoc";
 import {
+  CUSTOM_QUOTE_PRESETS,
+  DEFAULT_CUSTOM_QUOTE_COLORS,
   QUOTE_MODE_OPTIONS,
   THEME_CATALOG,
+  isValidHexColor,
+  normalizeHexColor,
   useSettings,
   type Density,
   type QuoteColorMode,
@@ -45,6 +49,12 @@ export function SettingsPage() {
   const setTheme = useSettings((s) => s.setTheme);
   const quoteColorMode = useSettings((s) => s.quoteColorMode);
   const setQuoteColorMode = useSettings((s) => s.setQuoteColorMode);
+  const customQuoteColors = useSettings((s) => s.customQuoteColors);
+  const setCustomQuoteColors = useSettings((s) => s.setCustomQuoteColors);
+  const resetCustomQuoteColors = useSettings((s) => s.resetCustomQuoteColors);
+  // 本地 HEX 文本输入草稿，仅合法 HEX 落盘，失焦时自动归一化或回滚
+  const [hexDrafts, setHexDrafts] = useState<Partial<Record<"up" | "down" | "flat" | "accent", string>>>({});
+  const activeThemeMeta = THEME_CATALOG.find((t) => t.id === theme) || THEME_CATALOG[0];
   const density = useSettings((s) => s.density);
   const setDensity = useSettings((s) => s.setDensity);
   const autoRefresh = useSettings((s) => s.autoRefresh);
@@ -416,6 +426,234 @@ export function SettingsPage() {
                 </button>
               );
             })}
+          </div>
+
+          {/* 自定义涨跌色与界面强调色工作台 */}
+          <div className="space-y-2.5 rounded-[5px] border border-line bg-canvas/70 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold text-fg-strong">
+                  涨跌语义色与自定义色板（默认红涨绿跌 · 联动 K 线、ECharts 与全站多空指标）
+                </div>
+                <div className="mt-0.5 text-2xs text-faint">
+                  支持自由调整上涨/看多、下跌/看空、平盘中性及界面强调色，修改后立即热重载并本地持久化
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {CUSTOM_QUOTE_PRESETS.map((p) => {
+                  const useUp = activeThemeMeta.isLight ? p.lightUp : p.up;
+                  const useDown = activeThemeMeta.isLight ? p.lightDown : p.down;
+                  const useFlat = activeThemeMeta.isLight ? p.lightFlat : p.flat;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => {
+                        setHexDrafts({});
+                        setQuoteColorMode("custom");
+                        setCustomQuoteColors({ up: useUp, down: useDown, flat: useFlat });
+                        toast.ok(`已应用「${p.name}」配色`, { durationMs: 1800 });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-[3px] border border-line bg-panel px-2 py-1 text-2xs text-muted hover:border-line-hover hover:text-fg-strong"
+                      title={p.desc}
+                    >
+                      <span className="h-2 w-2 rounded-full" style={{ background: useUp }} />
+                      <span className="h-2 w-2 rounded-full" style={{ background: useDown }} />
+                      <span>{p.name}</span>
+                    </button>
+                  );
+                })}
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setHexDrafts({});
+                    resetCustomQuoteColors();
+                    toast.ok("已恢复 A 股默认红涨绿跌与当前皮肤默认强调色", { durationMs: 1800 });
+                  }}
+                >
+                  恢复默认
+                </Button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-4">
+              {(
+                [
+                  { key: "up", label: "上涨 / 看多 / 顺风色", hint: "--color-up" },
+                  { key: "down", label: "下跌 / 看空 / 逆风色", hint: "--color-down" },
+                  { key: "flat", label: "平盘 / 中性色", hint: "--color-flat" },
+                ] as const
+              ).map(({ key, label, hint }) => {
+                const curVal = isValidHexColor(customQuoteColors[key])
+                  ? customQuoteColors[key]
+                  : DEFAULT_CUSTOM_QUOTE_COLORS[key];
+                const inputVal = hexDrafts[key] ?? curVal;
+                const draftInvalid = hexDrafts[key] !== undefined && normalizeHexColor(hexDrafts[key]) === null;
+                return (
+                  <div
+                    key={key}
+                    className="flex items-center justify-between gap-2 rounded-[4px] border border-line bg-panel px-2.5 py-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-medium text-fg-strong">{label}</div>
+                      <div className={`num text-2xs ${draftInvalid ? "text-danger" : "text-faint"}`}>
+                        {draftInvalid ? "请输入 #RRGGBB" : hint}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="color"
+                        aria-label={`选择${label}`}
+                        value={curVal}
+                        onChange={(e) => {
+                          setHexDrafts((d) => ({ ...d, [key]: undefined }));
+                          setQuoteColorMode("custom");
+                          setCustomQuoteColors({ [key]: e.target.value });
+                        }}
+                        className="h-6 w-7 cursor-pointer rounded-[3px] border border-line-strong bg-transparent p-0"
+                      />
+                      <input
+                        type="text"
+                        aria-invalid={draftInvalid}
+                        value={inputVal}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setHexDrafts((d) => ({ ...d, [key]: v }));
+                          const norm = normalizeHexColor(v);
+                          if (norm && v.trim().replace(/^#/, "").length === 6) {
+                            setQuoteColorMode("custom");
+                            setCustomQuoteColors({ [key]: norm });
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = hexDrafts[key];
+                          if (raw !== undefined) {
+                            const norm = normalizeHexColor(raw);
+                            if (norm) {
+                              setQuoteColorMode("custom");
+                              setCustomQuoteColors({ [key]: norm });
+                            } else {
+                              toast.warn("HEX 色值无效，已回滚至上次有效颜色", { durationMs: 1800 });
+                            }
+                            setHexDrafts((d) => ({ ...d, [key]: undefined }));
+                          }
+                        }}
+                        maxLength={7}
+                        className={`num w-[74px] rounded-[3px] border bg-canvas px-1.5 py-1 text-2xs text-fg focus:outline-none ${
+                          draftInvalid ? "border-danger" : "border-line focus:border-accent"
+                        }`}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* 可选全局强调色 */}
+              {(() => {
+                const pickerVal = isValidHexColor(customQuoteColors.accent)
+                  ? customQuoteColors.accent
+                  : activeThemeMeta.accent;
+                const inputVal = hexDrafts.accent ?? customQuoteColors.accent;
+                const draftInvalid =
+                  hexDrafts.accent !== undefined &&
+                  hexDrafts.accent.trim() !== "" &&
+                  normalizeHexColor(hexDrafts.accent) === null;
+                return (
+                  <div className="flex items-center justify-between gap-2 rounded-[4px] border border-line bg-panel px-2.5 py-2">
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-medium text-fg-strong">
+                        界面强调色（可选）
+                      </div>
+                      <div className="text-2xs text-faint">
+                        {isValidHexColor(customQuoteColors.accent) ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHexDrafts((d) => ({ ...d, accent: undefined }));
+                              setCustomQuoteColors({ accent: "" });
+                            }}
+                            className="text-accent hover:underline"
+                          >
+                            恢复皮肤原色
+                          </button>
+                        ) : (
+                          "当前跟随主题皮肤"
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="color"
+                        aria-label="选择自定义界面强调色"
+                        value={pickerVal}
+                        onChange={(e) => {
+                          setHexDrafts((d) => ({ ...d, accent: undefined }));
+                          setCustomQuoteColors({ accent: e.target.value });
+                        }}
+                        className="h-6 w-7 cursor-pointer rounded-[3px] border border-line-strong bg-transparent p-0"
+                      />
+                      <input
+                        type="text"
+                        aria-invalid={draftInvalid}
+                        placeholder={activeThemeMeta.accent}
+                        value={inputVal}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          setHexDrafts((d) => ({ ...d, accent: v }));
+                          if (v.trim() === "") {
+                            setCustomQuoteColors({ accent: "" });
+                          } else {
+                            const norm = normalizeHexColor(v);
+                            if (norm && v.trim().replace(/^#/, "").length === 6) {
+                              setCustomQuoteColors({ accent: norm });
+                            }
+                          }
+                        }}
+                        onBlur={() => {
+                          const raw = hexDrafts.accent;
+                          if (raw !== undefined) {
+                            if (raw.trim() === "") {
+                              setCustomQuoteColors({ accent: "" });
+                            } else {
+                              const norm = normalizeHexColor(raw);
+                              if (norm) {
+                                setCustomQuoteColors({ accent: norm });
+                              } else {
+                                toast.warn("强调色 HEX 无效，已回滚", { durationMs: 1800 });
+                              }
+                            }
+                            setHexDrafts((d) => ({ ...d, accent: undefined }));
+                          }
+                        }}
+                        maxLength={7}
+                        className={`num w-[74px] rounded-[3px] border bg-canvas px-1.5 py-1 text-2xs text-fg placeholder:text-faint focus:outline-none ${
+                          draftInvalid ? "border-danger" : "border-line focus:border-accent"
+                        }`}
+                      />
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* 实时预览条 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-line bg-panel px-3 py-2 text-xs">
+              <div className="num flex flex-wrap items-center gap-3">
+                <span className="text-muted">实时效果预览：</span>
+                <span className="up rounded-[2px] bg-up/10 px-1.5 py-0.5 font-semibold">
+                  +5.68% 涨 / 看多共振
+                </span>
+                <span className="flat rounded-[2px] border border-line px-1.5 py-0.5">
+                  0.00% 平盘中性
+                </span>
+                <span className="down rounded-[2px] bg-down/10 px-1.5 py-0.5 font-semibold">
+                  -3.12% 跌 / 承压逆风
+                </span>
+              </div>
+              <span className="tag border-accent text-2xs text-accent">
+                模式：{QUOTE_MODE_OPTIONS.find((o) => o.value === quoteColorMode)?.label ?? quoteColorMode}
+              </span>
+            </div>
           </div>
         </div>
 

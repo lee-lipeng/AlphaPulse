@@ -307,6 +307,7 @@ class IntradayStrategyEngine:
         self._macro = macro_engine
         self._risk = risk_engine
         self._options = options_engine
+        self._fusion: Any | None = None
         self.gate = IntradayRegimeGate()
         # 当日首次触发时间戳与首次触发价全天锁定缓存：(trade_date, strategy_id, symbol) -> (HH:MM:SS, epoch_ts)
         self._signal_first_ts: dict[tuple[str, str, str], tuple[str, float]] = {}
@@ -536,14 +537,34 @@ class IntradayStrategyEngine:
         except Exception:  # noqa: BLE001
             return {}
 
+    async def _apply_four_layer_overlay_safe(
+        self, base_gate: dict[str, Any], *, now: datetime | None = None
+    ) -> dict[str, Any]:
+        """在现有国内 GATE-01 之上透明叠加全球宏观尾部风险与事件护栏（超时/缺省自动零损耗退回）。"""
+        if self._fusion is None:
+            return base_gate
+        try:
+            gm, ev_guard = await asyncio.gather(
+                self._fusion.get_global_macro_snapshot_fast(),
+                self._fusion.get_event_risk_guard(now=now),
+            )
+            return self._fusion.compute_four_layer_gate_overlay(
+                base_gate=base_gate,
+                global_macro=gm,
+                event_guard=ev_guard,
+            )
+        except Exception:  # noqa: BLE001
+            return base_gate
+
     async def evaluate_live_gate(self, now: datetime | None = None) -> dict[str, Any]:
-        """聚合全市场广度、情绪炸板、动态量能、期指基差与期权/机构衍生品脉搏计算实时总闸门。"""
+        """聚合全市场广度、情绪炸板、动态量能、期指基差、衍生品与全球宏观事件护栏计算四层总闸门。"""
         sent_pack = await self._short_term.get_sentiment_and_ladder(exclude_st=True)
         dist = await self._universe.get_market_breadth_distribution(exclude_st=True)
         anom = await self._short_term.get_anomaly_and_capital_flow(now=now)
         macro = await self._macro.get_macro_overview()
         deriv = await self._load_derivatives_pulse_safe()
-        return self._evaluate_gate_from_inputs(sent_pack, dist, anom, macro, deriv=deriv, now=now)
+        base_gate = self._evaluate_gate_from_inputs(sent_pack, dist, anom, macro, deriv=deriv, now=now)
+        return await self._apply_four_layer_overlay_safe(base_gate, now=now)
 
     def _evaluate_gate_from_inputs(
         self,
@@ -739,11 +760,12 @@ class IntradayStrategyEngine:
         # 加载细粒度概念映射（OPT-23 落库后自动生效，否则无缝回退 Security.industry / 涨停题材）
         concept_map = await self._load_symbol_concepts_map()
 
-        # 2. GATE-01 大盘红绿灯总闸门（V4 融入本地期权与中金所衍生品脉搏）
+        # 2. GATE-01 大盘红绿灯总闸门（V4 融入本地期权与中金所衍生品脉搏 + P1 四层全球宏观与事件护栏联动）
         deriv_pulse = await self._load_derivatives_pulse_safe()
         gate_status = self._evaluate_gate_from_inputs(
             sent_pack, dist, anom, macro, deriv=deriv_pulse, now=dt
         )
+        gate_status = await self._apply_four_layer_overlay_safe(gate_status, now=dt)
 
         # 通用前置排雷过滤（适用于 STRAT-01 ~ STRAT-06）：剔除 ST、停牌、面值 <1.5 元与公告红灯
         eligible_quotes: dict[str, QuoteSnapshot] = {}

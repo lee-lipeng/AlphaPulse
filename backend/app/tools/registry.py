@@ -74,6 +74,19 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
         "tools": ["get_trend_and_rotation", "get_deep_market_insight", "get_macro_timing", "get_market_cycle_resonance", "analyze_left_right"],
         "description": "多指数趋势周期、市场宽度曲线、五维顶底共振温度计、大小盘/成长价值风格轮动、申万行业RRG象限与个股左右侧评测",
     },
+    "global_macro": {
+        "page_id": "global_macro",
+        "label": "全球宏观",
+        "route": "/global-macro",
+        "tools": [
+            "get_global_macro_regime",
+            "get_global_liquidity_pulse",
+            "get_central_bank_rates_and_curves",
+            "get_global_macro_equity_playbook",
+            "get_macro_timing",
+        ],
+        "description": "华尔街五层全球宏观分析驾驶舱：美元净流动性管道、G4扩表脉冲、全球央行利率矩阵、美债三因子拆解、桥水四象限、美元微笑、全球股市传导与黑天鹅预警",
+    },
     "national": {
         "page_id": "national",
         "label": "ETF与国家队",
@@ -160,6 +173,8 @@ _LEGACY_PAGE_ALIASES: dict[str, str] = {
     "异动与资金": "anomaly",
     "连板与情绪": "sentiment",
     "趋势与左右侧": "trend",
+    "全球宏观": "global_macro",
+    "global-macro": "global_macro",
     "国家队与宽基": "national",
     "national_etf": "national",
     "national-etf": "national",

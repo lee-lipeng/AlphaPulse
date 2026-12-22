@@ -56,9 +56,9 @@ export function PreMarketBattlePlanPanel({
 
   const toneColor =
     plan?.opening_tone.level === "offensive"
-      ? "var(--color-ok)"
+      ? "var(--color-up)"
       : plan?.opening_tone.level === "cautious"
-        ? "var(--color-danger)"
+        ? "var(--color-down)"
         : "var(--color-warn)";
 
   const watchPool = plan?.prev_watch_pool;
@@ -137,6 +137,134 @@ export function PreMarketBattlePlanPanel({
             <div className="py-6 text-center text-xs text-faint">正在聚合隔夜外盘、持仓公告与昨日观察池…</div>
           ) : plan ? (
             <>
+              {/* P1 机构联席晨报融合条：全球宏观四象限 + 最新 Macro IC 共识 + 72h 高危日历与六层共振 */}
+              {plan.institutional_brief && (
+                <div className="grid grid-cols-1 gap-2.5 rounded-[2px] border border-accent/30 bg-accent/5 p-2.5 lg:grid-cols-12">
+                  <div className="space-y-1 lg:col-span-5">
+                    <div className="flex flex-wrap items-center gap-1.5 text-2xs">
+                      <span className="font-semibold text-fg-strong">机构联席晨报 · 全球与事件护栏</span>
+                      {plan.institutional_brief.event_risk_guard && (
+                        <span
+                          className="tag text-2xs"
+                          style={{
+                            borderColor:
+                              plan.institutional_brief.event_risk_guard.level === "high_alert"
+                                ? "var(--color-danger)"
+                                : plan.institutional_brief.event_risk_guard.level === "elevated"
+                                  ? "var(--color-warn)"
+                                  : "var(--color-ok)",
+                            color:
+                              plan.institutional_brief.event_risk_guard.level === "high_alert"
+                                ? "var(--color-danger)"
+                                : plan.institutional_brief.event_risk_guard.level === "elevated"
+                                  ? "var(--color-warn)"
+                                  : "var(--color-ok)",
+                          }}
+                        >
+                          {plan.institutional_brief.event_risk_guard.level_label}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-2xs text-muted">
+                      {plan.institutional_brief.global_macro.quadrant && (
+                        <span>
+                          象限 <strong className="text-fg">{plan.institutional_brief.global_macro.quadrant.split("（")[0]}</strong>
+                        </span>
+                      )}
+                      {plan.institutional_brief.global_macro.real_10y_tips != null && (
+                        <span className="num">
+                          10Y TIPS <strong className="text-fg">{plan.institutional_brief.global_macro.real_10y_tips.toFixed(2)}%</strong>
+                        </span>
+                      )}
+                      {plan.institutional_brief.global_macro.open_rai_score != null && (
+                        <span className="num">
+                          Open-RAI <strong className="text-fg">{plan.institutional_brief.global_macro.open_rai_score > 0 ? "+" : ""}{plan.institutional_brief.global_macro.open_rai_score.toFixed(2)}</strong>
+                        </span>
+                      )}
+                      {plan.institutional_brief.global_macro.vix != null && (
+                        <span className="num">
+                          VIX <strong className="text-fg">{plan.institutional_brief.global_macro.vix.toFixed(1)}</strong>
+                        </span>
+                      )}
+                    </div>
+                      {plan.institutional_brief.event_risk_guard &&
+                      plan.institutional_brief.event_risk_guard.upcoming_macro_events.length > 0 && (
+                        <div className="text-2xs text-warn">
+                          近72h重磅日历：
+                          {plan.institutional_brief.event_risk_guard.upcoming_macro_events
+                            .slice(0, 2)
+                            .map((ev) => `${ev.country}${ev.event_name}(${(ev.event_time || "").slice(5)})`)
+                            .join(" · ")}
+                        </div>
+                      )}
+                  </div>
+
+                  <div className="space-y-1 lg:col-span-4">
+                    <div className="flex items-center justify-between text-2xs">
+                      <span className="font-semibold text-fg-strong">六层资金共振快览</span>
+                      <span className="num text-accent">
+                        {plan.institutional_brief.cross_layer_resonance.regime_label || "—"} (
+                        {plan.institutional_brief.cross_layer_resonance.composite_score != null
+                          ? `${plan.institutional_brief.cross_layer_resonance.composite_score > 0 ? "+" : ""}${plan.institutional_brief.cross_layer_resonance.composite_score.toFixed(1)}`
+                          : "—"}
+                        )
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {(plan.institutional_brief.cross_layer_resonance.layers || []).map((ly) => {
+                        const s = ly.score ?? 0;
+                        return (
+                          <span
+                            key={ly.short_name}
+                            className="num rounded-[2px] border border-line bg-panel px-1.5 py-0.5 text-2xs"
+                          >
+                            <span className="text-muted">{ly.short_name}</span>{" "}
+                            <strong
+                              className={
+                                !ly.available
+                                  ? "text-faint"
+                                  : s >= 18
+                                    ? "text-up"
+                                    : s <= -18
+                                      ? "text-down"
+                                      : "text-fg"
+                              }
+                            >
+                              {ly.available && ly.score != null ? `${s > 0 ? "+" : ""}${s.toFixed(0)}` : "—"}
+                            </strong>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1 lg:col-span-3">
+                    <div className="flex items-center justify-between text-2xs">
+                      <span className="font-semibold text-fg-strong">最新全球宏观 IC 共识</span>
+                      <button
+                        type="button"
+                        onClick={() => navigate("/global-macro")}
+                        className="text-accent hover:underline"
+                      >
+                        详情
+                      </button>
+                    </div>
+                    {plan.institutional_brief.latest_macro_ic ? (
+                      <p className="line-clamp-2 text-2xs leading-relaxed text-muted">
+                        <strong className="text-fg">
+                          [{plan.institutional_brief.latest_macro_ic.verdict}]
+                        </strong>{" "}
+                        {plan.institutional_brief.latest_macro_ic.summary}
+                      </p>
+                    ) : (
+                      <p className="text-2xs text-faint">
+                        暂无归档 Macro IC 会议纪要，可在全球宏观页一键召开投委会辩论。
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* 宫格 1 & 宫格 4：开盘策略基调 + 隔夜全球跨市场映射 */}
               <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
                 <div className="rounded-[2px] border border-line bg-canvas p-3 lg:col-span-5">

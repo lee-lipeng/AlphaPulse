@@ -284,6 +284,48 @@ class PortfolioBacktestEngine:
                 cands.sort(key=lambda x: x[1], reverse=True)
                 daily_candidates[td] = cands[:30]
 
+            # P3：同步读取 DuckDB 多维跨市场历史状态表（情绪/宽度/全球 VIX），严格按 prev_td 滞后查表杜绝未来函数
+            breadth_regime_map: dict[str, str] = {}
+            sent_regime_map: dict[str, str] = {}
+            vix_regime_map: dict[str, str] = {}
+            macro_vix_gate_allow: dict[str, bool] = {}
+            try:
+                b_rows = self._lake.get_market_breadth_history(limit=sim_days + 120) or []
+                s_rows = self._lake.get_sentiment_history(limit=sim_days + 120) or []
+                gm_vix = (self._lake.get_global_macro_series_batch(["GLOBAL_VIX"], limit_per_series=sim_days + 160) or {}).get("GLOBAL_VIX") or []
+                b_by_d: dict[str, float] = {}
+                for r in b_rows:
+                    raw_b = r.get("pct_above_ma20")
+                    if raw_b is not None and r.get("trade_date"):
+                        b_by_d[str(r["trade_date"])[:10]] = float(raw_b)
+                s_by_d: dict[str, float] = {}
+                for r in s_rows:
+                    raw_s = r.get("sentiment_score") if r.get("sentiment_score") is not None else r.get("score")
+                    if raw_s is not None and r.get("trade_date"):
+                        s_by_d[str(r["trade_date"])[:10]] = float(raw_s)
+                vix_pts = [(str(r["obs_date"])[:10], float(r["value"])) for r in gm_vix if r.get("value") is not None]
+                v_ptr = 0
+                cur_vix: float | None = None
+                for td in timeline:
+                    # 严格取美盘 < td 的隔夜已知 VIX，避免 A 股收盘早于美盘 13h 的同日未来函数
+                    while v_ptr < len(vix_pts) and vix_pts[v_ptr][0] < td:
+                        cur_vix = vix_pts[v_ptr][1]
+                        v_ptr += 1
+                    bv = b_by_d.get(td)
+                    if bv is not None:
+                        breadth_regime_map[td] = "宽度冰点(<25%)" if bv < 25.0 else ("宽度过热(≥70%)" if bv >= 70.0 else "宽度常态(25~70%)")
+                    sv = s_by_d.get(td)
+                    if sv is not None:
+                        sent_regime_map[td] = "情绪冰点(<35)" if sv < 35.0 else ("情绪亢奋(≥68)" if sv >= 68.0 else "情绪常态(35~68)")
+                    if cur_vix is not None:
+                        vix_regime_map[td] = "全球高波(VIX≥25)" if cur_vix >= 25.0 else ("全球低波(VIX<18)" if cur_vix < 18.0 else "全球常规(18~25)")
+                    # 跨市场宏观闸门：若全球 VIX >= 26 冲击或国内情绪极端退潮 (<25) 则拦截新开仓
+                    vix_bad = cur_vix is not None and cur_vix >= 26.0
+                    sent_bad = sv is not None and sv < 25.0
+                    macro_vix_gate_allow[td] = not (vix_bad or sent_bad)
+            except Exception:  # noqa: BLE001
+                pass
+
             return {
                 "ok": True,
                 "strategy_id": strategy_id or "custom_dsl",
@@ -295,6 +337,10 @@ class PortfolioBacktestEngine:
                 "bench_close_map": bench_close_map,
                 "bench_regime_map": bench_regime_map,
                 "bench_gate_allow": bench_gate_allow,
+                "breadth_regime_map": breadth_regime_map,
+                "sent_regime_map": sent_regime_map,
+                "vix_regime_map": vix_regime_map,
+                "macro_vix_gate_allow": macro_vix_gate_allow,
                 "val_hist_map": val_hist_map,
                 "val_dates_map": val_dates_map,
                 "flow_hist_map": flow_hist_map,
@@ -349,6 +395,7 @@ class PortfolioBacktestEngine:
         trailing_drawdown_pct: float = 5.0,
         max_hold_days: int = 10,
         use_market_gate: bool = True,
+        use_macro_vix_gate: bool = False,
         exit_indicator_rule: str = "none",
         initial_capital: float = 500_000.0,
         slippage_bps: float = 10.0,
@@ -366,6 +413,10 @@ class PortfolioBacktestEngine:
         bench_close_map: dict[str, float] = ctx["bench_close_map"]
         bench_regime_map: dict[str, str] = ctx["bench_regime_map"]
         bench_gate_allow: dict[str, bool] = ctx["bench_gate_allow"]
+        breadth_regime_map: dict[str, str] = ctx.get("breadth_regime_map") or {}
+        sent_regime_map: dict[str, str] = ctx.get("sent_regime_map") or {}
+        vix_regime_map: dict[str, str] = ctx.get("vix_regime_map") or {}
+        macro_vix_gate_allow: dict[str, bool] = ctx.get("macro_vix_gate_allow") or {}
         val_hist_map: dict[str, Any] = ctx["val_hist_map"]
         val_dates_map: dict[str, list[str]] = ctx["val_dates_map"]
         flow_hist_map: dict[str, Any] = ctx["flow_hist_map"]
@@ -397,11 +448,17 @@ class PortfolioBacktestEngine:
                 if (use_market_gate and prev_td is not None)
                 else True
             )
+            if use_macro_vix_gate and prev_td is not None:
+                open_gate_ok = open_gate_ok and macro_vix_gate_allow.get(prev_td, True)
             entry_regime = (
                 bench_regime_map.get(prev_td, "震荡结构")
                 if prev_td is not None
                 else regime_today
             )
+            ref_d = prev_td or td
+            entry_breadth_regime = breadth_regime_map.get(ref_d, "")
+            entry_sent_regime = sent_regime_map.get(ref_d, "")
+            entry_vix_regime = vix_regime_map.get(ref_d, "")
 
             if pending_buys and open_gate_ok and len(positions) < max_pos:
                 slots = max_pos - len(positions)
@@ -464,6 +521,9 @@ class PortfolioBacktestEngine:
                         "peak_px": max(buy_px, sd["highs"][idx]),
                         "last_px": sd["closes"][idx],
                         "entry_regime": entry_regime,
+                        "entry_breadth_regime": entry_breadth_regime,
+                        "entry_sent_regime": entry_sent_regime,
+                        "entry_vix_regime": entry_vix_regime,
                         "is_st": is_st_flag,
                     }
                     slots -= 1
@@ -547,10 +607,15 @@ class PortfolioBacktestEngine:
                         "pnl_pct": pnl_pct,
                         "exit_reason": reason,
                         "entry_regime": pos["entry_regime"],
+                        "entry_breadth_regime": pos.get("entry_breadth_regime", ""),
+                        "entry_sent_regime": pos.get("entry_sent_regime", ""),
+                        "entry_vix_regime": pos.get("entry_vix_regime", ""),
                     }
                 )
 
             close_gate_ok = bench_gate_allow.get(td, False) if use_market_gate else True
+            if use_macro_vix_gate:
+                close_gate_ok = close_gate_ok and macro_vix_gate_allow.get(td, True)
             if close_gate_ok and len(positions) < max_pos:
                 pending_buys = [
                     (sym, sc)
@@ -611,18 +676,28 @@ class PortfolioBacktestEngine:
                 sharpe = round((mr - 0.02 / 252.0) / sd_r * math.sqrt(252.0), 2)
         calmar = round(ann_ret / abs(max_dd), 2) if max_dd < -0.1 else None
 
-        reg_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for t in trades:
-            reg_buckets[str(t["entry_regime"])].append(t)
-        regime_breakdown = [
-            {
-                "regime": k,
-                "trades": len(arr),
-                "win_rate_pct": round(sum(1 for x in arr if x["pnl_yuan"] > 0) / len(arr) * 100.0, 1),
-                "avg_pnl_pct": round(sum(x["pnl_pct"] for x in arr) / len(arr), 2),
-            }
-            for k, arr in reg_buckets.items()
-        ]
+        def _build_regime_rows(field_name: str) -> list[dict[str, Any]]:
+            bkt: dict[str, list[dict[str, Any]]] = defaultdict(list)
+            for t in trades:
+                lbl = str(t.get(field_name) or "").strip()
+                if lbl:
+                    bkt[lbl].append(t)
+            return [
+                {
+                    "regime": k,
+                    "trades": len(arr),
+                    "win_rate_pct": round(sum(1 for x in arr if x["pnl_yuan"] > 0) / len(arr) * 100.0, 1),
+                    "avg_pnl_pct": round(sum(x["pnl_pct"] for x in arr) / len(arr), 2),
+                }
+                for k, arr in bkt.items()
+            ]
+
+        regime_breakdown = _build_regime_rows("entry_regime")
+        multi_regime_breakdown = {
+            "breadth": _build_regime_rows("entry_breadth_regime"),
+            "sentiment": _build_regime_rows("entry_sent_regime"),
+            "global_vix": _build_regime_rows("entry_vix_regime"),
+        }
 
         return {
             "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
@@ -644,6 +719,7 @@ class PortfolioBacktestEngine:
                 "trailing_drawdown_pct": trail_dd,
                 "max_hold_days": hold_cap,
                 "use_market_gate": use_market_gate,
+                "use_macro_vix_gate": use_macro_vix_gate,
                 "exit_indicator_rule": exit_indicator_rule,
                 "initial_capital": cap_init,
             },
@@ -666,6 +742,7 @@ class PortfolioBacktestEngine:
             },
             "equity_curve": equity_curve,
             "regime_breakdown": regime_breakdown,
+            "multi_regime_breakdown": multi_regime_breakdown,
             "trades": list(reversed(trades[-60:])),
         }
 
@@ -681,12 +758,13 @@ class PortfolioBacktestEngine:
         trailing_drawdown_pct: float = 5.0,
         max_hold_days: int = 10,
         use_market_gate: bool = True,
+        use_macro_vix_gate: bool = False,
         exit_indicator_rule: str = "none",
         initial_capital: float = 500_000.0,
         universe_limit: int = 180,
         slippage_bps: float = 10.0,
     ) -> dict[str, Any]:
-        """运行完整组合级历史回测并返回净值曲线、风控指标、分状态胜率与逐笔成交明细。"""
+        """运行完整组合级历史回测并返回净值曲线、风控指标、多维 Regime 胜率矩阵与逐笔成交明细。"""
         ctx = await self._prepare_context(
             strategy_id=strategy_id,
             custom_dsl=custom_dsl,
@@ -702,6 +780,7 @@ class PortfolioBacktestEngine:
                 "summary": None,
                 "equity_curve": [],
                 "regime_breakdown": [],
+                "multi_regime_breakdown": {"breadth": [], "sentiment": [], "global_vix": []},
                 "trades": [],
             }
         return await asyncio.to_thread(
@@ -714,6 +793,7 @@ class PortfolioBacktestEngine:
             trailing_drawdown_pct=trailing_drawdown_pct,
             max_hold_days=max_hold_days,
             use_market_gate=use_market_gate,
+            use_macro_vix_gate=use_macro_vix_gate,
             exit_indicator_rule=exit_indicator_rule,
             initial_capital=initial_capital,
             slippage_bps=slippage_bps,

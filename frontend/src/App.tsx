@@ -41,6 +41,9 @@ const DailyReviewPage = lazy(() =>
 const TrendSidesPage = lazy(() =>
   import("./pages/TrendSidesPage").then((m) => ({ default: m.TrendSidesPage }))
 );
+const GlobalMacroPage = lazy(() =>
+  import("./pages/GlobalMacroPage").then((m) => ({ default: m.GlobalMacroPage }))
+);
 const NationalEtfPage = lazy(() =>
   import("./pages/NationalEtfPage").then((m) => ({ default: m.NationalEtfPage }))
 );
@@ -139,6 +142,7 @@ const router = createBrowserRouter([
       { path: "/sentiment", element: <LazyBoundary><SentimentLadderPage /></LazyBoundary> },
       { path: "/review", element: <LazyBoundary><DailyReviewPage /></LazyBoundary> },
       { path: "/trend", element: <LazyBoundary><TrendSidesPage /></LazyBoundary> },
+      { path: "/global-macro", element: <LazyBoundary><GlobalMacroPage /></LazyBoundary> },
       { path: "/national-etf", element: <LazyBoundary><NationalEtfPage /></LazyBoundary> },
       { path: "/options", element: <LazyBoundary><OptionsDerivativesPage /></LazyBoundary> },
       { path: "/news", element: <LazyBoundary><NewsCatalystPage /></LazyBoundary> },

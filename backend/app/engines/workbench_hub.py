@@ -194,12 +194,22 @@ async def build_command_deck(container: AppContainer) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             return []
 
-    indices_res, breadth_res, intraday_res, pf_res, watch_alerts = await asyncio.gather(
+    async def _safe_fusion() -> dict[str, Any]:
+        fusion = getattr(container, "fusion_engine", None)
+        if fusion is None:
+            return {}
+        try:
+            return await asyncio.wait_for(fusion.get_cross_layer_resonance(), timeout=3.5)
+        except Exception:  # noqa: BLE001
+            return {}
+
+    indices_res, breadth_res, intraday_res, pf_res, watch_alerts, fusion_res = await asyncio.gather(
         _safe_indices(),
         _safe_breadth(),
         _safe_intraday(),
         _safe_portfolio(),
         _safe_watchlist_alerts(),
+        _safe_fusion(),
     )
 
     # 提取最高置信度盘中实战信号 Top 5（跨策略汇总）
@@ -292,6 +302,20 @@ async def build_command_deck(container: AppContainer) -> dict[str, Any]:
         },
         "top_signals": top_signals,
         "watchlist_alerts": watch_alerts,
+        "event_risk_guard": fusion_res.get("event_risk_guard") if fusion_res else None,
+        "cross_layer_summary": (
+            {
+                "composite_score": fusion_res.get("composite_score"),
+                "regime_code": fusion_res.get("regime_code"),
+                "regime_label": fusion_res.get("regime_label"),
+                "bull_layer_count": fusion_res.get("bull_layer_count"),
+                "bear_layer_count": fusion_res.get("bear_layer_count"),
+                "headline": fusion_res.get("headline"),
+                "divergence_count": len(fusion_res.get("divergences") or []),
+            }
+            if fusion_res
+            else None
+        ),
     }
     ttl = 8.0 if trading_calendar.is_market_live() else 25.0
     await container.cache.set(cache_key, payload, ttl_seconds=ttl)
@@ -1031,7 +1055,19 @@ async def build_stock_workspace(
         except Exception:  # noqa: BLE001
             return {"total_capital": 500_000.0, "position": None}
 
-    kline, fundamentals, resonance, trade_plan, account_ctx = await asyncio.gather(
+    async def _safe_hologram() -> dict[str, Any] | None:
+        fusion = getattr(container, "fusion_engine", None)
+        if fusion is None:
+            return None
+        try:
+            return await asyncio.wait_for(
+                fusion.build_stock_hologram(norm.standard),
+                timeout=4.5,
+            )
+        except Exception:  # noqa: BLE001
+            return None
+
+    kline, fundamentals, resonance, trade_plan, account_ctx, hologram = await asyncio.gather(
         query_kline_with_indicators(
             container,
             symbol=norm.standard,
@@ -1044,6 +1080,7 @@ async def build_stock_workspace(
         _safe_resonance(),
         _safe_plan(),
         _safe_capital_and_pos(),
+        _safe_hologram(),
     )
 
     return {
@@ -1053,4 +1090,5 @@ async def build_stock_workspace(
         "resonance": resonance,
         "trade_plan": trade_plan,
         "account": account_ctx,
+        "hologram": hologram,
     }

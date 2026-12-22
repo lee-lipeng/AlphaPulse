@@ -759,6 +759,111 @@ export interface PreMarketAnnouncementItem {
   url: string;
 }
 
+export interface EventRiskGuard {
+  level: "normal" | "elevated" | "high_alert";
+  level_label: string;
+  position_penalty_pct: number;
+  imminent_24h_macro_count: number;
+  upcoming_macro_events: Array<{
+    event_id: string;
+    event_time: string;
+    country: string;
+    event_name: string;
+    importance: string;
+    hours_away: number;
+  }>;
+  cffex_settlement: {
+    date: string;
+    days_remaining: number;
+    is_delivery_window: boolean;
+  };
+  holding_risk_announcements: {
+    red_count: number;
+    yellow_count: number;
+    items: Array<{
+      symbol: string;
+      name: string;
+      title: string;
+      category: string;
+      risk_level: string;
+      publish_date: string;
+    }>;
+  };
+  reasons: string[];
+}
+
+export interface CrossLayerResonanceLayer {
+  layer_id: string;
+  rank: number;
+  name: string;
+  short_name: string;
+  route: string;
+  available: boolean;
+  score: number;
+  stance: "bullish" | "mild_bull" | "neutral" | "mild_bear" | "bearish";
+  stance_label: string;
+  summary: string;
+  key_value: string;
+  raw?: Record<string, unknown>;
+}
+
+export interface CrossLayerDivergenceSignal {
+  code: string;
+  severity: "opportunity" | "caution" | "warning" | "critical";
+  title: string;
+  detail: string;
+  action: string;
+}
+
+export interface CrossLayerResonanceResponse {
+  as_of: string;
+  composite_score: number;
+  regime_code: string;
+  regime_label: string;
+  bull_layer_count: number;
+  bear_layer_count: number;
+  available_layer_count: number;
+  headline: string;
+  layers: CrossLayerResonanceLayer[];
+  divergences: CrossLayerDivergenceSignal[];
+  event_risk_guard: EventRiskGuard | null;
+}
+
+export interface PreMarketInstitutionalBrief {
+  global_macro: {
+    quadrant: string;
+    dollar_smile: string;
+    open_rai_score: number | null;
+    real_10y_tips: number | null;
+    vix: number | null;
+    yen_carry_score: number | null;
+    black_swan_count: number;
+  };
+  latest_macro_ic: {
+    report_id: number;
+    created_at: string;
+    regime_label: string;
+    focus_topic: string;
+    verdict: string;
+    confidence: number | null;
+    summary: string;
+  } | null;
+  event_risk_guard: EventRiskGuard | null;
+  cross_layer_resonance: {
+    composite_score: number;
+    regime_label: string;
+    headline: string;
+    divergences: CrossLayerDivergenceSignal[];
+    layers: Array<{
+      short_name: string;
+      score: number;
+      stance: string;
+      key_value: string;
+      available: boolean;
+    }>;
+  };
+}
+
 export interface PreMarketPlanResponse {
   data_status: string;
   as_of: string;
@@ -784,6 +889,7 @@ export interface PreMarketPlanResponse {
     headline: string;
     bullets: string[];
   };
+  institutional_brief?: PreMarketInstitutionalBrief | null;
 }
 
 // === Phase 3: 趋势周期、左右侧分析、国家队与宽基ETF、消息面、多策略选股 ===
@@ -1490,6 +1596,34 @@ export interface ThemeLifecycleItem {
   lifecycle_action: string;
 }
 
+export interface PortfolioMacroFactorExposure {
+  series_id: string;
+  label: string;
+  sample_days: number;
+  corr: number;
+  unit_label: string;
+  impact_pct_per_unit: number;
+  direction: string;
+}
+
+export interface PortfolioMacroStressScenario {
+  scenario_id: string;
+  name: string;
+  est_pnl_pct: number;
+  est_pnl_yuan: number;
+  severity: "ok" | "warn" | "danger" | string;
+  description: string;
+}
+
+export interface PortfolioMacroStressTest {
+  available: boolean;
+  reason: string;
+  factor_exposures: PortfolioMacroFactorExposure[];
+  stress_scenarios: PortfolioMacroStressScenario[];
+  dominant_bet: string;
+  hedge_suggestions: string[];
+}
+
 export interface PortfolioQuantRiskReport {
   method: "duckdb_realized" | "insufficient_history" | string;
   window_days: number;
@@ -1530,6 +1664,7 @@ export interface PortfolioQuantRiskReport {
     tone: "ok" | "accent" | "warn" | "danger" | string;
     guidance: string;
   };
+  macro_stress_test?: PortfolioMacroStressTest;
 }
 
 export interface SimulatedPortfolioResponse {
@@ -1803,6 +1938,9 @@ export interface IntradayGateStatus {
   im_basis_intraday_shift?: number;
   volume_vs_ma5_pct: number;
   position_cap_pct: number;
+  base_position_cap_pct?: number;
+  effective_position_cap_pct?: number;
+  effective_gate_score?: number;
   allowed_strategies: IntradayStrategyId[];
   action_headline: string;
   factors?: {
@@ -1812,6 +1950,8 @@ export interface IntradayGateStatus {
     basis_score: number;
     volume_score: number;
     derivatives_adj?: number;
+    global_macro_adj?: number;
+    event_penalty_pct?: number;
   };
   derivatives_context?: {
     option_oi_pcr: number | null;
@@ -1819,6 +1959,18 @@ export interface IntradayGateStatus {
     cffex_im_net_chg: number | null;
     notes: string[];
   };
+  global_macro_context?: {
+    quadrant: string;
+    open_rai_score: number | null;
+    real_10y_tips: number | null;
+    vix: number | null;
+    yen_carry_score: number | null;
+    black_swan_count: number;
+    global_macro_adj: number;
+    position_penalty_pct: number;
+    notes: string[];
+  };
+  event_guard?: EventRiskGuard | null;
 }
 
 export interface IntradayStrategySignal {
@@ -2505,6 +2657,11 @@ export interface PortfolioAnalyticsResponse {
   closed_trade_diagnostics: ClosedTradeDiagnostic[];
   strategy_attribution: PortfolioAttributionRow[];
   stage_attribution: PortfolioAttributionRow[];
+  environment_attribution?: {
+    sentiment_regime: PortfolioAttributionRow[];
+    breadth_regime: PortfolioAttributionRow[];
+    global_vix_regime: PortfolioAttributionRow[];
+  };
   behavior_diagnostics: string[];
 }
 
@@ -2557,6 +2714,8 @@ export interface MultiFactorMatchItem {
   pb: number | null;
   score: number;
   reasons: string[];
+  macro_alignment?: string;
+  rrg_quadrant?: string;
   factor_contributions: Array<{
     field: string;
     label: string;
@@ -2564,6 +2723,49 @@ export interface MultiFactorMatchItem {
     std_score: number;
     weight_pct: number;
   }>;
+}
+
+export interface MacroAdaptiveScreenerProfile {
+  regime_style: string;
+  preset_name: string;
+  global_quadrant: string;
+  real_10y_tips: number | null;
+  open_rai_score: number | null;
+  domestic_cycle_temp: number | null;
+  rationale: string;
+  standardize: "rank" | "zscore";
+  industry_neutral: boolean;
+  factors: MultiFactorWeightItem[];
+  recommended_filters: {
+    exclude_red_risk: boolean;
+    only_rrg_strong: boolean;
+    macro_tailwind_boost: boolean;
+  };
+  strong_rrg_industries: string[];
+}
+
+export interface MacroMarketAnaloguesResponse {
+  available: boolean;
+  reason?: string;
+  current_date: string | null;
+  forward_days?: number;
+  active_features: string[];
+  current_snapshot?: Record<string, number>;
+  matches: Array<{
+    match_date: string;
+    similarity_pct: number;
+    snapshot: Record<string, number>;
+    forward_returns_20d: Record<string, number | null>;
+  }>;
+  forward_summary: Record<
+    string,
+    {
+      samples: number;
+      win_rate_pct: number;
+      median_ret_pct: number;
+      avg_ret_pct: number;
+    }
+  >;
 }
 
 export interface MultiFactorScoreResponse {
@@ -2575,6 +2777,14 @@ export interface MultiFactorScoreResponse {
   universe_scope?: string;
   scanned_count: number;
   matched_count: number;
+  cross_module_filters?: {
+    exclude_red_risk: boolean;
+    red_risk_excluded_count: number;
+    only_rrg_strong: boolean;
+    rrg_filtered_count: number;
+    macro_tailwind_boost: boolean;
+    global_quadrant: string;
+  };
   matches: MultiFactorMatchItem[];
 }
 
@@ -2598,6 +2808,7 @@ export interface StrategyBacktestResponse {
     trailing_drawdown_pct: number;
     max_hold_days: number;
     use_market_gate: boolean;
+    use_macro_vix_gate?: boolean;
     initial_capital: number;
   };
   summary: {
@@ -2624,6 +2835,11 @@ export interface StrategyBacktestResponse {
     win_rate_pct: number;
     avg_pnl_pct: number;
   }>;
+  multi_regime_breakdown?: {
+    breadth: Array<{ regime: string; trades: number; win_rate_pct: number; avg_pnl_pct: number }>;
+    sentiment: Array<{ regime: string; trades: number; win_rate_pct: number; avg_pnl_pct: number }>;
+    global_vix: Array<{ regime: string; trades: number; win_rate_pct: number; avg_pnl_pct: number }>;
+  };
   trades: StrategyBacktestTrade[];
 }
 
@@ -2819,6 +3035,16 @@ export interface CommandDeckResponse {
     threshold: number;
     label: string;
   }>;
+  event_risk_guard?: EventRiskGuard | null;
+  cross_layer_summary?: {
+    composite_score: number;
+    regime_code: string;
+    regime_label: string;
+    bull_layer_count: number;
+    bear_layer_count: number;
+    headline: string;
+    divergence_count: number;
+  } | null;
 }
 
 export interface HistoryRhymeMatchItem {
@@ -2928,6 +3154,46 @@ export interface ReviewCalendarResponse {
   }>;
 }
 
+export interface StockHologramDimension {
+  key: string;
+  label: string;
+  score: number;
+  status: string;
+  detail: string;
+}
+
+export interface StockHologramResponse {
+  symbol: string;
+  name: string;
+  industry: string;
+  macro_profile: {
+    bucket: string;
+    label: string;
+  };
+  global_quadrant: string;
+  composite_score: number;
+  bull_dim_count: number;
+  bear_dim_count: number;
+  verdict: string;
+  verdict_tone: "ok" | "accent" | "warn" | "danger" | string;
+  action_note: string;
+  dimensions: StockHologramDimension[];
+  portfolio_impact: {
+    planned_amount_yuan: number;
+    planned_weight_pct: number;
+    estimated_heat_delta_pct: number;
+    existing_position_count: number;
+    already_held: boolean;
+    avg_corr_with_portfolio: number | null;
+    max_corr_position: {
+      symbol: string;
+      name: string;
+      corr: number;
+    } | null;
+    post_same_industry_pct: number;
+  };
+}
+
 export interface StockWorkspaceResponse {
   symbol: string;
   kline: KlineResponse;
@@ -2943,6 +3209,7 @@ export interface StockWorkspaceResponse {
       target_price: number | null;
     } | null;
   };
+  hologram?: StockHologramResponse | null;
 }
 
 export interface SystemDiagnosticsResponse {

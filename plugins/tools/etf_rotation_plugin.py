@@ -141,6 +141,97 @@ def compute_etf_momentum_metrics(
     }
 
 
+def classify_etf_macro_alignment(
+    *,
+    symbol: str,
+    asset_class: str,
+    quadrant_code: str,
+    real_10y_tips: float | None,
+    dollar_smile_zone: str,
+) -> tuple[str, str, str]:
+    """根据当前华尔街全球宏观四象限与实际利率环境，判定单只全天候 ETF 的 Top-Down 宏观顺逆风徽标。
+
+    返回 `(macro_fit, macro_badge, macro_reason)`，其中 `macro_fit` 为 `tailwind` / `neutral` / `headwind`。
+    """
+    if not quadrant_code:
+        return "neutral", "", ""
+
+    is_high_tips = real_10y_tips is not None and real_10y_tips >= 2.40
+    is_usd_squeeze = dollar_smile_zone in ("left_stress", "right_exceptionalism")
+
+    # 黄金（518880）：滞胀与衰退象限核心首选，再通胀亦温和顺风
+    if asset_class == "避险商品":
+        if quadrant_code in ("stagflation", "deflation"):
+            return "tailwind", "宏观象限首选", "滞胀/衰退周期下黄金兼具抗通胀与避险对冲优势"
+        if quadrant_code == "reflation":
+            return "tailwind", "抗通胀顺风", "再通胀周期下实物贵金属享有通胀对冲溢价"
+        return "neutral", "底仓对冲", "金发姑娘周期下作为组合波动平衡底仓"
+
+    # 中国国债（511090 / 511260）：衰退与通缩核心首选，过热承压
+    if asset_class == "利率防御":
+        if quadrant_code == "deflation":
+            return "tailwind", "衰退长债首选", "通缩/衰退象限下主权长债胜率与赔率双优"
+        if quadrant_code == "stagflation":
+            return "tailwind", "国内稳健防御", "全球滞胀期国内利率债提供稳健防御缓冲"
+        if quadrant_code == "reflation":
+            return "headwind", "再通胀逆风", "再通胀周期下通胀粘性抬升对长久期利率债形成压制"
+        return "neutral", "均衡防御", "稳健低波配置"
+
+    # 红利低波（510880 / 512890）：滞胀/高折现率防御首选
+    if asset_class == "红利防御":
+        if quadrant_code in ("stagflation", "deflation") or is_high_tips:
+            return "tailwind", "宏观防御首选", "高实际利率或滞胀环境下高股息低波资产显著抗跌"
+        return "neutral", "稳健底仓", "提供稳定股息回报"
+
+    # 跨境美股（513100 纳指 / 513500 标普）
+    if asset_class == "跨境全球":
+        is_nasdaq = symbol == "513100.SH"
+        if quadrant_code == "goldilocks":
+            return "tailwind", "金发姑娘首选", "增长韧性叠加温和通胀最利好美股核心资产"
+        if is_nasdaq and (quadrant_code == "stagflation" or is_high_tips):
+            return "headwind", "高TIPS承压", "美债实际利率高企或滞胀环境直接压制长久期科技估值"
+        if dollar_smile_zone == "right_exceptionalism" and not is_nasdaq:
+            return "tailwind", "强美元虹吸", "美国例外论强美元期资金相对偏好美股大盘权重"
+        if quadrant_code == "deflation":
+            return "headwind", "衰退盈利逆风", "衰退周期警惕权益盈利下修风险"
+        return "neutral", "结构分化", "结合跨境溢价与趋势动量动态跟踪"
+
+    # 跨境港股（513330 恒生互联）
+    if asset_class == "跨境港股":
+        if quadrant_code == "goldilocks" and dollar_smile_zone == "bottom_recovery":
+            return "tailwind", "弱美元双击", "弱美元复苏期港股离岸科技迎外资回流与估值双击"
+        if is_usd_squeeze or is_high_tips or quadrant_code == "stagflation":
+            return "headwind", "离岸汇率/TIPS逆风", "强美元或高 TIPS 实际利率压制离岸港股流动性与估值"
+        return "neutral", "离岸观察", "关注美元与国内政策边际变化"
+
+    # 成长主线（512480 半导体 / 515030 新能源）
+    if asset_class == "成长主线":
+        if quadrant_code == "goldilocks":
+            return "tailwind", "复苏成长顺风", "金发姑娘期全球风险偏好顺风利好高弹性成长主线"
+        if quadrant_code in ("stagflation", "deflation") or is_high_tips:
+            return "headwind", "折现率/周期逆风", "高实际利率或滞胀/衰退期成长估值弹性受外部折现率制约"
+        return "neutral", "景气精选", "聚焦自主可控与盈利兑现主线"
+
+    # 周期制造（512660 军工）
+    if asset_class == "周期制造":
+        if quadrant_code == "reflation":
+            return "tailwind", "再通胀顺风", "再通胀与制造资本开支扩张期顺周期占优"
+        if quadrant_code == "deflation":
+            return "headwind", "衰退逆风", "经济收缩期顺周期制造承压"
+        return "neutral", "结构轮动", "结合景气订单与右侧趋势"
+
+    # A 股宽基与医药消费
+    if quadrant_code == "goldilocks":
+        return "tailwind", "复苏权益顺风", "全球增长韧性叠加温和通胀构成权益顺风"
+    if quadrant_code == "reflation" and asset_class == "A股宽基":
+        return "tailwind", "顺周期权重顺风", "再通胀期价值与顺周期权重具备相对支撑"
+    if quadrant_code == "deflation" and asset_class == "医药消费":
+        return "tailwind", "防御消费观察", "需求放缓期必需防御属性具相对韧性"
+    if dollar_smile_zone == "left_stress":
+        return "headwind", "避险美元逆风", "全球避险强美元期外资风险偏好承压"
+    return "neutral", "中性均衡", "以本土政策与趋势动量主导"
+
+
 def classify_etf_premium_risk(premium_pct: float | None) -> str:
     """根据真实场内溢价率判定跨境 ETF 溢价风险等级。"""
     if premium_pct is None:
@@ -344,6 +435,40 @@ class EtfMomentumRotationTool(BaseDataTool):
             for (sym, _), res in zip(missing_nav, nav_results, strict=False):
                 nav_map[sym] = res
 
+        # Phase 3: 读取全球宏观象限与 TIPS 实际利率，实现 Top-Down 宏观共振标注（严格亚秒级本地湖读取）
+        macro_overlay: dict[str, Any] = {"available": False}
+        gm_engine = getattr(container, "global_macro_engine", None)
+        if gm_engine is not None:
+            try:
+                cached_gm = await cache_obj.get("global_macro:overview_v1") if cache_obj is not None else None
+                gm_ov = (
+                    cached_gm
+                    if isinstance(cached_gm, dict)
+                    else await asyncio.wait_for(
+                        gm_engine.get_overview(include_live_anchors=False, auto_bootstrap=False),
+                        timeout=4.5,
+                    )
+                )
+                if isinstance(gm_ov, dict) and (gm_ov.get("lake_stats") or {}).get("row_count", 0) > 0:
+                    banner = gm_ov.get("banner") or {}
+                    quad = (gm_ov.get("cycle_risk") or {}).get("quadrant") or {}
+                    decomp = (gm_ov.get("rates") or {}).get("us10y_decomposition") or {}
+                    macro_overlay = {
+                        "available": True,
+                        "as_of": gm_ov.get("as_of"),
+                        "quadrant_code": str(banner.get("cycle_quadrant") or ""),
+                        "quadrant_label": str(banner.get("cycle_quadrant_label") or ""),
+                        "liquidity_signal": str(banner.get("liquidity_signal") or ""),
+                        "dollar_smile_zone": str(banner.get("dollar_smile_zone") or ""),
+                        "dollar_smile_label": str(banner.get("dollar_smile_label") or ""),
+                        "open_rai_score": banner.get("open_rai_score"),
+                        "real_10y_tips": decomp.get("real_10y_tips"),
+                        "favored_assets": list(quad.get("favored_assets") or []),
+                        "black_swan_count": len(gm_ov.get("black_swan_alerts") or []),
+                    }
+            except Exception:  # noqa: BLE001
+                macro_overlay = {"available": False}
+
         today_str = datetime.now(CN_TZ).date().isoformat()
         items: list[dict[str, Any]] = []
         for sym, name, asset_class, is_cross_border in ALL_WEATHER_ETFS:
@@ -373,6 +498,14 @@ class EtfMomentumRotationTool(BaseDataTool):
                     premium_pct = round((display_price / ref_nav - 1.0) * 100.0, 2)
                 premium_tag = classify_etf_premium_risk(premium_pct)
 
+            macro_fit, macro_badge, macro_reason = classify_etf_macro_alignment(
+                symbol=sym,
+                asset_class=asset_class,
+                quadrant_code=str(macro_overlay.get("quadrant_code") or ""),
+                real_10y_tips=macro_overlay.get("real_10y_tips"),
+                dollar_smile_zone=str(macro_overlay.get("dollar_smile_zone") or ""),
+            )
+
             items.append(
                 {
                     "symbol": sym,
@@ -385,6 +518,9 @@ class EtfMomentumRotationTool(BaseDataTool):
                     "nav_time": nav_time,
                     "premium_pct": premium_pct,
                     "premium_tag": premium_tag,
+                    "macro_fit": macro_fit,
+                    "macro_badge": macro_badge,
+                    "macro_reason": macro_reason,
                     **metrics,
                 }
             )
@@ -430,12 +566,26 @@ class EtfMomentumRotationTool(BaseDataTool):
             if it.get("is_cross_border") and it.get("premium_pct") is not None and it["premium_pct"] >= 2.0
         ]
 
+        resonance_picks = [
+            {
+                "symbol": p["symbol"],
+                "name": p["name"],
+                "macro_badge": p["macro_badge"],
+                "momentum_score": p["momentum_score"],
+            }
+            for p in eligible
+            if p.get("macro_fit") == "tailwind"
+        ][:top_n]
+        if macro_overlay.get("available"):
+            macro_overlay["resonance_picks"] = resonance_picks
+
         result = {
             "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
             "lookback_days": lookback,
             "top_n": top_n,
             "regime": regime,
             "allocation_hint": allocation_hint,
+            "macro_overlay": macro_overlay,
             "top_picks": [
                 {
                     "symbol": p["symbol"],
@@ -444,6 +594,8 @@ class EtfMomentumRotationTool(BaseDataTool):
                     "momentum_score": p["momentum_score"],
                     "r2": p["r2"],
                     "timing_state": p["timing_state"],
+                    "macro_fit": p.get("macro_fit", "neutral"),
+                    "macro_badge": p.get("macro_badge", ""),
                 }
                 for p in top_picks
             ],

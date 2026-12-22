@@ -5,11 +5,14 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { Check, Palette } from "lucide-react";
+import { Check, Palette, RotateCcw } from "lucide-react";
 import {
+  CUSTOM_QUOTE_PRESETS,
+  DEFAULT_CUSTOM_QUOTE_COLORS,
   QUOTE_MODE_OPTIONS,
   THEME_CATALOG,
   applyTheme,
+  isValidHexColor,
   useSettings,
   type Density,
   type ThemeId,
@@ -22,9 +25,12 @@ export function ThemePopover() {
 
   const theme = useSettings((s) => s.theme);
   const quoteColorMode = useSettings((s) => s.quoteColorMode);
+  const customQuoteColors = useSettings((s) => s.customQuoteColors);
   const density = useSettings((s) => s.density);
   const setTheme = useSettings((s) => s.setTheme);
   const setQuoteColorMode = useSettings((s) => s.setQuoteColorMode);
+  const setCustomQuoteColors = useSettings((s) => s.setCustomQuoteColors);
+  const resetCustomQuoteColors = useSettings((s) => s.resetCustomQuoteColors);
   const setDensity = useSettings((s) => s.setDensity);
 
   // 点击外部或按 Escape 关闭浮层并还原未保存的悬停预览
@@ -32,13 +38,13 @@ export function ThemePopover() {
     if (!open) return;
     const onPointerDown = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        applyTheme(theme, quoteColorMode);
+        applyTheme(theme, quoteColorMode, customQuoteColors);
         setOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        applyTheme(theme, quoteColorMode);
+        applyTheme(theme, quoteColorMode, customQuoteColors);
         setOpen(false);
       }
     };
@@ -48,19 +54,21 @@ export function ThemePopover() {
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, theme, quoteColorMode]);
+  }, [open, theme, quoteColorMode, customQuoteColors]);
 
   const handleSelectTheme = (id: ThemeId) => {
     setTheme(id);
-    applyTheme(id, quoteColorMode);
+    applyTheme(id, quoteColorMode, customQuoteColors);
   };
+
+  const activeThemeMeta = THEME_CATALOG.find((t) => t.id === theme) || THEME_CATALOG[0];
 
   return (
     <div ref={containerRef} className="relative">
       <IconButton
         aria-label="切换终端主题皮肤与外观"
         aria-expanded={open}
-        title="切换 6 套终端主题皮肤、涨跌色与界面密度"
+        title="切换 6 套终端主题皮肤、自定义涨跌色与界面密度"
         onClick={() => setOpen((v) => !v)}
         className={open ? "border-accent text-accent" : ""}
       >
@@ -72,8 +80,8 @@ export function ThemePopover() {
           role="dialog"
           aria-label="终端主题调色盘"
           style={{ zIndex: "var(--z-dropdown)" }}
-          className="overlay-surface animate-overlay-in absolute right-0 top-9 w-[312px] p-3"
-          onMouseLeave={() => applyTheme(theme, quoteColorMode)}
+          className="overlay-surface animate-overlay-in absolute right-0 top-9 max-h-[calc(100vh-56px)] w-[min(332px,calc(100vw-16px))] overflow-y-auto p-3"
+          onMouseLeave={() => applyTheme(theme, quoteColorMode, customQuoteColors)}
         >
           <div className="mb-2 flex items-center justify-between">
             <span className="text-xs font-semibold text-fg-strong">主题皮肤（悬停预览）</span>
@@ -87,7 +95,7 @@ export function ThemePopover() {
                 <button
                   key={item.id}
                   type="button"
-                  onMouseEnter={() => applyTheme(item.id, quoteColorMode)}
+                  onMouseEnter={() => applyTheme(item.id, quoteColorMode, customQuoteColors)}
                   onClick={() => handleSelectTheme(item.id)}
                   className={`flex items-center gap-2 rounded-[5px] border px-2 py-1.5 text-left transition-colors ${
                     active
@@ -121,30 +129,145 @@ export function ThemePopover() {
             })}
           </div>
 
-          {/* 涨跌语义色切换 */}
+          {/* 涨跌语义色切换 + 自定义取色器 */}
           <div className="mt-3 border-t border-line pt-2.5">
-            <div className="mb-1.5 text-2xs font-medium text-muted">涨跌配色习惯</div>
-            <div className="grid grid-cols-3 gap-1">
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="text-2xs font-medium text-muted">涨跌配色习惯（全站与图表实时生效）</span>
+              {(quoteColorMode !== "cn_red_up" || Boolean(customQuoteColors.accent)) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetCustomQuoteColors();
+                    applyTheme(theme, "cn_red_up", DEFAULT_CUSTOM_QUOTE_COLORS);
+                  }}
+                  className="inline-flex items-center gap-0.5 text-2xs text-faint hover:text-accent"
+                  title="恢复 A 股默认红涨绿跌与皮肤原色"
+                >
+                  <RotateCcw className="h-2.5 w-2.5" />
+                  重置
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 gap-1">
               {QUOTE_MODE_OPTIONS.map((opt) => {
                 const active = quoteColorMode === opt.value;
+                const upDot =
+                  opt.value === "custom"
+                    ? isValidHexColor(customQuoteColors.up)
+                      ? customQuoteColors.up
+                      : DEFAULT_CUSTOM_QUOTE_COLORS.up
+                    : opt.upPreview;
+                const downDot =
+                  opt.value === "custom"
+                    ? isValidHexColor(customQuoteColors.down)
+                      ? customQuoteColors.down
+                      : DEFAULT_CUSTOM_QUOTE_COLORS.down
+                    : opt.downPreview;
                 return (
                   <button
                     key={opt.value}
                     type="button"
                     onClick={() => {
                       setQuoteColorMode(opt.value);
-                      applyTheme(theme, opt.value);
+                      applyTheme(theme, opt.value, customQuoteColors);
                     }}
-                    className={`rounded-[4px] border px-1.5 py-1 text-center text-2xs transition-colors ${
+                    className={`flex items-center justify-between rounded-[4px] border px-2 py-1 text-2xs transition-colors ${
                       active
                         ? "border-accent bg-accent-deep font-medium text-accent-strong"
                         : "border-line-strong bg-canvas text-muted hover:border-line-hover hover:text-fg-strong"
                     }`}
                   >
-                    {opt.label}
+                    <span>{opt.label}</span>
+                    <span className="inline-flex items-center gap-1" aria-hidden="true">
+                      <span className="h-2 w-2 rounded-full" style={{ background: upDot }} />
+                      <span className="h-2 w-2 rounded-full" style={{ background: downDot }} />
+                    </span>
                   </button>
                 );
               })}
+            </div>
+
+            {quoteColorMode === "custom" && (
+              <div className="mt-2 space-y-2 rounded-[4px] border border-line bg-canvas/80 p-2">
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { key: "up", label: "涨 / 看多" },
+                      { key: "down", label: "跌 / 看空" },
+                      { key: "flat", label: "平盘中性" },
+                    ] as const
+                  ).map(({ key, label }) => (
+                    <label
+                      key={key}
+                      className="flex cursor-pointer items-center justify-between gap-1 rounded-[3px] border border-line-strong bg-panel px-1.5 py-1 text-2xs text-muted hover:border-line-hover"
+                    >
+                      <span className="truncate">{label}</span>
+                      <input
+                        type="color"
+                        aria-label={`自定义${label}颜色`}
+                        value={
+                          isValidHexColor(customQuoteColors[key])
+                            ? customQuoteColors[key]
+                            : DEFAULT_CUSTOM_QUOTE_COLORS[key]
+                        }
+                        onChange={(e) => {
+                          const next = { ...customQuoteColors, [key]: e.target.value };
+                          setCustomQuoteColors({ [key]: e.target.value });
+                          applyTheme(theme, "custom", next);
+                        }}
+                        className="h-4 w-5 cursor-pointer rounded-[2px] border-0 bg-transparent p-0"
+                      />
+                    </label>
+                  ))}
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {CUSTOM_QUOTE_PRESETS.map((p) => {
+                    const useUp = activeThemeMeta.isLight ? p.lightUp : p.up;
+                    const useDown = activeThemeMeta.isLight ? p.lightDown : p.down;
+                    const useFlat = activeThemeMeta.isLight ? p.lightFlat : p.flat;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => {
+                          const next = { ...customQuoteColors, up: useUp, down: useDown, flat: useFlat };
+                          setCustomQuoteColors({ up: useUp, down: useDown, flat: useFlat });
+                          applyTheme(theme, "custom", next);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-[3px] border border-line bg-panel px-1.5 py-0.5 text-[10px] text-muted hover:border-line-hover hover:text-fg"
+                        title={p.desc}
+                      >
+                        <span className="h-1.5 w-1.5 rounded-full" style={{ background: useUp }} />
+                        <span className="h-1.5 w-1.5 rounded-full" style={{ background: useDown }} />
+                        <span>{p.name.replace("经典", "").replace("国际", "")}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 可选自定义界面强调色 + 实时效果条 */}
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-[4px] border border-line bg-canvas/60 px-2 py-1 text-2xs">
+              <span className="num flex items-center gap-2">
+                <span className="up font-semibold">+3.28% 涨</span>
+                <span className="flat">0.00%</span>
+                <span className="down font-semibold">-1.85% 跌</span>
+              </span>
+              <label className="inline-flex cursor-pointer items-center gap-1 text-faint hover:text-fg">
+                <span>强调色</span>
+                <input
+                  type="color"
+                  aria-label="自定义界面强调色"
+                  value={isValidHexColor(customQuoteColors.accent) ? customQuoteColors.accent : activeThemeMeta.accent}
+                  onChange={(e) => {
+                    const next = { ...customQuoteColors, accent: e.target.value };
+                    setCustomQuoteColors({ accent: e.target.value });
+                    applyTheme(theme, quoteColorMode, next);
+                  }}
+                  className="h-4 w-4 cursor-pointer rounded-[2px] border-0 bg-transparent p-0"
+                />
+              </label>
             </div>
           </div>
 

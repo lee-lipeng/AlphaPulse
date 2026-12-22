@@ -93,6 +93,11 @@ class Settings(BaseSettings):
     # 国内行情源直连网络策略：默认不继承系统 HTTP_PROXY/HTTPS_PROXY，防止代理劫持国内财经/券商节点引发超时或 403
     http_trust_env: bool = False
 
+    # 全球宏观海外官方源（FRED / NY Fed / US Treasury / BIS / ECB）可选独立代理与免费 FRED Key：
+    # 留空时严格优先无代理直连；仅当直连失败且配置了独立代理时才自动切走该海外通道，绝不影响国内行情源。
+    global_macro_proxy: str | None = None
+    fred_api_key: str | None = None
+
     # 是否在后端启动与盘后自动静默执行全市场行情/宽度/情绪/ETF/期权数据入库（测试环境自动抑制）
     auto_sync_enabled: bool = True
 

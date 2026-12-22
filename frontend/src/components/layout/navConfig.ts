@@ -13,6 +13,7 @@ import {
   Compass,
   Crosshair,
   Flame,
+  Globe,
   Landmark,
   LayoutDashboard,
   Newspaper,
@@ -104,6 +105,14 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
           icon: Compass,
           keywords: "trend 趋势 板块 左侧 右侧 市场宽度 风格轮动 止损 rrg",
           chordKey: "D",
+        },
+        {
+          id: "global-macro",
+          to: "/global-macro",
+          label: "全球宏观",
+          icon: Globe,
+          keywords: "global macro 全球 宏观 美联储 流动性 央行 利率 周期 四象限 美元 资金流 投委会 黑天鹅",
+          chordKey: "W",
         },
         {
           id: "national",

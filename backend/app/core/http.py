@@ -248,3 +248,178 @@ class SharedHttpClientPool:
 
 
 shared_http_pool = SharedHttpClientPool()
+
+
+class GlobalMacroHttpPool:
+    """全球宏观海外官方源双通道连接池（优先无代理直连，失败时按需回退独立海外代理）。
+
+    设计原则：
+    1. 默认严格优先无代理直连（`trust_env=False`），保障无 VPN 环境开箱即用；
+    2. 仅当用户配置了独立 `global_macro_proxy` 且某海外域名直连失败时，自动切换代理重试并记忆该域名路由，
+       绝不污染国内行情与东财/新浪/腾讯直连池；
+    3. 支持运行时热更新代理地址（Web 设置保存后即时生效，自动释放旧连接池）。
+    """
+
+    def __init__(self) -> None:
+        self._direct_client: httpx.AsyncClient | None = None
+        self._proxy_client: httpx.AsyncClient | None = None
+        self._proxy_url: str = ""
+        self._proxy_explicit: bool = False
+        self._direct_loop_id: int | None = None
+        self._proxy_loop_id: int | None = None
+        self._closing_tasks: set[asyncio.Task[Any]] = set()
+        # 记录直连超时/阻断的海外主机冷却截止时刻（monotonic），冷却期内优先走独立代理避免每次双倍等待
+        self._direct_failed_until: dict[str, float] = {}
+
+    def _current_loop_id(self) -> int | None:
+        try:
+            return id(asyncio.get_running_loop())
+        except RuntimeError:
+            return None
+
+    def _schedule_close_client(self, client: httpx.AsyncClient | None) -> None:
+        if client is None or client.is_closed:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _safe_close() -> None:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+
+        task = loop.create_task(_safe_close())
+        self._closing_tasks.add(task)
+        task.add_done_callback(self._closing_tasks.discard)
+
+    def configure(self, proxy_url: str | None, *, explicit: bool = False) -> None:
+        """热更新海外宏观独立代理地址（explicit=True 且传空时显式禁用代理，不再回退 .env）。"""
+        clean = (proxy_url or "").strip()
+        if explicit:
+            self._proxy_explicit = True
+        if clean != self._proxy_url:
+            self._proxy_url = clean
+            self._direct_failed_until.clear()
+            old = self._proxy_client
+            self._proxy_client = None
+            self._proxy_loop_id = None
+            self._schedule_close_client(old)
+
+    @property
+    def proxy_url(self) -> str:
+        if self._proxy_url:
+            return self._proxy_url
+        if self._proxy_explicit:
+            return ""
+        return (get_settings().global_macro_proxy or "").strip()
+
+    def _ensure_direct(self) -> httpx.AsyncClient:
+        cur_loop = self._current_loop_id()
+        if (
+            self._direct_client is None
+            or self._direct_client.is_closed
+            or (cur_loop is not None and self._direct_loop_id is not None and self._direct_loop_id != cur_loop)
+        ):
+            self._direct_client = create_direct_async_client(
+                timeout_sec=12.0,
+                connect_timeout_sec=4.0,
+                max_connections=32,
+                max_keepalive_connections=16,
+                trust_env=False,
+                headers={"Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8"},
+            )
+            self._direct_loop_id = cur_loop
+        return self._direct_client
+
+    def _ensure_proxy(self) -> httpx.AsyncClient | None:
+        p_url = self.proxy_url
+        if not p_url:
+            return None
+        cur_loop = self._current_loop_id()
+        if (
+            self._proxy_client is None
+            or self._proxy_client.is_closed
+            or (cur_loop is not None and self._proxy_loop_id is not None and self._proxy_loop_id != cur_loop)
+        ):
+            try:
+                self._proxy_client = httpx.AsyncClient(
+                    proxy=p_url,
+                    timeout=httpx.Timeout(15.0, connect=5.0),
+                    limits=httpx.Limits(max_connections=24, max_keepalive_connections=12, keepalive_expiry=45.0),
+                    headers={
+                        "User-Agent": BROWSER_USER_AGENT,
+                        "Accept": "*/*",
+                        "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
+                        "Connection": "keep-alive",
+                    },
+                    follow_redirects=True,
+                    trust_env=False,
+                )
+                self._proxy_loop_id = cur_loop
+            except Exception:  # noqa: BLE001
+                self._proxy_client = None
+                self._proxy_loop_id = None
+        return self._proxy_client
+
+    async def get(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout_sec: float = 12.0,
+        allow_proxy: bool = True,
+    ) -> tuple[httpx.Response, str]:
+        """发起海外宏观 HTTP GET 请求，返回 `(response, transport_mode)`（`direct` 或 `proxy`）。"""
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+        now = time.monotonic()
+        t_obj = httpx.Timeout(timeout_sec, connect=min(4.5, timeout_sec))
+
+        # 若该主机近期直连失败且用户已配独立代理，直接优先走代理避免重复等待超时
+        proxy_cli = self._ensure_proxy() if allow_proxy else None
+        if proxy_cli is not None and self._direct_failed_until.get(host, 0.0) > now:
+            try:
+                resp = await proxy_cli.get(url, params=params, headers=headers, timeout=t_obj)
+                resp.raise_for_status()
+                return resp, "proxy"
+            except Exception:  # noqa: BLE001
+                # 代理偶发失败时回落试一次直连
+                pass
+
+        # 默认第一优先级：无代理直连
+        direct_cli = self._ensure_direct()
+        try:
+            resp = await direct_cli.get(url, params=params, headers=headers, timeout=t_obj)
+            resp.raise_for_status()
+            self._direct_failed_until.pop(host, None)
+            return resp, "direct"
+        except Exception as direct_exc:  # noqa: BLE001
+            if proxy_cli is None:
+                raise
+            # 直连受阻且存在独立代理配置：记录该域名 15 分钟优先走代理并立即重试
+            self._direct_failed_until[host] = time.monotonic() + 900.0
+            try:
+                resp = await proxy_cli.get(url, params=params, headers=headers, timeout=t_obj)
+                resp.raise_for_status()
+                return resp, "proxy"
+            except Exception:  # noqa: BLE001
+                raise direct_exc from None
+
+    async def close(self) -> None:
+        for attr in ("_direct_client", "_proxy_client"):
+            cli = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if cli is not None and not cli.is_closed:
+                try:
+                    await cli.aclose()
+                except RuntimeError:
+                    pass
+        self._loop_id = None
+
+
+global_macro_http_pool = GlobalMacroHttpPool()

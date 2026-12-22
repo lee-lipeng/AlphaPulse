@@ -41,6 +41,7 @@ import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import { HistoryRhymesCard } from "../components/widgets/HistoryRhymesCard";
 import { PreTradeChecklistCard } from "../components/widgets/PreTradeChecklistCard";
 import { StockDerivativesPanel } from "../components/widgets/StockDerivativesPanel";
+import { StockHologramPanel } from "../components/widgets/StockHologramPanel";
 import {
   Button,
   DataState,
@@ -1341,6 +1342,11 @@ function TechnicalWorkspace({ symbol, controls }: {
               </div>
             )}
           </DataState>
+
+          {/* P2：个股八维全息评分雷达 & 买前组合边际体检 */}
+          <ErrorBoundary resetKey={`hologram-${currentSymbol}`}>
+            <StockHologramPanel symbol={currentSymbol} />
+          </ErrorBoundary>
 
           {/* ADVICE-01：个股一站式结构化交易作战卡（融合大盘闸门 + 题材身位 + 三档价位带 + T+1 风险） */}
           {tradePlanQuery.data && tradePlanQuery.data.symbol === currentSymbol && (() => {

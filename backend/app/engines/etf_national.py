@@ -1132,6 +1132,8 @@ class NationalEtfEngine:
         bar_map: dict[date, dict[str, float]] = {}
         if df is not None and not df.is_empty():
             for r in df.to_dicts():
+                if r.get("close") is None:
+                    continue
                 d_obj = (
                     r["trade_date"]
                     if isinstance(r["trade_date"], date)
@@ -1139,7 +1141,7 @@ class NationalEtfEngine:
                 )
                 bar_map[d_obj] = {
                     "close": float(r["close"]),
-                    "amount": float(r["amount"]),
+                    "amount": float(r.get("amount") or 0.0),
                     "pct_chg": float(r.get("pct_chg") or 0.0),
                 }
 

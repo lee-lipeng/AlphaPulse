@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import csv
 import io
@@ -18,6 +19,7 @@ from collections import defaultdict
 from datetime import date, datetime
 from typing import Any
 
+from loguru import logger
 from sqlalchemy import desc, select
 
 from app.core.calendar import CN_TZ, trading_calendar
@@ -611,6 +613,11 @@ class PortfolioAnalyticsEngine:
                 "closed_trade_diagnostics": [],
                 "strategy_attribution": [],
                 "stage_attribution": [],
+                "environment_attribution": {
+                    "sentiment_regime": [],
+                    "breadth_regime": [],
+                    "global_vix_regime": [],
+                },
                 "behavior_diagnostics": [
                     "尚未录入分批买卖流水。建议在下方「买卖流水记账」中记录每次买入/加减仓/做 T，系统将自动生成净值曲线与 MAE/MFE 行为体检。"
                 ],
@@ -855,6 +862,84 @@ class PortfolioAnalyticsEngine:
         strat_attr = _group_attr("strategy_tag")
         stage_attr = _group_attr("market_stage")
 
+        # P2：个人交易 × 市场环境交叉归因（自动按开仓日 JOIN DuckDB 情绪、宽度与全球 VIX 波动率）
+        environment_attribution: dict[str, list[dict[str, Any]]] = {
+            "sentiment_regime": [],
+            "breadth_regime": [],
+            "global_vix_regime": [],
+        }
+        if closed_trades:
+            try:
+                run_fn = getattr(self._lake, "run_async", None)
+                sent_rows, breadth_rows, gm_vix_map = await asyncio.gather(
+                    run_fn(self._lake.get_sentiment_history, 400) if callable(run_fn) else asyncio.to_thread(self._lake.get_sentiment_history, 400),
+                    run_fn(self._lake.get_market_breadth_history, 400) if callable(run_fn) else asyncio.to_thread(self._lake.get_market_breadth_history, 400),
+                    run_fn(self._lake.get_global_macro_series_batch, ["GLOBAL_VIX"], 500) if callable(run_fn) else asyncio.to_thread(self._lake.get_global_macro_series_batch, ["GLOBAL_VIX"], 500),
+                )
+                sent_by_d: dict[str, float] = {}
+                for r in sent_rows or []:
+                    raw_s = r.get("sentiment_score") if r.get("sentiment_score") is not None else r.get("score")
+                    if raw_s is not None and r.get("trade_date"):
+                        sent_by_d[str(r["trade_date"])[:10]] = float(raw_s)
+                breadth_by_d: dict[str, float] = {}
+                for r in breadth_rows or []:
+                    raw_b = r.get("pct_above_ma20")
+                    if raw_b is not None and r.get("trade_date"):
+                        breadth_by_d[str(r["trade_date"])[:10]] = float(raw_b)
+                vix_rows = (gm_vix_map or {}).get("GLOBAL_VIX") or []
+                vix_dates = [str(r["obs_date"])[:10] for r in vix_rows if r.get("value") is not None]
+                vix_vals = [float(r["value"]) for r in vix_rows if r.get("value") is not None]
+
+                def _lookup_prev_vix(od: str) -> float | None:
+                    # 严格使用开仓日前已知的隔夜美盘 VIX (d_s < od)，杜绝开仓当晚收盘前视偏差
+                    val: float | None = None
+                    for d_s, v_f in zip(vix_dates, vix_vals, strict=False):
+                        if d_s < od:
+                            val = v_f
+                        else:
+                            break
+                    return val
+
+                for tr in closed_trades:
+                    od = str(tr.get("open_date") or "")[:10]
+                    s_val = sent_by_d.get(od)
+                    if s_val is None:
+                        tr["env_sentiment"] = "无情绪快照"
+                    elif s_val < 35.0:
+                        tr["env_sentiment"] = "情绪冰点(<35)"
+                    elif s_val >= 68.0:
+                        tr["env_sentiment"] = "情绪亢奋(≥68)"
+                    else:
+                        tr["env_sentiment"] = "情绪常态(35~68)"
+
+                    b_val = breadth_by_d.get(od)
+                    if b_val is None:
+                        tr["env_breadth"] = "无宽度快照"
+                    elif b_val < 25.0:
+                        tr["env_breadth"] = "宽度冰点(<25%)"
+                    elif b_val >= 70.0:
+                        tr["env_breadth"] = "宽度过热(≥70%)"
+                    else:
+                        tr["env_breadth"] = "宽度常态(25~70%)"
+
+                    vx = _lookup_prev_vix(od) if od else None
+                    if vx is None:
+                        tr["env_vix"] = "无全球VIX快照"
+                    elif vx >= 25.0:
+                        tr["env_vix"] = "高波冲击(VIX≥25)"
+                    elif vx < 18.0:
+                        tr["env_vix"] = "低波顺风(VIX<18)"
+                    else:
+                        tr["env_vix"] = "常规波动(18~25)"
+
+                environment_attribution = {
+                    "sentiment_regime": [r for r in _group_attr("env_sentiment") if not r["label"].startswith("无")],
+                    "breadth_regime": [r for r in _group_attr("env_breadth") if not r["label"].startswith("无")],
+                    "global_vix_regime": [r for r in _group_attr("env_vix") if not r["label"].startswith("无")],
+                }
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"交易环境交叉归因降级: {exc}")
+
         diagnostics: list[str] = []
         if closed_trades:
             coaster_cnt = sum(1 for t in closed_trades if t["mfe_pct"] >= 7.0 and t["pnl_pct"] <= 1.0)
@@ -879,6 +964,30 @@ class PortfolioAnalyticsEngine:
             if worst_strat:
                 diagnostics.append(
                     f"【策略失血点】「{worst_strat['label']}」共 {worst_strat['trades']} 笔，胜率仅 {worst_strat['win_rate_pct']}%（累计 {worst_strat['total_pnl_yuan']:+.0f} 元），建议暂停该模式或加严大盘闸门过滤。"
+                )
+            # P2 环境错配毒瘤与个人舒适区诊断
+            all_env_buckets = (
+                environment_attribution.get("sentiment_regime", [])
+                + environment_attribution.get("breadth_regime", [])
+                + environment_attribution.get("global_vix_regime", [])
+            )
+            worst_env = min(
+                (b for b in all_env_buckets if b["trades"] >= 2 and b["total_pnl_yuan"] < 0 and b["win_rate_pct"] <= 40.0),
+                key=lambda x: x["total_pnl_yuan"],
+                default=None,
+            )
+            if worst_env:
+                diagnostics.append(
+                    f"【环境错配失血】你在「{worst_env['label']}」环境下交易 {worst_env['trades']} 笔，胜率仅 {worst_env['win_rate_pct']}%（累计 {worst_env['total_pnl_yuan']:+.0f} 元），建议在此类市场环境下强制降仓或空仓观望。"
+                )
+            best_env = max(
+                (b for b in all_env_buckets if b["trades"] >= 2 and b["total_pnl_yuan"] > 0 and b["win_rate_pct"] >= 60.0),
+                key=lambda x: x["total_pnl_yuan"],
+                default=None,
+            )
+            if best_env:
+                diagnostics.append(
+                    f"【个人黄金舒适区】你在「{best_env['label']}」环境下胜率高达 {best_env['win_rate_pct']}%（{best_env['trades']} 笔累计 {best_env['total_pnl_yuan']:+.0f} 元），可作为重点加仓窗口。"
                 )
         if not diagnostics:
             diagnostics.append("当前交易纪律整体健康，暂无显著过山车回吐或频繁洗盘异常；继续坚持每笔记录与复盘。")
@@ -929,5 +1038,6 @@ class PortfolioAnalyticsEngine:
             "closed_trade_diagnostics": list(reversed(closed_trades[-40:])),
             "strategy_attribution": strat_attr,
             "stage_attribution": stage_attr,
+            "environment_attribution": environment_attribution,
             "behavior_diagnostics": diagnostics,
         }

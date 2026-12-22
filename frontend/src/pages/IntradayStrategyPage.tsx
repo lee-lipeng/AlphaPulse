@@ -60,7 +60,7 @@ const MODE_META: Record<
 > = {
   OFFENSIVE: {
     label: "主升进攻局",
-    colorVar: "var(--color-ok)",
+    colorVar: "var(--color-up)",
     badgeText: "全策略开放",
   },
   STRUCTURAL_DIVERGENCE: {
@@ -70,7 +70,7 @@ const MODE_META: Record<
   },
   DEFENSIVE_FREEZE: {
     label: "退潮防守局",
-    colorVar: "var(--color-danger)",
+    colorVar: "var(--color-down)",
     badgeText: "冻结新开仓",
   },
 };
@@ -426,8 +426,8 @@ export function IntradayStrategyPage() {
                         <strong
                           className={
                             gate.derivatives_context.option_net_gex_yi >= 0
-                              ? "text-ok"
-                              : "text-danger"
+                              ? "text-up"
+                              : "text-down"
                           }
                         >
                           {gate.derivatives_context.option_net_gex_yi >= 0 ? "+" : ""}
@@ -447,7 +447,7 @@ export function IntradayStrategyPage() {
                     {gate.factors?.derivatives_adj != null && gate.factors.derivatives_adj !== 0 && (
                       <span
                         className={`num font-semibold ${
-                          gate.factors.derivatives_adj > 0 ? "text-ok" : "text-danger"
+                          gate.factors.derivatives_adj > 0 ? "text-up" : "text-down"
                         }`}
                       >
                         闸门微调 {gate.factors.derivatives_adj > 0 ? "+" : ""}
@@ -460,6 +460,55 @@ export function IntradayStrategyPage() {
                   )}
                 </div>
               )}
+            {(gate.global_macro_context || gate.event_guard) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-canvas/60 px-3.5 py-1.5 text-2xs">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="font-medium text-fg-strong">四层全球宏观 & 事件护栏</span>
+                  {gate.global_macro_context?.quadrant && (
+                    <span className="text-muted">
+                      象限 <strong className="text-fg">{gate.global_macro_context.quadrant.split("（")[0]}</strong>
+                    </span>
+                  )}
+                  {gate.global_macro_context?.real_10y_tips != null && (
+                    <span className="num text-muted">
+                      10Y TIPS <strong className="text-fg">{gate.global_macro_context.real_10y_tips.toFixed(2)}%</strong>
+                    </span>
+                  )}
+                  {gate.global_macro_context?.vix != null && (
+                    <span className="num text-muted">
+                      VIX <strong className="text-fg">{gate.global_macro_context.vix.toFixed(1)}</strong>
+                    </span>
+                  )}
+                  {gate.event_guard && (
+                    <span
+                      className={
+                        gate.event_guard.level === "high_alert"
+                          ? "font-medium text-danger"
+                          : gate.event_guard.level === "elevated"
+                            ? "text-warn"
+                            : "text-ok"
+                      }
+                    >
+                      {gate.event_guard.level_label}
+                      {gate.event_guard.position_penalty_pct > 0
+                        ? ` (-${gate.event_guard.position_penalty_pct}%仓)`
+                        : ""}
+                    </span>
+                  )}
+                  {gate.base_position_cap_pct != null &&
+                    gate.base_position_cap_pct > gate.position_cap_pct && (
+                      <span className="num font-semibold text-warn">
+                        仓位上限 {gate.base_position_cap_pct}% → {gate.position_cap_pct}%
+                      </span>
+                    )}
+                </div>
+                {gate.global_macro_context?.notes?.[0] ? (
+                  <span className="text-warn">{gate.global_macro_context.notes[0]}</span>
+                ) : gate.event_guard?.reasons?.[0] ? (
+                  <span className="text-muted">{gate.event_guard.reasons[0]}</span>
+                ) : null}
+              </div>
+            )}
           </section>
         )}
 

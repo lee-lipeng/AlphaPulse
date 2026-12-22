@@ -273,6 +273,7 @@ class AutomationConfigPatch(BaseModel):
     intervention_threshold: float | None = Field(default=None, ge=40.0, le=95.0)
     daily_review_enabled: bool | None = None
     daily_review_time: str | None = Field(default=None, pattern=_HHMM_PATTERN)
+    macro_black_swan_enabled: bool | None = None
 
 
 class AlertRuleUpsertRequest(BaseModel):
@@ -352,4 +353,6 @@ async def trigger_automation_job(job_name: str) -> dict[str, Any]:
         return await eng.run_intraday_alerts(force=True)
     if job_name == "daily_review":
         return await eng.run_daily_review_push(force=True)
+    if job_name == "global_macro_black_swan":
+        return await eng.run_global_macro_black_swan_alerts(push=True, force=True)
     raise HTTPException(status_code=400, detail=f"未知的自动化任务名: {job_name}")

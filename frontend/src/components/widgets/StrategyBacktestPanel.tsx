@@ -191,6 +191,7 @@ export function StrategyBacktestPanel({
   const [trailingDrawdownPct, setTrailingDrawdownPct] = useState("5");
   const [maxHoldDays, setMaxHoldDays] = useState("10");
   const [useMarketGate, setUseMarketGate] = useState(true);
+  const [useMacroVixGate, setUseMacroVixGate] = useState(false);
   const [exitRule, setExitRule] = useState<ExitRule>("none");
   const [wfFolds, setWfFolds] = useState("3");
   const [icFwdDays, setIcFwdDays] = useState<"5" | "10">("5");
@@ -213,6 +214,7 @@ export function StrategyBacktestPanel({
         trailing_drawdown_pct: Number(trailingDrawdownPct) || 5,
         max_hold_days: override?.holdDays ?? (Number(maxHoldDays) || 10),
         use_market_gate: useMarketGate,
+        use_macro_vix_gate: useMacroVixGate,
         exit_indicator_rule: exitRule,
       }),
     onSuccess: (res) => {
@@ -395,6 +397,24 @@ export function StrategyBacktestPanel({
                 <span className="text-2xs text-muted">{useMarketGate ? "开" : "关"}</span>
               </div>
             </div>
+            {labTab === "single" && (
+              <div className="flex flex-col justify-end gap-1 pb-0.5">
+                <span
+                  className="text-2xs text-faint"
+                  title="跨市场宏观闸门：全球 VIX≥26 或国内情绪<25 恐慌期禁止开新仓"
+                >
+                  全球VIX/情绪闸门
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Switch
+                    on={useMacroVixGate}
+                    onChange={() => setUseMacroVixGate((v) => !v)}
+                    ariaLabel="开启全球 VIX 与情绪跨市场宏观闸门"
+                  />
+                  <span className="text-2xs text-muted">{useMacroVixGate ? "开" : "关"}</span>
+                </div>
+              </div>
+            )}
             <div>
               {labTab === "single" && (
                 <Button
@@ -617,6 +637,44 @@ export function StrategyBacktestPanel({
                         ))}
                       </tbody>
                     </table>
+                    {result.multi_regime_breakdown &&
+                      (result.multi_regime_breakdown.global_vix.length > 0 ||
+                        result.multi_regime_breakdown.breadth.length > 0 ||
+                        result.multi_regime_breakdown.sentiment.length > 0) && (
+                        <>
+                          <div className="border-y border-line bg-canvas px-2.5 py-1.5 text-2xs font-medium text-fg-strong">
+                            多维跨市场 Regime 胜率拆解（宽度 / 情绪 / 全球 VIX）
+                          </div>
+                          <table className="dt w-full text-2xs">
+                            <thead>
+                              <tr>
+                                <th>跨市场状态</th>
+                                <th className="text-right">交易数</th>
+                                <th className="text-right">胜率</th>
+                                <th className="text-right">单笔均盈</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {[
+                                ...result.multi_regime_breakdown.global_vix.map((rg) => ({ ...rg, _dim: "vix" })),
+                                ...result.multi_regime_breakdown.breadth.map((rg) => ({ ...rg, _dim: "breadth" })),
+                                ...result.multi_regime_breakdown.sentiment.map((rg) => ({ ...rg, _dim: "sent" })),
+                              ].map((rg) => (
+                                <tr key={`mr-${rg._dim}-${rg.regime}`}>
+                                  <td className="text-muted">{rg.regime}</td>
+                                  <td className="num text-right">{rg.trades}</td>
+                                  <td className="num text-right">{rg.win_rate_pct.toFixed(1)}%</td>
+                                  <td
+                                    className={`num text-right font-semibold ${trendClass(rg.avg_pnl_pct)}`}
+                                  >
+                                    {formatPct(rg.avg_pnl_pct)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </>
+                      )}
                   </div>
 
                   <div className="overflow-x-auto rounded-[3px] border border-line lg:col-span-8">

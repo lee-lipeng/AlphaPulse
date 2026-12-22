@@ -9,10 +9,23 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bell, CheckCircle2, Download, Plus, RefreshCw, ShieldAlert, Trash2, Upload } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowRight,
+  Bell,
+  CheckCircle2,
+  Download,
+  Globe,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import { IndexOverviewChart } from "../components/charts/IndexOverviewChart";
 import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import { CommandDeckHero } from "../components/widgets/CommandDeckHero";
+import { CrossLayerResonanceCard } from "../components/widgets/CrossLayerResonanceCard";
 import { MarketCycleResonanceCard } from "../components/widgets/MarketCycleResonanceCard";
 import { MarketDeepInsightCard } from "../components/widgets/MarketDeepInsightCard";
 import { WatchlistAddForm } from "../components/widgets/WatchlistAddForm";
@@ -156,6 +169,14 @@ export function OverviewPage() {
     queryFn: ({ signal }) => api.getMacroOverview({ signal }),
     refetchInterval: intervalMs ? Math.max(60_000, intervalMs) : false,
   });
+
+  const globalMacroStripQuery = useQuery({
+    queryKey: ["global-macro-strip"],
+    queryFn: ({ signal }) => api.getGlobalMacroOverview(false, { signal }),
+    staleTime: 180_000,
+    retry: 0,
+  });
+  const globalMacroStrip = globalMacroStripQuery.data ?? null;
 
   const portfolioQuery = useQuery({
     queryKey: ["portfolio"],
@@ -520,6 +541,104 @@ export function OverviewPage() {
           </div>
         </section>
       )}
+
+      {/* Phase 3: 全球宏观温度微条（一键直达 /global-macro · 快捷键 G W） */}
+      {globalMacroStrip && globalMacroStrip.lake_stats.row_count > 0 && (
+        <section
+          role="button"
+          tabIndex={0}
+          onClick={() => navigate("/global-macro")}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              navigate("/global-macro");
+            }
+          }}
+          className="panel group cursor-pointer overflow-hidden transition-colors hover:border-accent/60"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span className="inline-flex items-center gap-1.5 font-medium text-fg-strong">
+                <Globe className="h-3.5 w-3.5 text-accent" />
+                全球宏观温度
+              </span>
+              <span className="rounded-[2px] border border-line bg-canvas px-1.5 py-0.5 text-2xs text-fg-strong">
+                {(globalMacroStrip.banner.cycle_quadrant_label || "").split("（")[0] || "宏观中性"}
+              </span>
+              <span className="text-muted">
+                流动性{" "}
+                <span className="font-medium text-fg">
+                  {globalMacroStrip.liquidity.usd_net_liquidity.available &&
+                  globalMacroStrip.liquidity.usd_net_liquidity.net_liquidity_b != null
+                    ? `${globalMacroStrip.liquidity.usd_net_liquidity.net_liquidity_b.toFixed(0)}B`
+                    : globalMacroStrip.banner.liquidity_signal}
+                </span>
+              </span>
+              <span className="text-muted">
+                美元{" "}
+                <span className="text-fg">
+                  {(globalMacroStrip.banner.dollar_smile_label || "").split(" · ")[0] || "—"}
+                </span>
+              </span>
+              {globalMacroStrip.banner.open_rai_score != null && (
+                <span className="text-muted">
+                  Open-RAI{" "}
+                  <span
+                    className={`num font-semibold ${
+                      globalMacroStrip.banner.open_rai_score <= -1.5
+                        ? "text-up"
+                        : globalMacroStrip.banner.open_rai_score >= 1.2
+                          ? "text-warn"
+                          : "text-fg-strong"
+                    }`}
+                  >
+                    {globalMacroStrip.banner.open_rai_score > 0 ? "+" : ""}
+                    {globalMacroStrip.banner.open_rai_score.toFixed(2)}
+                  </span>
+                </span>
+              )}
+              {globalMacroStrip.rates.us10y_decomposition.real_10y_tips != null && (
+                <span className="text-muted">
+                  10Y TIPS{" "}
+                  <span
+                    className={`num font-medium ${
+                      globalMacroStrip.rates.us10y_decomposition.real_10y_tips >= 2.4
+                        ? "text-warn"
+                        : "text-fg"
+                    }`}
+                  >
+                    {globalMacroStrip.rates.us10y_decomposition.real_10y_tips.toFixed(2)}%
+                  </span>
+                </span>
+              )}
+              {globalMacroStrip.cycle_risk.recession_credit_radar.vix != null && (
+                <span className="text-muted">
+                  VIX{" "}
+                  <span className="num text-fg">
+                    {globalMacroStrip.cycle_risk.recession_credit_radar.vix.toFixed(1)}
+                  </span>
+                </span>
+              )}
+              {globalMacroStrip.black_swan_alerts.length > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-[2px] border border-danger/40 bg-danger/10 px-1.5 py-0.5 text-2xs font-medium text-danger">
+                  <AlertTriangle className="h-3 w-3" />
+                  黑天鹅预警 {globalMacroStrip.black_swan_alerts.length} 项
+                </span>
+              )}
+            </div>
+            <span className="inline-flex items-center gap-1 text-2xs text-accent group-hover:underline">
+              进入全球宏观终端
+              <Kbd>G W</Kbd>
+              <ArrowRight className="h-3 w-3" />
+            </span>
+          </div>
+        </section>
+      )}
+
+      {/* P1: 全市场六层资金流向共振与背离雷达 + 72h 事件风险护栏 */}
+      <ErrorBoundary resetKey="overview-cross-layer">
+        <CrossLayerResonanceCard compact />
+      </ErrorBoundary>
 
       {/* 五维跨市场周期顶底共振灯 */}
       <MarketCycleResonanceCard compact />
@@ -1278,6 +1397,71 @@ export function OverviewPage() {
                   </div>
                 </div>
               )}
+
+              {/* P2：组合全球宏观因子敞口与 4 大极端情景压力测试 */}
+              {portfolio.quant_risk.macro_stress_test &&
+                portfolio.quant_risk.macro_stress_test.available && (
+                  <div className="space-y-2 rounded-[2px] border border-line bg-panel px-2.5 py-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-2xs">
+                      <span className="font-semibold text-fg-strong">
+                        组合全球宏观因子敞口 & 极端情景压力测试（120D 跨市场回归）
+                      </span>
+                      {portfolio.quant_risk.macro_stress_test.dominant_bet && (
+                        <span className="text-muted">
+                          {portfolio.quant_risk.macro_stress_test.dominant_bet}
+                        </span>
+                      )}
+                    </div>
+                    {portfolio.quant_risk.macro_stress_test.stress_scenarios.length > 0 && (
+                      <div className="grid grid-cols-2 gap-1.5 lg:grid-cols-4">
+                        {portfolio.quant_risk.macro_stress_test.stress_scenarios.map((sc) => (
+                          <div
+                            key={sc.scenario_id}
+                            className={`rounded-[2px] border bg-canvas px-2 py-1.5 text-2xs ${
+                              sc.severity === "danger"
+                                ? "border-warn/60"
+                                : "border-line/80"
+                            }`}
+                            title={sc.description}
+                          >
+                            <div className="truncate text-muted">{sc.name}</div>
+                            <div className={`num mt-0.5 text-xs font-semibold ${trendClass(sc.est_pnl_pct)}`}>
+                              {sc.est_pnl_pct > 0 ? "+" : ""}
+                              {sc.est_pnl_pct.toFixed(2)}%
+                              <span className="ml-1 font-normal text-faint">
+                                ({sc.est_pnl_yuan >= 0 ? "+" : ""}
+                                ¥{Math.round(sc.est_pnl_yuan).toLocaleString("zh-CN")})
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    {portfolio.quant_risk.macro_stress_test.factor_exposures.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 text-2xs">
+                        {portfolio.quant_risk.macro_stress_test.factor_exposures.map((fx) => (
+                          <span
+                            key={fx.series_id}
+                            className="num rounded-[2px] border border-line bg-canvas px-1.5 py-0.5 text-muted"
+                          >
+                            {fx.label} r={fx.corr >= 0 ? "+" : ""}
+                            {fx.corr.toFixed(2)} ({fx.unit_label}→
+                            <strong className={trendClass(fx.impact_pct_per_unit)}>
+                              {fx.impact_pct_per_unit > 0 ? "+" : ""}
+                              {fx.impact_pct_per_unit.toFixed(2)}%
+                            </strong>
+                            )
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {portfolio.quant_risk.macro_stress_test.hedge_suggestions[0] && (
+                      <div className="text-2xs text-accent">
+                        对冲建议：{portfolio.quant_risk.macro_stress_test.hedge_suggestions[0]}
+                      </div>
+                    )}
+                  </div>
+                )}
             </div>
           )}
 

@@ -362,7 +362,11 @@ def test_lake_options_tables_roundtrip(tmp_path: Path) -> None:
 async def test_options_api_and_tools_registered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    settings = Settings(data_dir=tmp_path / "data", llm_config_path=tmp_path / "llm.json")
+    settings = Settings(
+        home_dir=tmp_path / "home",
+        data_dir=tmp_path / "data",
+        llm_config_path=tmp_path / "llm.json",
+    )
     container = AppContainer(settings=settings)
     await container.startup()
 

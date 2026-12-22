@@ -22,17 +22,20 @@ from app.ai.agents import MultiAgentResearchService
 from app.ai.copilot import CopilotAgentService
 from app.ai.gateway import LLMGatewayService
 from app.ai.llm_config import LLMConfigManager
+from app.ai.macro_ic import GlobalMacroICService
 from app.ai.memory import ReflectiveMemoryService
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.config import Settings, get_settings
 from app.core.crypto import SecretCipher
 from app.core.event_bus import EventBus, event_bus
-from app.core.http import patch_mini_racer_thread_safety, shared_http_pool
+from app.core.http import global_macro_http_pool, patch_mini_racer_thread_safety, shared_http_pool
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
 from app.engines.auto_sync import AutoLakeSyncService
 from app.engines.automation import AutomationAlertEngine
 from app.engines.backtest import PortfolioBacktestEngine
+from app.engines.cross_market_fusion import CrossMarketFusionEngine
 from app.engines.etf_national import NationalEtfEngine
+from app.engines.global_macro import GlobalMacroEngine
 from app.engines.intraday_strategy import IntradayStrategyEngine
 from app.engines.macro_timing import MacroTimingEngine
 from app.engines.market_sync import MarketSyncService
@@ -98,6 +101,19 @@ class AppContainer:
             self.data_router,
             self.lake,
             self.cache,
+        )
+        self.global_macro_engine = GlobalMacroEngine(
+            self.lake,
+            self.db,
+            self.cache,
+            self.cipher,
+            macro_timing_engine=self.macro_engine,
+            settings=self.settings,
+        )
+        self.macro_ic_service = GlobalMacroICService(
+            self.llm_gateway,
+            self.global_macro_engine,
+            db=self.db,
         )
         self.risk_engine = RiskRadarEngine(
             self.data_router,
@@ -210,6 +226,7 @@ class AppContainer:
             lake=self.lake,
             fundamentals_fetcher=_fetch_fundamentals_for_agent,
             memory_service=self.memory_service,
+            global_macro_engine=self.global_macro_engine,
         )
         self.automation_engine = AutomationAlertEngine(
             self.data_router,
@@ -224,7 +241,27 @@ class AppContainer:
             intraday_engine=self.intraday_strategy_engine,
             options_engine=self.options_engine,
             trade_advisor=self.trade_advisor,
+            global_macro_engine=self.global_macro_engine,
         )
+        self.fusion_engine = CrossMarketFusionEngine(
+            lake=self.lake,
+            db=self.db,
+            cache=self.cache,
+            global_macro_engine=self.global_macro_engine,
+            macro_engine=self.macro_engine,
+            options_engine=self.options_engine,
+            trend_sides_engine=self.trend_sides_engine,
+            short_term_engine=self.short_term_engine,
+            universe_engine=self.universe_engine,
+            risk_engine=self.risk_engine,
+            technical_engine=self.technical_engine,
+            market_sync=self.market_sync,
+        )
+        # 延迟注入融合引擎以避免构造顺序循环依赖，同时保持旧单测构造签名 100% 兼容
+        self.intraday_strategy_engine._fusion = self.fusion_engine
+        self.short_term_engine._fusion = self.fusion_engine
+        self.automation_engine._fusion = self.fusion_engine
+        self.screener_engine._fusion = self.fusion_engine
         self.tool_registry = AlphaPulseToolRegistry(self)
         register_builtin_tools(self.tool_registry)
         self.copilot_service = CopilotAgentService(
@@ -275,6 +312,7 @@ class AppContainer:
 
         await self._restore_provider_configs()
         await self.restore_plugin_states()
+        await self.global_macro_engine.load_network_config()
         self.llm_config_mgr.load()
         self.llm_config_mgr.start_watcher()
         try:
@@ -288,6 +326,7 @@ class AppContainer:
             and not os.environ.get("PYTEST_CURRENT_TEST")
         ):
             self._startup_sync_task = asyncio.create_task(self._run_startup_auto_sync())
+            self.global_macro_engine.trigger_background_sync_if_needed()
         self._started = True
         logger.info("AlphaPulse 后端微内核启动完成")
 
@@ -310,7 +349,9 @@ class AppContainer:
         await self.llm_config_mgr.stop_watcher()
         await self.cache.clear()
         await self.options_engine.close()
+        await self.global_macro_engine.close()
         await self.data_router.close_all()
+        await global_macro_http_pool.close()
         await shared_http_pool.close()
         await self.db.close()
         self.lake.close()
@@ -663,6 +704,39 @@ class AppContainer:
             trigger="interval",
             minutes=2,
             id="background_lake_history_hydrator",
+            replace_existing=True,
+        )
+
+        # 全球宏观经济每日双时点增量同步（07:20 美股收盘后 + 16:20 亚欧盘中）与每 2 小时黑天鹅巡检
+        async def _global_macro_scheduled_sync() -> None:
+            if not self.settings.auto_sync_enabled or self.settings.env == "test":
+                return
+            try:
+                await self.global_macro_engine.sync_data(scope="all")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"定时同步全球宏观数据湖跳过: {exc}")
+
+        async def _global_macro_black_swan_guard() -> None:
+            if not self.settings.auto_sync_enabled or self.settings.env == "test":
+                return
+            try:
+                await self.automation_engine.run_global_macro_black_swan_alerts(push=True, force=False)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"定时全球宏观黑天鹅巡检跳过: {exc}")
+
+        self.scheduler.add_job(
+            _global_macro_scheduled_sync,
+            trigger="cron",
+            hour="7,16",
+            minute=20,
+            id="global_macro_daily_sync",
+            replace_existing=True,
+        )
+        self.scheduler.add_job(
+            _global_macro_black_swan_guard,
+            trigger="interval",
+            hours=2,
+            id="global_macro_black_swan_guard",
             replace_existing=True,
         )
         self.scheduler.start()

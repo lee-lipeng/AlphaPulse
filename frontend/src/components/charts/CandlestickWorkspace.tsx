@@ -37,7 +37,7 @@ import {
 } from "../../lib/intradayChart";
 import { buildLwChartOptions } from "../../lib/lwChartOptions";
 import { formatAmount, formatPct, formatPrice, trendClass } from "../../lib/format";
-import { useSettings } from "../../stores/settings";
+import { getThemeSignature, useSettings } from "../../stores/settings";
 import type {
   KlineBar,
   KlineNewsEvent,
@@ -312,11 +312,11 @@ export function CandlestickWorkspace({
     }
   }, [drawingStorageKey, drawings]);
 
-  const themeKey = useSettings((s) => `${s.theme}-${s.quoteColorMode}`);
+  const themeKey = useSettings(getThemeSignature);
   const livePalette = useMemo(
     () => getDynamicChartPalette(getChartTokens()),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [themeKey]
+    [themeKey, previewThemeTick]
   );
 
   const safeData = useMemo(() => {
@@ -640,7 +640,7 @@ export function CandlestickWorkspace({
           mainMarkers.push({
             time: chartTimes[i],
             position: seq > 0 ? "aboveBar" : "belowBar",
-            color: seq === 9 ? tokens.danger : seq === -9 ? tokens.ok : tokens.muted,
+            color: seq === 9 ? tokens.down : seq === -9 ? tokens.up : tokens.muted,
             shape: "circle",
             text: String(Math.abs(seq)),
             size: Math.abs(seq) === 9 ? 1 : 0,

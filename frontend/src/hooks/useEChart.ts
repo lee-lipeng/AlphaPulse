@@ -9,7 +9,7 @@ import { useEffect, useRef, useState, type DependencyList, type RefObject } from
 import type { EChartsCoreOption } from "echarts/core";
 import { getChartTokens, type ChartTokens } from "../lib/chartTokens";
 import { echarts } from "../lib/echartsRegistry";
-import { useSettings } from "../stores/settings";
+import { getThemeSignature, useSettings } from "../stores/settings";
 
 export function useEChart(
   buildOption: (tokens: ChartTokens) => EChartsCoreOption | null,
@@ -20,7 +20,7 @@ export function useEChart(
   const observerRef = useRef<ResizeObserver | null>(null);
   const observedElRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number>(0);
-  const themeKey = useSettings((s) => `${s.theme}-${s.quoteColorMode}`);
+  const themeKey = useSettings(getThemeSignature);
   const [previewTick, setPreviewTick] = useState(0);
 
   // 响应 ThemePopover 悬停预览广播，使图表与页面皮肤同步瞬时切换

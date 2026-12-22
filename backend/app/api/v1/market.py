@@ -318,3 +318,33 @@ async def trigger_reconcile_sentiment(
     c = get_container()
     await c.cache.delete("sentiment_reconciler:checked")
     return await reconcile_sentiment_history(c, lookback_days=lookback_days, force=force)
+
+
+@router.get("/cross-layer-resonance")
+async def get_cross_layer_resonance(
+    force_refresh: bool = Query(False, description="是否跳过 30s 缓存强制实时重算 6 层共振矩阵"),
+) -> dict[str, Any]:
+    """全市场六层资金流向与风偏共振/背离雷达 + 72h 事件窗口风险护栏（P1 决策总控中枢）。"""
+    return await get_container().fusion_engine.get_cross_layer_resonance(force_refresh=force_refresh)
+
+
+@router.get("/stock-hologram/{symbol}")
+async def get_stock_hologram(
+    symbol: str,
+    planned_amount_yuan: float = Query(50_000.0, ge=0.0, le=100_000_000.0, description="拟买入金额（元），用于买前组合边际相关性与仓位冲击测算"),
+) -> dict[str, Any]:
+    """个股八维全息评分雷达（全球宏观/行业RRG/72h催化/情绪/技术/排雷/衍生品/组合适配）与买前组合压力测试（P2）。"""
+    return await get_container().fusion_engine.build_stock_hologram(
+        symbol, planned_amount_yuan=planned_amount_yuan
+    )
+
+
+@router.get("/macro-analogues")
+async def get_macro_market_analogues(
+    top_k: int = Query(5, ge=3, le=10, description="返回最相似历史窗口个数"),
+    forward_days: int = Query(20, ge=5, le=60, description="后验大类资产收益统计交易日数"),
+) -> dict[str, Any]:
+    """多维跨市场历史状态相似窗口检索（全球VIX/10Y TIPS/铜金比 + 国内ERP/宽度/情绪联合匹配，P3）。"""
+    return await get_container().fusion_engine.find_macro_market_analogues(
+        top_k=top_k, forward_days=forward_days
+    )

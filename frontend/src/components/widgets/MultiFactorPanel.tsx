@@ -6,8 +6,8 @@
 
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useMutation } from "@tanstack/react-query";
-import { Plus, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { Compass, Plus, SlidersHorizontal, Sparkles, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { toast } from "../../stores/toast";
@@ -85,7 +85,16 @@ export function MultiFactorPanel({
   const [industryNeutral, setIndustryNeutral] = useState<boolean>(presetList[0].industry_neutral);
   const [minAmountYi, setMinAmountYi] = useState("1");
   const [topN, setTopN] = useState("25");
+  const [excludeRedRisk, setExcludeRedRisk] = useState(true);
+  const [onlyRrgStrong, setOnlyRrgStrong] = useState(false);
+  const [macroTailwindBoost, setMacroTailwindBoost] = useState(true);
   const [result, setResult] = useState<MultiFactorScoreResponse | null>(null);
+
+  const adaptiveQuery = useQuery({
+    queryKey: ["macro-adaptive-screener-profile"],
+    queryFn: ({ signal }) => api.getMacroAdaptiveScreenerProfile({ signal }),
+    staleTime: 60_000,
+  });
 
   const mutation = useMutation({
     mutationFn: () =>
@@ -99,6 +108,9 @@ export function MultiFactorPanel({
         exclude_bse: excludeBse,
         min_amount_yi: Number(minAmountYi) || 0,
         top_n: Number(topN) || 25,
+        exclude_red_risk: excludeRedRisk,
+        only_rrg_strong: onlyRrgStrong,
+        macro_tailwind_boost: macroTailwindBoost,
       }),
     onSuccess: (res) => {
       setResult(res);
@@ -108,6 +120,19 @@ export function MultiFactorPanel({
       toast.error(err.message || "多因子打分执行失败");
     },
   });
+
+  const applyAdaptiveProfile = () => {
+    const prof = adaptiveQuery.data;
+    if (!prof) return;
+    setPresetName(prof.preset_name);
+    setFactors(prof.factors.map((x) => ({ ...x })));
+    setStandardize(prof.standardize);
+    setIndustryNeutral(prof.industry_neutral);
+    setExcludeRedRisk(prof.recommended_filters.exclude_red_risk);
+    setOnlyRrgStrong(prof.recommended_filters.only_rrg_strong);
+    setMacroTailwindBoost(prof.recommended_filters.macro_tailwind_boost);
+    toast.ok(`已装载「${prof.preset_name}」因子权重与跨模块过滤模板`);
+  };
 
   const applyPreset = (p: MultiFactorPreset) => {
     setPresetName(p.name);
@@ -126,6 +151,17 @@ export function MultiFactorPanel({
           多因子加权复合打分选股（Rank / Z-Score · 行业中性化）
         </span>
         <div className="flex flex-wrap items-center gap-1.5">
+          {adaptiveQuery.data && (
+            <button
+              type="button"
+              onClick={applyAdaptiveProfile}
+              title={adaptiveQuery.data.rationale}
+              className="inline-flex items-center gap-1 rounded-[3px] border border-ok/60 bg-ok/10 px-2 py-0.5 text-2xs font-medium text-ok transition-colors hover:bg-ok/20"
+            >
+              <Compass className="h-3 w-3" />
+              一键装载宏观自适应模板
+            </button>
+          )}
           {presetList.map((p) => (
             <button
               key={p.preset_id}
@@ -254,6 +290,36 @@ export function MultiFactorPanel({
                   ariaLabel="开启行业中性化"
                 />
               </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-2xs text-muted" title="自动剔除近30日巨潮红灯高危公告标的">
+                  剔除排雷红灯
+                </span>
+                <Switch
+                  on={excludeRedRisk}
+                  onChange={() => setExcludeRedRisk((v) => !v)}
+                  ariaLabel="剔除排雷红灯"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-2xs text-muted" title="结合行业 RRG 轮动，仅保留领先/改善象限行业">
+                  仅 RRG 强行业
+                </span>
+                <Switch
+                  on={onlyRrgStrong}
+                  onChange={() => setOnlyRrgStrong((v) => !v)}
+                  ariaLabel="仅保留 RRG 领先与改善行业"
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-2xs text-muted" title="按当前全球宏观象限与10Y TIPS对顺风/逆风风格评分校准">
+                  宏观顺风校准
+                </span>
+                <Switch
+                  on={macroTailwindBoost}
+                  onChange={() => setMacroTailwindBoost((v) => !v)}
+                  ariaLabel="开启全球宏观顺风校准"
+                />
+              </div>
               <div className="grid grid-cols-2 gap-2">
                 <label className="space-y-0.5">
                   <span className="text-2xs text-faint">最小成交额(亿)</span>
@@ -293,7 +359,7 @@ export function MultiFactorPanel({
                   <tr>
                     <th className="w-10">#</th>
                     <th>标的</th>
-                    <th>板块/题材</th>
+                    <th>板块 / RRG / 宏观</th>
                     <th className="text-right">综合分</th>
                     <th className="text-right">现价 / 涨跌</th>
                     <th className="text-right">RPS20 / 60</th>
@@ -323,7 +389,37 @@ export function MultiFactorPanel({
                           <span className="font-medium text-fg-strong">{m.name}</span>{" "}
                           <span className="num text-2xs text-faint">{m.symbol}</span>
                         </td>
-                        <td className="whitespace-nowrap text-xs text-muted">{m.theme || "—"}</td>
+                        <td className="whitespace-nowrap text-xs text-muted">
+                          <span>{m.theme || "—"}</span>
+                          {m.rrg_quadrant && (
+                            <span
+                              className={`ml-1 rounded-[2px] border px-1 py-0.5 text-[10px] ${
+                                m.rrg_quadrant === "leading" || m.rrg_quadrant === "improving"
+                                  ? "border-up/40 text-up"
+                                  : "border-line text-faint"
+                              }`}
+                            >
+                              {m.rrg_quadrant === "leading"
+                                ? "领先"
+                                : m.rrg_quadrant === "improving"
+                                  ? "改善"
+                                  : m.rrg_quadrant === "weakening"
+                                    ? "转弱"
+                                    : "落后"}
+                            </span>
+                          )}
+                          {m.macro_alignment && m.macro_alignment !== "宏观中性" && (
+                            <span
+                              className={`ml-1 rounded-[2px] border px-1 py-0.5 text-[10px] ${
+                                m.macro_alignment.includes("逆风")
+                                  ? "border-warn/40 text-warn"
+                                  : "border-accent/40 text-accent"
+                              }`}
+                            >
+                              {m.macro_alignment}
+                            </span>
+                          )}
+                        </td>
                         <td className="num text-right font-semibold text-accent">
                           {m.score.toFixed(1)}
                         </td>

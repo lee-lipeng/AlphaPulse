@@ -8,7 +8,7 @@ import "./index.css";
 
 // 首屏挂载前同步主题、涨跌语义色与界面密度令牌，杜绝浅色模式闪黑 FOUC
 const initState = useSettings.getState();
-applyTheme(initState.theme, initState.quoteColorMode);
+applyTheme(initState.theme, initState.quoteColorMode, initState.customQuoteColors);
 applyDensity(initState.density);
 
 createRoot(document.getElementById("root")!).render(

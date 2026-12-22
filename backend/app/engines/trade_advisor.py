@@ -943,26 +943,268 @@ class TradeAdvisorEngine:
         syms = [str(p["symbol"]) for p in positions if p.get("symbol")]
         bars_map: dict[str, Any] = {}
         bench_df: Any = None
+        macro_series_map: dict[str, list[dict[str, Any]]] = {}
         if syms and self._lake is not None:
-            res_bars, res_bench = await asyncio.gather(
-                asyncio.to_thread(self._lake.get_daily_bars_batch, syms, 80),
-                asyncio.to_thread(
+            run_fn = getattr(self._lake, "run_async", None)
+            macro_fn = getattr(self._lake, "get_global_macro_series_batch", None)
+
+            async def _fetch_macro_safe() -> dict[str, list[dict[str, Any]]]:
+                if macro_fn is None:
+                    return {}
+                ids = [
+                    "US_10Y_REAL_TIPS",
+                    "US_10Y",
+                    "GLOBAL_VIX",
+                    "ETF_GLD",
+                    "ETF_SLV",
+                    "ETF_FXI",
+                    "ETF_QQQ",
+                    "ETF_SPY",
+                ]
+                return await (run_fn(macro_fn, ids, 160) if callable(run_fn) else asyncio.to_thread(macro_fn, ids, 160))
+
+            bars_coro = (
+                run_fn(self._lake.get_daily_bars_batch, syms, 130)
+                if callable(run_fn)
+                else asyncio.to_thread(self._lake.get_daily_bars_batch, syms, 130)
+            )
+            bench_coro = (
+                run_fn(self._lake.get_daily_bars, "000300.SH", limit=130, is_index=True, adjust="none")
+                if callable(run_fn)
+                else asyncio.to_thread(
                     lambda: self._lake.get_daily_bars(
-                        "000300.SH", limit=80, is_index=True, adjust="none"
+                        "000300.SH", limit=130, is_index=True, adjust="none"
                     )
-                ),
+                )
+            )
+            res_bars, res_bench, res_macro = await asyncio.gather(
+                bars_coro,
+                bench_coro,
+                _fetch_macro_safe(),
                 return_exceptions=True,
             )
             bars_map = res_bars if isinstance(res_bars, dict) else {}
             bench_df = None if isinstance(res_bench, BaseException) else res_bench
+            macro_series_map = res_macro if isinstance(res_macro, dict) else {}
 
-        return self.compute_portfolio_quant_risk_deterministic(
+        base_risk = self.compute_portfolio_quant_risk_deterministic(
             positions=positions,
             total_capital=total_capital,
             bars_map=bars_map,
             bench_df=bench_df,
             regime_cap_pct=regime_cap_pct,
         )
+        base_risk["macro_stress_test"] = self.compute_portfolio_macro_stress_deterministic(
+            positions=positions,
+            total_capital=total_capital,
+            bars_map=bars_map,
+            macro_series_map=macro_series_map,
+        )
+        return base_risk
+
+    @classmethod
+    def compute_portfolio_macro_stress_deterministic(
+        cls,
+        *,
+        positions: list[dict[str, Any]],
+        total_capital: float,
+        bars_map: dict[str, Any] | None = None,
+        macro_series_map: dict[str, list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """P2：基于 DuckDB 持仓真实收益序列 × 全球宏观因子序列实算组合宏观 Beta 敞口与 4 大极端情景压力测试。"""
+        bars_map = bars_map or {}
+        macro_map = macro_series_map or {}
+        cap = max(1.0, float(total_capital or 0.0))
+        total_mv = sum(float(p.get("market_value") or 0.0) for p in positions)
+        if not positions or total_mv <= 0:
+            return {
+                "available": False,
+                "reason": "当前无持仓，暂不进行宏观因子敞口与情景压力测试",
+                "factor_exposures": [],
+                "stress_scenarios": [],
+                "dominant_bet": "",
+                "hedge_suggestions": [],
+            }
+
+        ret_by_sym: dict[str, dict[str, float]] = {}
+        weight_by_sym: dict[str, float] = {}
+        for p in positions:
+            sym = str(p.get("symbol") or "")
+            if not sym:
+                continue
+            weight_by_sym[sym] = weight_by_sym.get(sym, 0.0) + float(p.get("market_value") or 0.0) / cap
+            if sym in bars_map and sym not in ret_by_sym:
+                rs = cls._extract_return_series(bars_map[sym])
+                if len(rs) >= 15:
+                    ret_by_sym[sym] = rs
+
+        corr_syms = [s for s in weight_by_sym if s in ret_by_sym]
+        total_w = sum(weight_by_sym.values())
+        port_rets: dict[str, float] = {}
+        if corr_syms and total_w > 0:
+            all_dates = sorted({d for s in corr_syms for d in ret_by_sym[s].keys()})[-120:]
+            for d in all_dates:
+                r_day = 0.0
+                cov_w = 0.0
+                for s in corr_syms:
+                    rv = ret_by_sym[s].get(d)
+                    if rv is not None:
+                        r_day += weight_by_sym[s] * rv
+                        cov_w += weight_by_sym[s]
+                if cov_w >= total_w * 0.7:
+                    # 归一化到当前已覆盖持仓的真实资金口径
+                    port_rets[d] = r_day * (total_w / cov_w)
+
+        if len(port_rets) < 15:
+            return {
+                "available": False,
+                "reason": "持仓历史日线交集不足 15 个交易日，待行情同步后自动生成宏观压力测试",
+                "factor_exposures": [],
+                "stress_scenarios": [],
+                "dominant_bet": "",
+                "hedge_suggestions": [],
+            }
+
+        # 定义 6 大核心全球宏观因子（利率取日差分 bp，其余价格/波动率取日涨跌幅 %）
+        factor_specs = [
+            ("US_10Y_REAL_TIPS", "美债10Y实际利率", "diff_bp", 10.0, "+10bp"),
+            ("GLOBAL_VIX", "CBOE恐慌指数VIX", "pct", 10.0, "+10%"),
+            ("ETF_FXI", "海外中国大盘(FXI)", "pct", 1.0, "+1%"),
+            ("ETF_QQQ", "纳指100成长(QQQ)", "pct", 1.0, "+1%"),
+            ("ETF_GLD", "国际黄金(GLD)", "pct", 1.0, "+1%"),
+            ("ETF_SPY", "标普500大盘(SPY)", "pct", 1.0, "+1%"),
+        ]
+        # 若 TIPS 序列缺省则回退真实名义 10Y (US_10Y)
+        if len(macro_map.get("US_10Y_REAL_TIPS") or []) < 15 and len(macro_map.get("US_10Y") or []) >= 15:
+            factor_specs[0] = ("US_10Y", "美债10Y名义利率", "diff_bp", 10.0, "+10bp")
+
+        port_dates_sorted = sorted(port_rets.keys())
+        exposures: list[dict[str, Any]] = []
+        beta_lookup: dict[str, float] = {}
+
+        for sid, label, mode, unit_scale, unit_label in factor_specs:
+            rows = macro_map.get(sid) or []
+            if len(rows) < 18:
+                continue
+            # 构造因子变动序列
+            f_chg: dict[str, float] = {}
+            for i in range(1, len(rows)):
+                try:
+                    prev_v = float(rows[i - 1]["value"])
+                    cur_v = float(rows[i]["value"])
+                    d_str = str(rows[i]["obs_date"])[:10]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if mode == "diff_bp":
+                    f_chg[d_str] = (cur_v - prev_v) * 100.0  # 百分点转 bp
+                elif prev_v > 1e-9:
+                    f_chg[d_str] = (cur_v / prev_v - 1.0) * 100.0  # 涨跌幅 %
+
+            # 严格使用美盘 T-1（obs_date < td）对齐 A 股 T 日，避免收盘先后 13h 引发前视偏差，并校验真实日历间隔 <= 5 天且去重美股休市日
+            from datetime import date as _date_cls
+
+            f_dates = sorted(f_chg.keys())
+            xs: list[float] = []
+            ys: list[float] = []
+            f_idx = 0
+            last_used_fd: str | None = None
+            for td in port_dates_sorted:
+                while f_idx + 1 < len(f_dates) and f_dates[f_idx + 1] < td:
+                    f_idx += 1
+                if f_idx < len(f_dates) and f_dates[f_idx] < td:
+                    fd_str = f_dates[f_idx]
+                    if fd_str == last_used_fd:
+                        continue
+                    try:
+                        day_gap = (_date_cls.fromisoformat(td) - _date_cls.fromisoformat(fd_str)).days
+                    except ValueError:
+                        continue
+                    if 0 < day_gap <= 5:
+                        xs.append(f_chg[fd_str])
+                        ys.append(port_rets[td] * 100.0)  # 组合占总资金的日收益 %
+                        last_used_fd = fd_str
+
+            if len(xs) < 15:
+                continue
+            xa = np.asarray(xs, dtype=np.float64)
+            ya = np.asarray(ys, dtype=np.float64)
+            x_var = float(np.var(xa, ddof=1))
+            x_std = float(np.std(xa, ddof=1))
+            y_std = float(np.std(ya, ddof=1))
+            if x_var <= 1e-10 or y_std <= 1e-10:
+                continue
+            cov = float(np.cov(ya, xa, ddof=1)[0, 1])
+            beta_per_unit = cov / x_var
+            corr = float(cov / (x_std * y_std))
+            impact_per_step = round(beta_per_unit * unit_scale, 2)
+            beta_lookup[sid] = beta_per_unit
+            exposures.append(
+                {
+                    "series_id": sid,
+                    "label": label,
+                    "sample_days": len(xs),
+                    "corr": round(corr, 2),
+                    "unit_label": unit_label,
+                    "impact_pct_per_unit": impact_per_step,
+                    "direction": (
+                        "正敏感(顺风)" if impact_per_step >= 0.15 else ("负敏感(承压)" if impact_per_step <= -0.15 else "低敏感")
+                    ),
+                }
+            )
+
+        # 4 大极端情景压力测试（组合占总资金预估损益% 与 元）
+        rate_key = "US_10Y_REAL_TIPS" if "US_10Y_REAL_TIPS" in beta_lookup else "US_10Y"
+        scenario_specs = [
+            ("rate_shock_30bp", "美债利率急升冲击 (+30bp)", rate_key, 30.0, "长久期科技成长承压，检验组合抗折现率冲击能力"),
+            ("vix_spike_35pct", "全球恐慌波动飙升 (VIX +35%)", "GLOBAL_VIX", 35.0, "模拟海外黑天鹅/流动性收紧引发跨市场去杠杆"),
+            ("fxi_drop_5pct", "离岸中国资产回撤 (FXI -5%)", "ETF_FXI", -5.0, "模拟外资流出与人民币汇率承压传导至 A 股"),
+            ("qqq_drop_5pct", "纳指科技风险收缩 (QQQ -5%)", "ETF_QQQ", -5.0, "模拟全球 AI/科技主线共振回调对持仓的拖拽"),
+        ]
+        scenarios: list[dict[str, Any]] = []
+        for sc_id, sc_name, fk, shock_val, sc_desc in scenario_specs:
+            if fk not in beta_lookup:
+                continue
+            est_pct = round(max(-18.0, min(18.0, beta_lookup[fk] * shock_val)), 2)
+            est_yuan = round(cap * est_pct / 100.0, 2)
+            scenarios.append(
+                {
+                    "scenario_id": sc_id,
+                    "name": sc_name,
+                    "est_pnl_pct": est_pct,
+                    "est_pnl_yuan": est_yuan,
+                    "severity": "danger" if est_pct <= -2.5 else ("warn" if est_pct <= -1.0 else "ok"),
+                    "description": sc_desc,
+                }
+            )
+
+        exposures.sort(key=lambda x: abs(x["corr"]), reverse=True)
+        dominant_bet = ""
+        hedge_suggestions: list[str] = []
+        if exposures:
+            top_e = exposures[0]
+            dominant_bet = (
+                f"当前持仓最敏感的全球宏观因子为「{top_e['label']}」（相关系数 {top_e['corr']:+.2f}，"
+                f"每变动 {top_e['unit_label']} 预计影响总资金 {top_e['impact_pct_per_unit']:+.2f}%）。"
+            )
+        worst_sc = min(scenarios, key=lambda x: x["est_pnl_pct"]) if scenarios else None
+        if worst_sc and worst_sc["est_pnl_pct"] <= -2.0:
+            if worst_sc["scenario_id"] == "rate_shock_30bp":
+                hedge_suggestions.append("组合对美债实际利率上行敏感，可适度配置红利低波 ETF (512890.SH) 或现金缓冲缩短久期。")
+            elif worst_sc["scenario_id"] == "vix_spike_35pct":
+                hedge_suggestions.append("组合在海外高波冲击下回撤偏大，建议配置 10%~15% 黄金 ETF (518880.SH) 或 30 年国债 ETF (511090.SH) 对冲尾部波动。")
+            else:
+                hedge_suggestions.append("组合与海外风险偏好联动偏强，宜避免同质化成长满仓，引入低相关内需防御标的。")
+        elif exposures:
+            hedge_suggestions.append("当前持仓对单一海外极端宏观冲击的预计回撤可控，维持止损纪律即可。")
+
+        return {
+            "available": len(exposures) > 0,
+            "reason": "" if exposures else "全球宏观历史序列暂未覆盖当前持仓区间（可在全球宏观页点击同步后生效）",
+            "factor_exposures": exposures,
+            "stress_scenarios": scenarios,
+            "dominant_bet": dominant_bet,
+            "hedge_suggestions": hedge_suggestions,
+        }
 
     @staticmethod
     def _extract_return_series(df: Any) -> dict[str, float]:

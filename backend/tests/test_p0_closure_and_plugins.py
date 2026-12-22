@@ -359,10 +359,11 @@ def test_bundled_plugins_fallback_and_user_override(tmp_path: Path) -> None:
 
     pm = PluginManager()
     loaded = pm.discover_external_plugins(user_plugins_dir, fallback_roots=(REPO_PLUGINS_DIR,))
-    assert loaded == 13
+    assert loaded == 14
     assert pm.get(PluginCategory.NOTIFIER, "telegram") is not None
     assert pm.get(PluginCategory.TOOL, "evaluate_factor_ic") is not None
     assert pm.get(PluginCategory.INDICATOR, "kama") is not None
+    assert pm.get(PluginCategory.AGENT, "ext_global_macro_strategist") is not None
 
     # 用户在自己的 plugins 目录放入同名文件覆盖内置官方插件，并新增自定义插件
     (user_plugins_dir / "indicators").mkdir(parents=True)
@@ -393,7 +394,7 @@ def test_bundled_plugins_fallback_and_user_override(tmp_path: Path) -> None:
 
     assert pm.set_enabled(PluginCategory.NOTIFIER, "telegram", False) is True
     stats = pm.reload_external_plugins(user_plugins_dir, fallback_roots=(REPO_PLUGINS_DIR,))
-    assert stats["loaded"] == 14
+    assert stats["loaded"] == 15
     assert stats["load_errors"] == []
     kama_desc = pm.get(PluginCategory.INDICATOR, "kama")
     assert kama_desc is not None and kama_desc.version == "9.9.9"
@@ -571,12 +572,12 @@ async def test_agent_plugin_structured_verdict_and_tn_backfill_calibration(
             fundamentals_fetcher=_fake_fund,
         )
 
-        # 运行多智能体辩论（极速模式）：应包含 4 内置分析师 + 1 财报审计官插件 + Bull + Bear + Chief = 8 节点
+        # 运行多智能体辩论（极速模式）：应包含 4 内置分析师 + 2 官方专家插件(财报审计官 + 全球宏观策略师) + Bull + Bear + Chief = 9 节点
         events = [e async for e in svc.stream_multi_agent_debate("600519.SH", use_llm=False)]
         dossier_evt = next(e for e in events if e.get("type") == "dossier")
-        assert dossier_evt["total_nodes"] == 8
+        assert dossier_evt["total_nodes"] == 9
         report_evts = [e for e in events if e.get("type") == "agent_report"]
-        assert len(report_evts) == 8
+        assert len(report_evts) == 9
         plugin_evt = next(e for e in report_evts if e["role_id"] == "ext_fundamental_auditor")
         assert plugin_evt["plugin"] is True
         assert "ROE 24.5%" in plugin_evt["content"]

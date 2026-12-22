@@ -124,6 +124,13 @@ export async function consumeSSEStream({
     }
   } finally {
     try {
+      if (!terminated) {
+        await reader.cancel().catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+    try {
       reader.releaseLock();
     } catch {
       // ignore

@@ -61,6 +61,7 @@ export function TerminalLayout() {
   const density = useSettings((s) => s.density);
   const theme = useSettings((s) => s.theme);
   const quoteColorMode = useSettings((s) => s.quoteColorMode);
+  const customQuoteColors = useSettings((s) => s.customQuoteColors);
   const recordRoute = useRecents((s) => s.recordRoute);
   const peekOpen = useQuickPeek((s) => s.open);
 
@@ -194,8 +195,8 @@ export function TerminalLayout() {
   }, [density]);
 
   useEffect(() => {
-    applyTheme(theme, quoteColorMode);
-  }, [theme, quoteColorMode]);
+    applyTheme(theme, quoteColorMode, customQuoteColors);
+  }, [theme, quoteColorMode, customQuoteColors]);
 
   // 提取当前路由下的焦点证券（兼容 /technical/:symbol 与 ?symbol= 参数）
   const activeFocusSymbol = useMemo(() => {

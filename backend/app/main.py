@@ -17,6 +17,7 @@ from app import __version__
 from app.api.v1 import (
     agents,
     ai,
+    global_macro,
     intraday,
     market,
     mcp,
@@ -87,6 +88,10 @@ def create_app() -> FastAPI:
         "/api/v1/short-term/journal",
         "/api/v1/short-term/pre-market-plan",
         "/api/v1/watchlist",
+        "/api/v1/global-macro/network-config",
+        "/api/v1/global-macro/sync",
+        "/api/v1/global-macro/alerts",
+        "/api/v1/global-macro/ic-debate",
     )
 
     @app.middleware("http")
@@ -153,6 +158,7 @@ def create_app() -> FastAPI:
     app.include_router(intraday.router, prefix=api_prefix)
     app.include_router(short_term.router, prefix=api_prefix)
     app.include_router(research.router, prefix=api_prefix)
+    app.include_router(global_macro.router, prefix=api_prefix)
     app.include_router(options.router, prefix=api_prefix)
     app.include_router(agents.router, prefix=api_prefix)
     app.include_router(mcp.router, prefix=api_prefix)

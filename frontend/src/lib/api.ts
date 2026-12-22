@@ -15,6 +15,7 @@ import type {
   BacktestWalkForwardResponse,
   CffexInstitutionsResponse,
   CommandDeckResponse,
+  CrossLayerResonanceResponse,
   DailyReviewResponse,
   DataLakeHealthResponse,
   DebateDossierMeta,
@@ -30,6 +31,8 @@ import type {
   LeftRightAnalysisResponse,
   LLMConfigPublic,
   LLMProviderPreset,
+  MacroAdaptiveScreenerProfile,
+  MacroMarketAnaloguesResponse,
   MacroOverviewResponse,
   MarketBreadthDistributionResponse,
   MarketCycleResonanceResponse,
@@ -63,6 +66,7 @@ import type {
   SimulatedPortfolioResponse,
   StockDerivativesFusionResponse,
   StockFundamentalsResponse,
+  StockHologramResponse,
   StockRiskRadar,
   StockTradePlanResponse,
   StockWorkspaceResponse,
@@ -79,6 +83,16 @@ import type {
   WatchlistEntry,
   WatchlistImportResponse,
 } from "../types/market";
+import type {
+  CotHistoryResponse,
+  GlobalMacroNetworkConfig,
+  GlobalMacroOverviewResponse,
+  GlobalMacroSyncResponse,
+  MacroBlackSwanAlert,
+  MacroICAgentReport,
+  MacroICArchivedDetail,
+  MacroICArchivedSummary,
+} from "../types/globalMacro";
 
 export interface RequestOptions {
   signal?: AbortSignal;
@@ -574,6 +588,12 @@ export const api = {
       ...opts,
     }),
 
+  getMacroAdaptiveScreenerProfile: (opts?: RequestOptions) =>
+    requestJson<MacroAdaptiveScreenerProfile>(
+      "/api/v1/research/screener/macro-adaptive-profile",
+      opts
+    ),
+
   runMultiFactorScreen: (
     payload: {
       preset_name?: string;
@@ -585,6 +605,9 @@ export const api = {
       exclude_bse?: boolean;
       min_amount_yi?: number;
       top_n?: number;
+      exclude_red_risk?: boolean;
+      only_rrg_strong?: boolean;
+      macro_tailwind_boost?: boolean;
     },
     opts?: RequestOptions
   ) =>
@@ -706,6 +729,7 @@ export const api = {
       trailing_drawdown_pct?: number;
       max_hold_days?: number;
       use_market_gate?: boolean;
+      use_macro_vix_gate?: boolean;
       exit_indicator_rule?: "none" | "close_below_ma20" | "close_below_ma10" | "rsi_overbought_80";
       initial_capital?: number;
       universe_limit?: number;
@@ -1018,6 +1042,28 @@ export const api = {
   getCommandDeck: (opts?: RequestOptions) =>
     requestJson<CommandDeckResponse>("/api/v1/market/command-deck", opts),
 
+  getCrossLayerResonance: (forceRefresh = false, opts?: RequestOptions) =>
+    requestJson<CrossLayerResonanceResponse>(
+      `/api/v1/market/cross-layer-resonance?force_refresh=${forceRefresh}`,
+      opts
+    ),
+
+  getStockHologram: (
+    symbol: string,
+    plannedAmountYuan = 50_000,
+    opts?: RequestOptions
+  ) =>
+    requestJson<StockHologramResponse>(
+      `/api/v1/market/stock-hologram/${encodeURIComponent(symbol)}?planned_amount_yuan=${encodeURIComponent(String(plannedAmountYuan))}`,
+      opts
+    ),
+
+  getMacroMarketAnalogues: (topK = 5, forwardDays = 20, opts?: RequestOptions) =>
+    requestJson<MacroMarketAnaloguesResponse>(
+      `/api/v1/market/macro-analogues?top_k=${topK}&forward_days=${forwardDays}`,
+      opts
+    ),
+
   getDeepMarketInsight: (
     params?: { trade_date?: string; lookback_days?: number },
     opts?: RequestOptions
@@ -1120,6 +1166,71 @@ export const api = {
 
   getSystemDiagnostics: (opts?: RequestOptions) =>
     requestJson<SystemDiagnosticsResponse>("/api/v1/system/diagnostics", opts),
+
+  // === 全球宏观经济分析、独立代理配置与黑天鹅预警 ===
+  getGlobalMacroOverview: (includeLiveAnchors = true, opts?: RequestOptions) =>
+    requestJson<GlobalMacroOverviewResponse>(
+      `/api/v1/global-macro/overview?include_live_anchors=${includeLiveAnchors ? "true" : "false"}`,
+      { timeoutMs: 25_000, ...opts }
+    ),
+
+  syncGlobalMacro: (
+    payload: { scope?: "all" | "domestic" | "overseas"; lookback_years?: number } = {},
+    opts?: RequestOptions
+  ) =>
+    requestJson<GlobalMacroSyncResponse>("/api/v1/global-macro/sync", {
+      method: "POST",
+      body: JSON.stringify({ scope: payload.scope ?? "all", lookback_years: payload.lookback_years ?? 5 }),
+      timeoutMs: 60_000,
+      ...opts,
+    }),
+
+  getGlobalMacroNetworkConfig: (opts?: RequestOptions) =>
+    requestJson<GlobalMacroNetworkConfig>("/api/v1/global-macro/network-config", opts),
+
+  updateGlobalMacroNetworkConfig: (payload: {
+    proxy_url?: string | null;
+    fred_api_key?: string | null;
+  }) =>
+    requestJson<GlobalMacroNetworkConfig>("/api/v1/global-macro/network-config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  checkGlobalMacroAlerts: (payload: { push?: boolean; force?: boolean } = {}) =>
+    requestJson<{
+      job: string;
+      as_of?: string;
+      skipped?: boolean;
+      reason?: string;
+      alert_count?: number;
+      alerts: MacroBlackSwanAlert[];
+      pushed_count?: number;
+    }>("/api/v1/global-macro/alerts/check", {
+      method: "POST",
+      body: JSON.stringify({ push: Boolean(payload.push), force: Boolean(payload.force) }),
+    }),
+
+  getGlobalMacroCotHistory: (marketCode: string, limit = 156, opts?: RequestOptions) =>
+    requestJson<CotHistoryResponse>(
+      `/api/v1/global-macro/cot/${encodeURIComponent(marketCode)}?limit=${limit}`,
+      opts
+    ),
+
+  listGlobalMacroICReports: (limit = 20, opts?: RequestOptions) =>
+    requestJson<{ count: number; items: MacroICArchivedSummary[] }>(
+      `/api/v1/global-macro/ic-debate/reports?limit=${limit}`,
+      opts
+    ),
+
+  getGlobalMacroICReport: (reportId: number, opts?: RequestOptions) =>
+    requestJson<MacroICArchivedDetail>(`/api/v1/global-macro/ic-debate/reports/${reportId}`, opts),
+
+  deleteGlobalMacroICReport: (reportId: number) =>
+    requestJson<{ ok: boolean; deleted_id: number }>(
+      `/api/v1/global-macro/ic-debate/reports/${reportId}`,
+      { method: "DELETE" }
+    ),
 };
 
 /**
@@ -1322,6 +1433,69 @@ export async function streamCopilotChat(
           tool_calls_count:
             evt.tool_calls_count != null ? Number(evt.tool_calls_count) : undefined,
           used_tools: Array.isArray(evt.used_tools) ? (evt.used_tools as string[]) : undefined,
+        });
+      }
+    },
+  });
+}
+
+/**
+ * 消费华尔街全球宏观 AI 投委会（7 节点多空辩论）SSE 流。
+ */
+export async function streamGlobalMacroICDebate(
+  params: {
+    focus_question?: string;
+    tier?: "default" | "fast" | "reasoning";
+    use_llm?: boolean;
+  },
+  handlers: {
+    onStage?: (stage: string, message: string) => void;
+    onDossier?: (dossier: Record<string, unknown>) => void;
+    onAgentReport?: (report: MacroICAgentReport) => void;
+    onDone?: (meta: {
+      as_of: string;
+      report_id?: number | null;
+      verdict: string;
+      stance: string;
+      confidence: number | null;
+      mode: string;
+    }) => void;
+    onError: (msg: string) => void;
+  },
+  signal?: AbortSignal
+): Promise<void> {
+  await consumeSSEStream({
+    path: "/api/v1/global-macro/ic-debate/stream",
+    body: params,
+    signal,
+    idleTimeoutMs: 120_000,
+    onError: handlers.onError,
+    onUnexpectedClose: () => handlers.onError("全球宏观 AI 投委会流意外断开"),
+    onEvent: (evt) => {
+      const t = String(evt.type || "");
+      if (t === "stage" && handlers.onStage) {
+        handlers.onStage(String(evt.stage || ""), String(evt.message || ""));
+      } else if (t === "dossier" && handlers.onDossier) {
+        handlers.onDossier(evt);
+      } else if (t === "agent_report" && handlers.onAgentReport) {
+        handlers.onAgentReport({
+          phase: (evt.phase as MacroICAgentReport["phase"]) || "analyst",
+          role_id: String(evt.role_id || ""),
+          role_name: String(evt.role_name || ""),
+          mode: String(evt.mode || "quant"),
+          content: String(evt.content || ""),
+          structured_verdict: evt.structured_verdict as MacroICAgentReport["structured_verdict"],
+        });
+      } else if (t === "error") {
+        handlers.onError(String(evt.message || "全球宏观 AI 投委会推演中断"));
+      } else if (t === "done" && handlers.onDone) {
+        handlers.onDone({
+          as_of: String(evt.as_of || ""),
+          report_id: evt.report_id != null ? Number(evt.report_id) : null,
+          verdict: String(evt.verdict || ""),
+          stance: String(evt.stance || "neutral"),
+          confidence: evt.confidence != null ? Number(evt.confidence) : null,
+          mode: String(evt.mode || "quant"),
         });
       }
     },
