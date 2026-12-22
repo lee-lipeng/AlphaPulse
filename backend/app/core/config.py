@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "AlphaPulse"
-    app_version: str = "1.1.1"
+    app_version: str = "1.2.0"
     env: str = "development"
     debug: bool = False
     enable_docs: bool = True

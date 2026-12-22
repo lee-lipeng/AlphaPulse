@@ -7,7 +7,7 @@
 **开源、本地优先（Local-First）、零付费数据源的 A 股全周期智能投研与交易决策工作台**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v1.1.1-2563eb?style=flat-square)](https://github.com/lee-lipeng/AlphaPulse/releases)
+[![Release](https://img.shields.io/badge/Release-v1.2.0-2563eb?style=flat-square)](https://github.com/lee-lipeng/AlphaPulse/releases)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776ab?style=flat-square)](backend/pyproject.toml)
 [![React 19](https://img.shields.io/badge/React-19-087ea4?style=flat-square)](frontend/package.json)
 [![Tauri 2 (Windows)](https://img.shields.io/badge/Desktop-Windows%20x64-f59e0b?style=flat-square)](desktop/README.md)
@@ -36,8 +36,8 @@ AlphaPulse 面向个人进阶交易者与本地量化投研爱好者，将 **盘
 - **零付费多源直连与自适应容灾**：内置通达信（TDX）二进制 TCP 直连、腾讯、新浪、东方财富、巨潮资讯、上交所/深交所/中金所公开接口、AkShare 与 BaoStock，配备半开探针熔断器自动切换，可选接入免费的同花顺「扶摇」API 增强。
 - **金融级数据真实性与防幻觉规范**：严格遵循中国 A 股交易日历双锚点、个股 `241` 分钟槽位分时对齐、科创板 `688` 股/手校准、指数无伪 VWAP 视图，以及盘中策略信号与次日观察池单交易日隔离。
 - **本地分层数据湖与隐私加密备份**：采用 `MemoryTTLCache + DuckDB/Parquet 数据湖 + SQLite WAL (可选 PostgreSQL)` 三层本地存储，盘后静默增量补齐全市场日线与情绪对账，支持一键导出/幂等还原 `.apbak` 端到端加密备份包。
-- **全工具感知 AI 副驾驶与双向 MCP 生态**：自由接入 DeepSeek / OpenAI / Claude / Gemini / 智谱 / 通义 / Ollama 或本地 Magpie 网关；**41+ 项统一量化工具**同时驱动右侧 AI 副驾驶（`Ctrl+J`）、7+N 节点多空对抗辩论、标准 MCP Server（HTTP & Stdio）与 REST Tool Gateway。
-- **热插拔插件体系与多渠道风控预警**：提供六大 Python 插件扩展点并内置 **13 个官方插件**，支持在界面一键热重载；支持飞书、钉钉、企微/微信、SMTP、Telegram、Discord 与 Bark 推送，内置防刷屏冷却去重与出站 SSRF 防护。
+- **全工具感知 AI 副驾驶与双向 MCP 生态**：自由接入 DeepSeek / OpenAI / Claude / Gemini / 智谱 / 通义 / Ollama 或本地 Magpie 网关；**50+ 项统一量化工具**同时驱动右侧 AI 副驾驶（`Ctrl+J`）、7+N 节点多空对抗辩论、全球宏观 AI 投委会、标准 MCP Server（HTTP & Stdio）与 REST Tool Gateway。
+- **热插拔插件体系与多渠道风控预警**：提供六大 Python 插件扩展点并内置 **14 个官方插件**，支持在界面一键热重载；支持飞书、钉钉、企微/微信、SMTP、Telegram、Discord 与 Bark 推送，内置防刷屏冷却去重与出站 SSRF 防护。
 
 ---
 
