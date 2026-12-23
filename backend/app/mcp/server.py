@@ -70,8 +70,8 @@ MCP_STATIC_RESOURCES: list[dict[str, Any]] = [
     },
     {
         "uri": "alphapulse://market/news",
-        "name": "三源财经快讯与催化流",
-        "description": "财联社 + 金十数据 + 同花顺扶摇三源去重快讯与 S/A/B/C 分级",
+        "name": "四源财经快讯与催化流",
+        "description": "财联社 + 金十数据 + 东方财富 + 同花顺扶摇四源去重快讯与 S/A/B/C 分级",
         "mimeType": "application/json",
         "_tool": "get_news_catalyst",
         "_args": {"limit": 30},
@@ -128,7 +128,7 @@ MCP_RESOURCE_TEMPLATES: list[dict[str, Any]] = [
     {
         "uriTemplate": "alphapulse://page/{page_id}",
         "name": "AlphaPulse 页面全景快照",
-        "description": "一键读取指定页面（overview/sentiment/auction/anomaly/intraday/trend/national/news/technical/screener/review/agents）当前展示的全部核心数据",
+        "description": "一键读取指定页面（overview/sentiment/auction/anomaly/intraday/trend/global-macro/national/options/news/technical/screener/review/agents）当前展示的全部核心数据",
         "mimeType": "application/json",
     },
 ]
@@ -158,7 +158,7 @@ MCP_PROMPTS: list[dict[str, Any]] = [
     },
     {
         "name": "daily_market_brief",
-        "description": "结合大盘指数、全市场涨跌分布、主力资金、宏观外盘、国家队 ETF 与三源快讯，生成全市场盘中/盘后全景简报",
+        "description": "结合大盘指数、全市场涨跌分布、主力资金、全球宏观、国家队 ETF 与四源快讯，生成全市场盘中/盘后全景简报",
         "arguments": [],
     },
     {

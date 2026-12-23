@@ -2,7 +2,7 @@
 """AlphaPulse 全量一体桌面端后端打包脚本。
 
 将独立的 python-build-standalone (CPython 3.12) 运行时、纯生产依赖（按 backend/uv.lock 锁定）
-以及非 editable 形态的 alphapulse-backend（内置 13 个官方插件）组装为完全可重定位、
+以及非 editable 形态的 alphapulse-backend（内置 14 个官方插件）组装为完全可重定位、
 零目录联接（Junction/Symlink）、零系统 Python 依赖的单归档资源：
   - desktop/src-tauri/resources/backend-runtime.tar.gz
   - desktop/src-tauri/resources/backend-runtime.manifest.json
@@ -295,7 +295,7 @@ def _install_backend_into_runtime(uv_bin: str, python_exe: Path, work_dir: Path)
         cwd=BACKEND_DIR,
     )
 
-    print("[bundle-backend] 构建并安装 alphapulse-backend 正式 wheel（含 13 个官方插件）...", flush=True)
+    print("[bundle-backend] 构建并安装 alphapulse-backend 正式 wheel（含 14 个官方插件）...", flush=True)
     _run(
         [uv_bin, "build", "--wheel", "--out-dir", str(wheel_dir)],
         cwd=BACKEND_DIR,
@@ -416,7 +416,7 @@ settings = get_settings()
 assert settings.bundled_plugins_dir is not None and settings.bundled_plugins_dir.is_dir(), "缺少内置官方插件目录"
 pm = PluginManager()
 loaded = pm.discover_external_plugins(settings.plugins_dir, fallback_roots=(settings.bundled_plugins_dir,))
-assert loaded >= 10, f"内置官方插件加载数量异常: {loaded}, errors={pm.get_load_errors()}"
+assert loaded >= 14, f"内置官方插件加载数量异常: {loaded}, errors={pm.get_load_errors()}"
 assert not pm.get_load_errors(), f"内置官方插件加载报错: {pm.get_load_errors()}"
 
 fastapi_app = app.main.create_app()

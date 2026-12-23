@@ -204,18 +204,25 @@ class CrossMarketFusionEngine:
             a for a in (holding_announcements or []) if str(a.get("risk_level")) == "yellow"
         ]
 
+        def _fmt_ev_title(ev: dict[str, Any]) -> str:
+            c = str(ev.get("country") or "").strip()
+            n = str(ev.get("event_name") or "").strip()
+            if not c or (n and n.startswith(c)):
+                return n or c
+            return f"{c} {n}"
+
         reasons: list[str] = []
         penalty_pct = 0
         if imminent_24h > 0:
             penalty_pct += 15 if imminent_24h >= 2 else 10
             top_ev = upcoming_macro[0]
             reasons.append(
-                f"未来24h内有 {imminent_24h} 项重磅宏观事件（最近：{top_ev['country']} {top_ev['event_name']}，{top_ev['hours_away']:+.1f}h）"
+                f"未来24h内有 {imminent_24h} 项重磅宏观事件（最近：{_fmt_ev_title(top_ev)}，{top_ev['hours_away']:+.1f}h）"
             )
         elif upcoming_macro:
             top_ev = upcoming_macro[0]
             reasons.append(
-                f"未来72h关注宏观事件：{top_ev['country']} {top_ev['event_name']}（{top_ev['event_time'][5:]}）"
+                f"未来72h关注宏观事件：{_fmt_ev_title(top_ev)}（{top_ev['event_time'][5:]}）"
             )
 
         if is_delivery_window:
@@ -520,7 +527,7 @@ class CrossMarketFusionEngine:
                 "rank": 4,
                 "name": "L4 国内周期温度与估值宽度",
                 "short_name": "周期/宽度",
-                "route": "/",
+                "route": "/trend",
                 "available": l4_available,
                 "score": l4_score,
                 "stance": l4_stance,
@@ -536,14 +543,18 @@ class CrossMarketFusionEngine:
 
         # --- L5: 行业 RRG 轮动与风格扩散 ---
         l5_available = len(rrg) > 0
-        leading_cnt = sum(1 for r in rrg if r.get("quadrant") == "leading")
-        improving_cnt = sum(1 for r in rrg if r.get("quadrant") == "improving")
-        lagging_cnt = sum(1 for r in rrg if r.get("quadrant") == "lagging")
+        leading_cnt = sum(1 for r in rrg if str(r.get("quadrant") or "").strip().lower() == "leading")
+        improving_cnt = sum(1 for r in rrg if str(r.get("quadrant") or "").strip().lower() == "improving")
+        lagging_cnt = sum(1 for r in rrg if str(r.get("quadrant") or "").strip().lower() == "lagging")
         crowded_cnt = sum(1 for r in rrg if r.get("crowding_alert"))
         if l5_available:
             bull_ratio = (leading_cnt + improving_cnt * 0.7) / max(1, len(rrg))
             l5_score = round(_clamp((bull_ratio - 0.45) * 165.0 - crowded_cnt * 4.0, -100.0, 100.0), 1)
-            top_inds = [str(r.get("industry")) for r in rrg if r.get("quadrant") == "leading"][:3]
+            top_inds = [
+                str(r.get("industry"))
+                for r in rrg
+                if str(r.get("quadrant") or "").strip().lower() == "leading"
+            ][:3]
             l5_summary = (
                 f"领先 {leading_cnt} / 改善 {improving_cnt} / 落后 {lagging_cnt} 行业"
                 + (f" · 领涨：{'/'.join(top_inds)}" if top_inds else "")
@@ -563,7 +574,7 @@ class CrossMarketFusionEngine:
                 "rank": 5,
                 "name": "L5 行业 RRG 轮动与主线宽度",
                 "short_name": "行业RRG",
-                "route": "/trend-sides",
+                "route": "/trend",
                 "available": l5_available,
                 "score": l5_score,
                 "stance": l5_stance,
@@ -1318,7 +1329,7 @@ class CrossMarketFusionEngine:
                 None,
             )
         if rrg_match:
-            q_val = str(rrg_match.get("quadrant") or "lagging")
+            q_val = str(rrg_match.get("quadrant") or "lagging").strip().lower()
             q_map = {
                 "leading": (82.0, "领先象限(Leading)"),
                 "improving": (72.0, "改善象限(Improving)"),
@@ -1828,7 +1839,9 @@ class CrossMarketFusionEngine:
         strong_inds = [
             str(r.get("industry"))
             for r in rrg
-            if r.get("quadrant") in {"leading", "improving"} and r.get("industry") and not r.get("crowding_alert")
+            if str(r.get("quadrant") or "").strip().lower() in {"leading", "improving"}
+            and r.get("industry")
+            and not r.get("crowding_alert")
         ]
 
         # 根据全球宏观 + 国内周期温度决定主导因子风格

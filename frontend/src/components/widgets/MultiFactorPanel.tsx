@@ -391,23 +391,26 @@ export function MultiFactorPanel({
                         </td>
                         <td className="whitespace-nowrap text-xs text-muted">
                           <span>{m.theme || "—"}</span>
-                          {m.rrg_quadrant && (
-                            <span
-                              className={`ml-1 rounded-[2px] border px-1 py-0.5 text-[10px] ${
-                                m.rrg_quadrant === "leading" || m.rrg_quadrant === "improving"
-                                  ? "border-up/40 text-up"
-                                  : "border-line text-faint"
-                              }`}
-                            >
-                              {m.rrg_quadrant === "leading"
-                                ? "领先"
-                                : m.rrg_quadrant === "improving"
-                                  ? "改善"
-                                  : m.rrg_quadrant === "weakening"
-                                    ? "转弱"
-                                    : "落后"}
-                            </span>
-                          )}
+                          {m.rrg_quadrant && (() => {
+                            const rq = m.rrg_quadrant.toLowerCase();
+                            return (
+                              <span
+                                className={`ml-1 rounded-[2px] border px-1 py-0.5 text-[10px] ${
+                                  rq === "leading" || rq === "improving"
+                                    ? "border-up/40 text-up"
+                                    : "border-line text-faint"
+                                }`}
+                              >
+                                {rq === "leading"
+                                  ? "领先"
+                                  : rq === "improving"
+                                    ? "改善"
+                                    : rq === "weakening"
+                                      ? "转弱"
+                                      : "落后"}
+                              </span>
+                            );
+                          })()}
                           {m.macro_alignment && m.macro_alignment !== "宏观中性" && (
                             <span
                               className={`ml-1 rounded-[2px] border px-1 py-0.5 text-[10px] ${

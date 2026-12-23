@@ -884,7 +884,12 @@ export const api = {
     ),
 
   triggerAutomationJob: (
-    jobName: "auction_brief" | "personal_brief" | "intraday_alerts" | "daily_review"
+    jobName:
+      | "auction_brief"
+      | "personal_brief"
+      | "intraday_alerts"
+      | "daily_review"
+      | "global_macro_black_swan"
   ) =>
     requestJson<Record<string, unknown>>(
       `/api/v1/notify/automation/trigger/${encodeURIComponent(jobName)}`,

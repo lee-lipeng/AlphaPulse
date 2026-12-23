@@ -968,7 +968,7 @@ class ScreenerEngine:
                         cached_rrg = None
             if isinstance(cached_rrg, list):
                 rrg_quad_map = {
-                    str(r.get("industry") or "").strip(): str(r.get("quadrant") or "")
+                    str(r.get("industry") or "").strip(): str(r.get("quadrant") or "").strip().lower()
                     for r in cached_rrg
                     if r.get("industry")
                 }

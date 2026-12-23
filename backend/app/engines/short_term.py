@@ -1133,8 +1133,10 @@ class ShortTermEngine:
             broken_pool.sort(key=lambda x: x["pullback_pct"], reverse=True)
             limit_down_pool.sort(key=lambda x: x["amount"], reverse=True)
 
-        # FIX-03：四池与全市场快照按 symbol 对齐，回填缺失的 turnover_rate / amount / circ_mv / price 并清洗脏 theme
-        def _hydrate_pool(pool: list[dict[str, Any]], fallback_theme: str) -> None:
+        # FIX-03：四池与全市场快照按 symbol 对齐，回填缺失的 turnover_rate / amount / circ_mv / price 并清洗脏 theme 与 -100% 异常涨跌幅
+        def _hydrate_pool(
+            pool: list[dict[str, Any]], fallback_theme: str, *, is_limit_up: bool = False
+        ) -> None:
             for item in pool:
                 sym = item["symbol"]
                 live_q = quote_map.get(sym)
@@ -1149,6 +1151,25 @@ class ShortTermEngine:
                         item["amount"] = live_q.amount
                     if live_q.circ_mv is not None:
                         item["circ_mv"] = live_q.circ_mv
+                raw_pct = float(item.get("pct_chg") or 0.0)
+                if raw_pct <= -50.0 or (is_limit_up and raw_pct <= 0.0):
+                    repaired_pct: float | None = None
+                    if live_q is not None and -40.0 < live_q.pct_chg < 40.0 and (not is_limit_up or live_q.pct_chg > 0):
+                        repaired_pct = round(float(live_q.pct_chg), 2)
+                    elif (
+                        live_q is not None
+                        and float(item.get("price") or 0.0) > 0
+                        and live_q.prev_close > 0
+                    ):
+                        calc_pct = (float(item["price"]) - live_q.prev_close) / live_q.prev_close * 100.0
+                        if -40.0 < calc_pct < 40.0 and (not is_limit_up or calc_pct > 0):
+                            repaired_pct = round(calc_pct, 2)
+                    if repaired_pct is not None:
+                        item["pct_chg"] = repaired_pct
+                    elif is_limit_up:
+                        item["pct_chg"] = round(get_limit_pct(sym, str(item.get("name") or "")) * 100.0, 2)
+                    elif raw_pct <= -50.0:
+                        item["pct_chg"] = 0.0
                 raw_theme = normalize_theme_name(str(item.get("theme") or "").strip())
                 if (
                     not raw_theme
@@ -1162,7 +1183,7 @@ class ShortTermEngine:
                 else:
                     item["theme"] = raw_theme
 
-        _hydrate_pool(limit_up_pool, "A股涨停")
+        _hydrate_pool(limit_up_pool, "A股涨停", is_limit_up=True)
         _hydrate_pool(broken_pool, "A股标的")
         _hydrate_pool(limit_down_pool, "A股标的")
 

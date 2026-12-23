@@ -193,7 +193,12 @@ export function PreMarketBattlePlanPanel({
                           近72h重磅日历：
                           {plan.institutional_brief.event_risk_guard.upcoming_macro_events
                             .slice(0, 2)
-                            .map((ev) => `${ev.country}${ev.event_name}(${(ev.event_time || "").slice(5)})`)
+                            .map((ev) => {
+                              const c = (ev.country || "").trim();
+                              const n = (ev.event_name || "").trim();
+                              const title = !c || n.startsWith(c) ? n || c : `${c} ${n}`;
+                              return `${title}(${(ev.event_time || "").slice(5)})`;
+                            })
                             .join(" · ")}
                         </div>
                       )}

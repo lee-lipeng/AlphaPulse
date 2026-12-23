@@ -454,5 +454,48 @@ async def test_audit_regressions_fusion_duckdb_and_ic_consensus(
         l1 = next(layer for layer in res_real_keys["layers"] if layer["layer_id"] == "global_cross_border")
         assert l1["score"] < -20.0
         assert any(d["code"] == "DOMESTIC_VS_FOREIGN_SPLIT" for d in res_real_keys["divergences"])
+
+        # 5. Title Case RRG 象限 ("Leading"/"Improving"/"Lagging") 与去重国家前缀校验
+        res_rrg_case = CrossMarketFusionEngine.compute_cross_layer_resonance_deterministic(
+            rrg_items=[
+                {"industry": "半导体", "quadrant": "Leading", "ret_20d": 12.0},
+                {"industry": "软件开发", "quadrant": "Improving", "ret_20d": 6.0},
+                {"industry": "白酒", "quadrant": "Lagging", "ret_20d": -5.0},
+            ]
+        )
+        l5 = next(layer for layer in res_rrg_case["layers"] if layer["layer_id"] == "sector_rrg")
+        assert l5["route"] == "/trend"
+        assert l5["raw"]["leading_count"] == 1
+        assert l5["raw"]["improving_count"] == 1
+        assert l5["raw"]["lagging_count"] == 1
+        assert l5["key_value"] == "强行业 2/3"
+
+        holo_rrg_case = CrossMarketFusionEngine.compute_stock_hologram_deterministic(
+            symbol="688981.SH",
+            name="中芯国际",
+            industry="半导体",
+            board=MarketBoard.STAR,
+            concepts=[],
+            rrg_items=[{"industry": "半导体", "quadrant": "Leading", "ret_20d": 12.0}],
+        )
+        d2_case = next(d for d in holo_rrg_case["dimensions"] if d["key"] == "sector_rrg")
+        assert d2_case["score"] >= 80.0
+
+        dup_ev = CrossMarketFusionEngine.evaluate_event_risk_guard_deterministic(
+            calendar_events=[
+                {
+                    "event_id": "jp-boj",
+                    "event_time": (now + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S"),
+                    "country": "日本",
+                    "event_name": "日本央行公布货币政策会议纪要",
+                    "importance": "A",
+                }
+            ],
+            holding_announcements=[],
+            today=now.date(),
+            now=now,
+        )
+        assert dup_ev["reasons"] and "日本 日本" not in dup_ev["reasons"][0]
+        assert "日本日本" not in dup_ev["reasons"][0]
     finally:
         await c.shutdown()

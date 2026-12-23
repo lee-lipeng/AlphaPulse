@@ -46,6 +46,20 @@ const RULE_TYPE_LABELS: Record<string, string> = {
   option_pcr_extreme: "期权 PCR 极端值",
   qvix_spike: "QVIX 波动率飙升",
   cffex_short_surge: "期指机构净空暴增",
+  // 全球宏观黑天鹅预警（9 项）
+  macro_hy_oas_surge: "美高收益债利差飙升 (HY OAS)",
+  macro_sahm_recession: "美国萨姆规则衰退预警",
+  macro_real_yield_shock: "美债 10Y 实际利率冲击 (TIPS)",
+  macro_liquidity_drain: "美元净流动性骤降 / 联储急救",
+  macro_vix_stress: "全球恐慌指数 VIX 突破警戒",
+  macro_cnh_stress: "离岸人民币 USD/CNH 单日急贬",
+  macro_yen_carry_unwind: "日元套息交易平仓冲击",
+  macro_fedwatch_repricing: "FedWatch 利率路径鹰鸽突变",
+  macro_open_rai_extreme: "Open-RAI 风险偏好触及极值",
+  // 跨模块六层资金共振与事件护栏（3 项）
+  cross_bottom_institutional_resonance: "跨层底部机构托底共振",
+  cross_top_distribution_divergence: "跨层高位资金派发背离",
+  cross_event_risk_guard: "72h 高危事件窗口护栏",
 };
 
 /** 检查 Schema 字段的条件显隐规则（when: { field: value | value[] }） */
@@ -161,7 +175,8 @@ export function NotificationsPage() {
       | "auction_brief_enabled"
       | "personal_brief_enabled"
       | "intraday_alert_enabled"
-      | "daily_review_enabled",
+      | "daily_review_enabled"
+      | "macro_black_swan_enabled",
     nextVal: boolean
   ) => {
     try {
@@ -174,7 +189,12 @@ export function NotificationsPage() {
   };
 
   const handleTriggerJob = async (
-    job: "auction_brief" | "personal_brief" | "intraday_alerts" | "daily_review",
+    job:
+      | "auction_brief"
+      | "personal_brief"
+      | "intraday_alerts"
+      | "daily_review"
+      | "global_macro_black_swan",
     label: string
   ) => {
     setTriggeringJob(job);
@@ -203,7 +223,8 @@ export function NotificationsPage() {
         enabled: !rule.enabled,
       });
       await rulesQuery.refetch();
-      toast.ok(`规则「${rule.rule_type}」已${!rule.enabled ? "启用" : "停用"}`, {
+      const label = RULE_TYPE_LABELS[rule.rule_type] || rule.rule_type;
+      toast.ok(`规则「${label}」已${!rule.enabled ? "启用" : "停用"}`, {
         durationMs: 1800,
       });
     } catch (err) {
@@ -499,6 +520,41 @@ export function NotificationsPage() {
               </div>
             </div>
           </div>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-panel px-3.5 py-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-semibold text-fg-strong">
+                24×5 全球宏观黑天鹅与跨市场共振巡检
+              </div>
+              <div className="mt-0.5 text-xs text-faint">
+                覆盖 9 项全球宏观红线（HY OAS / 萨姆 / TIPS / 流动性 / VIX / CNH / 日元套息 / FedWatch / Open-RAI）与 3 项跨层背离共振
+              </div>
+            </div>
+            <div className="flex items-center gap-3 text-xs">
+              <span className="num text-faint">
+                最近：{automation.last_runs.global_macro_black_swan || "待触发"}
+              </span>
+              <Button
+                size="sm"
+                loading={triggeringJob === "global_macro_black_swan"}
+                onClick={() =>
+                  void handleTriggerJob("global_macro_black_swan", "全球宏观黑天鹅巡检")
+                }
+              >
+                {triggeringJob !== "global_macro_black_swan" && <Play className="h-2.5 w-2.5" />}
+                立即巡检
+              </Button>
+              <Switch
+                ariaLabel="24×5 全球宏观黑天鹅与跨市场巡检开关"
+                on={automation.config.macro_black_swan_enabled ?? true}
+                onChange={() => {
+                  void handleToggleAutomation(
+                    "macro_black_swan_enabled",
+                    !(automation.config.macro_black_swan_enabled ?? true)
+                  );
+                }}
+              />
+            </div>
+          </div>
         </Panel>
       )}
 
@@ -752,15 +808,15 @@ export function NotificationsPage() {
         </Panel>
       )}
 
-      {/* V4 复合结构与衍生品极端预警规则中心 */}
+      {/* 复合结构、全球宏观与跨市场全自动预警规则中心 */}
       <Panel
         title={
           <span className="inline-flex items-center gap-1.5">
             <ShieldAlert className="h-3.5 w-3.5 text-accent" />
-            复合结构与衍生品极端预警规则中心（10 类全自动守护）
+            复合结构、全球宏观与跨市场预警规则中心（{alertRules.length} 项全自动守护）
           </span>
         }
-        meta={`共 ${alertRules.length} 条规则 · 每 60 秒盘中巡检`}
+        meta={`共 ${alertRules.length} 条规则 · 盘中每 60 秒 + 全球 24×5 巡检`}
       >
         <div className="overflow-x-auto">
           <table className="dt w-full text-xs">
@@ -778,14 +834,22 @@ export function NotificationsPage() {
               {alertRules.map((r) => {
                 const ruleLabel = RULE_TYPE_LABELS[r.rule_type] || r.rule_type;
                 const scopeLabel =
-                  r.symbol === "*" ? "全监控池" : r.symbol === "MARKET" ? "全市场" : r.symbol;
+                  r.symbol === "*"
+                    ? "全监控池"
+                    : r.symbol === "MARKET"
+                      ? "全市场"
+                      : r.symbol === "GLOBAL"
+                        ? "全球 / 跨市场"
+                        : r.symbol;
                 return (
                   <tr key={r.id}>
                     <td className="font-medium text-fg-strong" title={r.rule_type}>
                       {ruleLabel}
                     </td>
                     <td className="num text-muted">{scopeLabel}</td>
-                    <td className="num text-right text-accent">{r.threshold}</td>
+                    <td className="num text-right text-accent">
+                      {Number.isFinite(r.threshold) ? Number(r.threshold.toFixed(2)) : r.threshold}
+                    </td>
                     <td className="num text-right text-faint">{r.cooldown_minutes}m</td>
                     <td className="text-muted">{r.note}</td>
                     <td className="text-right">

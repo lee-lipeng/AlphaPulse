@@ -97,7 +97,7 @@ const CONTEXT_PROMPTS: Record<string, string[]> = {
     "监测跨境 ETF 实时溢价风险，哪些品种存在明显高溢价回调风险？",
   ],
   资讯与公告: [
-    "汇总当前三源快讯中最核心的重要利好事件，哪些板块催化最具持续性？",
+    "汇总当前四源快讯中最核心的重要利好事件，哪些板块催化最具持续性？",
     "帮我结合最新消息面与今日涨停池，找出消息面与资金共振最强的方向。",
     "近期有哪些偏利空的宏观或行业消息需要防范？",
   ],
@@ -633,7 +633,7 @@ export function CopilotDrawer({ open, onClose, pageContext, focusSymbol = "" }: 
               </div>
               <p className="mt-1">
                 当前挂载页面「{pageContext}
-                {focusSymbol ? ` · ${focusSymbol}` : ""}」。可直接询问任意个股（支持中文名/代码）、完整连板天梯与涨跌停池、竞价异动、主力资金、国家队宽基、三源消息面或当前页面全量数据：
+                {focusSymbol ? ` · ${focusSymbol}` : ""}」。可直接询问任意个股（支持中文名/代码）、完整连板天梯与涨跌停池、竞价异动、主力资金、国家队宽基、四源消息面或当前页面全量数据：
               </p>
             </div>
             <div className="space-y-1.5">

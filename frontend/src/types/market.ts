@@ -1898,6 +1898,7 @@ export interface AutomationStatusResponse {
     intervention_threshold: number;
     daily_review_enabled: boolean;
     daily_review_time: string;
+    macro_black_swan_enabled?: boolean;
   };
   is_trading_day: boolean;
   is_market_live: boolean;

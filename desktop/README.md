@@ -33,7 +33,7 @@ AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端�
 ## 普通用户：快速安装（Windows x64）
 
 > [!IMPORTANT]
-> 桌面端安装包为**全量一体自包含安装程序**（内置独立 CPython 3.12 运行时、全部后端生产依赖与 13 个官方插件），**无需目标电脑预先安装 Python、`uv` 或 Node.js**。NSIS 与 MSI 安装器均会在**安装阶段自动预解压内置后端引擎**至安装目录 `runtime\` 并清理大归档，安装完成后双击桌面图标即可**零解压直启**。
+> 桌面端安装包为**全量一体自包含安装程序**（内置独立 CPython 3.12 运行时、全部后端生产依赖与 14 个官方插件），**无需目标电脑预先安装 Python、`uv` 或 Node.js**。NSIS 与 MSI 安装器均会在**安装阶段自动预解压内置后端引擎**至安装目录 `runtime\` 并清理大归档，安装完成后双击桌面图标即可**零解压直启**。
 
 1. **安装桌面客户端**：
    - 前往 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases) 下载（或本机运行 `.\scripts\build-desktop.ps1` 构建）：
