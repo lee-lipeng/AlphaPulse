@@ -474,10 +474,12 @@ export function DailyReviewPage() {
       {/* OPT-25：盘前作战图一屏聚合面板（08:30–09:30 自动展开，其余时段一键切换） */}
       {displayDate && <PreMarketBattlePlanPanel tradeDate={displayDate} />}
 
-      {/* 盘后分时联动复盘（等待 displayDate 就绪后单次加载，消除首屏竞态取消） */}
-      <ErrorBoundary resetKey={`post-replay-${displayDate}`}>
-        <PostMarketReplayPanel tradeDate={displayDate || undefined} enabled={Boolean(displayDate)} />
-      </ErrorBoundary>
+      {/* 盘后分时联动复盘（等待 displayDate 就绪后挂载并单次加载，消除首屏竞态取消与空态占位） */}
+      {displayDate && (
+        <ErrorBoundary resetKey={`post-replay-${displayDate}`}>
+          <PostMarketReplayPanel tradeDate={displayDate} enabled={Boolean(displayDate)} />
+        </ErrorBoundary>
+      )}
 
       <DataState
         loading={reviewQuery.isLoading && !data}

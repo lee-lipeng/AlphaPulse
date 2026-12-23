@@ -207,9 +207,10 @@ export function PostMarketReplayPanel({ tradeDate, enabled = true }: Props) {
             <span className="tag num text-2xs">复盘日 {data.trade_date}</span>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
           <Segmented<"watch" | "replay" | "lhb" | "abnormal">
             size="sm"
+            wrap
             ariaLabel="深度复盘视图切换"
             value={subTab}
             onChange={setSubTab}

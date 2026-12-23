@@ -686,8 +686,11 @@ class AppContainer:
         async def _intraday_timeline_sampler() -> None:
             if not self.settings.auto_sync_enabled or self.settings.env == "test":
                 return
+            linkage_eng = getattr(self, "sector_linkage_engine", None)
+            if linkage_eng is None:
+                return
             try:
-                await self.sector_linkage_engine.capture_intraday_timeline_frame(force=False)
+                await linkage_eng.capture_intraday_timeline_frame(force=False)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"盘中板块/情绪时间轴定时采样跳过: {exc}")
 
@@ -703,9 +706,12 @@ class AppContainer:
         async def _daily_eod_focus_replay_archive() -> None:
             if not trading_calendar.is_trading_day():
                 return
+            replay_eng = getattr(self, "sentiment_replay_engine", None)
+            if replay_eng is None:
+                return
             try:
-                await self.sentiment_replay_engine.archive_eod_focus_1m_bars()
-                await self.sentiment_replay_engine.compute_and_persist_stock_genes()
+                await replay_eng.archive_eod_focus_1m_bars()
+                await replay_eng.compute_and_persist_stock_genes()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"盘后核心分时归档与股性基因更新失败: {exc}")
 
@@ -722,12 +728,21 @@ class AppContainer:
         async def _daily_post_lhb_review_refresh() -> None:
             if not trading_calendar.is_trading_day():
                 return
+            replay_eng = getattr(self, "sentiment_replay_engine", None)
+            if replay_eng is not None:
+                try:
+                    await replay_eng.sync_active_branch_stats(period="近一月")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"18:30 动态活跃营业部胜率同步跳过: {exc}")
             try:
-                await self.sentiment_replay_engine.sync_active_branch_stats(period="近一月")
                 await self.short_term_engine.get_daily_review(force_refresh=True)
-                await self.sentiment_replay_engine.get_post_market_replay()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"18:30 龙虎榜完整版复盘快照固化失败: {exc}")
+            if replay_eng is not None:
+                try:
+                    await replay_eng.get_post_market_replay()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"18:30 盘后分时复盘快照预热跳过: {exc}")
 
         self.scheduler.add_job(
             _daily_post_lhb_review_refresh,
