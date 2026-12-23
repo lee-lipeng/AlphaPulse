@@ -13,6 +13,7 @@ import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import { MarkdownLite } from "../components/ui/MarkdownLite";
 import { MarketDeepInsightCard } from "../components/widgets/MarketDeepInsightCard";
 import { PortfolioAnalyticsPanel } from "../components/widgets/PortfolioAnalyticsPanel";
+import { PostMarketReplayPanel } from "../components/widgets/PostMarketReplayPanel";
 import { PreMarketBattlePlanPanel } from "../components/widgets/PreMarketBattlePlanPanel";
 import { ReviewCalendarCard } from "../components/widgets/ReviewCalendarCard";
 import {
@@ -464,11 +465,19 @@ export function DailyReviewPage() {
 
       {/* v5.0 跨日大盘走势、情绪周期背离与明日双情境推演剧本（跟随所选历史日时空回放） */}
       <ErrorBoundary resetKey={`deep-insight-${displayDate}`}>
-        <MarketDeepInsightCard tradeDate={displayDate || undefined} />
+        <MarketDeepInsightCard
+          tradeDate={displayDate || undefined}
+          enabled={Boolean(displayDate)}
+        />
       </ErrorBoundary>
 
       {/* OPT-25：盘前作战图一屏聚合面板（08:30–09:30 自动展开，其余时段一键切换） */}
-      <PreMarketBattlePlanPanel tradeDate={displayDate || undefined} />
+      {displayDate && <PreMarketBattlePlanPanel tradeDate={displayDate} />}
+
+      {/* 盘后分时联动复盘（等待 displayDate 就绪后单次加载，消除首屏竞态取消） */}
+      <ErrorBoundary resetKey={`post-replay-${displayDate}`}>
+        <PostMarketReplayPanel tradeDate={displayDate || undefined} enabled={Boolean(displayDate)} />
+      </ErrorBoundary>
 
       <DataState
         loading={reviewQuery.isLoading && !data}
@@ -570,10 +579,10 @@ export function DailyReviewPage() {
                           {formatPrice(w.price)} ({formatPct(w.pct_chg)})
                         </td>
                         <td
-                          className="min-w-[136px] py-1.5 text-xs leading-snug text-muted"
+                          className="max-w-[240px] py-1.5 text-xs leading-snug text-muted whitespace-normal break-words"
                           title={w.anchor_rule}
                         >
-                          <div className="line-clamp-2">{w.anchor_rule}</div>
+                          <div className="line-clamp-3">{w.anchor_rule}</div>
                         </td>
                       </tr>
                     ))}

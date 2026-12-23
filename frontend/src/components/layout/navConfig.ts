@@ -17,6 +17,7 @@ import {
   Landmark,
   LayoutDashboard,
   Newspaper,
+  Radar,
   Scale,
   Settings,
   SlidersHorizontal,
@@ -76,6 +77,14 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
           icon: Flame,
           keywords: "anomaly 异动 主力 资金 流向 火箭 板块共振",
           chordKey: "M",
+        },
+        {
+          id: "linkage",
+          to: "/linkage",
+          label: "短线联动",
+          icon: Radar,
+          keywords: "linkage 联动 分时 对比 前排 中军 20cm 补涨 诱多 出货 进攻 退潮 跷跷板 电风扇 人气",
+          chordKey: "L",
         },
         {
           id: "sentiment",

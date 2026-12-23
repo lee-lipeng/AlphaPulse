@@ -3413,3 +3413,472 @@ export interface AutoSyncStatusResponse {
     options_date: string;
   };
 }
+
+// === 短线情绪周期与盘中联动分时升级类型定义 ===
+
+export type SectorRoleKey =
+  | "front_leader"
+  | "capacity_core"
+  | "pioneer_20cm"
+  | "low_catchup"
+  | "drag_anchor"
+  | "follower";
+
+export interface SectorRoleStock {
+  symbol: string;
+  name: string;
+  board: string;
+  is_20cm: boolean;
+  price: number;
+  prev_close: number;
+  pct_chg: number;
+  amount: number;
+  circ_mv_yi: number;
+  turnover_rate: number;
+  vwap: number;
+  dist_vwap_pct: number;
+  above_vwap_ratio: number;
+  ret_3m: number;
+  vol_burst_3m: number;
+  drawdown_from_high_pct: number;
+  is_limit_up: boolean;
+  is_broken: boolean;
+  is_limit_down: boolean;
+  continuous_boards: number;
+  first_seal_time: string;
+  seal_amount_yi: number;
+  seal_delta_1m_pct: number;
+  broken_count: number;
+  main_net_inflow: number;
+  main_net_ratio: number;
+  super_large_net: number;
+  ask_bid_ratio: number;
+  hot_rank: number | null;
+  hot_rank_change: number | null;
+  ret_20d: number | null;
+  gene_tag: string;
+  lu_count_60d: number;
+  is_focus: boolean;
+  role_key: SectorRoleKey;
+  role_label: string;
+}
+
+export interface SectorOverlayPoint {
+  hhmm: string;
+  price: number;
+  pct: number;
+  vwap: number | null;
+  vwap_pct: number | null;
+  volume: number;
+  amount: number;
+}
+
+export interface SectorOverlayEvent {
+  hhmm: string;
+  type: "first_seal" | "broken" | "ignition" | "break_vwap" | string;
+  label: string;
+  pct: number;
+}
+
+export interface SectorOverlaySeries {
+  symbol: string;
+  name: string;
+  role_key: SectorRoleKey;
+  role_label: string;
+  is_focus: boolean;
+  pct_chg: number;
+  dist_vwap_pct: number;
+  points: SectorOverlayPoint[];
+  events: SectorOverlayEvent[];
+}
+
+export interface TrapFlagItem {
+  code: string;
+  severity: "danger" | "warn" | "info";
+  title: string;
+  detail: string;
+}
+
+export interface SectorLinkageCompareResponse {
+  as_of: string;
+  trade_date: string;
+  session: string;
+  is_historical: boolean;
+  flow_source: string;
+  concept: string;
+  focus_symbol: string;
+  related_concepts: string[];
+  sector_summary: {
+    total_peers: number;
+    up_ratio_pct: number;
+    gt3_ratio_pct: number;
+    avg_pct_chg: number;
+    avg_ret_3m: number;
+    limit_up_count: number;
+    broken_count: number;
+    limit_down_count: number;
+    main_net_inflow: number;
+  };
+  drive_assessment: {
+    score: number | null;
+    grade: string;
+    sub_scores: {
+      diffusion: number;
+      sync_pulse: number;
+      echelon: number;
+      seal_stability: number;
+      capital_resonance: number;
+    };
+  };
+  trap_diagnosis: {
+    target_symbol: string;
+    target_name: string;
+    risk_level: "safe" | "caution" | "danger";
+    verdict: string;
+    flags: TrapFlagItem[];
+    action_guidance: string;
+  };
+  roles: {
+    front_leader: SectorRoleStock[];
+    capacity_core: SectorRoleStock[];
+    pioneer_20cm: SectorRoleStock[];
+    low_catchup: SectorRoleStock[];
+    drag_anchor: SectorRoleStock[];
+  };
+  overlay_series: SectorOverlaySeries[];
+  sector_composite_curve: Array<{ hhmm: string; pct: number }>;
+  sector_timeline: Array<{
+    tick_time: string;
+    avg_pct: number;
+    main_net_inflow: number;
+    limit_up_count: number;
+  }>;
+  members: SectorRoleStock[];
+}
+
+export interface SectorRadarCard {
+  theme: string;
+  sector_type: string;
+  avg_pct_chg: number;
+  ret_3m: number;
+  pct_delta_15m: number;
+  main_net_inflow: number;
+  main_net_ratio: number;
+  net_delta_15m: number;
+  amount_share_pct: number;
+  limit_up_count: number;
+  broken_count: number;
+  limit_down_count: number;
+  up_ratio_pct: number;
+  leader_symbol: string;
+  leader_name: string;
+  leader_pct: number;
+  attack_score: number;
+  retreat_score: number;
+  phase_tag: string;
+}
+
+export interface SectorRaceSeries {
+  theme: string;
+  side: "attack" | "retreat";
+  latest_pct: number;
+  latest_net_yi: number;
+  points: Array<{
+    tick_time: string;
+    avg_pct: number;
+    main_net_yi: number;
+    limit_up_count: number;
+  }>;
+}
+
+export interface SeesawPair {
+  from_sector: string;
+  to_sector: string;
+  correlation: number | null;
+  from_pct: number;
+  to_pct: number;
+  from_net_yi: number;
+  to_net_yi: number;
+  note: string;
+}
+
+export interface IntradaySentimentPoint {
+  trade_date: string;
+  tick_time: string;
+  score: number;
+  stage: string;
+  limit_up_count: number;
+  broken_count: number;
+  limit_down_count: number;
+  broken_rate: number;
+  up_ratio: number;
+  median_pct: number;
+  prev_zt_premium: number;
+  big_drawdown_count: number;
+  yellow_white_diff: number;
+  total_amount_yi: number;
+}
+
+export interface HotRankItem {
+  trade_date: string;
+  symbol: string;
+  name: string;
+  theme?: string;
+  rank: number;
+  prev_rank: number | null;
+  rank_change: number;
+  price: number;
+  pct_chg: number;
+  source: string;
+}
+
+export interface AuctionSectorMatrixItem {
+  theme: string;
+  avg_open_pct: number;
+  high_open_count: number;
+  limit_lock_count: number;
+  nuke_count: number;
+  cancel_trap_count: number;
+  matched_amount_yi: number;
+  leader_symbol: string;
+  leader_name: string;
+  leader_open_pct: number;
+  stance: string;
+}
+
+export interface IntradaySectorRadarResponse {
+  as_of: string;
+  trade_date: string;
+  session: string;
+  flow_source: string;
+  timeline_points_count: number;
+  gate: IntradayGateStatus | null;
+  decision_playbook: {
+    window_label: string;
+    stance: string;
+    stance_level: "ok" | "warn" | "danger";
+    position_cap_pct: number;
+    actions: Array<{ tag: string; level: string; text: string }>;
+  };
+  fan_rotation: {
+    regime: string;
+    level: "ok" | "warn" | "danger";
+    leader_switches: number;
+    unique_leaders_count: number;
+    unique_leaders: string[];
+    sampled_ticks: number;
+    top3_amount_share_pct: number;
+    advice: string;
+  };
+  seesaw_pairs: SeesawPair[];
+  sector_race_series: SectorRaceSeries[];
+  attack_sectors: SectorRadarCard[];
+  retreat_sectors: SectorRadarCard[];
+  sentiment_intraday_curve: IntradaySentimentPoint[];
+  negative_feedback_wall: {
+    alert_level: "ok" | "warn" | "danger";
+    summary: string;
+    limit_down_count: number;
+    limit_down_seal_yi: number;
+    big_drawdown_count: number;
+    broken_count: number;
+    prev_multi_board_premium: number | null;
+    items: Array<{
+      symbol: string;
+      name: string;
+      theme: string;
+      price: number;
+      pct_chg: number;
+      drawdown_pct: number;
+      amount: number;
+      prev_boards: number;
+      tag: string;
+      severity: number;
+    }>;
+  };
+  hot_rank_top: HotRankItem[];
+  hot_rank_surges: HotRankItem[];
+  auction_sector_matrix: AuctionSectorMatrixItem[];
+}
+
+export interface LhbSeatRow {
+  rank: number;
+  branch_name: string;
+  seat_category: string;
+  seat_label: string;
+  classify_source?: string;
+  buy_wan: number;
+  sell_wan: number;
+  net_wan: number;
+  month_buy_count?: number | null;
+  win_rate_3d?: number | null;
+}
+
+export interface LhbBranchStatItem {
+  branch_name: string;
+  stat_period: string;
+  buy_count: number;
+  sell_count: number;
+  total_buy_yi: number;
+  avg_buy_wan: number;
+  win_rate_1d: number | null;
+  win_rate_3d: number | null;
+  avg_ret_3d: number | null;
+  style_inferred: string;
+  updated_at: string;
+}
+
+export interface LhbBranchLabelItem {
+  id: number;
+  branch_keyword: string;
+  seat_category:
+    | "locked_hot_money"
+    | "pioneer_hot_money"
+    | "quant_hf"
+    | "lhasa_retail"
+    | "institution"
+    | "normal_branch";
+  seat_label: string;
+  note: string;
+  source: string;
+  updated_at?: string;
+}
+
+export interface LhbSeatProfile {
+  symbol: string;
+  name: string;
+  trade_date: string;
+  reason?: string;
+  profile_tag: string;
+  profile_level: "bullish" | "neutral" | "warn" | "danger";
+  score_adj: number;
+  inst_net_yi: number;
+  hot_money_net_yi: number;
+  quant_net_yi: number;
+  northbound_net_yi: number;
+  quant_buy_ratio_pct: number;
+  lhasa_buy_ratio_pct: number;
+  lhasa_seat_count: number;
+  highlight_seats: string[];
+  risk_flags: string[];
+  buy_seats: LhbSeatRow[];
+  sell_seats: LhbSeatRow[];
+}
+
+export interface HighRecognitionWatchItem {
+  symbol: string;
+  name: string;
+  theme: string;
+  tactical_role: string;
+  recognition_score: number;
+  price: number;
+  pct_chg: number;
+  continuous_boards: number;
+  amount_yi: number;
+  main_net_yi: number;
+  hot_rank: number | null;
+  hot_rank_change: number | null;
+  lhb_tag: string | null;
+  badges: string[];
+  dimension_scores: {
+    echelon_cycle: number;
+    capital_strength: number;
+    lhb_seat: number;
+    popularity_gene: number;
+    sector_drive: number;
+    catalyst_risk: number;
+  };
+  news_catalysts: string[];
+  scenarios: {
+    position_hint: string;
+    strong: { label: string; trigger: string; action: string };
+    divergence: { label: string; trigger: string; action: string };
+    weak: { label: string; trigger: string; action: string };
+  };
+}
+
+export interface PostMarketReplayResponse {
+  as_of: string;
+  trade_date: string;
+  lhb_trade_date?: string;
+  is_historical: boolean;
+  available_replay_dates: string[];
+  sentiment: Record<string, unknown>;
+  sentiment_intraday_curve: IntradaySentimentPoint[];
+  replay_theme: string;
+  sector_evolution: Array<{
+    theme: string;
+    pattern: string;
+    cycle_tag: string;
+    limit_up_count: number;
+    broken_count: number;
+    limit_down_count: number;
+    max_board: number;
+    main_net_yi: number;
+    end_pct: number;
+    phase_open_pct: number | null;
+    phase_mid_pct: number | null;
+    phase_pm_pct: number | null;
+    phase_tail_pct: number | null;
+    leader_symbol: string;
+    leader_name: string;
+    leader_boards: number;
+    points_count: number;
+  }>;
+  takeover_events: Array<{
+    theme: string;
+    type: string;
+    challenger_symbol: string;
+    challenger_name: string;
+    challenger_boards: number;
+    challenger_seal_time: string;
+    old_leader_symbol: string;
+    old_leader_name: string;
+    old_leader_status: string;
+    evidence: string;
+  }>;
+  resonance_events: Array<{
+    theme: string;
+    symbol: string;
+    name: string;
+    continuous_boards: number;
+    first_seal_time: string;
+    followers_20m_count: number;
+    followers_names: string[];
+    total_theme_lu: number;
+    sector_delta_15m_pct: number | null;
+    verdict: string;
+    summary: string;
+  }>;
+  panic_reversals: Array<{
+    symbol: string;
+    name: string;
+    theme: string;
+    low_pct: number;
+    pct_chg: number;
+    rebound_amplitude_pct: number;
+    amount_yi: number;
+    tag: string;
+    is_limit_up: boolean;
+  }>;
+  abnormal_suppress_radar: Array<{
+    symbol: string;
+    name: string;
+    theme: string;
+    continuous_boards: number;
+    pct_chg: number;
+    turnover_rate: number;
+    dev_3d_pct: number | null;
+    dev_10d_pct: number | null;
+    dev_30d_pct: number | null;
+    bench_aligned?: boolean;
+    gap_to_severe_pct: number | null;
+    is_suppressing: boolean;
+    risk_level: "danger" | "warn" | "info" | "ok";
+    status_tag: string;
+  }>;
+  lhb_seat_profiles: LhbSeatProfile[];
+  replay_cockpit: SectorLinkageCompareResponse;
+  index_benchmark_curve: Array<{ hhmm: string; pct: number; price: number }>;
+  high_recognition_watch_pool: HighRecognitionWatchItem[];
+}

@@ -15,6 +15,7 @@ import {
   ChevronDown,
   ChevronUp,
   Lock,
+  Radar,
   ShieldAlert,
   ShieldCheck,
   X,
@@ -44,6 +45,7 @@ import {
   trendClass,
 } from "../lib/format";
 import { validateSizerInput } from "../lib/validation";
+import { useLinkageDrawer } from "../stores/linkageDrawer";
 import { toast } from "../stores/toast";
 import type {
   IntradayRegimeMode,
@@ -78,6 +80,7 @@ const MODE_META: Record<
 export function IntradayStrategyPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const openLinkage = useLinkageDrawer((s) => s.openLinkage);
 
   const [activeStrategy, setActiveStrategy] = useState<IntradayStrategyId>("strat_01_leader_arb");
   const userPickedStrategyRef = useRef(false);
@@ -749,6 +752,17 @@ export function IntradayStrategyPage() {
                               <div className="inline-flex items-center justify-end gap-1">
                                 <button
                                   type="button"
+                                  onClick={() =>
+                                    openLinkage({ concept: sig.theme, symbol: sig.symbol })
+                                  }
+                                  className="inline-flex items-center gap-0.5 rounded-[2px] border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs font-medium text-fg transition-colors hover:border-accent hover:text-accent"
+                                  title="打开同板块前排/中军/20cm同步分时对比与防诱多诊断"
+                                >
+                                  <Radar className="h-3 w-3" />
+                                  联动
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => openSizerModal(sig)}
                                   className="inline-flex items-center gap-0.5 rounded-[2px] border border-accent bg-canvas px-1.5 py-0.5 text-2xs font-medium text-accent transition-colors hover:bg-raised"
                                   title="打开以损定仓头寸测算弹窗"
@@ -787,7 +801,19 @@ export function IntradayStrategyPage() {
                     <div key={tm.theme} className="space-y-1.5 px-3 py-2.5 text-xs">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-semibold text-fg-strong">{tm.theme}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openLinkage({
+                                concept: tm.theme,
+                                symbol: tm.space_leader.symbol,
+                              })
+                            }
+                            className="font-semibold text-fg-strong hover:text-accent hover:underline"
+                            title="点击展开该主线五类角色同屏分时对比与防诱多诊断"
+                          >
+                            {tm.theme}
+                          </button>
                           <span className="tag num text-2xs">涨停 {tm.limit_up_count}</span>
                           <span className="tag num text-2xs text-accent">{tm.max_board}板高度</span>
                           {tm.lifecycle_stage && (

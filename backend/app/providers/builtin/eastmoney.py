@@ -794,6 +794,321 @@ class EastmoneyDirectProvider(BaseDataProvider):
             "prev_board_counts": prev_board_counts,
         }
 
+    async def fetch_concept_capital_flows_fast(self, limit: int = 80) -> list[dict[str, Any]]:
+        """单页高速拉取东方财富细分概念板块实时主力资金流与领涨信息（剔除噪音标签）。"""
+        from app.engines.universe import is_noise_concept
+
+        params = {
+            "pn": "1",
+            "pz": str(max(60, min(200, limit * 2))),
+            "po": "1",
+            "np": "1",
+            "ut": _EM_UT_FLOW,
+            "fltt": "2",
+            "invt": "2",
+            "fid": "f62",
+            "fs": "m:90 t:3",
+            "fields": "f12,f14,f2,f3,f6,f62,f184,f66,f72,f78,f84,f128,f136,f204",
+        }
+        # 并发拉取主力净流入前排与净流出前排，避免只看进攻看不到真实退潮概念
+        in_res, out_res = await asyncio.gather(
+            self._clist_get({**params, "po": "1"}, per_try_timeout=3.5),
+            self._clist_get({**params, "po": "0", "pz": "50"}, per_try_timeout=3.5),
+            return_exceptions=True,
+        )
+        by_theme: dict[str, dict[str, Any]] = {}
+        for payload in (in_res, out_res):
+            if not isinstance(payload, dict):
+                continue
+            for r in ((payload.get("data") or {}).get("diff")) or []:
+                if not isinstance(r, dict):
+                    continue
+                raw_name = str(r.get("f14") or "").strip()
+                if not raw_name or is_noise_concept(raw_name):
+                    continue
+                th_clean = normalize_theme_name(raw_name)
+                if not th_clean or is_noise_concept(th_clean):
+                    continue
+                net_v = _em_num(r.get("f62"))
+                ratio_v = _em_num(r.get("f184"))
+                amt_v = _em_num(r.get("f6")) or (
+                    round(abs(net_v) / max(0.01, abs(ratio_v) / 100.0), 2) if ratio_v != 0 else 0.0
+                )
+                raw_f204 = str(r.get("f204") or "").strip()
+                raw_f128 = str(r.get("f128") or "").strip()
+                leader_name = raw_f204 or raw_f128 or "—"
+                raw_leader_pct = _em_opt(r.get("f136"))
+                if raw_f204 and raw_f128 and raw_f204 != raw_f128:
+                    raw_leader_pct = None
+                row_cf = {
+                    "concept_code": str(r.get("f12") or "").strip(),
+                    "theme": th_clean,
+                    "sector_type": "concept",
+                    "avg_pct_chg": round(_em_num(r.get("f3")), 2),
+                    "main_net_inflow": round(net_v, 2),
+                    "main_net_ratio": round(ratio_v, 2),
+                    "super_large_net": round(_em_num(r.get("f66")), 2),
+                    "total_amount": round(amt_v, 2),
+                    "leader_name": leader_name,
+                    "leader_pct": round(raw_leader_pct, 2) if raw_leader_pct is not None else None,
+                }
+                prev = by_theme.get(th_clean)
+                if prev is None or abs(net_v) > abs(prev["main_net_inflow"]):
+                    by_theme[th_clean] = row_cf
+        rows = sorted(by_theme.values(), key=lambda x: x["main_net_inflow"], reverse=True)
+        return rows[: max(limit, 80)]
+
+    async def fetch_hot_rank_fast(self, limit: int = 100) -> list[dict[str, Any]]:
+        """免密直连东方财富个股人气榜（含排名跃升），失败时降级 AKShare；绝不伪造。"""
+        out: list[dict[str, Any]] = []
+        try:
+            resp = await self._client.post(
+                "https://emappdata.eastmoney.com/stockrank/getAllCurrentList",
+                json={
+                    "appId": "appId01",
+                    "globalId": "786e4c21-70dc-435a-93bb-38",
+                    "marketType": "",
+                    "pageNo": 1,
+                    "pageSize": max(20, min(100, limit)),
+                },
+                headers={
+                    "Referer": "https://guba.eastmoney.com/",
+                    "Origin": "https://guba.eastmoney.com",
+                },
+                timeout=3.8,
+            )
+            if resp.status_code == 200:
+                data_list = (resp.json() or {}).get("data") or []
+                for idx, item in enumerate(data_list, start=1):
+                    if not isinstance(item, dict):
+                        continue
+                    sc = str(item.get("sc") or "").strip().upper()
+                    code = sc[2:] if len(sc) == 8 and sc[:2] in ("SH", "SZ", "BJ") else sc
+                    if len(code) != 6 or not code.isdigit():
+                        continue
+                    try:
+                        std = normalize_symbol(code).standard
+                    except ValueError:
+                        continue
+                    rk = int(_em_num(item.get("rk")) or idx)
+                    rc = int(_em_num(item.get("hisRc")))
+                    out.append(
+                        {
+                            "symbol": std,
+                            "name": str(item.get("sn") or "").strip(),
+                            "rank": rk,
+                            "rank_change": rc,
+                            "price": _em_num(item.get("np")),
+                            "pct_chg": round(_em_num(item.get("zdf")), 2),
+                            "source": "eastmoney_hot",
+                        }
+                    )
+        except Exception:  # noqa: BLE001
+            out = []
+
+        if out:
+            return out[:limit]
+
+        # 备源：AKShare 东方财富个股人气榜
+        def _sync_ak_hot() -> list[dict[str, Any]]:
+            import akshare as ak
+
+            df = ak.stock_hot_rank_em()
+            if df is None or df.empty:
+                return []
+            res: list[dict[str, Any]] = []
+            for idx, r in enumerate(df.head(limit).to_dict(orient="records"), start=1):
+                raw_code = str(r.get("代码") or "").strip().upper()
+                code = raw_code[2:] if len(raw_code) == 8 and raw_code[:2] in ("SH", "SZ", "BJ") else raw_code
+                if len(code) != 6 or not code.isdigit():
+                    continue
+                try:
+                    std = normalize_symbol(code).standard
+                except ValueError:
+                    continue
+                res.append(
+                    {
+                        "symbol": std,
+                        "name": str(r.get("股票名称") or "").strip(),
+                        "rank": int(_em_num(r.get("当前排名")) or idx),
+                        "rank_change": 0,
+                        "price": _em_num(r.get("最新价")),
+                        "pct_chg": round(_em_num(r.get("涨跌幅")), 2),
+                        "source": "akshare_em_hot",
+                    }
+                )
+            return res
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_sync_ak_hot), timeout=5.0)
+        except Exception:  # noqa: BLE001
+            return []
+
+    async def fetch_lhb_seat_details_fast(
+        self, symbol: str, trade_date_str: str
+    ) -> dict[str, list[dict[str, Any]]]:
+        """免密直连东财数据中心获取单只标的指定交易日龙虎榜买卖前五营业部明细。"""
+        norm = normalize_symbol(symbol)
+        td = str(trade_date_str or "").strip()[:10]
+        if not td:
+            return {"buy": [], "sell": []}
+
+        async def _pull_side(report_name: str, sort_col: str) -> list[dict[str, Any]]:
+            try:
+                resp = await self._client.get(
+                    "https://datacenter-web.eastmoney.com/api/data/v1/get",
+                    params={
+                        "reportName": report_name,
+                        "columns": "ALL",
+                        "filter": f"(SECURITY_CODE=\"{norm.code}\")(TRADE_DATE='{td}')",
+                        "sortColumns": sort_col,
+                        "sortTypes": "-1",
+                        "pageNumber": "1",
+                        "pageSize": "10",
+                        "source": "WEB",
+                        "client": "WEB",
+                    },
+                    headers={"Referer": "https://data.eastmoney.com/stock/lhb.html"},
+                    timeout=3.8,
+                )
+                if resp.status_code != 200:
+                    return []
+                rows = ((resp.json() or {}).get("result") or {}).get("data") or []
+                # 按营业部规范名聚合去重（消除同日因多上榜原因返回多组重复营业部行）
+                by_branch: dict[str, dict[str, Any]] = {}
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    bname = str(r.get("OPERATEDEPT_NAME") or "").strip()
+                    if not bname:
+                        continue
+                    buy_v = _em_num(r.get("BUY"))
+                    sell_v = _em_num(r.get("SELL"))
+                    net_v = _em_num(r.get("NET")) if r.get("NET") not in (None, "", "-") else (buy_v - sell_v)
+                    prev_b = by_branch.get(bname)
+                    if prev_b is None or (buy_v + sell_v) > (prev_b["buy_amount"] + prev_b["sell_amount"]):
+                        by_branch[bname] = {
+                            "branch_name": bname,
+                            "buy_amount": round(buy_v, 2),
+                            "sell_amount": round(sell_v, 2),
+                            "net_amount": round(net_v, 2),
+                        }
+                sort_key = "buy_amount" if sort_col == "BUY" else "sell_amount"
+                ordered = sorted(by_branch.values(), key=lambda x: x[sort_key], reverse=True)[:5]
+                parsed = [{**row, "rank": idx} for idx, row in enumerate(ordered, start=1)]
+                return parsed
+            except Exception:  # noqa: BLE001
+                return []
+
+        buy_rows, sell_rows = await asyncio.gather(
+            _pull_side("RPT_BILLBOARD_DAILYDETAILSBUY", "BUY"),
+            _pull_side("RPT_BILLBOARD_DAILYDETAILSSELL", "SELL"),
+        )
+        return {"buy": buy_rows, "sell": sell_rows}
+
+    async def fetch_active_branch_stats_fast(
+        self, period: str = "近一月", limit: int = 300
+    ) -> list[dict[str, Any]]:
+        """免密拉取东财近一月/近三月活跃营业部统计与买后胜率排行，用于数据驱动动态席位画像。"""
+        period_code_map = {"近一月": "01", "近三月": "02", "近六月": "03", "近一年": "04"}
+        stat_code = period_code_map.get(period, "01")
+        out: list[dict[str, Any]] = []
+
+        # 主通道：直连东财营业部统计报表 RPT_RATEDEPT_RETURNT_RANKING（含上榜次数、买入额与1/3日上涨概率）
+        try:
+            resp = await self._client.get(
+                "https://datacenter-web.eastmoney.com/api/data/v1/get",
+                params={
+                    "reportName": "RPT_RATEDEPT_RETURNT_RANKING",
+                    "columns": "ALL",
+                    "filter": f'(STATISTICSCYCLE="{stat_code}")',
+                    "sortColumns": "TOTAL_BUYER_SALESTIMES",
+                    "sortTypes": "-1",
+                    "pageNumber": "1",
+                    "pageSize": str(max(50, min(500, limit))),
+                    "source": "WEB",
+                    "client": "WEB",
+                },
+                headers={"Referer": "https://data.eastmoney.com/stock/yybph.html"},
+                timeout=5.0,
+            )
+            if resp.status_code == 200:
+                rows = ((resp.json() or {}).get("result") or {}).get("data") or []
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    bname = str(r.get("OPERATEDEPT_NAME") or "").strip()
+                    if not bname:
+                        continue
+                    buy_cnt = int(_em_num(r.get("TOTAL_BUYER_SALESTIMES") or r.get("BUY_TIMES") or r.get("TOTAL_BUYER_SALESTIMES_1DAY")))
+                    sell_cnt = int(_em_num(r.get("TOTAL_SELLER_SALESTIMES") or r.get("SELL_TIMES")))
+                    tot_buy_yuan = _em_num(r.get("TOTAL_BUY_AMT") or r.get("TOTAL_BUYER_AMT"))
+                    tot_sell_yuan = _em_num(r.get("TOTAL_SELL_AMT") or r.get("TOTAL_SELLER_AMT"))
+                    win1 = _em_opt(r.get("RISE_PROBABILITY_1DAY"))
+                    win3 = _em_opt(r.get("RISE_PROBABILITY_3DAY"))
+                    ret3 = _em_opt(r.get("AVERAGE_INCREASE_3DAY"))
+                    avg_buy_wan = round((tot_buy_yuan / max(1, buy_cnt)) / 1e4, 1) if tot_buy_yuan > 0 else 0.0
+                    out.append(
+                        {
+                            "branch_name": bname,
+                            "stat_period": period,
+                            "buy_count": buy_cnt,
+                            "sell_count": sell_cnt,
+                            "total_buy_yi": round(tot_buy_yuan / 1e8, 2),
+                            "total_sell_yi": round(tot_sell_yuan / 1e8, 2),
+                            "avg_buy_wan": avg_buy_wan,
+                            "win_rate_1d": round(win1, 1) if win1 is not None else None,
+                            "win_rate_3d": round(win3, 1) if win3 is not None else None,
+                            "avg_ret_3d": round(ret3, 2) if ret3 is not None else None,
+                            "source": "eastmoney_branch_rank",
+                        }
+                    )
+        except Exception:  # noqa: BLE001
+            out = []
+
+        if out:
+            return out[:limit]
+
+        # 备源：AKShare stock_lhb_yybph_em
+        def _sync_ak_yyb() -> list[dict[str, Any]]:
+            import akshare as ak
+
+            df = ak.stock_lhb_yybph_em(symbol=period)
+            if df is None or df.empty:
+                return []
+            res: list[dict[str, Any]] = []
+            for r in df.head(limit).to_dict(orient="records"):
+                bname = str(r.get("营业部名称") or "").strip()
+                if not bname:
+                    continue
+                buy_cnt = int(_em_num(r.get("上榜次数") or r.get("买入次数")))
+                win1 = _em_opt(r.get("1日后上涨概率"))
+                win3 = _em_opt(r.get("3日后上涨概率"))
+                ret3 = _em_opt(r.get("3日后平均涨幅"))
+                tot_buy = _em_num(r.get("买入总计"))
+                avg_buy_wan = round((tot_buy / max(1, buy_cnt)) / 1e4, 1) if tot_buy > 0 else 0.0
+                res.append(
+                    {
+                        "branch_name": bname,
+                        "stat_period": period,
+                        "buy_count": buy_cnt,
+                        "sell_count": int(_em_num(r.get("卖出次数"))),
+                        "total_buy_yi": round(tot_buy / 1e8, 2),
+                        "total_sell_yi": round(_em_num(r.get("卖出总计")) / 1e8, 2),
+                        "avg_buy_wan": avg_buy_wan,
+                        "win_rate_1d": round(win1, 1) if win1 is not None else None,
+                        "win_rate_3d": round(win3, 1) if win3 is not None else None,
+                        "avg_ret_3d": round(ret3, 2) if ret3 is not None else None,
+                        "source": "akshare_yybph",
+                    }
+                )
+            return res
+
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_sync_ak_yyb), timeout=6.0)
+        except Exception:  # noqa: BLE001
+            return []
+
     async def close(self) -> None:
         await self._client.aclose()
 

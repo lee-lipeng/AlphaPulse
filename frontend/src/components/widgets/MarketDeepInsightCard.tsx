@@ -34,6 +34,8 @@ interface MarketDeepInsightCardProps {
   hideChart?: boolean;
   /** 默认回看交易日数 */
   defaultLookback?: 15 | 25 | 40;
+  /** 是否允许发起请求（用于等待宿主页面日期就绪，避免首屏竞态取消） */
+  enabled?: boolean;
 }
 
 function toneBadgeClass(tone: string): string {
@@ -199,9 +201,13 @@ function CrossDayEvolutionChart({ series }: { series: DeepInsightSeriesPoint[] }
               symbol: "none",
               label: {
                 show: true,
-                position: "insideEndTop",
+                position: "insideStartTop",
+                distance: 4,
                 color: t.faint,
                 fontSize: 10,
+                backgroundColor: t.panel,
+                padding: [1, 4],
+                borderRadius: 2,
                 formatter: (pt: { value: number }) => (pt.value >= 70 ? "过热 78" : "冰点 28"),
               },
               lineStyle: { type: "dashed", color: t.lineStrong },
@@ -247,6 +253,7 @@ export function MarketDeepInsightCard({
   compact = false,
   hideChart = false,
   defaultLookback = 25,
+  enabled = true,
 }: MarketDeepInsightCardProps) {
   const navigate = useNavigate();
   const [lookback, setLookback] = useState<15 | 25 | 40>(defaultLookback);
@@ -258,6 +265,7 @@ export function MarketDeepInsightCard({
         { trade_date: tradeDate || undefined, lookback_days: compact ? 20 : lookback },
         { signal }
       ),
+    enabled,
     placeholderData: keepPreviousData,
     staleTime: 25_000,
   });

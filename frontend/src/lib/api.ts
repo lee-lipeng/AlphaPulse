@@ -79,6 +79,13 @@ import type {
   TradeExecutionImportResponse,
   TradeExecutionItem,
   TradePlanAdoptResponse,
+  SectorLinkageCompareResponse,
+  IntradaySectorRadarResponse,
+  PostMarketReplayResponse,
+  HotRankItem,
+  LhbSeatProfile,
+  LhbBranchStatItem,
+  LhbBranchLabelItem,
   TrendOverviewResponse,
   WatchlistEntry,
   WatchlistImportResponse,
@@ -1140,6 +1147,116 @@ export const api = {
     if (params.limit) q.set("limit", String(params.limit));
     return requestJson<ThemeLeadersResponse>(`/api/v1/market/theme-leaders?${q.toString()}`, opts);
   },
+
+  // === 短线情绪周期：板块联动分时对比、资金进攻/退潮雷达与盘后分时复盘 ===
+  getSectorLinkageCompare: (
+    params: { concept?: string; symbol?: string; tradeDate?: string; includeBars?: boolean },
+    opts?: RequestOptions
+  ) => {
+    const q = new URLSearchParams();
+    if (params.concept) q.set("concept", params.concept);
+    if (params.symbol) q.set("symbol", params.symbol);
+    if (params.tradeDate) q.set("trade_date", params.tradeDate);
+    if (params.includeBars === false) q.set("include_bars", "false");
+    const qs = q.toString();
+    return requestJson<SectorLinkageCompareResponse>(
+      `/api/v1/intraday/linkage-compare${qs ? `?${qs}` : ""}`,
+      { timeoutMs: 25_000, ...opts }
+    );
+  },
+
+  getIntradaySectorRadar: (tradeDate?: string, opts?: RequestOptions) => {
+    const qs = tradeDate ? `?trade_date=${encodeURIComponent(tradeDate)}` : "";
+    return requestJson<IntradaySectorRadarResponse>(`/api/v1/intraday/sector-radar${qs}`, {
+      timeoutMs: 25_000,
+      ...opts,
+    });
+  },
+
+  triggerIntradayFrameCapture: () =>
+    requestJson<{ captured: boolean; trade_date?: string; tick_time?: string; sectors_written?: number }>(
+      "/api/v1/intraday/capture-frame",
+      { method: "POST" }
+    ),
+
+  getPostMarketReplay: (
+    params: { tradeDate?: string; concept?: string } = {},
+    opts?: RequestOptions
+  ) => {
+    const q = new URLSearchParams();
+    if (params.tradeDate) q.set("trade_date", params.tradeDate);
+    if (params.concept) q.set("concept", params.concept);
+    const qs = q.toString();
+    return requestJson<PostMarketReplayResponse>(
+      `/api/v1/short-term/post-replay${qs ? `?${qs}` : ""}`,
+      { timeoutMs: 30_000, ...opts }
+    );
+  },
+
+  triggerPostReplayArchive1m: (tradeDate?: string) => {
+    const qs = tradeDate ? `?trade_date=${encodeURIComponent(tradeDate)}` : "";
+    return requestJson<{
+      archive: { trade_date: string; symbols: number; bars_written: number };
+      genes: { as_of: string; computed: number; written: number };
+    }>(`/api/v1/short-term/post-replay/archive-1m${qs}`, {
+      method: "POST",
+      timeoutMs: 60_000,
+    });
+  },
+
+  getHotRankSnapshot: (params: { tradeDate?: string; limit?: number } = {}, opts?: RequestOptions) => {
+    const q = new URLSearchParams();
+    if (params.tradeDate) q.set("trade_date", params.tradeDate);
+    if (params.limit) q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return requestJson<{ items: HotRankItem[]; surges: HotRankItem[]; count: number }>(
+      `/api/v1/short-term/hot-rank${qs ? `?${qs}` : ""}`,
+      opts
+    );
+  },
+
+  getLhbSeatProfiles: (tradeDate?: string, opts?: RequestOptions) => {
+    const qs = tradeDate ? `?trade_date=${encodeURIComponent(tradeDate)}` : "";
+    return requestJson<{ trade_date: string; count: number; profiles: LhbSeatProfile[] }>(
+      `/api/v1/short-term/lhb-seats${qs ? `?${qs}` : ""}`,
+      { timeoutMs: 25_000, ...opts }
+    );
+  },
+
+  getLhbBranchStats: (limit = 80, opts?: RequestOptions) =>
+    requestJson<{ count: number; items: LhbBranchStatItem[] }>(
+      `/api/v1/short-term/lhb-branches/stats?limit=${limit}`,
+      opts
+    ),
+
+  syncLhbBranchStats: (period: "近一月" | "近三月" | "近六月" | "近一年" = "近一月") =>
+    requestJson<{ period: string; synced: number; source: string }>(
+      `/api/v1/short-term/lhb-branches/sync?period=${encodeURIComponent(period)}`,
+      { method: "POST", timeoutMs: 35_000 }
+    ),
+
+  listLhbBranchLabels: (opts?: RequestOptions) =>
+    requestJson<{ count: number; items: LhbBranchLabelItem[] }>(
+      "/api/v1/short-term/lhb-branches/labels",
+      opts
+    ),
+
+  upsertLhbBranchLabel: (payload: {
+    branch_keyword: string;
+    seat_category: LhbBranchLabelItem["seat_category"];
+    seat_label: string;
+    note?: string;
+  }) =>
+    requestJson<LhbBranchLabelItem>("/api/v1/short-term/lhb-branches/labels", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteLhbBranchLabel: (labelId: number) =>
+    requestJson<{ deleted: boolean; id: number }>(
+      `/api/v1/short-term/lhb-branches/labels/${labelId}`,
+      { method: "DELETE" }
+    ),
 
   adoptTradePlan: (payload: {
     symbol: string;

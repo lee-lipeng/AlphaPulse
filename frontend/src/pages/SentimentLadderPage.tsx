@@ -8,7 +8,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ChevronDown, ChevronUp } from "lucide-react";
+import { ChevronDown, ChevronUp, Radar } from "lucide-react";
+import { useLinkageDrawer } from "../stores/linkageDrawer";
 import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import { MarketDeepInsightCard } from "../components/widgets/MarketDeepInsightCard";
 import {
@@ -62,7 +63,14 @@ function SentimentHistoryChart({ history }: { history: SentimentHistoryPoint[] }
             return `${pt.trade_date} [${pt.stage}]<br/>情绪温度: <b>${pt.score}</b> 分<br/>涨停/跌停: ${pt.limit_up_count} / ${pt.limit_down_count}<br/>上证涨跌: ${sign}${pt.index_pct_chg.toFixed(2)}%`;
           },
         }),
-        grid: { left: 36, right: 42, top: 20, bottom: 26 },
+        legend: {
+          top: 0,
+          left: 4,
+          textStyle: { color: t.muted, fontSize: 11 },
+          itemWidth: 14,
+          itemHeight: 8,
+        },
+        grid: { left: 36, right: 44, top: 30, bottom: 26 },
         xAxis: {
           type: "category",
           data: history.map((h) => h.trade_date.slice(5)),
@@ -74,7 +82,7 @@ function SentimentHistoryChart({ history }: { history: SentimentHistoryPoint[] }
           {
             type: "value",
             min: 0,
-            max: 100,
+            max: 105,
             axisLabel: { color: t.faint, fontSize: 10, fontFamily: t.fontMono },
             splitLine: { lineStyle: { color: p.gridLine } },
           },
@@ -105,9 +113,13 @@ function SentimentHistoryChart({ history }: { history: SentimentHistoryPoint[] }
               symbol: "none",
               label: {
                 show: true,
-                position: "insideEndTop",
+                position: "insideStartTop",
+                distance: 4,
                 color: t.faint,
                 fontSize: 10,
+                backgroundColor: t.panel,
+                padding: [1, 4],
+                borderRadius: 2,
                 formatter: (pt: { value: number }) => (pt.value >= 70 ? "过热 78" : "冰点 28"),
               },
               lineStyle: { type: "dashed", color: t.lineStrong },
@@ -138,6 +150,7 @@ function SentimentHistoryChart({ history }: { history: SentimentHistoryPoint[] }
 
 export function SentimentLadderPage() {
   const navigate = useNavigate();
+  const openLinkage = useLinkageDrawer((s) => s.openLinkage);
   const [searchParams] = useSearchParams();
   const initialTheme = searchParams.get("theme") || "";
   const [poolTab, setPoolTab] = useState<PoolTab>("limit_up");
@@ -163,6 +176,21 @@ export function SentimentLadderPage() {
     refetchInterval: policy.intervalMs,
     placeholderData: keepPreviousData,
   });
+
+  const lhbSeatsQuery = useQuery({
+    queryKey: ["lhb-seat-profiles"],
+    queryFn: ({ signal }) => api.getLhbSeatProfiles(undefined, { signal }),
+    staleTime: 180_000,
+    placeholderData: keepPreviousData,
+  });
+
+  const lhbProfileMap = useMemo(() => {
+    const m = new Map<string, (typeof lhbSeatsQuery.data extends { profiles: infer P } | undefined ? P : never)[number]>();
+    for (const p of lhbSeatsQuery.data?.profiles || []) {
+      m.set(p.symbol, p);
+    }
+    return m;
+  }, [lhbSeatsQuery.data]);
 
   const data = ladderQuery.data;
 
@@ -695,6 +723,7 @@ export function SentimentLadderPage() {
                       )}
                     </div>
                   </div>
+                  <div className="overflow-x-auto">
                   <table className="dt">
                     <thead>
                       <tr>
@@ -708,7 +737,7 @@ export function SentimentLadderPage() {
                           onToggle={limitUpSort.toggleSort}
                         />
                         <SortableTh
-                          label="首封时间"
+                          label="首封"
                           field="first_seal"
                           activeKey={limitUpSort.sortKey}
                           direction={limitUpSort.sortDir}
@@ -722,7 +751,7 @@ export function SentimentLadderPage() {
                           onToggle={limitUpSort.toggleSort}
                         />
                         <SortableTh
-                          label="换手率"
+                          label="换手"
                           field="turnover"
                           activeKey={limitUpSort.sortKey}
                           direction={limitUpSort.sortDir}
@@ -777,6 +806,7 @@ export function SentimentLadderPage() {
                       ))}
                     </tbody>
                   </table>
+                  </div>
                 </>
               );
             })()}
@@ -1031,38 +1061,59 @@ export function SentimentLadderPage() {
                 当前交易日交易所龙虎榜尚未披露或外部通道冷却中（绝不生成模拟席位）
               </div>
             ) : (
-              (data?.dragon_tiger || []).map((dt, idx) => (
+              (data?.dragon_tiger || []).map((dt, idx) => {
+                const prof = lhbProfileMap.get(dt.symbol);
+                return (
                 <div
                   key={`${dt.symbol}-${idx}`}
-                  role="button"
-                  tabIndex={0}
                   onClick={() => navigate(`/technical/${encodeURIComponent(dt.symbol)}`)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      navigate(`/technical/${encodeURIComponent(dt.symbol)}`);
-                    }
-                  }}
                   className="group cursor-pointer px-3.5 py-2.5 transition-colors hover:bg-raised"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <span className="font-medium text-fg-strong">{dt.name}</span>
                       <span className="num text-xs text-faint">{dt.symbol}</span>
-                      <span className="tag">{dt.seat_tag}</span>
+                      <span className="tag">{prof ? prof.profile_tag : dt.seat_tag}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openLinkage({ concept: dt.theme, symbol: dt.symbol });
+                        }}
+                        className="inline-flex items-center gap-0.5 rounded border border-line-strong bg-canvas px-1 py-0.2 text-2xs text-muted hover:border-accent hover:text-accent"
+                        title="查看同板块分时联动与防诱多诊断"
+                      >
+                        <Radar className="h-2.5 w-2.5" />
+                        联动
+                      </button>
                       <QuickSymActions symbol={dt.symbol} />
                     </div>
-                    <span className={`num text-sm font-medium ${trendClass(dt.net_amount)}`}>
+                    <span className={`num shrink-0 whitespace-nowrap text-sm font-medium ${trendClass(dt.net_amount)}`}>
                       净额 {dt.net_amount > 0 ? "+" : ""}
                       {formatAmount(dt.net_amount)}
                     </span>
                   </div>
-                  <div className="mt-1 flex items-center justify-between text-xs text-muted">
-                    <span>{dt.summary}</span>
-                    <span className="num text-faint">
+                  <div className="mt-1 flex items-center justify-between gap-2 text-xs text-muted">
+                    <span className="truncate">{dt.summary}{dt.reason ? ` · ${dt.reason}` : ""}</span>
+                    <span className="num shrink-0 whitespace-nowrap text-faint">
                       买 {formatAmount(dt.buy_amount)} / 卖 {formatAmount(dt.sell_amount)}
                     </span>
                   </div>
+                  {prof && (
+                    <div className="num mt-1 flex flex-wrap items-center gap-2 text-2xs">
+                      <span className={prof.quant_buy_ratio_pct >= 35 ? "font-semibold text-warn" : "text-muted"}>
+                        量化占买五 {prof.quant_buy_ratio_pct.toFixed(0)}%
+                      </span>
+                      <span className={prof.lhasa_buy_ratio_pct >= 30 ? "font-semibold text-danger" : "text-muted"}>
+                        拉萨占买五 {prof.lhasa_buy_ratio_pct.toFixed(0)}%
+                      </span>
+                      {prof.highlight_seats.map((hs, i) => (
+                        <span key={i} className="rounded-[2px] bg-canvas px-1.5 py-0.5 text-accent">
+                          {hs}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                   <div className="mt-1 flex flex-wrap gap-1.5 text-xs text-faint">
                     {dt.top_seats.map((seat) => (
                       <span key={seat} className="rounded-[2px] bg-canvas px-1.5 py-0.5">
@@ -1071,7 +1122,8 @@ export function SentimentLadderPage() {
                     ))}
                   </div>
                 </div>
-              ))
+                );
+              })
             )}
           </Panel>
         </div>

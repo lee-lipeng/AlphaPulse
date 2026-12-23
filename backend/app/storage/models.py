@@ -378,3 +378,60 @@ class TradeExecution(Base):
     realized_pnl_yuan: Mapped[float | None] = mapped_column(Float, nullable=True)
     realized_pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+
+
+class LhbSeatDetail(Base):
+    """龙虎榜个股买卖前五营业部真实席位明细与游资/机构/量化/拉萨画像表。"""
+
+    __tablename__ = "lhb_seat_details"
+    __table_args__ = (
+        UniqueConstraint("trade_date", "symbol", "side", "rank", name="uq_lhb_seat_date_sym_side_rank"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    side: Mapped[str] = mapped_column(String(8), index=True)  # buy / sell
+    rank: Mapped[int] = mapped_column(Integer, default=1)
+    branch_name: Mapped[str] = mapped_column(String(160), default="")
+    seat_category: Mapped[str] = mapped_column(String(32), default="normal_branch", index=True)
+    seat_label: Mapped[str] = mapped_column(String(64), default="")
+    buy_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    sell_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    net_amount: Mapped[float] = mapped_column(Float, default=0.0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class LhbBranchStat(Base):
+    """动态龙虎榜活跃营业部近一月/近三月真实交易统计与买后胜率库（数据驱动画像，永不写死过时）。"""
+
+    __tablename__ = "lhb_branch_stats"
+
+    branch_name: Mapped[str] = mapped_column(String(160), primary_key=True)
+    stat_period: Mapped[str] = mapped_column(String(16), default="近一月")
+    buy_count: Mapped[int] = mapped_column(Integer, default=0)
+    sell_count: Mapped[int] = mapped_column(Integer, default=0)
+    total_buy_yi: Mapped[float] = mapped_column(Float, default=0.0)
+    total_sell_yi: Mapped[float] = mapped_column(Float, default=0.0)
+    avg_buy_wan: Mapped[float] = mapped_column(Float, default=0.0)
+    win_rate_1d: Mapped[float | None] = mapped_column(Float, nullable=True)
+    win_rate_3d: Mapped[float | None] = mapped_column(Float, nullable=True)
+    avg_ret_3d: Mapped[float | None] = mapped_column(Float, nullable=True)
+    style_inferred: Mapped[str] = mapped_column(String(48), default="")
+    source: Mapped[str] = mapped_column(String(32), default="eastmoney")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+
+
+class LhbBranchLabel(Base):
+    """用户可在线维护的龙虎榜席位标签映射表（支持实时追踪新晋游资/换马甲/量化席位，替代源码硬编码）。"""
+
+    __tablename__ = "lhb_branch_labels"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    branch_keyword: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    seat_category: Mapped[str] = mapped_column(String(32), default="locked_hot_money", index=True)
+    seat_label: Mapped[str] = mapped_column(String(64), default="")
+    note: Mapped[str] = mapped_column(String(200), default="")
+    source: Mapped[str] = mapped_column(String(16), default="user")  # seed / user
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)

@@ -8,8 +8,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { ArrowUp } from "lucide-react";
+import { ArrowUp, Radar } from "lucide-react";
 import { ThemeLeaderModal } from "../components/modals/ThemeLeaderModal";
+import { useLinkageDrawer } from "../stores/linkageDrawer";
 import {
   AutoRefreshControl,
   DataState,
@@ -34,6 +35,7 @@ type StockFlowRow = AnomalyCapitalResponse["stock_inflow_top"][number];
 
 export function AnomalyCapitalPage() {
   const navigate = useNavigate();
+  const openLinkage = useLinkageDrawer((s) => s.openLinkage);
   const [dirFilter, setDirFilter] = useState<AnomalyDirFilter>("ALL");
   const [flowTab, setFlowTab] = useState<"inflow" | "outflow">("inflow");
   const [unseenCount, setUnseenCount] = useState(0);
@@ -236,17 +238,30 @@ export function AnomalyCapitalPage() {
                         <button
                           type="button"
                           onClick={() =>
-                            setThemeModal({
+                            openLinkage({
                               concept: tm.theme,
                               symbol: tm.space_leader.symbol,
                             })
                           }
                           className="font-semibold text-fg-strong underline-offset-2 hover:text-accent hover:underline"
-                          title="点击查看同题材龙头身位梯队"
+                          title="点击秒开同题材五类角色同步分时对比与防诱多诊断舱"
                         >
                           {tm.theme}
                         </button>
                         <span className="tag num ml-1.5 text-2xs">涨停 {tm.limit_up_count}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setThemeModal({
+                              concept: tm.theme,
+                              symbol: tm.space_leader.symbol,
+                            })
+                          }
+                          className="ml-1.5 text-2xs text-faint hover:text-accent"
+                          title="查看精简身位表"
+                        >
+                          简表
+                        </button>
                       </td>
                       <td className="num whitespace-nowrap text-right text-xs">
                         <span className="font-semibold text-accent">{tm.heat_score.toFixed(0)}分</span>
@@ -343,8 +358,9 @@ export function AnomalyCapitalPage() {
                 <button
                   key={res.theme}
                   type="button"
-                  onClick={() => navigate(`/technical/${encodeURIComponent(res.leader_symbol)}`)}
+                  onClick={() => openLinkage({ concept: res.theme, symbol: res.leader_symbol })}
                   className="bg-panel px-3.5 py-2.5 text-left transition-colors hover:bg-raised"
+                  title="点击打开同板块同步分时对比与带动性诊断"
                 >
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-fg-strong">{res.theme}</span>
@@ -444,26 +460,40 @@ export function AnomalyCapitalPage() {
                         <td className="whitespace-nowrap">
                           <div className="relative flex items-center gap-1.5">
                             <span className="font-medium text-fg-strong">{a.name}</span>
-                            <span className="text-xs text-faint">{a.theme}</span>
                             <QuickSymActions symbol={a.symbol} overlay />
                           </div>
                         </td>
                         <td className="whitespace-nowrap">
-                          <span
-                            className="tag"
-                            style={{
-                              color:
-                                a.direction === "bullish"
-                                  ? "var(--color-up)"
-                                  : "var(--color-down)",
-                              borderColor:
-                                a.direction === "bullish"
-                                  ? "var(--color-up)"
-                                  : "var(--color-down)",
-                            }}
-                          >
-                            {a.type}
-                          </span>
+                          <div className="flex items-center gap-1">
+                            <span
+                              className="tag"
+                              style={{
+                                color:
+                                  a.direction === "bullish"
+                                    ? "var(--color-up)"
+                                    : "var(--color-down)",
+                                borderColor:
+                                  a.direction === "bullish"
+                                    ? "var(--color-up)"
+                                    : "var(--color-down)",
+                              }}
+                            >
+                              {a.type}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                openLinkage({ concept: a.theme, symbol: a.symbol });
+                              }}
+                              className="inline-flex items-center gap-0.5 rounded border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs text-muted hover:border-accent hover:text-accent"
+                              title="秒查同板块前排/中军/20cm分时对比与防诱多诊断"
+                            >
+                              <Radar className="h-2.5 w-2.5" />
+                              {a.theme}
+                            </button>
+                          </div>
                         </td>
                         <td
                           className={`num whitespace-nowrap text-right font-medium ${trendClass(
@@ -501,8 +531,15 @@ export function AnomalyCapitalPage() {
                 </thead>
                 <tbody>
                   {(data?.sector_flows || []).map((sf, idx) => (
-                    <tr key={`${sf.theme}-${idx}`}>
-                      <td className="whitespace-nowrap font-medium text-fg-strong">{sf.theme}</td>
+                    <tr
+                      key={`${sf.theme}-${idx}`}
+                      onClick={() => openLinkage({ concept: sf.theme })}
+                      className="cursor-pointer"
+                      title="点击查看该板块五类角色分时联动与防诱多诊断"
+                    >
+                      <td className="whitespace-nowrap font-medium text-fg-strong hover:text-accent">
+                        {sf.theme}
+                      </td>
                       <td className={`num text-right ${trendClass(sf.avg_pct_chg)}`}>
                         {formatPct(sf.avg_pct_chg)}
                       </td>

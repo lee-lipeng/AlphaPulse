@@ -11,6 +11,7 @@ import { Crown, ExternalLink, Eye, Flame, X } from "lucide-react";
 import { api } from "../../lib/api";
 import { formatAmount, formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { useFocusTrap, useOverlayDismiss } from "../../stores/overlayStack";
+import { useLinkageDrawer } from "../../stores/linkageDrawer";
 import { useQuickPeek } from "../../stores/quickPeek";
 
 interface Props {
@@ -23,6 +24,7 @@ interface Props {
 export function ThemeLeaderModal({ open, concept, focusSymbol, onClose }: Props) {
   const navigate = useNavigate();
   const openPeek = useQuickPeek((s) => s.openPeek);
+  const openLinkage = useLinkageDrawer((s) => s.openLinkage);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const [activeConcept, setActiveConcept] = useState(concept);
 
@@ -98,14 +100,28 @@ export function ThemeLeaderModal({ open, concept, focusSymbol, onClose }: Props)
               </div>
             )}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭身位比价弹窗"
-            className="rounded p-1 text-faint hover:bg-raised hover:text-fg-strong"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const targetConcept = data?.concept || activeConcept;
+                onClose();
+                openLinkage({ concept: targetConcept, symbol: focusSymbol });
+              }}
+              className="btn btn-sm border-accent text-accent hover:bg-raised"
+              title="打开前排/中军/20cm/低位补涨同步分时叠加与防诱多诊断舱"
+            >
+              分时联动 & 防诱多
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="关闭身位比价弹窗"
+              className="rounded p-1 text-faint hover:bg-raised hover:text-fg-strong"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div className="min-h-0 flex-1 overflow-auto">

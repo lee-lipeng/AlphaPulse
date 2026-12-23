@@ -13,7 +13,8 @@ import { getThemeSignature, useSettings } from "../stores/settings";
 
 export function useEChart(
   buildOption: (tokens: ChartTokens) => EChartsCoreOption | null,
-  deps: DependencyList
+  deps: DependencyList,
+  group?: string
 ): RefObject<HTMLDivElement | null> {
   const domRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
@@ -78,6 +79,10 @@ export function useEChart(
     if (!chart || chart.isDisposed()) {
       chart = echarts.init(el);
       chartRef.current = chart;
+    }
+    if (group) {
+      chart.group = group;
+      echarts.connect(group);
     }
 
     if (observedElRef.current !== el) {

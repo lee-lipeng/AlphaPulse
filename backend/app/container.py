@@ -44,6 +44,8 @@ from app.engines.options_derivatives import OptionsDerivativesEngine
 from app.engines.portfolio_analytics import PortfolioAnalyticsEngine
 from app.engines.risk_radar import RiskRadarEngine
 from app.engines.screener import ScreenerEngine
+from app.engines.sector_linkage import SectorLinkageEngine
+from app.engines.sentiment_replay import SentimentReplayEngine
 from app.engines.short_term import ShortTermEngine
 from app.engines.technical import TechnicalEngine
 from app.engines.trade_advisor import TradeAdvisorEngine
@@ -186,6 +188,26 @@ class AppContainer:
             self.db,
             self.cache,
             self.fuyao_mcp,
+        )
+        self.sector_linkage_engine = SectorLinkageEngine(
+            self.data_router,
+            self.lake,
+            self.db,
+            self.cache,
+            universe_engine=self.universe_engine,
+            short_term_engine=self.short_term_engine,
+            intraday_strategy_engine=self.intraday_strategy_engine,
+        )
+        self.sentiment_replay_engine = SentimentReplayEngine(
+            self.data_router,
+            self.lake,
+            self.db,
+            self.cache,
+            universe_engine=self.universe_engine,
+            sector_linkage_engine=self.sector_linkage_engine,
+            short_term_engine=self.short_term_engine,
+            news_engine=self.news_engine,
+            risk_engine=self.risk_engine,
         )
         self.screener_engine = ScreenerEngine(
             self.data_router,
@@ -660,12 +682,50 @@ class AppContainer:
             replace_existing=True,
         )
 
-        # 18:30 龙虎榜与盘后公告披露完毕后自动刷新当日完整版复盘快照（OPT-21 二次固化）
+        # 盘中每 60 秒静默采集一次板块强度与情绪微观分时轨（仅在实盘连续交易时段触发，零额外轮询风暴）
+        async def _intraday_timeline_sampler() -> None:
+            if not self.settings.auto_sync_enabled or self.settings.env == "test":
+                return
+            try:
+                await self.sector_linkage_engine.capture_intraday_timeline_frame(force=False)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"盘中板块/情绪时间轴定时采样跳过: {exc}")
+
+        self.scheduler.add_job(
+            _intraday_timeline_sampler,
+            trigger="interval",
+            seconds=60,
+            id="intraday_sector_sentiment_timeline_poll",
+            replace_existing=True,
+        )
+
+        # 盘后 15:08 自动归档当日核心梯队 1m 分时与全市场历史涨停股性基因宽表
+        async def _daily_eod_focus_replay_archive() -> None:
+            if not trading_calendar.is_trading_day():
+                return
+            try:
+                await self.sentiment_replay_engine.archive_eod_focus_1m_bars()
+                await self.sentiment_replay_engine.compute_and_persist_stock_genes()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"盘后核心分时归档与股性基因更新失败: {exc}")
+
+        self.scheduler.add_job(
+            _daily_eod_focus_replay_archive,
+            trigger="cron",
+            hour=15,
+            minute=8,
+            id="daily_eod_focus_replay_archive",
+            replace_existing=True,
+        )
+
+        # 18:30 龙虎榜与盘后公告披露完毕后自动刷新当日完整版复盘快照与活跃营业部胜率库（OPT-21 二次固化）
         async def _daily_post_lhb_review_refresh() -> None:
             if not trading_calendar.is_trading_day():
                 return
             try:
+                await self.sentiment_replay_engine.sync_active_branch_stats(period="近一月")
                 await self.short_term_engine.get_daily_review(force_refresh=True)
+                await self.sentiment_replay_engine.get_post_market_replay()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"18:30 龙虎榜完整版复盘快照固化失败: {exc}")
 

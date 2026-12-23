@@ -32,6 +32,9 @@ const AuctionPage = lazy(() =>
 const AnomalyCapitalPage = lazy(() =>
   import("./pages/AnomalyCapitalPage").then((m) => ({ default: m.AnomalyCapitalPage }))
 );
+const SectorLinkagePage = lazy(() =>
+  import("./pages/SectorLinkagePage").then((m) => ({ default: m.SectorLinkagePage }))
+);
 const SentimentLadderPage = lazy(() =>
   import("./pages/SentimentLadderPage").then((m) => ({ default: m.SentimentLadderPage }))
 );
@@ -139,6 +142,7 @@ const router = createBrowserRouter([
       { path: "/intraday", element: <LazyBoundary><IntradayStrategyPage /></LazyBoundary> },
       { path: "/auction", element: <LazyBoundary><AuctionPage /></LazyBoundary> },
       { path: "/anomaly", element: <LazyBoundary><AnomalyCapitalPage /></LazyBoundary> },
+      { path: "/linkage", element: <LazyBoundary><SectorLinkagePage /></LazyBoundary> },
       { path: "/sentiment", element: <LazyBoundary><SentimentLadderPage /></LazyBoundary> },
       { path: "/review", element: <LazyBoundary><DailyReviewPage /></LazyBoundary> },
       { path: "/trend", element: <LazyBoundary><TrendSidesPage /></LazyBoundary> },

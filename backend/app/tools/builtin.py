@@ -2374,3 +2374,163 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
             ),
         )
     )
+
+    async def _get_sector_linkage_compare(c: AppContainer, args: dict[str, Any]) -> dict[str, Any]:
+        res = await c.sector_linkage_engine.get_sector_compare_cockpit(
+            concept=str(args.get("concept") or ""),
+            symbol=str(args.get("symbol") or ""),
+            trade_date=args.get("trade_date"),
+            include_bars=False,
+        )
+        return {
+            "concept": res.get("concept"),
+            "trade_date": res.get("trade_date"),
+            "sector_summary": res.get("sector_summary"),
+            "drive_assessment": res.get("drive_assessment"),
+            "trap_diagnosis": res.get("trap_diagnosis"),
+            "roles": {
+                k: [
+                    {
+                        "symbol": x["symbol"],
+                        "name": x["name"],
+                        "pct_chg": x["pct_chg"],
+                        "ret_3m": x["ret_3m"],
+                        "dist_vwap_pct": x["dist_vwap_pct"],
+                        "main_net_inflow": x["main_net_inflow"],
+                        "seal_amount_yi": x["seal_amount_yi"],
+                        "hot_rank": x["hot_rank"],
+                    }
+                    for x in v
+                ]
+                for k, v in (res.get("roles") or {}).items()
+            },
+        }
+
+    registry.register(
+        ToolDefinition(
+            name="get_sector_linkage_compare",
+            label="板块五类角色联动对比与防拉高诱多诊断",
+            category="short_term",
+            description=(
+                "分析指定板块或个股所在主线的五类核心角色（前排情绪龙 / 百亿容量中军 / 20cm 弹性套利 / "
+                "低位补涨 / 负反馈拖累锚），量化板块整体带动性（0-100）并执行 5 项拉高诱多/主力出货红灯诊断。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "concept": {"type": "string", "description": "细分概念或行业板块名，如 华为算力 / 半导体"},
+                    "symbol": {"type": "string", "description": "焦点个股代码或简称，如 000158.SZ"},
+                    "trade_date": {"type": "string", "description": "可选交易日 YYYY-MM-DD"},
+                },
+            },
+            handler=_get_sector_linkage_compare,
+            pages=("linkage", "anomaly", "intraday", "technical", "sentiment"),
+            tags=("linkage", "anti_trap", "sector_drive", "前排", "中军", "20cm", "低位补涨", "诱多出货"),
+            timeout_sec=15.0,
+            summarizer=lambda d: (
+                f"【{d.get('concept', '')}】带动性 {(d.get('drive_assessment') or {}).get('score', '-')} 分 · "
+                f"{(d.get('trap_diagnosis') or {}).get('verdict', '')}"
+            ),
+        )
+    )
+
+    async def _get_intraday_sector_radar(c: AppContainer, args: dict[str, Any]) -> dict[str, Any]:
+        res = await c.sector_linkage_engine.get_intraday_radar(trade_date=args.get("trade_date"))
+        return {
+            "trade_date": res.get("trade_date"),
+            "session": res.get("session"),
+            "decision_playbook": res.get("decision_playbook"),
+            "fan_rotation": res.get("fan_rotation"),
+            "seesaw_pairs": res.get("seesaw_pairs"),
+            "attack_sectors": (res.get("attack_sectors") or [])[:6],
+            "retreat_sectors": (res.get("retreat_sectors") or [])[:5],
+            "negative_feedback_wall": {
+                k: v
+                for k, v in (res.get("negative_feedback_wall") or {}).items()
+                if k != "items"
+            },
+            "hot_rank_surges": (res.get("hot_rank_surges") or [])[:8],
+        }
+
+    registry.register(
+        ToolDefinition(
+            name="get_intraday_sector_radar",
+            label="盘中板块资金进攻/退潮双翼、跷跷板与实时决策指引",
+            category="short_term",
+            description=(
+                "获取盘中资金进攻方向与退潮方向双翼排行、电风扇轮动强度、板块资金跷跷板、"
+                "市场负反馈监控墙、全网人气飙升榜及场景化盘中操作指引。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "trade_date": {"type": "string", "description": "可选交易日 YYYY-MM-DD"},
+                },
+            },
+            handler=_get_intraday_sector_radar,
+            pages=("linkage", "anomaly", "intraday", "overview"),
+            tags=("sector_radar", "attack_retreat", "seesaw", "进攻方向", "退潮方向", "电风扇", "人气飙升"),
+            timeout_sec=15.0,
+            summarizer=lambda d: (
+                f"盘中定调：{(d.get('decision_playbook') or {}).get('stance', '')} · "
+                f"轮动：{(d.get('fan_rotation') or {}).get('regime', '')}"
+            ),
+        )
+    )
+
+    async def _get_post_market_sentiment_replay(c: AppContainer, args: dict[str, Any]) -> dict[str, Any]:
+        res = await c.sentiment_replay_engine.get_post_market_replay(
+            trade_date=args.get("trade_date"),
+            concept=str(args.get("concept") or ""),
+        )
+        return {
+            "trade_date": res.get("trade_date"),
+            "replay_theme": res.get("replay_theme"),
+            "sector_evolution": (res.get("sector_evolution") or [])[:8],
+            "takeover_events": (res.get("takeover_events") or [])[:5],
+            "resonance_events": (res.get("resonance_events") or [])[:6],
+            "panic_reversals": (res.get("panic_reversals") or [])[:5],
+            "abnormal_suppress_radar": (res.get("abnormal_suppress_radar") or [])[:8],
+            "lhb_seat_profiles": [
+                {
+                    "symbol": p["symbol"],
+                    "name": p["name"],
+                    "profile_tag": p["profile_tag"],
+                    "inst_net_yi": p["inst_net_yi"],
+                    "hot_money_net_yi": p["hot_money_net_yi"],
+                    "quant_buy_ratio_pct": p["quant_buy_ratio_pct"],
+                    "lhasa_buy_ratio_pct": p["lhasa_buy_ratio_pct"],
+                    "risk_flags": p["risk_flags"],
+                }
+                for p in (res.get("lhb_seat_profiles") or [])[:8]
+            ],
+            "high_recognition_watch_pool": (res.get("high_recognition_watch_pool") or [])[:6],
+        }
+
+    registry.register(
+        ToolDefinition(
+            name="get_post_market_sentiment_replay",
+            label="盘后分时联动复盘、卡位共振、席位画像与次日三情景剧本",
+            category="short_term",
+            description=(
+                "复盘指定交易日板块全天四时段强弱（主升/分歧回流/一日游/退潮）、个股卡位、共振带动、"
+                "恐慌反核大长腿、3/10/30日压异动控盘、龙虎榜席位画像（游资/机构/量化/拉萨占比）"
+                "以及六维高辨识度重点观察股与次日强/分歧/弱三情景推演剧本。"
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "trade_date": {"type": "string", "description": "交易日 YYYY-MM-DD，默认最近有效交易日"},
+                    "concept": {"type": "string", "description": "可选指定主线题材名称"},
+                },
+            },
+            handler=_get_post_market_sentiment_replay,
+            pages=("review", "sentiment", "linkage"),
+            tags=("post_replay", "takeover", "卡位", "共振", "压异动", "席位画像", "辨识度", "次日剧本"),
+            timeout_sec=20.0,
+            summarizer=lambda d: (
+                f"{d.get('trade_date', '')} 盘后复盘：卡位 {len(d.get('takeover_events') or [])} 起 · "
+                f"核心观察池 {len(d.get('high_recognition_watch_pool') or [])} 只"
+            ),
+        )
+    )

@@ -58,6 +58,22 @@ class JournalCreateRequest(BaseModel):
     next_plan: str = ""
 
 
+class LhbBranchLabelUpsertRequest(BaseModel):
+    """用户在线新增/编辑龙虎榜营业部标签请求体。"""
+
+    branch_keyword: str = Field(..., min_length=2, max_length=120)
+    seat_category: Literal[
+        "locked_hot_money",
+        "pioneer_hot_money",
+        "quant_hf",
+        "lhasa_retail",
+        "institution",
+        "normal_branch",
+    ] = "locked_hot_money"
+    seat_label: str = Field(..., min_length=1, max_length=60)
+    note: str = Field("", max_length=180)
+
+
 @router.get("/auction")
 async def get_auction_radar() -> dict[str, Any]:
     """获取 09:15-09:20 试盘 vs 09:20-09:25 定盘集合竞价全景雷达。"""
@@ -258,3 +274,120 @@ async def remove_journal_entry(entry_id: int) -> dict[str, Any]:
     if not ok:
         raise HTTPException(status_code=404, detail="未找到该交易日志记录")
     return {"deleted": True, "id": entry_id}
+
+
+@router.get("/post-replay")
+async def get_post_market_replay(
+    trade_date: str | None = Query(None, description="交易日 YYYY-MM-DD，默认当前有效交易日"),
+    concept: str = Query("", description="可选：指定分时联动回放的主线概念名称"),
+) -> dict[str, Any]:
+    """盘后分时联动复盘（板块四时段强弱、卡位与共振带动、恐慌反核、压异动雷达、龙虎榜席位画像、六维高辨识度核心观察池与次日三情景剧本）。"""
+    c = get_container()
+    try:
+        return await c.sentiment_replay_engine.get_post_market_replay(
+            trade_date=trade_date, concept=concept
+        )
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/post-replay/archive-1m")
+async def trigger_eod_focus_1m_archive(
+    trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD"),
+) -> dict[str, Any]:
+    """手动触发盘后核心梯队 1m 分时归档与全市场历史涨停股性基因刷新。"""
+    c = get_container()
+    bars_res = await c.sentiment_replay_engine.archive_eod_focus_1m_bars(trade_date_str=trade_date)
+    gene_res = await c.sentiment_replay_engine.compute_and_persist_stock_genes()
+    return {"archive": bars_res, "genes": gene_res}
+
+
+@router.get("/hot-rank")
+async def get_hot_rank_snapshot(
+    trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD"),
+    limit: int = Query(50, ge=10, le=100, description="返回人气榜数量"),
+) -> dict[str, Any]:
+    """获取东方财富全网个股人气榜与排名飙升快照。"""
+    c = get_container()
+    if trade_date:
+        rows = await c.lake.run_async(c.lake.get_hot_rank_daily, trade_date, limit)
+    else:
+        rows = await c.sector_linkage_engine.sync_hot_rank(force=False)
+        rows = rows[:limit]
+    surges = sorted(
+        [r for r in rows if int(r.get("rank_change") or 0) > 0],
+        key=lambda r: (int(r.get("rank_change") or 0), -int(r.get("rank") or 999)),
+        reverse=True,
+    )[:20]
+    return {"items": rows, "surges": surges, "count": len(rows)}
+
+
+@router.get("/lhb-seats")
+async def get_lhb_seat_profiles(
+    trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD"),
+) -> dict[str, Any]:
+    """获取龙虎榜前五买卖营业部动态穿透画像（融合近一月真实胜率统计 + 用户自定义标签 + 做T/量化行为指纹）。"""
+    c = get_container()
+    try:
+        sl = await c.short_term_engine.get_sentiment_and_ladder(exclude_st=True)
+        lhb_list = sl.get("dragon_tiger") or []
+        lhb_dt = trade_date or str(sl.get("lhb_trade_date") or sl.get("lhb_as_of") or "")
+        profiles = await c.sentiment_replay_engine.sync_and_profile_lhb_seats(
+            lhb_list, lhb_dt, max_stocks=15
+        )
+        return {
+            "trade_date": lhb_dt,
+            "count": len(profiles),
+            "profiles": list(profiles.values()),
+        }
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.get("/lhb-branches/stats")
+async def get_lhb_branch_stats(
+    limit: int = Query(80, ge=10, le=300, description="返回活跃营业部数量"),
+) -> dict[str, Any]:
+    """查询本地已同步的活跃营业部近一月真实上榜次数、买入体量与买后 1/3 日胜率库。"""
+    c = get_container()
+    items = await c.sentiment_replay_engine.list_branch_stats(limit=limit)
+    return {"count": len(items), "items": items}
+
+
+@router.post("/lhb-branches/sync")
+async def sync_lhb_branch_stats(
+    period: Literal["近一月", "近三月", "近六月", "近一年"] = Query("近一月"),
+) -> dict[str, Any]:
+    """手动同步东方财富最新活跃营业部胜率与交易统计库，实时更新动态席位画像。"""
+    c = get_container()
+    return await c.sentiment_replay_engine.sync_active_branch_stats(period=period)
+
+
+@router.get("/lhb-branches/labels")
+async def list_lhb_branch_labels() -> dict[str, Any]:
+    """列出可在线编辑的龙虎榜席位标签映射库（替代静态硬编码）。"""
+    c = get_container()
+    items = await c.sentiment_replay_engine.list_branch_labels()
+    return {"count": len(items), "items": items}
+
+
+@router.post("/lhb-branches/labels")
+async def upsert_lhb_branch_label(req: LhbBranchLabelUpsertRequest) -> dict[str, Any]:
+    """在线新增或修改任意新晋游资/换马甲/量化席位标签，保存后实时生效。"""
+    c = get_container()
+    return await c.sentiment_replay_engine.upsert_branch_label(
+        branch_keyword=req.branch_keyword,
+        seat_category=req.seat_category,
+        seat_label=req.seat_label,
+        note=req.note,
+    )
+
+
+@router.delete("/lhb-branches/labels/{label_id}")
+async def delete_lhb_branch_label(label_id: int) -> dict[str, Any]:
+    """删除一条龙虎榜席位自定义标签。"""
+    c = get_container()
+    ok = await c.sentiment_replay_engine.delete_branch_label(label_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到目标席位标签")
+    return {"deleted": True, "id": label_id}

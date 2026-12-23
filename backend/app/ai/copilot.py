@@ -58,6 +58,9 @@ _TOOL_UNSUPPORTED_MARKERS = (
 
 # 智能降级预取的中文意图关键词映射
 _INTENT_KEYWORDS: list[tuple[tuple[str, ...], str]] = [
+    (("诱多", "出货", "带动性", "中军", "20cm", "套利", "补涨", "同板块对比", "联动分时"), "get_sector_linkage_compare"),
+    (("进攻方向", "退潮方向", "跷跷板", "电风扇", "负反馈", "人气榜", "人气飙升"), "get_intraday_sector_radar"),
+    (("卡位", "共振带动", "压异动", "次日剧本", "辨识度", "席位画像", "量化席位", "拉萨"), "get_post_market_sentiment_replay"),
     (("连板", "涨停", "跌停", "炸板", "天梯", "情绪", "龙头", "龙虎榜", "晋级率", "高标", "打板", "接力"), "get_sentiment_cycle"),
     (("竞价", "弱转强", "核按钮", "试盘", "定盘", "抢筹"), "get_auction_radar"),
     (("盘前", "隔夜", "作战图", "开盘基调"), "get_pre_market_plan"),

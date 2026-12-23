@@ -3800,13 +3800,19 @@ class ShortTermEngine:
         lhb_data = lhb_raw.get("data") or {}
         lhb_date = str(lhb_data.get("trade_date") or "")
         dragon_tiger: list[dict[str, Any]] = []
-        seen_lhb: set[tuple[str, int]] = set()
+        by_sym_idx: dict[str, int] = {}
         for it in (lhb_data.get("stock_items") or []):
             sym = str(it.get("thscode") or "").strip()
             rng_days = int(it.get("range_days") or 1)
-            if not sym or (sym, rng_days) in seen_lhb:
+            if not sym:
                 continue
-            seen_lhb.add((sym, rng_days))
+            reason_tag = f"{rng_days}日榜"
+            # 同股同日因 1日/3日等多原因上榜时合并为单卡并汇总原因，消除重复卡片与重复席位
+            if sym in by_sym_idx:
+                exist = dragon_tiger[by_sym_idx[sym]]
+                if reason_tag not in exist["reason"]:
+                    exist["reason"] = f"{exist['reason']} + {reason_tag}"
+                continue
             if len(dragon_tiger) >= 18:
                 break
             cn_name = str(it.get("name") or "").strip() or name_map.get(sym, sym)
@@ -3826,6 +3832,7 @@ class ShortTermEngine:
                 if net_v > 0
                 else "多空分歧"
             )
+            by_sym_idx[sym] = len(dragon_tiger)
             dragon_tiger.append(
                 {
                     "symbol": sym,
@@ -3833,7 +3840,7 @@ class ShortTermEngine:
                     "theme": concepts[0] if concepts else ind_map.get(sym, "龙虎榜"),
                     "price": 0.0,
                     "pct_chg": round(float(it.get("change") or 0.0) * 100.0, 2),
-                    "reason": f"{int(it.get('range_days') or 1)}日龙虎榜（{lhb_date}）",
+                    "reason": f"{reason_tag}（{lhb_date}）",
                     "buy_amount": buy_v,
                     "sell_amount": sell_v,
                     "net_amount": net_v,

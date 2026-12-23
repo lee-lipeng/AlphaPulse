@@ -454,15 +454,22 @@ class SinaQuoteProvider(BaseDataProvider):
                     raw_avg_chg = _to_opt_f(r.get("avg_changeratio"))
                     if raw_avg_chg is None:
                         raw_avg_chg = _to_opt_f(r.get("changeratio"))
+                    raw_leader = str(r.get("ts_name") or "—").strip()
+                    raw_leader_pct = round(_to_f(r.get("ts_changeratio")) * 100.0, 2)
+                    # 过滤已退市标的混入领涨锚（如「退市新亿 0.00%」）
+                    if "退市" in raw_leader or raw_leader.endswith("退"):
+                        raw_leader = "—"
+                        raw_leader_pct = 0.0
                     sector_flows.append(
                         {
                             "theme": str(r.get("name") or "").strip(),
+                            "sector_type": "industry",
                             "avg_pct_chg": round(raw_avg_chg * 100.0, 2) if raw_avg_chg is not None else None,
                             "main_net_inflow": round(net_v, 2),
                             "main_net_ratio": ratio_pct,
                             "total_amount": round(tot_v, 2),
-                            "leader_name": str(r.get("ts_name") or "—").strip(),
-                            "leader_pct": round(_to_f(r.get("ts_changeratio")) * 100.0, 2),
+                            "leader_name": raw_leader,
+                            "leader_pct": raw_leader_pct,
                         }
                     )
                 sector_flows.sort(key=lambda x: x["main_net_inflow"], reverse=True)
@@ -538,6 +545,69 @@ class SinaQuoteProvider(BaseDataProvider):
                     }
                 )
         return sector_flows, stock_flows
+
+    async def fetch_concept_capital_flows_fast(self, limit: int = 80) -> list[dict[str, Any]]:
+        """调用新浪 MoneyFlow 概念板块接口（fenlei=1）作为东财冷却时的真实概念资金流备源。"""
+        from app.engines.universe import is_noise_concept
+
+        bk_url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk"
+        in_r, out_r = await asyncio.gather(
+            self._client.get(
+                bk_url,
+                params={"page": "1", "num": "60", "sort": "netamount", "asc": "0", "fenlei": "1"},
+                timeout=3.5,
+            ),
+            self._client.get(
+                bk_url,
+                params={"page": "1", "num": "40", "sort": "netamount", "asc": "1", "fenlei": "1"},
+                timeout=3.5,
+            ),
+            return_exceptions=True,
+        )
+        by_theme: dict[str, dict[str, Any]] = {}
+        for resp in (in_r, out_r):
+            if isinstance(resp, BaseException) or resp.status_code != 200:
+                continue
+            try:
+                rows = resp.json()
+            except ValueError:
+                continue
+            if not isinstance(rows, list):
+                continue
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                name = str(r.get("name") or "").strip()
+                if not name or is_noise_concept(name):
+                    continue
+                net_v = _to_f(r.get("netamount"))
+                in_v = _to_f(r.get("inamount"))
+                out_v = _to_f(r.get("outamount"))
+                tot_v = _to_f(r.get("turnover")) or max(1.0, in_v + out_v)
+                ratio_pct = round(_to_f(r.get("ratioamount")) * 100.0, 2)
+                raw_avg_chg = _to_opt_f(r.get("avg_changeratio"))
+                if raw_avg_chg is None:
+                    raw_avg_chg = _to_opt_f(r.get("changeratio"))
+                raw_leader = str(r.get("ts_name") or "—").strip()
+                raw_leader_pct = round(_to_f(r.get("ts_changeratio")) * 100.0, 2)
+                if "退市" in raw_leader or raw_leader.endswith("退"):
+                    raw_leader = "—"
+                    raw_leader_pct = 0.0
+                row_cf = {
+                    "theme": name,
+                    "sector_type": "concept",
+                    "avg_pct_chg": round(raw_avg_chg * 100.0, 2) if raw_avg_chg is not None else 0.0,
+                    "main_net_inflow": round(net_v, 2),
+                    "main_net_ratio": ratio_pct,
+                    "total_amount": round(tot_v, 2),
+                    "leader_name": raw_leader,
+                    "leader_pct": raw_leader_pct,
+                }
+                prev = by_theme.get(name)
+                if prev is None or abs(net_v) > abs(prev["main_net_inflow"]):
+                    by_theme[name] = row_cf
+        ordered = sorted(by_theme.values(), key=lambda x: x["main_net_inflow"], reverse=True)
+        return ordered[: max(limit, 60)]
 
     async def close(self) -> None:
         await self._client.aclose()

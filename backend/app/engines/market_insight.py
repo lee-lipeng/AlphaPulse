@@ -704,7 +704,7 @@ async def build_deep_market_insight(
                 "category": "大盘趋势与量价",
                 "title": f"{sh_m['trend_phase']} · {sh_m['vol_price_label']}",
                 "verdict": f"上证 {streak_txt}（近5日 {sh_m['ret_5d']:+.2f}% / 近20日 {sh_m['ret_20d']:+.2f}%），距20日线 {sh_m['dist_ma20_pct']:+.2f}%。",
-                "evidence": f"{sh_m['vol_price_note']}{style_extra}。",
+                "evidence": f"{sh_m['vol_price_note'].rstrip('。；')}{style_extra}。",
                 "action_hint": (
                     "趋势与量能共振向好，回踩5日/10日线分歧可积极参与主线核心。"
                     if idx_tone == "up"

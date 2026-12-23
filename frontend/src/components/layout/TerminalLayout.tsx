@@ -21,6 +21,7 @@ import {
   type DesktopBackendStatus,
 } from "../../lib/env";
 import { hasActiveOverlay } from "../../stores/overlayStack";
+import { useLinkageDrawer } from "../../stores/linkageDrawer";
 import { useQuickPeek } from "../../stores/quickPeek";
 import { useRecents } from "../../stores/recents";
 import { applyDensity, applyTheme, useSettings } from "../../stores/settings";
@@ -38,6 +39,9 @@ const CopilotDrawer = lazy(() =>
 );
 const StockQuickPeekModal = lazy(() =>
   import("../modals/StockQuickPeekModal").then((m) => ({ default: m.StockQuickPeekModal }))
+);
+const SectorLinkageDrawer = lazy(() =>
+  import("../modals/SectorLinkageDrawer").then((m) => ({ default: m.SectorLinkageDrawer }))
 );
 const CommandPalette = lazy(() =>
   import("./CommandPalette").then((m) => ({ default: m.CommandPalette }))
@@ -64,6 +68,7 @@ export function TerminalLayout() {
   const customQuoteColors = useSettings((s) => s.customQuoteColors);
   const recordRoute = useRecents((s) => s.recordRoute);
   const peekOpen = useQuickPeek((s) => s.open);
+  const linkageOpen = useLinkageDrawer((s) => s.open);
 
   const mainRef = useRef<HTMLElement | null>(null);
   const scrollPositionsRef = useRef<Map<string, number>>(new Map());
@@ -506,6 +511,14 @@ export function TerminalLayout() {
         <ErrorBoundary resetKey="stock-quick-peek">
           <Suspense fallback={null}>
             <StockQuickPeekModal />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+
+      {linkageOpen && (
+        <ErrorBoundary resetKey="sector-linkage-drawer">
+          <Suspense fallback={null}>
+            <SectorLinkageDrawer />
           </Suspense>
         </ErrorBoundary>
       )}

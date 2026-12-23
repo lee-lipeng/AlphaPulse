@@ -57,8 +57,15 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
         "page_id": "anomaly",
         "label": "资金异动",
         "route": "/anomaly",
-        "tools": ["get_anomaly_and_capital", "get_intraday_strategies"],
-        "description": "两市成交额与预测、后北向两融/汇率宏观资金、板块共振、异动流与板块/个股主力净流入流出榜",
+        "tools": ["get_anomaly_and_capital", "get_intraday_strategies", "get_intraday_sector_radar", "get_sector_linkage_compare"],
+        "description": "两市成交额与预测、后北向两融/汇率宏观资金、板块共振、异动流、板块进攻退潮双翼与五类角色分时联动对比",
+    },
+    "linkage": {
+        "page_id": "linkage",
+        "label": "短线联动",
+        "route": "/linkage",
+        "tools": ["get_intraday_sector_radar", "get_sector_linkage_compare", "get_sentiment_cycle"],
+        "description": "盘中板块强度分时赛跑、资金进攻与退潮双翼雷达、电风扇轮动与跷跷板监测、五类核心角色同步分时对比、防拉高诱多诊断、负反馈墙与全网人气飙升榜",
     },
     "sentiment": {
         "page_id": "sentiment",
@@ -144,12 +151,13 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
         "route": "/review",
         "tools": [
             "get_daily_review",
+            "get_post_market_sentiment_replay",
             "get_deep_market_insight",
             "get_portfolio_performance_analytics",
             "get_sentiment_cycle",
             "get_anomaly_and_capital",
         ],
-        "description": "指定交易日大盘量能、情绪、主线板块、连板总结、龙虎榜、次日锚定观察池、模拟账户净值曲线与MAE/MFE交易行为错题归因",
+        "description": "指定交易日大盘量能、情绪、板块四时段强弱/卡位/共振分时复盘、龙虎榜席位画像、压异动雷达、六维核心观察池与次日三情景剧本、模拟账户净值曲线与MAE/MFE交易行为错题归因",
     },
     "notifications": {
         "page_id": "notifications",

@@ -660,7 +660,7 @@ async def test_portfolio_backtest_engine_t1_and_lake_health(tmp_path: Path) -> N
 
         # 验证数据湖健康体检与主力资金批量聚合
         health = lake.get_health_dashboard()
-        assert len(health["tables"]) == 14
+        assert len(health["tables"]) == 19
         assert health["total_symbols"] == 15
         assert health["mature_symbols_120d"] == 15
         assert health["mature_ratio_pct"] == 100.0
@@ -859,4 +859,4 @@ def test_v4_ai_tools_and_page_mapping_registered() -> None:
         "get_data_lake_health",
     ):
         assert tool_name in names, f"缺少 V4 工具: {tool_name}"
-    assert len(PAGE_TOOL_MAPPING) == 16
+    assert len(PAGE_TOOL_MAPPING) == 17
