@@ -43,7 +43,9 @@ function TechnicalWorkspace(props: Parameters<typeof useTechnicalWorkspaceState>
     <div className="space-y-3">{renderToolbar(state)}<div className="grid grid-cols-1 gap-4 @[860px]/main:grid-cols-12">
         <div
           className={`min-w-0 space-y-4 ${
-            inspectorOpen ? "@[860px]/main:col-span-8" : "@[860px]/main:col-span-12"
+            inspectorOpen
+              ? "@[860px]/main:col-span-8 @[1600px]/main:col-span-9"
+              : "@[860px]/main:col-span-12"
           }`}
         >{renderPriceCharts(state)}{renderOrderBook(state)}{data && (
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -297,7 +299,7 @@ function TechnicalWorkspace(props: Parameters<typeof useTechnicalWorkspaceState>
 
         {/* 右侧可折叠双模决策研判栏：历史相似 K 线量化扇形 + AI 深度诊股 */}
         {inspectorOpen && (
-          <div className="flex min-h-[480px] min-w-0 flex-col gap-2.5 @[860px]/main:sticky @[860px]/main:top-0 @[860px]/main:col-span-4 @[860px]/main:h-[calc(100vh-7.5rem)]">
+          <div className="flex min-h-[480px] min-w-0 flex-col gap-2.5 @[860px]/main:sticky @[860px]/main:top-0 @[860px]/main:col-span-4 @[860px]/main:h-[calc(100vh-7.5rem)] @[1600px]/main:col-span-3">
             <div className="panel flex items-center justify-between gap-2 px-3 py-2">
               <Segmented<"rhymes" | "ai">
                 size="sm"

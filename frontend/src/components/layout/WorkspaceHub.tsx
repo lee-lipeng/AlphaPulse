@@ -123,7 +123,7 @@ export function WorkspaceHub({
       <div
         role="tablist"
         aria-label="工作台视图切换"
-        className="hub-tabbar sticky -top-4 z-10 -mx-3 -mt-4 mb-1 flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2 backdrop-blur-md sm:-mx-6 sm:px-6"
+        className="hub-tabbar sticky -top-4 z-10 -mx-3 -mt-4 mb-1 flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2 backdrop-blur-md sm:-mx-6 sm:px-6 2xl:-mx-7 2xl:px-7"
         style={{ background: "color-mix(in srgb, var(--color-canvas) 78%, transparent)" }}
       >
         <div className="flex flex-wrap items-center gap-4">

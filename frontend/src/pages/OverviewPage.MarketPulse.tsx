@@ -331,7 +331,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                                   )}
                                 </div>
                                 {row.note && (
-                                  <div className="max-w-[240px] truncate text-2xs text-faint" title={row.note}>
+                                  <div className="max-w-[240px] truncate text-2xs text-faint @[1080px]:max-w-[420px]" title={row.note}>
                                     {row.note}
                                   </div>
                                 )}

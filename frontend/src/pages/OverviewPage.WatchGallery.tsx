@@ -231,7 +231,7 @@ export function WatchlistGalleryGrid({
   return (
     <div
       data-peek-group="watchlist-gallery"
-      className="grid grid-cols-1 gap-2.5 p-3 @[520px]:grid-cols-2 @[820px]:grid-cols-3"
+      className="grid grid-cols-1 gap-2.5 p-3 @[520px]:grid-cols-2 @[820px]:grid-cols-3 @[1140px]:grid-cols-4"
     >
       {rows.map((row) => {
         const q = row.quote;

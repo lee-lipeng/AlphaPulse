@@ -457,9 +457,9 @@ export function TerminalLayout() {
           onScroll={(e) => {
             scrollPositionsRef.current.set(location.key, e.currentTarget.scrollTop);
           }}
-          className="@container/main main-scroll-shell min-w-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+          className="@container/main main-scroll-shell min-w-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6 2xl:px-7"
         >
-          <div className="mx-auto w-full max-w-[1460px]">
+          <div className="mx-auto w-full max-w-[2400px]">
             <ErrorBoundary resetKey={location.pathname}>
               <Outlet />
             </ErrorBoundary>
