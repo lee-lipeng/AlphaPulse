@@ -466,13 +466,15 @@ fn wait_managed_backend_ready(app: &AppHandle, timeout: Duration) -> (bool, bool
         }
         let exited = app
             .try_state::<BackendState>()
-            .and_then(|s| s.child.lock().ok().map(|mut guard| {
-                if let Some(child) = guard.as_mut() {
-                    matches!(child.try_wait(), Ok(Some(_)))
-                } else {
-                    true
-                }
-            }))
+            .and_then(|s| {
+                s.child.lock().ok().map(|mut guard| {
+                    if let Some(child) = guard.as_mut() {
+                        matches!(child.try_wait(), Ok(Some(_)))
+                    } else {
+                        true
+                    }
+                })
+            })
             .unwrap_or(false);
         if exited {
             if let Some(state) = app.try_state::<BackendState>() {
@@ -729,12 +731,18 @@ fn window_close(window: tauri::Window) {
 
 fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let item_show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
-    let item_overview = MenuItem::with_id(app, "nav_overview", "行情首页", true, None::<&str>)?;
-    let item_intraday = MenuItem::with_id(app, "nav_intraday", "盘中机会", true, None::<&str>)?;
+    let item_overview = MenuItem::with_id(app, "nav_overview", "市场总览", true, None::<&str>)?;
+    let item_intraday = MenuItem::with_id(app, "nav_intraday", "盘中实战", true, None::<&str>)?;
     let item_auction = MenuItem::with_id(app, "nav_auction", "集合竞价", true, None::<&str>)?;
-    let item_review = MenuItem::with_id(app, "nav_review", "每日复盘", true, None::<&str>)?;
+    let item_review = MenuItem::with_id(app, "nav_review", "复盘进化", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let item_restart = MenuItem::with_id(app, "restart_backend", "重启本地后端服务", true, None::<&str>)?;
+    let item_restart = MenuItem::with_id(
+        app,
+        "restart_backend",
+        "重启本地后端服务",
+        true,
+        None::<&str>,
+    )?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let item_quit = MenuItem::with_id(app, "quit", "彻底退出 AlphaPulse", true, None::<&str>)?;
 
@@ -822,13 +830,14 @@ pub fn try_handle_cli_maintenance() -> Option<i32> {
         i += 1;
     }
 
-    let target_dir = match target_override.or_else(|| runtime_bundle::default_preinstalled_runtime_dir().ok()) {
-        Some(dir) => dir,
-        None => {
-            append_host_log("维护命令失败：无法解析目标运行时目录");
-            return Some(1);
-        }
-    };
+    let target_dir =
+        match target_override.or_else(|| runtime_bundle::default_preinstalled_runtime_dir().ok()) {
+            Some(dir) => dir,
+            None => {
+                append_host_log("维护命令失败：无法解析目标运行时目录");
+                return Some(1);
+            }
+        };
 
     if is_prepare {
         let Some(locator) = runtime_bundle::locate_bundled_runtime(None) else {
@@ -861,7 +870,10 @@ pub fn try_handle_cli_maintenance() -> Option<i32> {
     if is_cleanup {
         return match runtime_bundle::cleanup_runtime_dir(&target_dir) {
             Ok(()) => {
-                append_host_log(&format!("卸载期已清理预解压运行时: {}", target_dir.display()));
+                append_host_log(&format!(
+                    "卸载期已清理预解压运行时: {}",
+                    target_dir.display()
+                ));
                 Some(0)
             }
             Err(err) => {

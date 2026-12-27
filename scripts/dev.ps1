@@ -29,6 +29,6 @@ try {
     Pop-Location
 }
 
-Write-Host "[AlphaPulse] 启动后端 (http://127.0.0.1:18000) 与前端看板 (http://127.0.0.1:15173)..." -ForegroundColor Green
+Write-Host "[AlphaPulse] 启动后端与前端看板，请以服务输出的地址为准..." -ForegroundColor Green
 Start-Process pwsh -ArgumentList "-NoExit", "-Command", "Set-Location '$RepoRoot\backend'; uv run alphapulse --reload"
 Start-Process pwsh -ArgumentList "-NoExit", "-Command", "Set-Location '$RepoRoot\frontend'; if (Get-Command fnm -ErrorAction SilentlyContinue) { fnm env --shell powershell | Out-String | Invoke-Expression; fnm use }; npm run dev"

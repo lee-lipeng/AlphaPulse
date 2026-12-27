@@ -13,7 +13,7 @@ if command -v fnm >/dev/null 2>&1; then
 fi
 (cd "$REPO_ROOT/frontend" && { command -v fnm >/dev/null 2>&1 && fnm use --install-if-missing || true; } && { [ -d node_modules ] || npm ci; })
 
-echo "[AlphaPulse] 启动后端 (18000) 与前端看板 (15173)..."
+echo "[AlphaPulse] 启动后端与前端看板，请以服务输出的地址为准..."
 (cd "$REPO_ROOT/backend" && uv run alphapulse --reload) &
 BACK_PID=$!
 trap 'kill $BACK_PID 2>/dev/null || true' EXIT

@@ -92,6 +92,7 @@ def _run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None 
         env=env,
         text=True,
         capture_output=True,
+        check=False,  # 下方汇总退出码和标准错误，给出具体失败命令。
         encoding="utf-8",
         errors="replace",
     )

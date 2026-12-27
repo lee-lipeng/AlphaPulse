@@ -63,7 +63,9 @@ fn manifest_search_dirs(resource_dir: Option<&Path>) -> Vec<PathBuf> {
 }
 
 /// 读取安装包资源目录中的内置运行时清单（即使归档已被安装器预解压并清理后仍可校验版本指纹）。
-pub fn locate_bundled_manifest(resource_dir: Option<&Path>) -> Option<(PathBuf, BundledRuntimeManifest)> {
+pub fn locate_bundled_manifest(
+    resource_dir: Option<&Path>,
+) -> Option<(PathBuf, BundledRuntimeManifest)> {
     for dir in manifest_search_dirs(resource_dir) {
         let manifest_path = dir.join(MANIFEST_FILENAME);
         if !manifest_path.is_file() {
@@ -739,11 +741,8 @@ fn extract_tar_stream<R: Read>(reader: &mut R, dest_dir: &Path) -> io::Result<()
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let perm = fs::Permissions::from_mode(if mode & 0o111 != 0 {
-                        0o755
-                    } else {
-                        0o644
-                    });
+                    let perm =
+                        fs::Permissions::from_mode(if mode & 0o111 != 0 { 0o755 } else { 0o644 });
                     let _ = fs::set_permissions(&target, perm);
                 }
                 #[cfg(not(unix))]
@@ -836,7 +835,10 @@ mod tests {
         fs::write(&archive, &gz_bytes).unwrap();
 
         extract_and_verify_tar_gz(&archive, &out_dir, &sha_hex).unwrap();
-        assert_eq!(fs::read(out_dir.join("python.exe")).unwrap(), b"stub-python");
+        assert_eq!(
+            fs::read(out_dir.join("python.exe")).unwrap(),
+            b"stub-python"
+        );
         assert_eq!(fs::read(out_dir.join(&long_path)).unwrap(), b"hello-pax");
 
         // 篡改期望哈希必须拒绝
@@ -929,7 +931,10 @@ mod tests {
             .expect("真实内置后端归档校验与解包失败");
         let elapsed = started.elapsed();
         let python_exe = out_dir.join(&manifest.python_relpath);
-        assert!(python_exe.is_file(), "解包后缺少 Python 入口: {python_exe:?}");
+        assert!(
+            python_exe.is_file(),
+            "解包后缺少 Python 入口: {python_exe:?}"
+        );
         println!(
             "REAL_EXTRACT_OK elapsed={:.2}s python={}",
             elapsed.as_secs_f64(),
