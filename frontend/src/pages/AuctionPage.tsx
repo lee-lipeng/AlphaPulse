@@ -5,9 +5,7 @@
  * - 全表格支持键盘 ↑/↓/Enter 行导航与列头排序记忆。
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { Activity, X } from "lucide-react";
 import {
   AutoRefreshControl,
   DataState,
@@ -18,109 +16,18 @@ import {
   SkeletonMetrics,
   SortableTh,
   interactiveRowProps,
-  useTableSort,
 } from "../components/ui/primitives";
 import { PreMarketBattlePlanPanel } from "../components/widgets/PreMarketBattlePlanPanel";
-import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
-import { api } from "../lib/api";
-import {
-  computeSessionCountdown,
-  formatAmount,
-  formatPct,
-  formatPrice,
-  formatSessionLabel,
-  trendClass,
-} from "../lib/format";
-import type { AuctionStockItem } from "../types/market";
-
-type TabKey = "volume_burst" | "weak_to_strong" | "rush_buy" | "nuclear_drop";
-type AuctionSortField = "open_pct" | "slope" | "ratio_prev" | "auction_amount" | "current_pct";
-
-/** 独立 1s 倒计时叶组件：隔离竞价每秒重绘，避免整张集合竞价大表每秒重渲染 */
-function AuctionCountdownBadge({ session }: { session: string }) {
-  const [nowMs, setNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!session.startsWith("auction") && session !== "pre_market") return;
-    const t = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, [session]);
-
-  const countdown = computeSessionCountdown(session, nowMs);
-  if (!countdown) return null;
-  return (
-    <span className="num rounded-[2px] border border-accent bg-accent-deep px-2 py-0.5 text-xs font-medium text-accent-strong">
-      {countdown.label}
-    </span>
-  );
-}
+import { formatAmount, formatPct, formatPrice, formatSessionLabel, trendClass } from "../lib/format";
+import { type TabKey, AuctionCountdownBadge, AuctionCurveEChart, AuctionMiniTrajectory } from "./AuctionPage.state";
+import { useAuctionPageState } from "./AuctionPage.state";
 
 export function AuctionPage() {
-  const navigate = useNavigate();
-  const [tab, setTab] = useState<TabKey>("volume_burst");
-  const [freshSymbols, setFreshSymbols] = useState<Set<string>>(new Set());
-  const prevSymbolsRef = useRef<Set<string> | null>(null);
-
-  const prelimPolicy = useRefreshPolicy("auction");
-  const auctionQuery = useQuery({
-    queryKey: ["auction-analysis"],
-    queryFn: ({ signal }) => api.getAuctionAnalysis({ signal }),
-    refetchInterval: prelimPolicy.intervalMs,
-    placeholderData: keepPreviousData,
-  });
-
-  const data = auctionQuery.data;
-  const session = data?.session || "closed";
-
-  const rows = data?.tabs[tab] || [];
-  const bm = data?.benchmark;
-
-  // 识别盘中轮询新上榜标的并保持 5 秒「新」角标提示
-  useEffect(() => {
-    if (!data) return;
-    const allCurrent = new Set<string>();
-    Object.values(data.tabs).forEach((list) => list.forEach((item) => allCurrent.add(item.symbol)));
-    if (prevSymbolsRef.current === null) {
-      prevSymbolsRef.current = allCurrent;
-      return;
-    }
-    const added = new Set<string>();
-    for (const sym of allCurrent) {
-      if (!prevSymbolsRef.current.has(sym)) added.add(sym);
-    }
-    prevSymbolsRef.current = allCurrent;
-    if (added.size > 0) {
-      setFreshSymbols(added);
-      const timer = window.setTimeout(() => setFreshSymbols(new Set()), 5000);
-      return () => window.clearTimeout(timer);
-    }
-  }, [data]);
-
-  const extractors = useMemo<
-    Record<AuctionSortField, (r: AuctionStockItem) => number | null | undefined>
-  >(
-    () => ({
-      open_pct: (r) => r.open_pct_0925,
-      slope: (r) => r.phase2_slope,
-      ratio_prev: (r) => r.auction_ratio_prev,
-      auction_amount: (r) => r.auction_amount,
-      current_pct: (r) => r.current_pct,
-    }),
-    []
-  );
-
-  const { sortedRows, sortKey, sortDir, toggleSort } = useTableSort(
-    rows,
-    extractors,
-    null,
-    "desc",
-    `auction-${tab}`
-  );
-
-  const maxRatioPrev = useMemo(
-    () => Math.max(1, ...rows.map((r) => r.auction_ratio_prev || 0)),
-    [rows]
-  );
+  const state = useAuctionPageState();
+  const { navigate, tab, setTab, selectedSector, setSelectedSector, freshSymbols, curveTarget, setCurveTarget,
+    auctionQuery, curveQuery, data, session, bm, sortedRows, sortKey, sortDir, toggleSort,
+    maxRatioPrev,
+  } = state;
 
   return (
     <div className="space-y-4">
@@ -156,7 +63,7 @@ export function AuctionPage() {
         skeleton={<SkeletonMetrics cols={6} />}
       >
         {data?.data_status === "partial" && data.status_note && (
-          <div className="rounded-[3px] border border-[var(--color-warn)] bg-panel px-3.5 py-2 text-xs text-warn">
+          <div className="rounded-sm border border-[var(--color-warn)] bg-panel px-3.5 py-2 text-xs text-warn">
             {data.status_note}
           </div>
         )}
@@ -204,11 +111,77 @@ export function AuctionPage() {
           </section>
         )}
 
+        {((data?.fuyao_benchmark?.length ?? 0) > 0 || (data?.fuyao_opportunities?.length ?? 0) > 0) && (
+          <section className="panel">
+            <div className="panel-head py-1.5">
+              <span className="panel-title">同花顺扶摇 · 短线风向标与官方竞价机会</span>
+              <span className="panel-meta">
+                风向标 {data?.fuyao_benchmark?.length ?? 0} 只 · 机会信号 {data?.fuyao_opportunities?.length ?? 0} 条
+              </span>
+            </div>
+            <div className="space-y-2 px-3.5 py-2 text-xs">
+              {(data?.fuyao_benchmark?.length ?? 0) > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-2xs font-medium text-muted">风向标：</span>
+                  {data!.fuyao_benchmark!.slice(0, 10).map((b) => (
+                    <button
+                      key={b.symbol}
+                      type="button"
+                      onClick={() => navigate(`/technical/${encodeURIComponent(b.symbol)}`)}
+                      className="inline-flex items-center gap-1 rounded-xs border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs hover:border-accent"
+                    >
+                      <span className="font-medium text-fg-strong">{b.name}</span>
+                      <span className={`num ${trendClass(b.auction_pct)}`}>{formatPct(b.auction_pct)}</span>
+                      {b.tags.slice(0, 2).map((t) => (
+                        <span key={t} className="text-2xs text-accent">#{t}</span>
+                      ))}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {(data?.fuyao_opportunities?.length ?? 0) > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-2xs font-medium text-muted">竞价机会：</span>
+                  {data!.fuyao_opportunities!.slice(0, 10).map((op, i) => (
+                    <button
+                      key={`${op.symbol}-${op.warn_type}-${i}`}
+                      type="button"
+                      onClick={() => navigate(`/technical/${encodeURIComponent(op.symbol)}`)}
+                      className="inline-flex items-center gap-1 rounded-xs border border-accent/40 bg-canvas px-1.5 py-0.5 text-2xs hover:border-accent"
+                      title={`${op.warn_time} ${op.warn_name} · 竞价额 ${formatAmount(op.bid_amount)}`}
+                    >
+                      <span className="text-accent">[{op.warn_name}]</span>
+                      <span className="font-medium text-fg-strong">{op.name}</span>
+                      {op.bid_change_pct != null && (
+                        <span className={`num ${trendClass(op.bid_change_pct)}`}>
+                          {formatPct(op.bid_change_pct)}
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
           {/* 左侧两阶段竞价异动榜单 */}
           <section className="panel xl:col-span-8">
             <div className="panel-head flex-wrap gap-2 py-1.5">
-              <span className="panel-title">两阶段竞价明细</span>
+              <div className="flex items-center gap-2">
+                <span className="panel-title">两阶段竞价明细</span>
+                {selectedSector && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSector(null)}
+                    className="inline-flex items-center gap-1 rounded-xs border border-accent bg-accent-deep/50 px-1.5 py-0.5 text-2xs font-medium text-accent-strong hover:bg-accent-deep"
+                    title="点击取消行业过滤，恢复展示全部标的"
+                  >
+                    行业：{selectedSector} ×
+                  </button>
+                )}
+              </div>
               <Segmented<TabKey>
                 size="sm"
                 ariaLabel="竞价信号分类"
@@ -236,7 +209,7 @@ export function AuctionPage() {
             </div>
 
             <div className="min-h-[380px] overflow-x-auto">
-              <table className="dt">
+              <table className="dt [&_th]:px-1.5 [&_td]:px-1.5">
                 <thead>
                   <tr>
                     <th>标的 / 题材</th>
@@ -248,46 +221,44 @@ export function AuctionPage() {
                       onToggle={toggleSort}
                     />
                     <SortableTh
-                      label="9:20斜率"
-                      field="slope"
-                      activeKey={sortKey}
-                      direction={sortDir}
-                      onToggle={toggleSort}
-                    />
-                    <SortableTh
-                      label="占昨量比"
-                      field="ratio_prev"
-                      activeKey={sortKey}
-                      direction={sortDir}
-                      onToggle={toggleSort}
-                    />
-                    <SortableTh
-                      label="竞价额"
-                      field="auction_amount"
-                      activeKey={sortKey}
-                      direction={sortDir}
-                      onToggle={toggleSort}
-                    />
-                    <SortableTh
-                      label="现价 / 涨幅"
+                      label="现价 / 承接"
                       field="current_pct"
                       activeKey={sortKey}
                       direction={sortDir}
                       onToggle={toggleSort}
                     />
-                    <th>定性</th>
+                    <SortableTh
+                      label="占昨比 / 竞价·未匹配"
+                      field="ratio_prev"
+                      activeKey={sortKey}
+                      direction={sortDir}
+                      onToggle={toggleSort}
+                    />
+                    <th className="sticky right-0 z-10 border-l border-line bg-panel text-right">
+                      定性 / 操作
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
                   {sortedRows.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-8 text-center text-faint">
+                      <td colSpan={5} className="py-8 text-center text-faint">
                         当前榜单暂无符合条件的竞价标的
                       </td>
                     </tr>
                   ) : (
                     sortedRows.map((r) => {
                       const isNew = freshSymbols.has(r.symbol);
+                      const postAuctionDelta =
+                        r.current_pct != null && r.open_pct_0925 != null
+                          ? Number((r.current_pct - r.open_pct_0925).toFixed(2))
+                          : null;
+                      const normCancel =
+                        r.cancel_rate_pct != null
+                          ? Math.abs(r.cancel_rate_pct) < 0.5
+                            ? 0
+                            : r.cancel_rate_pct
+                          : null;
                       return (
                         <tr
                           key={r.symbol}
@@ -296,18 +267,24 @@ export function AuctionPage() {
                           )}
                           className={`group cursor-pointer ${isNew ? "animate-tick-up" : ""}`}
                         >
-                          <td className="whitespace-nowrap">
-                            <div className="relative flex items-center gap-1.5">
+                          <td className="max-w-[112px] whitespace-nowrap">
+                            <div className="flex items-center gap-1">
                               {isNew && (
-                                <span className="rounded-[2px] bg-accent-deep px-1 text-2xs font-semibold text-accent-strong">
+                                <span className="shrink-0 rounded-xs bg-accent-deep px-1 text-2xs font-semibold text-accent-strong">
                                   新
                                 </span>
                               )}
-                              <div>
-                                <div className="font-medium leading-tight text-fg-strong">{r.name}</div>
-                                <div className="text-2xs leading-tight text-faint">{r.theme}</div>
+                              <div className="min-w-0">
+                                <div className="truncate font-medium leading-tight text-fg-strong">
+                                  {r.name}
+                                </div>
+                                <div className="truncate text-2xs leading-tight text-faint" title={`${r.symbol} · ${r.theme}`}>
+                                  {r.theme}
+                                  {r.fuyao_opportunities && r.fuyao_opportunities.length > 0 && (
+                                    <span className="ml-1 text-accent">· {r.fuyao_opportunities[0]}</span>
+                                  )}
+                                </div>
                               </div>
-                              <QuickSymActions symbol={r.symbol} overlay />
                             </div>
                           </td>
                           <td
@@ -318,29 +295,54 @@ export function AuctionPage() {
                                 : undefined
                             }
                           >
-                            {r.trial_pct_0919 != null ? (
-                              <span className={trendClass(r.trial_pct_0919)}>
-                                {formatPct(r.trial_pct_0919)}
+                            <div>
+                              {r.trial_pct_0919 != null ? (
+                                <span className={trendClass(r.trial_pct_0919)}>
+                                  {formatPct(r.trial_pct_0919)}
+                                </span>
+                              ) : (
+                                <span className="text-faint">—</span>
+                              )}
+                              <span className="mx-0.5 text-faint">→</span>
+                              <span className={`font-medium ${trendClass(r.open_pct_0925)}`}>
+                                {formatPct(r.open_pct_0925)}
                               </span>
-                            ) : (
-                              <span className="text-faint">—</span>
-                            )}
-                            <span className="mx-1 text-faint">→</span>
-                            <span className={`font-medium ${trendClass(r.open_pct_0925)}`}>
-                              {formatPct(r.open_pct_0925)}
-                            </span>
+                            </div>
+                            <div className="flex items-center justify-end gap-1.5">
+                              <AuctionMiniTrajectory
+                                p0919={r.trial_pct_0919}
+                                p0925={r.open_pct_0925}
+                                pNow={r.current_pct}
+                              />
+                              <span
+                                className={`text-2xs ${
+                                  r.phase2_slope != null ? trendClass(r.phase2_slope) : "text-faint"
+                                }`}
+                              >
+                                斜率 {r.phase2_slope != null ? formatPct(r.phase2_slope) : "—"}
+                              </span>
+                            </div>
                           </td>
-                          <td
-                            className={`num whitespace-nowrap text-right ${
-                              r.phase2_slope != null ? trendClass(r.phase2_slope) : "text-faint"
-                            }`}
-                            title={
-                              r.phase2_slope == null
-                                ? "需在 09:15–09:25 实时运行捕获 09:19 试盘切片"
-                                : undefined
-                            }
-                          >
-                            {r.phase2_slope != null ? formatPct(r.phase2_slope) : "—"}
+                          <td className="num whitespace-nowrap text-right">
+                            <div className={`font-medium ${trendClass(r.current_pct)}`}>
+                              {formatPrice(r.current_price)}{" "}
+                              <span>{formatPct(r.current_pct)}</span>
+                            </div>
+                            {postAuctionDelta != null && (
+                              <div
+                                className={`text-2xs ${
+                                  postAuctionDelta >= 0.5
+                                    ? "up"
+                                    : postAuctionDelta <= -1.5
+                                      ? "down font-medium"
+                                      : "text-faint"
+                                }`}
+                                title="当前涨幅减去 09:25 竞价开盘涨幅（正=开盘强承接，负=竞价兑现回落）"
+                              >
+                                {postAuctionDelta >= 0 ? "承接" : "兑现"}{" "}
+                                {formatPct(postAuctionDelta, 1)}
+                              </div>
+                            )}
                           </td>
                           <td className="num whitespace-nowrap text-right text-fg">
                             {r.auction_ratio_prev != null ? (
@@ -350,41 +352,82 @@ export function AuctionPage() {
                             ) : (
                               <span className="text-faint">—</span>
                             )}
-                          </td>
-                          <td className="num whitespace-nowrap text-right text-muted">
-                            {r.auction_amount != null ? formatAmount(r.auction_amount) : "—"}
+                            <div className="flex items-center justify-end gap-1 text-2xs text-muted">
+                              <span>{r.auction_amount != null ? formatAmount(r.auction_amount) : "—"}</span>
+                              {(r.unmatched_bid_wan ?? 0) >= 0.5 && (
+                                <span className="up">买+{Math.round(r.unmatched_bid_wan!)}万</span>
+                              )}
+                              {(r.unmatched_ask_wan ?? 0) >= 0.5 && (
+                                <span className="down">卖-{Math.round(r.unmatched_ask_wan!)}万</span>
+                              )}
+                              {normCancel != null && (
+                                <span
+                                  className={
+                                    normCancel <= -50
+                                      ? "font-semibold text-danger"
+                                      : normCancel <= -25
+                                        ? "text-warn"
+                                        : normCancel >= 25
+                                          ? "up"
+                                          : "text-faint"
+                                  }
+                                >
+                                  量{normCancel > 0 ? "+" : ""}
+                                  {normCancel.toFixed(0)}%
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td
-                            className={`num whitespace-nowrap text-right ${trendClass(
-                              r.current_pct
-                            )}`}
+                            className="sticky right-0 z-10 border-l border-line bg-panel whitespace-nowrap text-right group-hover:bg-raised"
+                            onClick={(e) => e.stopPropagation()}
                           >
-                            {formatPrice(r.current_price)} ({formatPct(r.current_pct)})
-                          </td>
-                          <td className="whitespace-nowrap">
-                            <span
-                              className="tag"
-                              style={{
-                                borderColor:
-                                  r.signal_type === "bullish"
-                                    ? "var(--color-up)"
-                                    : r.signal_type === "bearish"
-                                      ? "var(--color-down)"
-                                      : r.signal_type === "warning"
-                                        ? "var(--color-warn)"
-                                        : undefined,
-                                color:
-                                  r.signal_type === "bullish"
-                                    ? "var(--color-up)"
-                                    : r.signal_type === "bearish"
-                                      ? "var(--color-down)"
-                                      : r.signal_type === "warning"
-                                        ? "var(--color-warn)"
-                                        : undefined,
-                              }}
-                            >
-                              {r.signal}
-                            </span>
+                            <div className="inline-flex items-center justify-end gap-1">
+                              <span
+                                className="tag px-1 text-[11px]"
+                                style={{
+                                  borderColor:
+                                    r.signal_type === "bullish"
+                                      ? "var(--color-up)"
+                                      : r.signal_type === "bearish"
+                                        ? "var(--color-down)"
+                                        : r.signal_type === "warning"
+                                          ? "var(--color-warn)"
+                                          : undefined,
+                                  color:
+                                    r.signal_type === "bullish"
+                                      ? "var(--color-up)"
+                                      : r.signal_type === "bearish"
+                                        ? "var(--color-down)"
+                                        : r.signal_type === "warning"
+                                          ? "var(--color-warn)"
+                                          : undefined,
+                                }}
+                              >
+                                {r.signal}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setCurveTarget({ symbol: r.symbol, name: r.name })}
+                                className={`inline-flex items-center rounded-xs border p-1 transition-colors ${
+                                  curveTarget?.symbol === r.symbol
+                                    ? "border-accent bg-accent-deep text-accent"
+                                    : "border-line bg-canvas text-muted hover:border-accent hover:text-accent"
+                                }`}
+                                title="展开 09:15–09:25 竞价微结构与 09:20 撤单红线曲线"
+                                aria-label="展开竞价曲线"
+                              >
+                                <Activity className="h-3 w-3" />
+                              </button>
+                              <QuickSymActions
+                                symbol={r.symbol}
+                                name={r.name}
+                                price={r.current_price}
+                                theme={r.theme}
+                                alwaysVisible
+                                compactIconsOnly
+                              />
+                            </div>
                           </td>
                         </tr>
                       );
@@ -393,6 +436,58 @@ export function AuctionPage() {
                 </tbody>
               </table>
             </div>
+
+            {curveTarget && (
+              <div className="border-t border-line bg-canvas/55 p-3">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Activity className="h-3.5 w-3.5 text-accent" />
+                    <span className="font-semibold text-fg-strong">
+                      09:15–09:25 竞价微结构与撤单曲线 · {curveTarget.name}{" "}
+                      <span className="num font-normal text-faint">{curveTarget.symbol}</span>
+                    </span>
+                    {curveQuery.data?.cancel_rate_pct != null && (
+                      <span
+                        className={`tag num text-2xs ${
+                          curveQuery.data.cancel_rate_pct <= -50
+                            ? "border-danger text-danger"
+                            : curveQuery.data.cancel_rate_pct <= -25
+                              ? "border-warn text-warn"
+                              : "text-ok"
+                        }`}
+                      >
+                        9:20 买单变化 {curveQuery.data.cancel_rate_pct > 0 ? "+" : ""}
+                        {curveQuery.data.cancel_rate_pct.toFixed(1)}%
+                      </span>
+                    )}
+                    {curveQuery.data?.last_30s_delta_pct != null && (
+                      <span
+                        className={`tag num text-2xs ${trendClass(curveQuery.data.last_30s_delta_pct)}`}
+                      >
+                        最后30s抢筹/砸盘 {formatPct(curveQuery.data.last_30s_delta_pct)}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setCurveTarget(null)}
+                    className="rounded p-0.5 text-faint hover:bg-raised hover:text-fg-strong"
+                    aria-label="收起竞价微结构曲线"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {curveQuery.isLoading && !curveQuery.data ? (
+                  <div className="py-8 text-center text-xs text-faint">正在加载竞价微结构采样…</div>
+                ) : (curveQuery.data?.points?.length ?? 0) === 0 ? (
+                  <div className="py-6 text-center text-xs text-faint">
+                    当日 09:15–09:25 竞价采样尚未累积（实盘开盘前每 10 秒自动落库买一/卖一及未匹配量）
+                  </div>
+                ) : (
+                  <AuctionCurveEChart points={curveQuery.data!.points} />
+                )}
+              </div>
+            )}
           </section>
 
           {/* 右侧板块竞价强度排行 */}
@@ -404,36 +499,53 @@ export function AuctionPage() {
             <div className="overflow-x-auto">
               <table className="dt">
                 <thead>
-                  <tr>
-                    <th>主线题材</th>
-                    <th className="text-right">平均高开</th>
-                    <th className="text-right">高开率</th>
-                    <th>竞价先锋</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(data?.sectors || []).map((s) => (
-                    <tr
-                      key={s.theme}
-                      {...interactiveRowProps(() =>
-                        navigate(`/technical/${encodeURIComponent(s.leader_symbol)}`)
-                      )}
-                      className="cursor-pointer"
-                    >
-                      <td className="whitespace-nowrap font-medium text-fg-strong">{s.theme}</td>
-                      <td className={`num text-right font-medium ${trendClass(s.avg_open_pct)}`}>
-                        {formatPct(s.avg_open_pct)}
-                      </td>
-                      <td className="num text-right text-muted">{s.high_open_ratio.toFixed(0)}%</td>
-                      <td className="whitespace-nowrap text-xs">
-                        <span className="text-fg">{s.leader_name}</span>{" "}
-                        <span className={`num ${trendClass(s.leader_open_pct)}`}>
-                          {formatPct(s.leader_open_pct)}
-                        </span>
-                      </td>
+                    <tr>
+                      <th className="max-w-[90px]">主线题材</th>
+                      <th className="text-right">均开%</th>
+                      <th className="text-right">高开率</th>
+                      <th className="text-right">竞价先锋</th>
                     </tr>
-                  ))}
-                </tbody>
+                  </thead>
+                  <tbody>
+                    {(data?.sectors || []).map((s) => {
+                      const activeSec = selectedSector === s.theme;
+                      return (
+                      <tr
+                        key={s.theme}
+                        {...interactiveRowProps(() =>
+                          setSelectedSector((prev) => (prev === s.theme ? null : s.theme))
+                        )}
+                        className={`cursor-pointer ${activeSec ? "bg-accent-deep/40" : ""}`}
+                        title="点击按该行业双向过滤左侧竞价明细（再次点击取消）"
+                      >
+                        <td className="max-w-[96px] truncate font-medium text-fg-strong" title={s.theme}>
+                          {s.theme}
+                        </td>
+                        <td className={`num whitespace-nowrap text-right font-medium ${trendClass(s.avg_open_pct)}`}>
+                          {formatPct(s.avg_open_pct)}
+                        </td>
+                        <td className="num whitespace-nowrap text-right text-muted">
+                          {s.high_open_ratio.toFixed(0)}%
+                        </td>
+                        <td
+                          className="whitespace-nowrap text-right text-xs"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/technical/${encodeURIComponent(s.leader_symbol)}`);
+                          }}
+                          title={`点击查看竞价先锋 ${s.leader_name} 完整 K 线`}
+                        >
+                          <span className="inline-block max-w-[68px] truncate align-bottom text-fg hover:text-accent hover:underline">
+                            {s.leader_name}
+                          </span>{" "}
+                          <span className={`num ${trendClass(s.leader_open_pct)}`}>
+                            {formatPct(s.leader_open_pct)}
+                          </span>
+                        </td>
+                      </tr>
+                      );
+                    })}
+                  </tbody>
               </table>
             </div>
           </section>

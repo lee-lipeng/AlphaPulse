@@ -5,10 +5,7 @@
  * - 通道测试按钮支持独立 loading 状态并输出全局 Toast；推送日志错误色切换为语义 danger 色。
  */
 
-import { useEffect, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Eye, Play, Send, ShieldAlert, Trash2 } from "lucide-react";
-import { MarkdownLite } from "../components/ui/MarkdownLite";
+import { Eye, Play, Send, Trash2 } from "lucide-react";
 import {
   Button,
   ConfirmPopover,
@@ -20,329 +17,19 @@ import {
   Select,
   Switch,
 } from "../components/ui/primitives";
-import { api } from "../lib/api";
 import { formatLocalTime } from "../lib/format";
-import { toast } from "../stores/toast";
-import type { NotifierConfigFieldSchema, NotifyChannelItem } from "../types/market";
-
-const PLACEHOLDER_BY_TYPE: Record<string, string> = {
-  feishu: "例如：飞书盘中预警群",
-  wechat: "例如：企业微信 / 个人微信推送",
-  dingtalk: "例如：钉钉交易提醒群",
-  email: "例如：盘后复盘邮箱归档",
-  telegram: "例如：Telegram 个人交易信号Bot",
-  discord: "例如：Discord 投研频道提醒",
-  bark: "例如：iPhone Bark 极速弹窗",
-};
-
-const RULE_TYPE_LABELS: Record<string, string> = {
-  holding_below_vwap: "持仓跌破分时均线",
-  holding_stop_or_atr: "持仓触及止损 / ATR",
-  limit_up_seal_decay: "涨停封单骤降",
-  market_systemic_risk: "大盘系统性风险",
-  breakout_20d: "放量突破 20 日新高",
-  supertrend_break: "跌破 SuperTrend 趋势线",
-  margin_surge: "两融净买骤增",
-  option_pcr_extreme: "期权 PCR 极端值",
-  qvix_spike: "QVIX 波动率飙升",
-  cffex_short_surge: "期指机构净空暴增",
-  // 全球宏观黑天鹅预警（9 项）
-  macro_hy_oas_surge: "美高收益债利差飙升 (HY OAS)",
-  macro_sahm_recession: "美国萨姆规则衰退预警",
-  macro_real_yield_shock: "美债 10Y 实际利率冲击 (TIPS)",
-  macro_liquidity_drain: "美元净流动性骤降 / 联储急救",
-  macro_vix_stress: "全球恐慌指数 VIX 突破警戒",
-  macro_cnh_stress: "离岸人民币 USD/CNH 单日急贬",
-  macro_yen_carry_unwind: "日元套息交易平仓冲击",
-  macro_fedwatch_repricing: "FedWatch 利率路径鹰鸽突变",
-  macro_open_rai_extreme: "Open-RAI 风险偏好触及极值",
-  // 跨模块六层资金共振与事件护栏（3 项）
-  cross_bottom_institutional_resonance: "跨层底部机构托底共振",
-  cross_top_distribution_divergence: "跨层高位资金派发背离",
-  cross_event_risk_guard: "72h 高危事件窗口护栏",
-};
-
-/** 检查 Schema 字段的条件显隐规则（when: { field: value | value[] }） */
-function isSchemaFieldVisible(
-  field: NotifierConfigFieldSchema,
-  values: Record<string, string>
-): boolean {
-  if (!field.when) return true;
-  return Object.entries(field.when).every(([depKey, expected]) => {
-    const cur = values[depKey] ?? "";
-    return Array.isArray(expected) ? expected.includes(cur) : cur === expected;
-  });
-}
-
-function buildDefaultConfigValues(schema: NotifierConfigFieldSchema[]): Record<string, string> {
-  const init: Record<string, string> = {};
-  for (const field of schema) {
-    if (field.default !== undefined && field.default !== null) {
-      init[field.key] = String(field.default);
-    } else if (field.type === "select" && field.options && field.options.length > 0) {
-      init[field.key] = field.options[0].value;
-    } else {
-      init[field.key] = "";
-    }
-  }
-  return init;
-}
+import { PLACEHOLDER_BY_TYPE, isSchemaFieldVisible } from "./NotificationsPage.state";
+import { renderBriefing } from "./NotificationsPage.Briefing";
+import { useNotificationsPageState } from "./NotificationsPage.state";
 
 export function NotificationsPage() {
-  const queryClient = useQueryClient();
-
-  const [triggeringJob, setTriggeringJob] = useState<string>("");
-  const [testingId, setTestingId] = useState<number | null>(null);
-  const [creating, setCreating] = useState(false);
-
-  const [name, setName] = useState("");
-  const [channelType, setChannelType] = useState("feishu");
-  const [configValues, setConfigValues] = useState<Record<string, string>>({});
-  const [topics, setTopics] = useState("*");
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-
-  const typesQuery = useQuery({
-    queryKey: ["notify-types"],
-    queryFn: ({ signal }) => api.getNotifyTypes({ signal }),
-    staleTime: 300_000,
-  });
-
-  const channelsQuery = useQuery({
-    queryKey: ["notify-channels"],
-    queryFn: ({ signal }) => api.getNotifyChannels({ signal }),
-  });
-
-  const logsQuery = useQuery({
-    queryKey: ["notify-logs"],
-    queryFn: ({ signal }) => api.getNotifyLogs(30, { signal }),
-  });
-
-  const autoQuery = useQuery({
-    queryKey: ["notify-automation"],
-    queryFn: ({ signal }) => api.getAutomationStatus({ signal }),
-  });
-
-  const rulesQuery = useQuery({
-    queryKey: ["notify-alert-rules"],
-    queryFn: ({ signal }) => api.listAlertRules({ signal }),
-  });
-
-  const [showBriefPreview, setShowBriefPreview] = useState(false);
-  const briefQuery = useQuery({
-    queryKey: ["notify-personal-brief"],
-    queryFn: ({ signal }) => api.previewPersonalBrief({ signal }),
-    enabled: showBriefPreview,
-    staleTime: 30_000,
-  });
-
-  const types = typesQuery.data?.items || [];
-  const channels = channelsQuery.data?.items || [];
-  const logs = logsQuery.data?.items || [];
-  const automation = autoQuery.data ?? null;
-  const alertRules = rulesQuery.data?.items || [];
-
-  const activeTypeMeta = useMemo(
-    () => types.find((t) => t.channel_type === channelType) || types[0] || null,
-    [types, channelType]
-  );
-  const activeSchema = useMemo<NotifierConfigFieldSchema[]>(
-    () => activeTypeMeta?.config_schema || [],
-    [activeTypeMeta]
-  );
-
-  // 渠道类型切换或首次拿到后端 Schema 时，自动初始化各字段默认值（零硬编码兼容第三方推送插件）
-  useEffect(() => {
-    if (!activeTypeMeta) return;
-    if (activeTypeMeta.channel_type !== channelType && types.length > 0) {
-      setChannelType(activeTypeMeta.channel_type);
-      return;
-    }
-    setConfigValues(buildDefaultConfigValues(activeTypeMeta.config_schema || []));
-    setFieldErrors({});
-  }, [activeTypeMeta, channelType, types.length]);
-
-  const refreshNotifyData = async () => {
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["notify-channels"] }),
-      queryClient.invalidateQueries({ queryKey: ["notify-logs"] }),
-      queryClient.invalidateQueries({ queryKey: ["notify-automation"] }),
-      queryClient.invalidateQueries({ queryKey: ["notify-alert-rules"] }),
-    ]);
-  };
-
-  const handleToggleAutomation = async (
-    key:
-      | "auction_brief_enabled"
-      | "personal_brief_enabled"
-      | "intraday_alert_enabled"
-      | "daily_review_enabled"
-      | "macro_black_swan_enabled",
-    nextVal: boolean
-  ) => {
-    try {
-      await api.updateAutomationConfig({ [key]: nextVal });
-      await autoQuery.refetch();
-      toast.ok(nextVal ? "定时调度已启用" : "定时调度已暂停", { durationMs: 1800 });
-    } catch (err) {
-      toast.error((err as Error).message || "更新调度状态失败");
-    }
-  };
-
-  const handleTriggerJob = async (
-    job:
-      | "auction_brief"
-      | "personal_brief"
-      | "intraday_alerts"
-      | "daily_review"
-      | "global_macro_black_swan",
-    label: string
-  ) => {
-    setTriggeringJob(job);
-    try {
-      await api.triggerAutomationJob(job);
-      await refreshNotifyData();
-      toast.ok(`「${label}」演练已执行完成，结果已写入推送记录`);
-    } catch (err) {
-      toast.error((err as Error).message || "触发演练失败");
-    } finally {
-      setTriggeringJob("");
-    }
-  };
-
-  const handleToggleRule = async (rule: {
-    rule_type: string;
-    symbol: string;
-    threshold: number;
-    enabled: boolean;
-    cooldown_minutes: number;
-    note: string;
-  }) => {
-    try {
-      await api.upsertAlertRule({
-        ...rule,
-        enabled: !rule.enabled,
-      });
-      await rulesQuery.refetch();
-      const label = RULE_TYPE_LABELS[rule.rule_type] || rule.rule_type;
-      toast.ok(`规则「${label}」已${!rule.enabled ? "启用" : "停用"}`, {
-        durationMs: 1800,
-      });
-    } catch (err) {
-      toast.error((err as Error).message || "更新预警规则失败");
-    }
-  };
-
-  const validateChannelForm = (): Record<string, string> => {
-    const errs: Record<string, string> = {};
-    if (!name.trim()) errs.name = "请输入渠道别名";
-
-    for (const field of activeSchema) {
-      if (!isSchemaFieldVisible(field, configValues)) continue;
-      const raw = (configValues[field.key] ?? "").trim();
-      if (field.required && !raw) {
-        errs[field.key] = `请填写${field.label}`;
-        continue;
-      }
-      if (raw && field.type === "url" && !/^https?:\/\//i.test(raw)) {
-        errs[field.key] = `${field.label}须以 https:// 或 http:// 开头`;
-      }
-      if (raw && field.type === "number" && !Number.isFinite(Number(raw))) {
-        errs[field.key] = `${field.label}须为有效数字`;
-      }
-    }
-    return errs;
-  };
-
-  const handleCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const errs = validateChannelForm();
-    setFieldErrors(errs);
-    if (Object.keys(errs).length > 0) return;
-
-    const config: Record<string, unknown> = {};
-    for (const field of activeSchema) {
-      if (!isSchemaFieldVisible(field, configValues)) continue;
-      const raw = (configValues[field.key] ?? "").trim();
-      if (!raw && !field.required && field.default === undefined) continue;
-      if (field.type === "number") {
-        config[field.key] = Number(raw || field.default || 0);
-      } else {
-        config[field.key] = raw;
-      }
-    }
-    if (channelType === "email") {
-      config.use_ssl = Number(config.smtp_port || 465) === 465;
-    }
-
-    setCreating(true);
-    try {
-      await api.createNotifyChannel({
-        name: name.trim(),
-        channel_type: channelType,
-        enabled: true,
-        config,
-        topics: topics
-          .split(",")
-          .map((t) => t.trim())
-          .filter(Boolean),
-        min_priority: "P2",
-      });
-      setName("");
-      setConfigValues(buildDefaultConfigValues(activeSchema));
-      setFieldErrors({});
-      await refreshNotifyData();
-      toast.ok("推送渠道已保存，敏感凭据已本地加密落库");
-    } catch (err) {
-      toast.error((err as Error).message || "新增推送渠道失败");
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  const handleTest = async (ch: NotifyChannelItem) => {
-    setTestingId(ch.id);
-    try {
-      const res = await api.testNotifyChannel(ch.id);
-      await logsQuery.refetch();
-      if (res.status === "success") {
-        toast.ok(`「${ch.name}」测试消息发送成功`);
-      } else {
-        toast.error(`「${ch.name}」测试发送失败`, { detail: res.error });
-      }
-    } catch (err) {
-      await logsQuery.refetch();
-      toast.error(`「${ch.name}」测试发送异常`, { detail: (err as Error).message });
-    } finally {
-      setTestingId(null);
-    }
-  };
-
-  const handleDelete = async (ch: NotifyChannelItem) => {
-    try {
-      await api.deleteNotifyChannel(ch.id);
-      await refreshNotifyData();
-      toast.ok(`已删除渠道「${ch.name}」`);
-    } catch (err) {
-      toast.error((err as Error).message || "删除渠道失败");
-    }
-  };
-
-  const handleToggleEnabled = async (ch: NotifyChannelItem) => {
-    try {
-      await api.updateNotifyChannel(ch.id, {
-        name: ch.name,
-        channel_type: ch.channel_type,
-        enabled: !ch.enabled,
-        config: {},
-        topics: ch.topics,
-        min_priority: ch.min_priority,
-      });
-      await channelsQuery.refetch();
-      toast.ok(`渠道「${ch.name}」已${!ch.enabled ? "启用" : "暂停"}`, { durationMs: 1800 });
-    } catch (err) {
-      toast.error((err as Error).message || "更新渠道状态失败");
-    }
-  };
+  const state = useNotificationsPageState();
+  const { triggeringJob, testingId, creating, name, setName, channelType, setChannelType, configValues,
+    setConfigValues, topics, setTopics, fieldErrors, setFieldErrors, showBriefPreview,
+    setShowBriefPreview, foldRepeatLogs, setFoldRepeatLogs, briefQuery, types, channels,
+    logs, automation, displayedLogs, activeTypeMeta, activeSchema, handleToggleAutomation,
+    handleTriggerJob, handleCreate, handleTest, handleDelete, handleToggleEnabled,
+  } = state;
 
   return (
     <div className="space-y-4">
@@ -593,7 +280,7 @@ export function NotificationsPage() {
             </div>
 
             {activeTypeMeta?.description && (
-              <p className="rounded-[3px] border border-line bg-canvas/60 px-2.5 py-1.5 text-2xs text-muted">
+              <p className="rounded-sm border border-line bg-canvas/60 px-2.5 py-1.5 text-2xs text-muted">
                 {activeTypeMeta.description}
               </p>
             )}
@@ -730,9 +417,27 @@ export function NotificationsPage() {
             fill
             className="max-h-72"
             title="推送记录"
-            meta={`最近 ${logs.length} 条`}
+            meta={
+              foldRepeatLogs && displayedLogs.length < logs.length
+                ? `折叠后 ${displayedLogs.length} 组 / 原 ${logs.length} 条`
+                : `最近 ${logs.length} 条`
+            }
+            actions={
+              <button
+                type="button"
+                onClick={() => setFoldRepeatLogs((v) => !v)}
+                className={`rounded-xs border px-2 py-0.5 text-2xs transition-colors ${
+                  foldRepeatLogs
+                    ? "border-accent bg-accent-deep/50 text-accent"
+                    : "border-line bg-canvas text-muted hover:text-fg-strong"
+                }`}
+                title="将同日同类型重复刷屏预警折叠为一条并展示触发次数"
+              >
+                {foldRepeatLogs ? "已折叠同日刷屏" : "展开全部明细"}
+              </button>
+            }
           >
-            {logs.length === 0 ? (
+            {displayedLogs.length === 0 ? (
               <div className="py-8 text-center text-sm text-faint">暂无推送记录</div>
             ) : (
               <table className="dt">
@@ -745,13 +450,23 @@ export function NotificationsPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {logs.map((log) => (
+                  {displayedLogs.map(({ log, repeatCount }) => (
                     <tr key={log.id}>
                       <td className="whitespace-nowrap text-fg">
                         {log.channel_name} <span className="text-faint">({log.channel_type})</span>
                       </td>
                       <td>
-                        <div className="text-fg-strong">{log.title}</div>
+                        <div className="flex items-center gap-1.5 text-fg-strong">
+                          <span>{log.title}</span>
+                          {repeatCount > 1 && (
+                            <span
+                              className="num shrink-0 rounded-xs border border-warn/50 bg-warn/10 px-1 py-0.2 text-2xs font-medium text-warn"
+                              title={`同日同类预警累计触发 ${repeatCount} 次，已折叠显示最新一次`}
+                            >
+                              ×{repeatCount}次
+                            </span>
+                          )}
+                        </div>
                         {log.error_message && (
                           <div className="text-xs text-danger">{log.error_message}</div>
                         )}
@@ -761,14 +476,14 @@ export function NotificationsPage() {
                           className="text-xs"
                           style={{
                             color:
-                              log.status === "success"
+                              log.status === "success" || log.status === "sent"
                                 ? "var(--color-ok)"
                                 : log.status === "skipped"
                                   ? "var(--color-info)"
                                   : "var(--color-danger)",
                           }}
                         >
-                          {log.status === "success"
+                          {log.status === "success" || log.status === "sent"
                             ? "成功"
                             : log.status === "skipped"
                               ? "已去重"
@@ -785,87 +500,6 @@ export function NotificationsPage() {
             )}
           </Panel>
         </div>
-      </div>
-
-      {/* V4 个人专属战术简报实时预览 */}
-      {showBriefPreview && (
-        <Panel
-          title="个人专属自选+持仓战术作战简报（实时预览）"
-          meta={briefQuery.data ? `截至 ${briefQuery.data.as_of}` : "加载中..."}
-          actions={
-            <Button size="sm" onClick={() => void briefQuery.refetch()} loading={briefQuery.isFetching}>
-              刷新简报
-            </Button>
-          }
-        >
-          <div className="p-3.5 text-xs">
-            {briefQuery.data ? (
-              <MarkdownLite text={briefQuery.data.markdown_body} />
-            ) : (
-              <div className="text-faint">正在聚合持仓、自选、SuperTrend 与五维周期温度...</div>
-            )}
-          </div>
-        </Panel>
-      )}
-
-      {/* 复合结构、全球宏观与跨市场全自动预警规则中心 */}
-      <Panel
-        title={
-          <span className="inline-flex items-center gap-1.5">
-            <ShieldAlert className="h-3.5 w-3.5 text-accent" />
-            复合结构、全球宏观与跨市场预警规则中心（{alertRules.length} 项全自动守护）
-          </span>
-        }
-        meta={`共 ${alertRules.length} 条规则 · 盘中每 60 秒 + 全球 24×5 巡检`}
-      >
-        <div className="overflow-x-auto">
-          <table className="dt w-full text-xs">
-            <thead>
-              <tr>
-                <th>规则类型</th>
-                <th>作用范围</th>
-                <th className="text-right">触发阈值</th>
-                <th className="text-right">冷却(分)</th>
-                <th>规则说明</th>
-                <th className="text-right">开关</th>
-              </tr>
-            </thead>
-            <tbody>
-              {alertRules.map((r) => {
-                const ruleLabel = RULE_TYPE_LABELS[r.rule_type] || r.rule_type;
-                const scopeLabel =
-                  r.symbol === "*"
-                    ? "全监控池"
-                    : r.symbol === "MARKET"
-                      ? "全市场"
-                      : r.symbol === "GLOBAL"
-                        ? "全球 / 跨市场"
-                        : r.symbol;
-                return (
-                  <tr key={r.id}>
-                    <td className="font-medium text-fg-strong" title={r.rule_type}>
-                      {ruleLabel}
-                    </td>
-                    <td className="num text-muted">{scopeLabel}</td>
-                    <td className="num text-right text-accent">
-                      {Number.isFinite(r.threshold) ? Number(r.threshold.toFixed(2)) : r.threshold}
-                    </td>
-                    <td className="num text-right text-faint">{r.cooldown_minutes}m</td>
-                    <td className="text-muted">{r.note}</td>
-                    <td className="text-right">
-                      <Switch
-                        on={r.enabled}
-                        onChange={() => void handleToggleRule(r)}
-                        ariaLabel={`切换规则 ${ruleLabel}`}
-                      />
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      </Panel>
-    </div>
+      </div>{renderBriefing(state)}</div>
   );
 }

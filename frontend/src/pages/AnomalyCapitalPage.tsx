@@ -28,6 +28,7 @@ import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
 import { api } from "../lib/api";
 import { formatAmount, formatPct, formatSessionLabel, trendClass } from "../lib/format";
 import type { AnomalyCapitalResponse } from "../types/market";
+import { ThemeMatrix } from "./AnomalyCapitalPage.ThemeMatrix";
 
 type AnomalyDirFilter = "ALL" | "bullish" | "bearish";
 type FlowSortField = "pct_chg" | "main_net" | "main_ratio" | "super_net";
@@ -215,140 +216,7 @@ export function AnomalyCapitalPage() {
         )}
 
         {/* OPT-23：细分主线题材五维共振作战矩阵（热度/净流 → 空间高标 → 前排核心 → 20cm先锋 → 容量中军） */}
-        {themeMatrix.length > 0 && (
-          <Panel
-            title="主线题材五维共振作战矩阵"
-            meta="跨行业细分题材热度 · 空间最高板 · 一字/秒板前排 · 20cm 弹性先锋 · 百亿容量中军"
-          >
-            <div className="overflow-x-auto">
-              <table className="dt">
-                <thead>
-                  <tr>
-                    <th>细分主线题材</th>
-                    <th className="text-right">热度 / 主力净流</th>
-                    <th>空间高标 / 前排核心</th>
-                    <th>20cm 弹性先锋</th>
-                    <th>百亿容量中军</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {themeMatrix.slice(0, 6).map((tm) => (
-                    <tr key={tm.theme}>
-                      <td className="whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openLinkage({
-                              concept: tm.theme,
-                              symbol: tm.space_leader.symbol,
-                            })
-                          }
-                          className="font-semibold text-fg-strong underline-offset-2 hover:text-accent hover:underline"
-                          title="点击秒开同题材五类角色同步分时对比与防诱多诊断舱"
-                        >
-                          {tm.theme}
-                        </button>
-                        <span className="tag num ml-1.5 text-2xs">涨停 {tm.limit_up_count}</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setThemeModal({
-                              concept: tm.theme,
-                              symbol: tm.space_leader.symbol,
-                            })
-                          }
-                          className="ml-1.5 text-2xs text-faint hover:text-accent"
-                          title="查看精简身位表"
-                        >
-                          简表
-                        </button>
-                      </td>
-                      <td className="num whitespace-nowrap text-right text-xs">
-                        <span className="font-semibold text-accent">{tm.heat_score.toFixed(0)}分</span>
-                        {tm.main_net_inflow !== 0 && (
-                          <span className={`ml-1.5 ${trendClass(tm.main_net_inflow)}`}>
-                            {tm.main_net_inflow > 0 ? "+" : ""}
-                            {formatAmount(tm.main_net_inflow)}
-                          </span>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap">
-                        <div className="inline-flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              navigate(`/technical/${encodeURIComponent(tm.space_leader.symbol)}`)
-                            }
-                            className="rounded-[2px] border border-accent bg-canvas px-1.5 py-0.5 text-xs text-fg-strong hover:bg-raised"
-                          >
-                            {tm.space_leader.name}{" "}
-                            <span className="num font-semibold text-accent">
-                              {tm.space_leader.boards}板
-                            </span>
-                            <span className="num ml-1 text-2xs text-muted">
-                              ({tm.fast_leader.first_seal_time.slice(0, 5)} · 封
-                              {tm.fast_leader.seal_amount_yi.toFixed(1)}亿)
-                            </span>
-                          </button>
-                          {tm.fast_leader.symbol !== tm.space_leader.symbol && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                navigate(`/technical/${encodeURIComponent(tm.fast_leader.symbol)}`)
-                              }
-                              className="rounded-[2px] border border-[var(--color-up)] bg-canvas px-1.5 py-0.5 text-xs text-fg hover:bg-raised"
-                            >
-                              前排 {tm.fast_leader.name}
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap">
-                        {tm.pioneer_20cm ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              navigate(`/technical/${encodeURIComponent(tm.pioneer_20cm!.symbol)}`)
-                            }
-                            className="rounded-[2px] border border-line-strong bg-canvas px-1.5 py-0.5 text-xs text-fg hover:border-accent"
-                          >
-                            {tm.pioneer_20cm.name}{" "}
-                            <span className={`num ${trendClass(tm.pioneer_20cm.pct_chg)}`}>
-                              {formatPct(tm.pioneer_20cm.pct_chg)}
-                            </span>
-                          </button>
-                        ) : (
-                          <span className="text-2xs text-faint">—</span>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap">
-                        {tm.capacity_core ? (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              navigate(`/technical/${encodeURIComponent(tm.capacity_core!.symbol)}`)
-                            }
-                            className="rounded-[2px] border border-line-strong bg-canvas px-1.5 py-0.5 text-xs text-fg hover:border-accent"
-                          >
-                            {tm.capacity_core.name}{" "}
-                            <span className={`num ${trendClass(tm.capacity_core.pct_chg)}`}>
-                              {formatPct(tm.capacity_core.pct_chg)}
-                            </span>
-                            <span className="num ml-1 text-2xs text-faint">
-                              ({tm.capacity_core.amount_yi.toFixed(1)}亿)
-                            </span>
-                          </button>
-                        ) : (
-                          <span className="text-2xs text-faint">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </Panel>
-        )}
+        <ThemeMatrix themeMatrix={themeMatrix} onSelect={setThemeModal} />
 
         {/* 板块共振异动条 */}
         {data && data.sector_resonances.length > 0 && (
@@ -382,8 +250,8 @@ export function AnomalyCapitalPage() {
         )}
 
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-          {/* 左侧盘中异动实时流（视口自适应高度 + 浏览时不跳动提示） */}
-          <section className="panel relative flex min-h-[420px] flex-col overflow-hidden xl:col-span-6 xl:h-[calc(100vh-19rem)]">
+          {/* 左侧盘中异动实时流（1440px 下赋予 7 列宽幅，防盘口明细窄列垂直折行） */}
+          <section className="panel relative flex min-h-[420px] flex-col overflow-hidden xl:col-span-7 xl:h-[calc(100vh-19rem)]">
             <div className="panel-head shrink-0 flex-wrap gap-2 py-1.5">
               <div className="flex items-center gap-2">
                 <span className="panel-title">盘中异动流</span>
@@ -502,7 +370,31 @@ export function AnomalyCapitalPage() {
                         >
                           {formatPct(a.pct_chg)}
                         </td>
-                        <td className="text-xs text-muted">{a.detail}</td>
+                        <td className="min-w-[200px] max-w-[340px] text-xs text-muted">
+                          <div className="line-clamp-2 leading-snug" title={a.detail}>
+                            {a.detail}
+                          </div>
+                          {a.analysis_reason && (
+                            <div
+                              className="mt-0.5 line-clamp-1 text-2xs text-accent"
+                              title={a.analysis_reason}
+                            >
+                              扶摇解读：{a.analysis_reason}
+                            </div>
+                          )}
+                          {a.keywords && a.keywords.length > 0 && (
+                            <div className="mt-0.5 flex flex-wrap gap-1">
+                              {a.keywords.slice(0, 3).map((kw) => (
+                                <span
+                                  key={kw}
+                                  className="whitespace-nowrap rounded-xs border border-accent/30 bg-canvas px-1 text-2xs text-accent"
+                                >
+                                  {kw}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </td>
                       </tr>
                     ))
                   )}
@@ -512,7 +404,7 @@ export function AnomalyCapitalPage() {
           </section>
 
           {/* 右侧板块与个股主力资金流向（双弹性面板平分高度） */}
-          <div className="flex flex-col gap-4 xl:col-span-6 xl:h-[calc(100vh-19rem)]">
+          <div className="flex flex-col gap-4 xl:col-span-5 xl:h-[calc(100vh-19rem)]">
             <Panel
               fill
               className="min-h-[200px] flex-1"
@@ -562,10 +454,14 @@ export function AnomalyCapitalPage() {
               </table>
             </Panel>
 
+            {(() => {
+              const hasSuperLarge = flowSort.sortedRows.some((st) => st.super_large_net != null);
+              return (
             <Panel
               fill
               className="min-h-[220px] flex-1"
               title="个股主力资金排行"
+              meta={hasSuperLarge ? undefined : "当前源不含超大单拆分"}
               actions={
                 <Segmented
                   size="sm"
@@ -579,7 +475,7 @@ export function AnomalyCapitalPage() {
                 />
               }
             >
-              <table className="dt">
+              <table className="dt [&_th]:px-2 [&_td]:px-2">
                 <thead>
                   <tr>
                     <th>标的</th>
@@ -604,13 +500,15 @@ export function AnomalyCapitalPage() {
                       direction={flowSort.sortDir}
                       onToggle={flowSort.toggleSort}
                     />
-                    <SortableTh
-                      label="超大单净额"
-                      field="super_net"
-                      activeKey={flowSort.sortKey}
-                      direction={flowSort.sortDir}
-                      onToggle={flowSort.toggleSort}
-                    />
+                    {hasSuperLarge && (
+                      <SortableTh
+                        label="超大单净额"
+                        field="super_net"
+                        activeKey={flowSort.sortKey}
+                        direction={flowSort.sortDir}
+                        onToggle={flowSort.toggleSort}
+                      />
+                    )}
                   </tr>
                 </thead>
                 <tbody>
@@ -653,15 +551,19 @@ export function AnomalyCapitalPage() {
                       <td className={`num text-right ${trendClass(st.main_net_ratio)}`}>
                         {formatPct(st.main_net_ratio)}
                       </td>
-                      <td className={`num text-right ${trendClass(st.super_large_net)}`}>
-                        {st.super_large_net != null && st.super_large_net > 0 ? "+" : ""}
-                        {formatAmount(st.super_large_net)}
-                      </td>
+                      {hasSuperLarge && (
+                        <td className={`num text-right ${trendClass(st.super_large_net)}`}>
+                          {st.super_large_net != null && st.super_large_net > 0 ? "+" : ""}
+                          {formatAmount(st.super_large_net)}
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
               </table>
             </Panel>
+              );
+            })()}
           </div>
         </div>
       </DataState>

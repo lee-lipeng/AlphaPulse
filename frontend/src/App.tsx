@@ -1,5 +1,5 @@
 /**
- * AlphaPulse 应用路由总入口（Data Router 架构 + 自定义路由级 errorElement + 按需代码分割）。
+ * AlphaPulse 应用路由总入口（v5.0 十大高内聚工作台架构 + 旧路由 100% 无损重定向 + 按需代码分割）。
  */
 
 import { Suspense, lazy, useCallback, useState, type ReactNode } from "react";
@@ -9,6 +9,7 @@ import {
   createBrowserRouter,
   isRouteErrorResponse,
   useLocation,
+  useParams,
   useRouteError,
 } from "react-router-dom";
 import { AlertCircle, RefreshCw } from "lucide-react";
@@ -22,54 +23,32 @@ import type { SystemHealth } from "./types/market";
 const OverviewPage = lazy(() =>
   import("./pages/OverviewPage").then((m) => ({ default: m.OverviewPage }))
 );
-
-const IntradayStrategyPage = lazy(() =>
-  import("./pages/IntradayStrategyPage").then((m) => ({ default: m.IntradayStrategyPage }))
+const BattleRoomHubPage = lazy(() =>
+  import("./pages/WorkspaceHubs").then((m) => ({ default: m.BattleRoomHubPage }))
 );
-const AuctionPage = lazy(() =>
-  import("./pages/AuctionPage").then((m) => ({ default: m.AuctionPage }))
-);
-const AnomalyCapitalPage = lazy(() =>
-  import("./pages/AnomalyCapitalPage").then((m) => ({ default: m.AnomalyCapitalPage }))
-);
-const SectorLinkagePage = lazy(() =>
-  import("./pages/SectorLinkagePage").then((m) => ({ default: m.SectorLinkagePage }))
-);
-const SentimentLadderPage = lazy(() =>
-  import("./pages/SentimentLadderPage").then((m) => ({ default: m.SentimentLadderPage }))
-);
-const DailyReviewPage = lazy(() =>
-  import("./pages/DailyReviewPage").then((m) => ({ default: m.DailyReviewPage }))
-);
-const TrendSidesPage = lazy(() =>
-  import("./pages/TrendSidesPage").then((m) => ({ default: m.TrendSidesPage }))
-);
-const GlobalMacroPage = lazy(() =>
-  import("./pages/GlobalMacroPage").then((m) => ({ default: m.GlobalMacroPage }))
-);
-const NationalEtfPage = lazy(() =>
-  import("./pages/NationalEtfPage").then((m) => ({ default: m.NationalEtfPage }))
-);
-const OptionsDerivativesPage = lazy(() =>
-  import("./pages/OptionsDerivativesPage").then((m) => ({ default: m.OptionsDerivativesPage }))
-);
-const NewsCatalystPage = lazy(() =>
-  import("./pages/NewsCatalystPage").then((m) => ({ default: m.NewsCatalystPage }))
-);
-const ScreenerPage = lazy(() =>
-  import("./pages/ScreenerPage").then((m) => ({ default: m.ScreenerPage }))
-);
-const AgentsResearchPage = lazy(() =>
-  import("./pages/AgentsResearchPage").then((m) => ({ default: m.AgentsResearchPage }))
+const ShortTermHubPage = lazy(() =>
+  import("./pages/WorkspaceHubs").then((m) => ({ default: m.ShortTermHubPage }))
 );
 const TechnicalPage = lazy(() =>
   import("./pages/TechnicalPage").then((m) => ({ default: m.TechnicalPage }))
 );
-const NotificationsPage = lazy(() =>
-  import("./pages/NotificationsPage").then((m) => ({ default: m.NotificationsPage }))
+const MarketsAssetHubPage = lazy(() =>
+  import("./pages/WorkspaceHubs").then((m) => ({ default: m.MarketsAssetHubPage }))
 );
-const SettingsPage = lazy(() =>
-  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage }))
+const MacroNewsHubPage = lazy(() =>
+  import("./pages/WorkspaceHubs").then((m) => ({ default: m.MacroNewsHubPage }))
+);
+const ScreenerPage = lazy(() =>
+  import("./pages/ScreenerPage").then((m) => ({ default: m.ScreenerPage }))
+);
+const ReviewEvolutionHubPage = lazy(() =>
+  import("./pages/WorkspaceHubs").then((m) => ({ default: m.ReviewEvolutionHubPage }))
+);
+const AgentsResearchPage = lazy(() =>
+  import("./pages/AgentsResearchPage").then((m) => ({ default: m.AgentsResearchPage }))
+);
+const SystemCenterHubPage = lazy(() =>
+  import("./pages/WorkspaceHubs").then((m) => ({ default: m.SystemCenterHubPage }))
 );
 
 function RouteSkeleton() {
@@ -101,7 +80,7 @@ function RouteErrorFallback() {
             <p className="text-sm leading-relaxed text-muted">
               已捕获运行时错误，点击下方按钮即可重新加载工作台。
             </p>
-            <pre className="num max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-[2px] border border-line bg-canvas px-2.5 py-1.5 text-xs text-faint">
+            <pre className="num max-h-32 overflow-auto whitespace-pre-wrap break-all rounded-[var(--radius-xs)] border border-line bg-canvas px-2.5 py-1.5 text-xs text-faint">
               {message}
             </pre>
             <div className="flex items-center gap-2 pt-1">
@@ -114,7 +93,7 @@ function RouteErrorFallback() {
                 刷新终端
               </button>
               <a href="/" className="btn">
-                返回市场全景
+                返回市场总览
               </a>
             </div>
           </div>
@@ -133,29 +112,59 @@ function LazyBoundary({ children }: { children: ReactNode }) {
   );
 }
 
+/** 保留旧路由查询参数并无损重定向至对应新复合工作台 Tab */
+function LegacyTabRedirect({ toPath, tab }: { toPath: string; tab?: string }) {
+  const { search } = useLocation();
+  const params = new URLSearchParams(search);
+  if (tab && !params.has("tab")) {
+    params.set("tab", tab);
+  }
+  const qs = params.toString();
+  return <Navigate to={qs ? `${toPath}?${qs}` : toPath} replace />;
+}
+
+function LegacyTechnicalRedirect() {
+  const { symbol } = useParams();
+  const { search } = useLocation();
+  const base = symbol ? `/stock/${encodeURIComponent(symbol)}` : "/stock";
+  return <Navigate to={`${base}${search}`} replace />;
+}
+
 const router = createBrowserRouter([
   {
     element: <TerminalLayout />,
     errorElement: <RouteErrorFallback />,
     children: [
+      // === 十大核心工作台（v5.0） ===
       { path: "/", element: <LazyBoundary><OverviewPage /></LazyBoundary> },
-      { path: "/intraday", element: <LazyBoundary><IntradayStrategyPage /></LazyBoundary> },
-      { path: "/auction", element: <LazyBoundary><AuctionPage /></LazyBoundary> },
-      { path: "/anomaly", element: <LazyBoundary><AnomalyCapitalPage /></LazyBoundary> },
-      { path: "/linkage", element: <LazyBoundary><SectorLinkagePage /></LazyBoundary> },
-      { path: "/sentiment", element: <LazyBoundary><SentimentLadderPage /></LazyBoundary> },
-      { path: "/review", element: <LazyBoundary><DailyReviewPage /></LazyBoundary> },
-      { path: "/trend", element: <LazyBoundary><TrendSidesPage /></LazyBoundary> },
-      { path: "/global-macro", element: <LazyBoundary><GlobalMacroPage /></LazyBoundary> },
-      { path: "/national-etf", element: <LazyBoundary><NationalEtfPage /></LazyBoundary> },
-      { path: "/options", element: <LazyBoundary><OptionsDerivativesPage /></LazyBoundary> },
-      { path: "/news", element: <LazyBoundary><NewsCatalystPage /></LazyBoundary> },
+      { path: "/battle", element: <LazyBoundary><BattleRoomHubPage /></LazyBoundary> },
+      { path: "/short-term", element: <LazyBoundary><ShortTermHubPage /></LazyBoundary> },
+      { path: "/stock", element: <LazyBoundary><TechnicalPage /></LazyBoundary> },
+      { path: "/stock/:symbol", element: <LazyBoundary><TechnicalPage /></LazyBoundary> },
+      { path: "/markets", element: <LazyBoundary><MarketsAssetHubPage /></LazyBoundary> },
+      { path: "/macro", element: <LazyBoundary><MacroNewsHubPage /></LazyBoundary> },
       { path: "/screener", element: <LazyBoundary><ScreenerPage /></LazyBoundary> },
-      { path: "/agents", element: <LazyBoundary><AgentsResearchPage /></LazyBoundary> },
-      { path: "/technical", element: <LazyBoundary><TechnicalPage /></LazyBoundary> },
-      { path: "/technical/:symbol", element: <LazyBoundary><TechnicalPage /></LazyBoundary> },
-      { path: "/notifications", element: <LazyBoundary><NotificationsPage /></LazyBoundary> },
-      { path: "/settings", element: <LazyBoundary><SettingsPage /></LazyBoundary> },
+      { path: "/review", element: <LazyBoundary><ReviewEvolutionHubPage /></LazyBoundary> },
+      { path: "/research-ai", element: <LazyBoundary><AgentsResearchPage /></LazyBoundary> },
+      { path: "/settings", element: <LazyBoundary><SystemCenterHubPage /></LazyBoundary> },
+
+      // === 旧 19 路由 100% 自动兼容重定向 ===
+      { path: "/intraday", element: <LegacyTabRedirect toPath="/battle" tab="intraday" /> },
+      { path: "/auction", element: <LegacyTabRedirect toPath="/battle" tab="auction" /> },
+      { path: "/monitor", element: <LegacyTabRedirect toPath="/battle" tab="monitor" /> },
+      { path: "/sentiment", element: <LegacyTabRedirect toPath="/short-term" tab="sentiment" /> },
+      { path: "/linkage", element: <LegacyTabRedirect toPath="/short-term" tab="linkage" /> },
+      { path: "/anomaly", element: <LegacyTabRedirect toPath="/short-term" tab="anomaly" /> },
+      { path: "/technical", element: <LegacyTechnicalRedirect /> },
+      { path: "/technical/:symbol", element: <LegacyTechnicalRedirect /> },
+      { path: "/trend", element: <LegacyTabRedirect toPath="/markets" tab="trend" /> },
+      { path: "/national-etf", element: <LegacyTabRedirect toPath="/markets" tab="etf" /> },
+      { path: "/options", element: <LegacyTabRedirect toPath="/markets" tab="options" /> },
+      { path: "/global-macro", element: <LegacyTabRedirect toPath="/macro" tab="global" /> },
+      { path: "/news", element: <LegacyTabRedirect toPath="/macro" tab="news" /> },
+      { path: "/evolution", element: <LegacyTabRedirect toPath="/review" tab="evolution" /> },
+      { path: "/agents", element: <LegacyTabRedirect toPath="/research-ai" /> },
+      { path: "/notifications", element: <LegacyTabRedirect toPath="/settings" tab="notifications" /> },
       { path: "*", element: <Navigate to="/" replace /> },
     ],
   },

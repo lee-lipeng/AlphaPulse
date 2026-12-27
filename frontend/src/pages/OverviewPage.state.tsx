@@ -1,0 +1,491 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { SHORT_TERM_GROUPS } from "../components/widgets/QuickAlertPopover";
+import { useTableSort } from "../components/ui/primitives";
+import { preferSocketQuote, useMarketConnection, useMarketSocket } from "../hooks/useMarketSocket";
+import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
+import { api } from "../lib/api";
+import { readFileAsBase64 } from "../lib/exportDoc";
+import { validatePositionInput } from "../lib/validation";
+import { scheduleUndoable, toast } from "../stores/toast";
+import type { WatchlistEntry } from "../types/market";
+
+type WatchSortField = "price" | "pct_chg" | "amount" | "turnover" | "total_mv";
+
+/** 指数卡片内嵌日内分时微缩曲线（SVG Sparkline · DATA-COMP-04，零外部依赖且自动跟随主题涨跌色） */
+function IndexSparkline({
+  points,
+  prevClose,
+  isUp,
+}: {
+  points?: number[];
+  prevClose: number;
+  isUp: boolean;
+}) {
+  if (!points || points.length < 3) return null;
+  const w = 120;
+  const h = 24;
+  const allVals = prevClose > 0 ? [...points, prevClose] : points;
+  const minV = Math.min(...allVals);
+  const maxV = Math.max(...allVals);
+  const span = maxV - minV || 1;
+  const toY = (v: number) => h - 2 - ((v - minV) / span) * (h - 4);
+  const coords = points.map((v, i) => {
+    const x = (i / Math.max(1, points.length - 1)) * w;
+    return `${x.toFixed(1)},${toY(v).toFixed(1)}`;
+  });
+  const linePath = `M ${coords.join(" L ")}`;
+  const areaPath = `${linePath} L ${w},${h} L 0,${h} Z`;
+  const strokeColor = isUp ? "var(--color-up)" : "var(--color-down)";
+  const fillColor = isUp ? "var(--color-up-soft)" : "var(--color-down-soft)";
+  const refY = prevClose > 0 ? toY(prevClose) : null;
+
+  return (
+    <svg
+      viewBox={`0 0 ${w} ${h}`}
+      className="mt-1.5 h-6 w-full overflow-visible"
+      preserveAspectRatio="none"
+      aria-hidden="true"
+    >
+      {refY !== null && (
+        <line
+          x1="0"
+          y1={refY}
+          x2={w}
+          y2={refY}
+          stroke="var(--color-line-strong)"
+          strokeWidth="0.8"
+          strokeDasharray="2 2"
+        />
+      )}
+      <path d={areaPath} fill={fillColor} />
+      <path d={linePath} fill="none" stroke={strokeColor} strokeWidth="1.35" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+export { type WatchSortField, IndexSparkline };
+
+export function useOverviewPageState() {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const { intervalMs } = useRefreshPolicy("overview");
+  const wsConn = useMarketConnection();
+  const wsLive = wsConn.connected && !wsConn.warning;
+
+  const [macroRadarExpanded, setMacroRadarExpanded] = useState(false);
+  const [distTab, setDistTab] = useState<"full" | "indices">("full");
+  const [lowerDeckTab, setLowerDeckTab] = useState<"watch" | "portfolio" | "all">("watch");
+  const [watchGroupFilter, setWatchGroupFilter] = useState<string>("ALL");
+  const [watchSearch, setWatchSearch] = useState("");
+  const [watchViewMode, setWatchViewModeState] = useState<"table" | "gallery">(() => {
+    try {
+      return window.localStorage.getItem("alphapulse.watch_view") === "gallery"
+        ? "gallery"
+        : "table";
+    } catch {
+      return "table";
+    }
+  });
+  const setWatchViewMode = (mode: "table" | "gallery") => {
+    setWatchViewModeState(mode);
+    try {
+      window.localStorage.setItem("alphapulse.watch_view", mode);
+    } catch {
+      // ignore
+    }
+  };
+  const [syncingEod, setSyncingEod] = useState(false);
+
+  const [showWatchImport, setShowWatchImport] = useState(false);
+  const [watchImportText, setWatchImportText] = useState("");
+  const [importingWatch, setImportingWatch] = useState(false);
+  const watchFileRef = useRef<HTMLInputElement | null>(null);
+
+  // 模拟持仓录入与行内改止损/止盈态
+  const [posSymbol, setPosSymbol] = useState("");
+  const [posShares, setPosShares] = useState("");
+  const [posCost, setPosCost] = useState("");
+  const [posStop, setPosStop] = useState("");
+  const [posTarget, setPosTarget] = useState("");
+  const [posTouched, setPosTouched] = useState(false);
+  const [savingPos, setSavingPos] = useState(false);
+  const [editingPosSym, setEditingPosSym] = useState<string | null>(null);
+  const [editPosStop, setEditPosStop] = useState("");
+  const [editPosTarget, setEditPosTarget] = useState("");
+
+  const [capitalInput, setCapitalInput] = useState("");
+  const [editingCapital, setEditingCapital] = useState(false);
+  const [excludeStBreadth, setExcludeStBreadth] = useState(true);
+
+  const indicesQuery = useQuery({
+    queryKey: ["core-indices"],
+    queryFn: ({ signal }) => api.getCoreIndices({ signal }),
+    // WS 在线时报价走增量推送，仅 60s 低频同步分时微缩曲线，大幅削减冗余 REST 轮询
+    refetchInterval: (query) => (query.state.data?.sparklines_pending || query.state.data?.quotes_pending) && query.state.dataUpdateCount < 3
+      ? 4000
+      : wsLive ? (intervalMs ? Math.max(60_000, intervalMs) : false) : intervalMs,
+  });
+
+  const watchlistQuery = useQuery({
+    queryKey: ["watchlist"],
+    queryFn: ({ signal }) => api.getWatchlist({ signal }),
+    refetchInterval: wsLive ? false : intervalMs,
+  });
+
+  const breadthQuery = useQuery({
+    queryKey: ["breadth-distribution", excludeStBreadth],
+    queryFn: ({ signal }) => api.getBreadthDistribution(false, { signal }, excludeStBreadth),
+    placeholderData: keepPreviousData,
+    // 双源同时不可用时，即使休市也补查一次，避免停留在无数据状态。
+    refetchInterval: (query) => query.state.data?.data_status === "unavailable" && query.state.dataUpdateCount < 2
+      ? 5000 : intervalMs,
+  });
+
+  const macroQuery = useQuery({
+    queryKey: ["macro-overview"],
+    queryFn: ({ signal }) => api.getMacroOverview({ signal }),
+    refetchInterval: intervalMs ? Math.max(60_000, intervalMs) : false,
+  });
+
+  const globalMacroStripQuery = useQuery({
+    queryKey: ["global-macro-strip"],
+    queryFn: ({ signal }) => api.getGlobalMacroOverview(false, { signal }),
+    staleTime: 180_000,
+    retry: 0,
+  });
+  const globalMacroStrip = globalMacroStripQuery.data ?? null;
+
+  const portfolioQuery = useQuery({
+    queryKey: ["portfolio"],
+    queryFn: ({ signal }) => api.getPortfolio({ signal }),
+    refetchInterval: wsLive ? false : intervalMs,
+  });
+
+  const autoSyncQuery = useQuery({
+    queryKey: ["auto-sync-status"],
+    queryFn: ({ signal }) => api.getAutoSyncStatus({ signal }),
+    refetchInterval: (q) => (q.state.data?.state === "syncing" ? 3_500 : 60_000),
+  });
+
+  const autoSync = autoSyncQuery.data ?? null;
+  const prevSyncStateRef = useRef<string>("");
+
+  // 后台自动入库完成后，静默刷新首页分布、指数与跨日深研卡片，无需用户手动刷新
+  useEffect(() => {
+    const cur = autoSync?.state ?? "";
+    if (prevSyncStateRef.current === "syncing" && cur === "up_to_date") {
+      void Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["breadth-distribution"] }),
+        queryClient.invalidateQueries({ queryKey: ["deep-market-insight"] }),
+        queryClient.invalidateQueries({ queryKey: ["sentiment-ladder"] }),
+        queryClient.invalidateQueries({ queryKey: ["core-indices"] }),
+      ]);
+    }
+    prevSyncStateRef.current = cur;
+  }, [autoSync?.state, queryClient]);
+
+  const indices = indicesQuery.data?.items || [];
+  const watchlist = watchlistQuery.data?.items || [];
+  const breadthDist = breadthQuery.data ?? null;
+  const macro = macroQuery.data ?? null;
+  const portfolio = portfolioQuery.data ?? null;
+
+  useEffect(() => {
+    if (portfolio && !editingCapital) {
+      setCapitalInput(String(portfolio.total_capital));
+    }
+  }, [portfolio, editingCapital]);
+
+  const subscribeSymbols = useMemo(() => {
+    // 优先级保底：持仓 > 指数 > 自选（确保 100 只上限时持仓永不被淘汰）
+    const set = new Set<string>();
+    portfolio?.positions.forEach((p) => set.add(p.symbol));
+    indices.forEach((i) => set.add(i.symbol));
+    watchlist.forEach((w) => set.add(w.symbol));
+    return Array.from(set);
+  }, [indices, watchlist, portfolio]);
+
+  const ws = useMarketSocket(subscribeSymbols);
+
+  const liveIndices = useMemo(
+    () =>
+      indices.map((item) => {
+        const quote = preferSocketQuote(ws.quotes[item.symbol], item);
+        return quote !== item && quote ? { ...quote, sparkline: item.sparkline } : item;
+      }),
+    [indices, ws.quotes]
+  );
+
+  const liveWatchlist = useMemo(
+    () =>
+      watchlist.map((item) => ({
+        ...item,
+        quote: preferSocketQuote(ws.quotes[item.symbol], item.quote) ?? item.quote,
+      })),
+    [watchlist, ws.quotes]
+  );
+
+  const watchGroups = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const g of SHORT_TERM_GROUPS) counts.set(g, 0);
+    for (const w of liveWatchlist) {
+      const grp = w.group_name || "核心观察";
+      counts.set(grp, (counts.get(grp) || 0) + 1);
+    }
+    return Array.from(counts.entries()).filter(
+      ([g, c]) => c > 0 || (SHORT_TERM_GROUPS as readonly string[]).includes(g)
+    );
+  }, [liveWatchlist]);
+
+  const filteredWatchlist = useMemo(() => {
+    const byGroup =
+      watchGroupFilter === "ALL"
+        ? liveWatchlist
+        : liveWatchlist.filter((w) => (w.group_name || "核心观察") === watchGroupFilter);
+    const q = watchSearch.trim().toLowerCase();
+    if (!q) return byGroup;
+    return byGroup.filter(
+      (w) =>
+        w.symbol.toLowerCase().includes(q) ||
+        w.name.toLowerCase().includes(q) ||
+        (w.group_name || "").toLowerCase().includes(q) ||
+        (w.note || "").toLowerCase().includes(q)
+    );
+  }, [liveWatchlist, watchGroupFilter, watchSearch]);
+
+  const sortExtractors = useMemo<
+    Record<WatchSortField, (row: WatchlistEntry) => number | null | undefined>
+  >(
+    () => ({
+      price: (r) => r.quote?.price,
+      pct_chg: (r) => r.quote?.pct_chg,
+      amount: (r) => r.quote?.amount,
+      turnover: (r) => r.quote?.turnover_rate,
+      total_mv: (r) => r.quote?.total_mv,
+    }),
+    []
+  );
+
+  const { sortedRows, sortKey, sortDir, toggleSort } = useTableSort(
+    filteredWatchlist,
+    sortExtractors,
+    null,
+    "desc",
+    "overview-watchlist"
+  );
+
+  const maxAmount = useMemo(
+    () => Math.max(1, ...liveWatchlist.map((r) => r.quote?.amount || 0)),
+    [liveWatchlist]
+  );
+
+  const maxBucketCount = useMemo(
+    () => Math.max(1, ...(breadthDist?.buckets.map((b) => b.count) || [1])),
+    [breadthDist]
+  );
+
+  const posValidation = useMemo(
+    () =>
+      validatePositionInput({
+        symbol: posSymbol,
+        shares: posShares,
+        cost: posCost,
+        stop: posStop,
+      }),
+    [posSymbol, posShares, posCost, posStop]
+  );
+
+  const refreshAll = () => {
+    void Promise.all([
+      indicesQuery.refetch(),
+      watchlistQuery.refetch(),
+      breadthQuery.refetch(),
+      macroQuery.refetch(),
+      portfolioQuery.refetch(),
+    ]);
+  };
+
+  const handleBatchImportWatchlist = async (payload: {
+    raw_text?: string;
+    content_base64?: string;
+  }) => {
+    setImportingWatch(true);
+    try {
+      const res = await api.importWatchlistBatch({ ...payload, group_name: watchGroupFilter === "ALL" ? "核心观察" : watchGroupFilter });
+      await watchlistQuery.refetch();
+      toast.ok(
+        `自选导入完成：识别 ${res.parsed_count} 只，新增 ${res.added_count} 只（跳过重复 ${res.skipped_count}）`
+      );
+      setWatchImportText("");
+      setShowWatchImport(false);
+    } catch (err) {
+      toast.error((err as Error).message || "批量导入自选失败");
+    } finally {
+      setImportingWatch(false);
+    }
+  };
+
+  const handleWatchFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const b64 = await readFileAsBase64(file);
+      await handleBatchImportWatchlist({ content_base64: b64 });
+    } catch (err) {
+      toast.error((err as Error).message || "读取自选文件失败");
+    }
+  };
+
+  const handleDeleteWatchlist = (row: WatchlistEntry) => {
+    const prevSnapshot = watchlistQuery.data;
+    scheduleUndoable({
+      key: `wl-del-${row.id}`,
+      message: `已移出 ${row.name} (${row.symbol})`,
+      applyOptimistic: () => {
+        queryClient.setQueryData(["watchlist"], (old: typeof prevSnapshot) =>
+          old ? { ...old, items: old.items.filter((item) => item.id !== row.id) } : old
+        );
+      },
+      rollback: () => {
+        if (prevSnapshot) queryClient.setQueryData(["watchlist"], prevSnapshot);
+      },
+      commit: () => api.deleteWatchlist(row.id),
+      keepaliveFlush: () => {
+        void api.deleteWatchlist(row.id, { keepalive: true });
+      },
+    });
+  };
+
+  const handleTriggerEodSync = async () => {
+    setSyncingEod(true);
+    try {
+      const res = await api.triggerAutoSyncNow(false);
+      queryClient.setQueryData(["auto-sync-status"], res);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["breadth-distribution"] }),
+        queryClient.invalidateQueries({ queryKey: ["deep-market-insight"] }),
+        queryClient.invalidateQueries({ queryKey: ["sentiment-ladder"] }),
+      ]);
+      toast.ok(
+        res.last_actions.length > 0
+          ? `行情自动同步完成：${res.last_actions.join("、")}`
+          : `全部市场数据已是最新（截至 ${res.latest_closed_day}）`
+      );
+    } catch (err) {
+      toast.error((err as Error).message || "行情同步失败", {
+        action: { label: "重试", onClick: () => void handleTriggerEodSync() },
+      });
+    } finally {
+      setSyncingEod(false);
+    }
+  };
+
+  const handleSavePosition = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPosTouched(true);
+    if (posValidation.hasError) return;
+
+    setSavingPos(true);
+    try {
+      const next = await api.upsertPortfolioPosition({
+        symbol: posSymbol.trim(),
+        shares: Number(posShares),
+        avg_cost: Number(posCost),
+        stop_loss: posStop.trim() ? Number(posStop) : undefined,
+        target_price: posTarget.trim() ? Number(posTarget) : undefined,
+      });
+      queryClient.setQueryData(["portfolio"], next);
+      setPosSymbol("");
+      setPosShares("");
+      setPosCost("");
+      setPosStop("");
+      setPosTarget("");
+      setPosTouched(false);
+      if (posValidation.warnings.length > 0) {
+        toast.warn("模拟持仓已录入", { detail: posValidation.warnings.join("；") });
+      } else {
+        toast.ok("模拟持仓已更新");
+      }
+    } catch (err) {
+      toast.error((err as Error).message || "保存模拟持仓失败");
+    } finally {
+      setSavingPos(false);
+    }
+  };
+
+  const handlePatchPositionInline = async (sym: string, stopVal: number | null, targetVal: number | null) => {
+    try {
+      const next = await api.patchPortfolioPosition(sym, {
+        stop_loss: stopVal,
+        clear_stop_loss: stopVal === null,
+        target_price: targetVal,
+        clear_target_price: targetVal === null,
+      });
+      queryClient.setQueryData(["portfolio"], next);
+      setEditingPosSym(null);
+      toast.ok(`已实时更新 ${sym} 止损/止盈保护线`);
+    } catch (err) {
+      toast.error((err as Error).message || "更新止损/止盈失败");
+    }
+  };
+
+  const handleDeletePosition = (sym: string, name: string) => {
+    const prevPortfolio = portfolioQuery.data;
+    scheduleUndoable({
+      key: `pos-del-${sym}`,
+      message: `已移除模拟持仓 ${name} (${sym})`,
+      applyOptimistic: () => {
+        queryClient.setQueryData(["portfolio"], (old: typeof prevPortfolio) =>
+          old ? { ...old, positions: old.positions.filter((p) => p.symbol !== sym) } : old
+        );
+      },
+      rollback: () => {
+        if (prevPortfolio) queryClient.setQueryData(["portfolio"], prevPortfolio);
+      },
+      commit: async () => {
+        const next = await api.deletePortfolioPosition(sym);
+        queryClient.setQueryData(["portfolio"], next);
+      },
+      keepaliveFlush: () => {
+        void api.deletePortfolioPosition(sym, { keepalive: true });
+      },
+    });
+  };
+
+  const handleSaveCapital = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = Number(capitalInput);
+    if (!Number.isFinite(val) || val <= 0) {
+      toast.error("账户总本金须为大于 0 的数字");
+      return;
+    }
+    try {
+      const next = await api.updatePortfolioCapital(val);
+      queryClient.setQueryData(["portfolio"], next);
+      setEditingCapital(false);
+      toast.ok(`账户总本金已更新为 ${(val / 10000).toFixed(2)} 万元`);
+    } catch (err) {
+      toast.error((err as Error).message || "更新本金失败");
+    }
+  };
+
+  const anyFetching =
+    indicesQuery.isFetching || watchlistQuery.isFetching || breadthQuery.isFetching;
+  return { navigate, intervalMs, macroRadarExpanded, setMacroRadarExpanded, distTab, setDistTab,
+    lowerDeckTab, setLowerDeckTab, watchGroupFilter, setWatchGroupFilter, watchSearch, setWatchSearch,
+    watchViewMode, setWatchViewMode, syncingEod, showWatchImport,
+    setShowWatchImport, watchImportText, setWatchImportText, importingWatch, watchFileRef,
+    posSymbol, setPosSymbol, posShares, setPosShares, posCost, setPosCost, posStop, setPosStop,
+    posTarget, setPosTarget, posTouched, setPosTouched, savingPos, editingPosSym, setEditingPosSym,
+    editPosStop, setEditPosStop, editPosTarget, setEditPosTarget, capitalInput, setCapitalInput,
+    editingCapital, setEditingCapital, excludeStBreadth, setExcludeStBreadth, indicesQuery,
+    watchlistQuery, breadthQuery, globalMacroStrip, autoSync, indices, watchlist, breadthDist,
+    macro, portfolio, ws, liveIndices, liveWatchlist, watchGroups, sortedRows, sortKey,
+    sortDir, toggleSort, maxAmount, maxBucketCount, posValidation, refreshAll, handleBatchImportWatchlist,
+    handleWatchFileChange, handleDeleteWatchlist, handleTriggerEodSync, handleSavePosition,
+    handlePatchPositionInline, handleDeletePosition, handleSaveCapital, anyFetching,
+  } as const;
+}

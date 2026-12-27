@@ -6,10 +6,7 @@
  * - 顶部 5 项 KPI 卡可直接点击一键筛选，支持关键词高亮与已读层级弱化。
  */
 
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import { useNavigate } from "react-router-dom";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowUp, Filter, Search, X } from "lucide-react";
+import { ArrowUp, Filter, Radar, Search, Star, X, Zap } from "lucide-react";
 import {
   AutoRefreshControl,
   Button,
@@ -20,175 +17,18 @@ import {
   Segmented,
   SkeletonMetrics,
 } from "../components/ui/primitives";
-import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
-import { api } from "../lib/api";
-import { toast } from "../stores/toast";
-
-const READ_STORAGE_KEY = "alphapulse.news.read_ids";
-
-function loadReadIds(): Set<number> {
-  try {
-    const raw = window.sessionStorage.getItem(READ_STORAGE_KEY);
-    if (!raw) return new Set();
-    return new Set(JSON.parse(raw) as number[]);
-  } catch {
-    return new Set();
-  }
-}
-
-function highlightMatch(text: string, kw: string): ReactNode {
-  const clean = kw.trim();
-  if (!clean) return text;
-  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const parts = text.split(new RegExp(`(${escaped})`, "gi"));
-  if (parts.length <= 1) return text;
-  return parts.map((part, idx) =>
-    part.toLowerCase() === clean.toLowerCase() ? (
-      <mark key={idx} className="rounded-[2px] bg-accent-soft px-0.5 text-accent-strong">
-        {part}
-      </mark>
-    ) : (
-      <Fragment key={idx}>{part}</Fragment>
-    )
-  );
-}
-
-function formatImportanceLabel(level: "S" | "A" | "B" | "C"): string {
-  switch (level) {
-    case "S":
-      return "S级 重磅";
-    case "A":
-      return "A级 重要";
-    case "B":
-      return "B级 常规";
-    default:
-      return "C级 参考";
-  }
-}
+import { formatPct, trendClass } from "../lib/format";
+import { highlightMatch, formatImportanceLabel } from "./NewsCatalystPage.state";
+import { useNewsCatalystPageState } from "./NewsCatalystPage.state";
 
 export function NewsCatalystPage() {
-  const navigate = useNavigate();
-  const queryClient = useQueryClient();
-
-  const [importance, setImportance] = useState("ALL");
-  const [sentiment, setSentiment] = useState("ALL");
-  const [sourceFilter, setSourceFilter] = useState("ALL");
-  const [category, setCategory] = useState("ALL");
-  const [hideNoise, setHideNoise] = useState(true);
-  const [keywordInput, setKeywordInput] = useState("");
-  const [appliedKeyword, setAppliedKeyword] = useState("");
-  const [readIds, setReadIds] = useState<Set<number>>(loadReadIds);
-  const [unseenCount, setUnseenCount] = useState(0);
-
-  const seenIdsRef = useRef<Set<number> | null>(null);
-  const lastFilterKeyRef = useRef<string>("");
-
-  const policy = useRefreshPolicy("news");
-  const filterKey = `${importance}|${sentiment}|${sourceFilter}|${category}|${hideNoise}|${appliedKeyword}`;
-  const queryKey = [
-    "news-feed",
-    importance,
-    sentiment,
-    sourceFilter,
-    category,
-    hideNoise,
-    appliedKeyword,
-  ] as const;
-
-  const newsQuery = useQuery({
-    queryKey,
-    queryFn: ({ signal }) =>
-      api.getNewsFeed(
-        {
-          importance,
-          sentiment,
-          source: sourceFilter,
-          category,
-          hide_noise: hideNoise,
-          keyword: appliedKeyword,
-          refresh: false,
-        },
-        { signal }
-      ),
-    refetchInterval: policy.intervalMs,
-    placeholderData: keepPreviousData,
-  });
-
-  const data = newsQuery.data;
-  const stats = data?.stats;
-  const sc = data?.source_counts;
-  const cc = data?.category_counts;
-
-  // 切换任意筛选条件时立即清零未读提示，防止旧提示残留在新视图
-  useEffect(() => {
-    setUnseenCount(0);
-  }, [filterKey]);
-
-  // 新快讯检测：跳过 isPlaceholderData 过渡帧，仅在同一筛选条件下的真实后台轮询到达新电报时提示
-  useEffect(() => {
-    if (!data?.items || newsQuery.isPlaceholderData) return;
-    const nextIds = new Set(data.items.map((x) => x.id));
-    if (lastFilterKeyRef.current !== filterKey) {
-      lastFilterKeyRef.current = filterKey;
-      seenIdsRef.current = nextIds;
-      setUnseenCount(0);
-      return;
-    }
-    if (seenIdsRef.current === null) {
-      seenIdsRef.current = nextIds;
-      return;
-    }
-    let added = 0;
-    for (const id of nextIds) {
-      if (!seenIdsRef.current.has(id)) added += 1;
-    }
-    seenIdsRef.current = nextIds;
-    const mainEl = document.querySelector("main");
-    if (added > 0 && mainEl && mainEl.scrollTop > 120) {
-      setUnseenCount((prev) => prev + added);
-    }
-  }, [data?.items, filterKey, newsQuery.isPlaceholderData]);
-
-  const markRead = (id: number) => {
-    setReadIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      try {
-        window.sessionStorage.setItem(
-          READ_STORAGE_KEY,
-          JSON.stringify(Array.from(next).slice(-200))
-        );
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  };
-
-  const handleForceRefresh = async () => {
-    try {
-      const fresh = await api.getNewsFeed({
-        importance,
-        sentiment,
-        source: sourceFilter,
-        category,
-        hide_noise: hideNoise,
-        keyword: appliedKeyword,
-        refresh: true,
-      });
-      queryClient.setQueryData(queryKey, fresh);
-      toast.ok("已同步最新财联社、金十与上市公司重大公告", { durationMs: 1800 });
-    } catch (err) {
-      toast.error((err as Error).message || "同步资讯失败");
-    }
-  };
-
-  const handleApplyThemeKeyword = (theme: string) => {
-    const nextKw = appliedKeyword === theme ? "" : theme;
-    setKeywordInput(nextKw);
-    setAppliedKeyword(nextKw);
-  };
+  const state = useNewsCatalystPageState();
+  const { navigate, openLinkage, importance, setImportance, sentiment, setSentiment, sourceFilter,
+    setSourceFilter, category, setCategory, hideNoise, setHideNoise, onlyWatchHeld, setOnlyWatchHeld,
+    keywordInput, setKeywordInput, appliedKeyword, setAppliedKeyword, readIds, unseenCount,
+    setUnseenCount, newsQuery, data, stats, sc, cc, processedNews, markRead, handleForceRefresh,
+    handleApplyThemeKeyword,
+  } = state;
 
   return (
     <div className="space-y-4">
@@ -319,8 +159,17 @@ export function NewsCatalystPage() {
                   },
                   {
                     value: "上市公司公告",
-                    label: `公司公告 (${sc?.["上市公司公告"] ?? 0})`,
+                    label: `交易所公告 (${sc?.["上市公司公告"] ?? 0})`,
                   },
+                  ...((sc?.["同花顺快讯"] ?? 0) > 0
+                    ? [{ value: "同花顺快讯", label: `同花顺快讯 (${sc?.["同花顺快讯"] ?? 0})` }]
+                    : []),
+                  ...((sc?.["同花顺专题"] ?? 0) > 0
+                    ? [{ value: "同花顺专题", label: `同花顺专题 (${sc?.["同花顺专题"] ?? 0})` }]
+                    : []),
+                  ...((sc?.["同花顺异动解读"] ?? 0) > 0
+                    ? [{ value: "同花顺异动解读", label: `同花顺异动 (${sc?.["同花顺异动解读"] ?? 0})` }]
+                    : []),
                   {
                     value: "同花顺扶摇",
                     label: `同花顺热度 (${sc?.["同花顺扶摇"] ?? 0})`,
@@ -379,27 +228,45 @@ export function NewsCatalystPage() {
                 { value: "公司公告", label: `公司公告 (${cc?.["公司公告"] ?? 0})` },
                 { value: "产业题材", label: `产业题材 (${cc?.["产业题材"] ?? 0})` },
                 { value: "外盘映射", label: `外盘映射 (${cc?.["外盘映射"] ?? 0})` },
+                { value: "市场快讯", label: `市场快讯 (${cc?.["市场快讯"] ?? 0})` },
                 { value: "盘面热度", label: `盘面热度 (${cc?.["盘面热度"] ?? 0})` },
               ]}
             />
 
-            <button
-              type="button"
-              onClick={() => setHideNoise((v) => !v)}
-              className={`inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[3px] border px-2 text-xs transition-colors ${
-                hideNoise
-                  ? "border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-accent"
-                  : "border-line bg-panel text-muted hover:text-fg-strong"
-              }`}
-              title="屏蔽「人气快速攀升」「热股榜」等纯盘面人气播报，聚焦实质消息面与正式公告"
-            >
-              <Filter className="h-3 w-3 shrink-0" />
-              <span className="num">
-                {hideNoise
-                  ? `已过滤人气榜噪音${stats?.hidden_noise ? ` (${stats.hidden_noise})` : ""}`
-                  : "显示人气榜播报"}
-              </span>
-            </button>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setOnlyWatchHeld((v) => !v)}
+                className={`inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-sm border px-2 text-xs transition-colors ${
+                  onlyWatchHeld
+                    ? "border-accent bg-accent-deep/60 font-medium text-accent-strong"
+                    : "border-line bg-panel text-muted hover:border-accent hover:text-fg-strong"
+                }`}
+                title="仅展示命中当前自选股或模拟持仓标的（含名称/代码提及）的快讯与公告"
+              >
+                <Star className={`h-3 w-3 shrink-0 ${onlyWatchHeld ? "fill-accent text-accent" : ""}`} />
+                <span className="num">
+                  仅看自选与持仓 ({processedNews.watchHits})
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setHideNoise((v) => !v)}
+                className={`inline-flex h-6 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-sm border px-2 text-xs transition-colors ${
+                  hideNoise
+                    ? "border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-accent"
+                    : "border-line bg-panel text-muted hover:text-fg-strong"
+                }`}
+                title="屏蔽「人气快速攀升」「热股榜」等纯盘面人气播报，聚焦实质消息面与正式公告"
+              >
+                <Filter className="h-3 w-3 shrink-0" />
+                <span className="num">
+                  {hideNoise
+                    ? `已过滤人气榜噪音${stats?.hidden_noise ? ` (${stats.hidden_noise})` : ""}`
+                    : "显示人气榜播报"}
+                </span>
+              </button>
+            </div>
           </div>
 
           {/* 筛选栏第 3 行：重要级别 + 多空情绪 + 稳定展示计数 */}
@@ -433,7 +300,7 @@ export function NewsCatalystPage() {
             </div>
             {stats && (
               <span className="num text-2xs text-faint">
-                当前展示 {(data?.items || []).length} / 共 {stats.matched ?? stats.total} 条匹配
+                当前展示 {processedNews.visible.length} 条（去重后 {processedNews.totalDeduped} / 原始 {stats.matched ?? stats.total}）
               </span>
             )}
           </div>
@@ -443,20 +310,22 @@ export function NewsCatalystPage() {
               newsQuery.isPlaceholderData ? "opacity-65" : ""
             }`}
           >
-            {(data?.items || []).length === 0 ? (
+            {processedNews.visible.length === 0 ? (
               <div className="py-12 text-center text-sm text-faint">
-                当前筛选条件下暂无匹配的消息面快讯或公告
+                {onlyWatchHeld
+                  ? "当前时段暂无命中自选股或持仓标的的快讯与公告"
+                  : "当前筛选条件下暂无匹配的消息面快讯或公告"}
               </div>
             ) : (
-              (data?.items || []).map((item) => {
+              processedNews.visible.map(({ item, mergedCount, matchedFocusNames }) => {
                 const isRead = readIds.has(item.id);
                 return (
                   <article
                     key={item.id}
                     onClick={() => markRead(item.id)}
                     className={`group px-4 py-3 transition-colors hover:bg-raised/60 ${
-                      isRead ? "opacity-80" : ""
-                    }`}
+                      matchedFocusNames.length > 0 ? "border-l-2 border-l-accent bg-accent-deep/10" : ""
+                    } ${isRead ? "opacity-80" : ""}`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
@@ -466,6 +335,19 @@ export function NewsCatalystPage() {
                             style={{ background: "var(--color-accent)" }}
                             title="未读电报"
                           />
+                        )}
+                        {matchedFocusNames.length > 0 && (
+                          <span className="tag border-accent bg-accent-deep/50 font-semibold text-accent-strong">
+                            ★ 持仓/自选: {matchedFocusNames.join("、")}
+                          </span>
+                        )}
+                        {mergedCount > 1 && (
+                          <span
+                            className="tag text-2xs text-faint"
+                            title="客户端已自动合并跨来源重复快讯"
+                          >
+                            合并 {mergedCount} 源
+                          </span>
                         )}
                         <span
                           className="tag font-semibold"
@@ -527,45 +409,138 @@ export function NewsCatalystPage() {
                     )}
 
                     {item.impact_hint && (
-                      <div className="mt-1.5 rounded-[3px] border border-line bg-canvas/70 px-2.5 py-1 text-xs leading-relaxed text-fg">
+                      <div className="mt-1.5 rounded-sm border border-line bg-canvas/70 px-2.5 py-1 text-xs leading-relaxed text-fg">
                         <span className="mr-1 font-medium text-accent">A股解读：</span>
                         {item.impact_hint}
                       </div>
                     )}
 
-                    {(item.themes.length > 0 || item.symbols.length > 0) && (
+                    {(item.themes.length > 0 ||
+                      item.symbols.length > 0 ||
+                      (item.live_symbols?.length ?? 0) > 0 ||
+                      (item.hot_mapped_stocks?.length ?? 0) > 0) && (
                       <div
-                        className="mt-2 flex flex-wrap items-center gap-1.5"
+                        className="mt-2 space-y-1.5"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {item.themes.map((t) => (
-                          <button
-                            key={t}
-                            type="button"
-                            onClick={() => handleApplyThemeKeyword(t)}
-                            className={`tag text-2xs transition-colors hover:border-accent hover:text-fg-strong ${
-                              appliedKeyword === t ? "border-accent text-accent" : ""
-                            }`}
-                            title="点击按该题材过滤资讯流"
-                          >
-                            #{t}
-                          </button>
-                        ))}
-                        {item.symbols.map((sym) => (
-                          <span key={sym} className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                markRead(item.id);
-                                navigate(`/technical/${encodeURIComponent(sym)}`);
-                              }}
-                              className="num rounded-[2px] border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs text-accent transition-colors hover:border-accent"
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {item.themes.map((t) => (
+                            <span
+                              key={t}
+                              className={`inline-flex items-center rounded-xs border text-2xs ${
+                                appliedKeyword === t
+                                  ? "border-accent bg-accent-deep/30 text-accent"
+                                  : "border-line bg-canvas text-muted"
+                              }`}
                             >
-                              {sym}
-                            </button>
-                            <QuickSymActions symbol={sym} />
-                          </span>
-                        ))}
+                              <button
+                                type="button"
+                                onClick={() => handleApplyThemeKeyword(t)}
+                                className="px-1.5 py-0.5 hover:text-fg-strong"
+                                title="点击按该题材过滤资讯流"
+                              >
+                                #{t}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openLinkage({ concept: t })}
+                                className="border-l border-line px-1 py-0.5 text-faint hover:text-accent"
+                                title={`秒开「${t}」同板块五角色分时联动与防诱多`}
+                              >
+                                <Radar className="h-2.5 w-2.5" />
+                              </button>
+                            </span>
+                          ))}
+
+                          {item.live_symbols && item.live_symbols.length > 0
+                            ? item.live_symbols.map((ls) => (
+                                <span key={ls.symbol} className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      markRead(item.id);
+                                      navigate(`/technical/${encodeURIComponent(ls.symbol)}`);
+                                    }}
+                                    className="num inline-flex items-center gap-1 rounded-xs border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs transition-colors hover:border-accent"
+                                  >
+                                    <span className="font-medium text-fg-strong">{ls.name}</span>
+                                    <span className={trendClass(ls.pct_chg)}>
+                                      {formatPct(ls.pct_chg)}
+                                    </span>
+                                    {ls.is_limit_up && (
+                                      <span className="rounded bg-[var(--color-up-soft)] px-1 text-2xs font-semibold up">
+                                        涨停
+                                      </span>
+                                    )}
+                                  </button>
+                                  <QuickSymActions
+                                    symbol={ls.symbol}
+                                    name={ls.name}
+                                    price={ls.price}
+                                  />
+                                </span>
+                              ))
+                            : item.symbols.map((sym) => (
+                                <span key={sym} className="inline-flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      markRead(item.id);
+                                      navigate(`/technical/${encodeURIComponent(sym)}`);
+                                    }}
+                                    className="num rounded-xs border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs text-accent transition-colors hover:border-accent"
+                                  >
+                                    {sym}
+                                  </button>
+                                  <QuickSymActions symbol={sym} />
+                                </span>
+                              ))}
+                        </div>
+
+                        {/* v5.0 突发催化 → 实时异动前排映射条 */}
+                        {item.hot_mapped_stocks && item.hot_mapped_stocks.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 rounded-xs border border-accent/30 bg-canvas/80 px-2 py-1 text-2xs">
+                            <span className="inline-flex items-center gap-0.5 font-semibold text-accent">
+                              <Zap className="h-3 w-3" />
+                              催化异动前排:
+                            </span>
+                            {item.hot_mapped_stocks.map((hm) => (
+                              <span key={hm.symbol} className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    markRead(item.id);
+                                    navigate(`/technical/${encodeURIComponent(hm.symbol)}`);
+                                  }}
+                                  className="num inline-flex items-center gap-1 rounded border border-line-strong bg-panel px-1.5 py-0.5 hover:border-accent"
+                                  title={`${hm.theme} · 3分钟涨速 ${formatPct(hm.ret_3m)}`}
+                                >
+                                  <span className="font-medium text-fg-strong">{hm.name}</span>
+                                  {hm.is_20cm && (
+                                    <span className="text-2xs text-accent">20cm</span>
+                                  )}
+                                  <span className={`font-semibold ${trendClass(hm.pct_chg)}`}>
+                                    {formatPct(hm.pct_chg)}
+                                  </span>
+                                  {hm.ret_3m >= 1.5 && (
+                                    <span className="text-2xs up">3m+{hm.ret_3m.toFixed(1)}%</span>
+                                  )}
+                                  {hm.is_limit_up && (
+                                    <span className="rounded bg-[var(--color-up-soft)] px-1 text-2xs font-semibold up">
+                                      板
+                                    </span>
+                                  )}
+                                </button>
+                                <QuickSymActions
+                                  symbol={hm.symbol}
+                                  name={hm.name}
+                                  price={hm.price}
+                                  theme={hm.theme}
+                                />
+                              </span>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     )}
                   </article>

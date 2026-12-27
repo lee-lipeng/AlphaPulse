@@ -1,12 +1,13 @@
 # Run after npm run build with Python 3.10+ and Playwright Chromium; see tests/README.md.
-from playwright.async_api import async_playwright, expect
-from urllib.parse import urlparse, parse_qs
-from pathlib import Path
 import asyncio
 import json
 import os
 import re
 import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from playwright.async_api import async_playwright, expect
 
 DIR = Path(__file__).resolve().parents[1] / "dist"
 if not (DIR / "index.html").is_file():
@@ -19,37 +20,37 @@ DT1, DT2 = "2026-12-14", "2026-12-11"
 
 
 def quote(sym, px, vol):
-    return dict(
-        symbol=sym,
-        name="TEST_A" if sym == A else "TEST_B",
-        price=px,
-        prev_close=px - 1,
-        open=px - 1,
-        high=px,
-        low=px - 2,
-        change=1,
-        pct_chg=5.26,
-        volume=200,
-        amount=4000,
-        source="QA",
-        updated_at="2026-12-14T10:01:00+08:00",
-        bids=[dict(price=px, volume_lots=vol)],
-        asks=[dict(price=px + 0.01, volume_lots=456)],
-        committee_ratio=20,
-    )
+    return {
+        "symbol": sym,
+        "name": "TEST_A" if sym == A else "TEST_B",
+        "price": px,
+        "prev_close": px - 1,
+        "open": px - 1,
+        "high": px,
+        "low": px - 2,
+        "change": 1,
+        "pct_chg": 5.26,
+        "volume": 200,
+        "amount": 4000,
+        "source": "QA",
+        "updated_at": "2026-12-14T10:01:00+08:00",
+        "bids": [{"price": px, "volume_lots": vol}],
+        "asks": [{"price": px + 0.01, "volume_lots": 456}],
+        "committee_ratio": 20,
+    }
 
 
 def sec(sym):
-    return dict(
-        symbol=sym,
-        name="TEST_A" if sym == A else "TEST_B",
-        board="main",
-        code=sym[:6],
-        exchange=sym[-2:],
-        industry="test",
-        pinyin_abbr="T",
-        is_index=False,
-    )
+    return {
+        "symbol": sym,
+        "name": "TEST_A" if sym == A else "TEST_B",
+        "board": "main",
+        "code": sym[:6],
+        "exchange": sym[-2:],
+        "industry": "test",
+        "pinyin_abbr": "T",
+        "is_index": False,
+    }
 
 
 class QA:
@@ -88,37 +89,37 @@ class QA:
             dt = q.get("trade_date", [DT1])[0]
             if dt in self.review_status:
                 return await r.fulfill(status=self.review_status[dt], json={"detail": "缺少该日历史快照"})
-            d = dict(
-                available_dates=[DT1, DT2],
-                trade_date=dt,
-                user_note=self.notes[dt],
-                is_historical_replay=dt == DT2,
-                ai_summary="",
-                next_day_watch_pool=[],
-                journals=[],
-                indices=[],
-            )
+            d = {
+                "available_dates": [DT1, DT2],
+                "trade_date": dt,
+                "user_note": self.notes[dt],
+                "is_historical_replay": dt == DT2,
+                "ai_summary": "",
+                "next_day_watch_pool": [],
+                "journals": [],
+                "indices": [],
+            }
         elif path.endswith("/review/note"):
             obj = r.request.post_data_json
             self.notes[obj["trade_date"]] = obj["user_note"]
-            d = dict(saved=True, trade_date=obj["trade_date"])
+            d = {"saved": True, "trade_date": obj["trade_date"]}
         elif path.endswith("/review/push"):
-            d = dict(results=[dict(channel_id=1, status="success", error="")])
+            d = {"results": [{"channel_id": 1, "status": "success", "error": ""}]}
         elif path.endswith("/ai/config"):
-            d = dict(
-                config=dict(
-                    gateway_mode="litellm_direct",
-                    default_model="deepseek/deepseek-chat",
-                    fast_model="",
-                    reasoning_model="",
-                    direct_providers={},
-                    config_path="QA",
-                    daily_token_budget=100,
-                ),
-                presets=[
-                    dict(id="qwen", name="Qwen", example_models=["qwen/qwen-plus"])
+            d = {
+                "config": {
+                    "gateway_mode": "litellm_direct",
+                    "default_model": "deepseek/deepseek-chat",
+                    "fast_model": "",
+                    "reasoning_model": "",
+                    "direct_providers": {},
+                    "config_path": "QA",
+                    "daily_token_budget": 100,
+                },
+                "presets": [
+                    {"id": "qwen", "name": "Qwen", "example_models": ["qwen/qwen-plus"]}
                 ],
-            )
+            }
         elif "/market/kline/" in path:
             sym = path.split("/")[-1]
             if sym == B and self.gate:
@@ -139,17 +140,17 @@ class QA:
             sym = path.split("/")[-1]
             if sym == B and self.gate:
                 await self.gate.wait()
-            d = dict(
-                symbol=sym,
-                valuation=dict(pe_ttm=123.45 if sym == A else 78.90, pb_mrq=1),
-            )
+            d = {
+                "symbol": sym,
+                "valuation": {"pe_ttm": 123.45 if sym == A else 78.90, "pb_mrq": 1},
+            }
         elif path.endswith("/market/search"):
-            d = dict(items=[sec(B)])
+            d = {"items": [sec(B)]}
         elif path.endswith("/watchlist"):
             d = (
-                dict(items=[], quote_source="QA")
+                {"items": [], "quote_source": "QA"}
                 if method == "GET"
-                else dict(id=1, symbol=A, name="TEST_A")
+                else {"id": 1, "symbol": A, "name": "TEST_A"}
             )
         elif path.endswith("/position-sizer"):
             body = r.request.post_data_json
@@ -166,14 +167,16 @@ class QA:
                 "warnings": [],
             }
         elif path.endswith("/trade-plan/adopt"):
-            d = dict(name="TEST_B", actions=[])
+            d = {"name": "TEST_B", "actions": []}
         else:
             return await r.fulfill(status=503, json={"detail": "QA503"})
+        if r.request.headers.get("x-api-envelope") == "v2":
+            d = {"ok": True, "code": "OK", "data": d, "meta": {"request_id": "fixture"}}
         return await r.fulfill(json=d)
 
     async def setup(self, b, path, width=1600):
         self.p = p = await b.new_page(
-            viewport=dict(width=width, height=930),
+            viewport={"width": width, "height": 930},
             locale="zh-CN",
             timezone_id="Asia/Shanghai",
         )
@@ -208,9 +211,9 @@ class QA:
         return [body for path, body in self.writes if path.endswith(suffix)]
 
     async def send_quote(self, px, vol):
-        self.ws.send(json.dumps(dict(
-            type="quotes", items=[quote(A, px, vol)], session="morning", source="QA", is_live=True,
-        )))
+        self.ws.send(json.dumps({
+            "type": "quotes", "items": [quote(A, px, vol)], "session": "morning", "source": "QA", "is_live": True,
+        }))
 
 
 async def review(b):
@@ -353,17 +356,17 @@ async def watchlist_search(b):
             url = urlparse(route.request.url)
             if url.path.endswith("/watchlist") and route.request.method == "GET":
                 return await route.fulfill(json={"quote_source": "QA", "items": [
-                    dict(id=81, symbol="300750.SZ", name="宁德时代", group_name="核心观察"),
-                    dict(id=82, symbol="600036.SH", name="招商银行", group_name="其他分组"),
+                    {"id": 81, "symbol": "300750.SZ", "name": "宁德时代", "group_name": "核心观察"},
+                    {"id": 82, "symbol": "600036.SH", "name": "招商银行", "group_name": "其他分组"},
                 ]})
             if url.path.endswith("/watchlist") and route.request.method == "POST":
                 payload = route.request.post_data_json
                 self.writes.append((url.path, payload))
-                return await route.fulfill(json=dict(id=3, symbol=payload["symbol"], name=payload["name"]))
+                return await route.fulfill(json={"id": 3, "symbol": payload["symbol"], "name": payload["name"]})
             if url.path.endswith("/watchlist/import"):
-                return await route.fulfill(json=dict(
-                    group_name="核心观察", parsed_count=1, added_count=1, skipped_count=0,
-                ))
+                return await route.fulfill(json={
+                    "group_name": "核心观察", "parsed_count": 1, "added_count": 1, "skipped_count": 0,
+                })
             if url.path.endswith("/market/search"):
                 key = parse_qs(url.query).get("q", [""])[0]
                 a = dict(sec(A), name="贵州茅台", pinyin_abbr="gzmt")
@@ -383,7 +386,11 @@ async def watchlist_search(b):
     await expect(p.get_by_text("自选观察", exact=True)).to_be_visible()
     await expect(p.get_by_role("row", name=re.compile("宁德时代"))).to_be_visible()
     await expect(p.get_by_role("row", name=re.compile("招商银行"))).to_be_visible()
-    await expect(p.get_by_text(re.compile("核心观察|其他分组"))).to_have_count(0)
+    await expect(p.get_by_role("button", name="其他分组 (1)", exact=True)).to_be_visible()
+    await p.get_by_role("button", name="其他分组 (1)", exact=True).click()
+    await expect(p.get_by_role("row", name=re.compile("宁德时代"))).to_have_count(0)
+    await expect(p.get_by_role("row", name=re.compile("招商银行"))).to_be_visible()
+    await p.get_by_role("button", name="全部 (2)", exact=True).click()
     for fmt in ("ebk", "csv"):
         href = await p.get_by_role("link", name="." + fmt, exact=True).get_attribute("href")
         assert parse_qs(urlparse(href).query) == {"fmt": [fmt]}
@@ -392,7 +399,7 @@ async def watchlist_search(b):
     await p.get_by_placeholder(re.compile("或直接粘贴")).fill("600519")
     await p.get_by_role("button", name="解析并导入").click()
     await expect(p.get_by_text(re.compile("自选导入完成"))).to_be_visible()
-    await expect(p.get_by_text(re.compile("核心观察|其他分组"))).to_have_count(0)
+    await expect(p.get_by_role("button", name="其他分组 (1)", exact=True)).to_be_visible()
     for key in ("茅台", "gzmt", "guizhoumaotai", "600519"):
         await search.fill(key)
         await expect(p.get_by_role("option", name=re.compile("贵州茅台.*600519"))).to_be_visible()
@@ -412,7 +419,7 @@ async def watchlist_search(b):
     async with p.expect_response(lambda r: r.url.endswith("/watchlist") and r.request.method == "POST"):
         await add.click()
     await expect(p.get_by_text(re.compile("已将.*平安银行.*加入自选观察"))).to_be_visible()
-    await expect(p.get_by_text(re.compile("核心观察|其他分组"))).to_have_count(0)
+    await expect(p.get_by_role("button", name="其他分组 (1)", exact=True)).to_be_visible()
     assert m.payloads("/watchlist")[0] == {
         "symbol": B, "name": "平安银行", "group_name": "核心观察",
     }
@@ -433,7 +440,133 @@ async def watchlist_search(b):
     await p.close()
 
 
-TESTS = (review, missing_review, switch, sizer, socket, settings, mobile, watchlist_search)
+async def legacy_routes(b):
+    routes = {
+        "intraday": ("battle", "intraday"), "auction": ("battle", "auction"),
+        "monitor": ("battle", "monitor"), "sentiment": ("short-term", "sentiment"),
+        "linkage": ("short-term", "linkage"), "anomaly": ("short-term", "anomaly"),
+        "trend": ("markets", "trend"), "national-etf": ("markets", "etf"),
+        "options": ("markets", "options"), "global-macro": ("macro", "global"),
+        "news": ("macro", "news"), "evolution": ("review", "evolution"),
+        "notifications": ("settings", "notifications"), "agents": ("research-ai", None),
+        "technical": ("stock", None), "technical/600519.SH": ("stock/600519.SH", None),
+    }
+    for old, (target, tab) in routes.items():
+        m = QA()
+        p = await m.setup(b, f"/{old}?from=bookmark", width=1280)
+        await p.wait_for_url(lambda url, expected=target: urlparse(url).path == "/" + expected)
+        params = parse_qs(urlparse(p.url).query)
+        assert params.get("from") == ["bookmark"], p.url
+        if tab:
+            assert params.get("tab") == [tab], p.url
+            await expect(p.get_by_role("tablist", name="工作台视图切换").get_by_role("tab", selected=True)).to_have_count(1)
+        assert not m.errors, (old, m.errors)
+        await p.close()
+
+
+async def workspaces(b):
+    for path in ("", "battle", "short-term", "stock", "markets", "macro", "screener", "review", "research-ai", "settings"):
+        m = QA()
+        p = await m.setup(b, "/" + path, width=1280)
+        rail = p.get_by_role("complementary", name="自选与持仓盯盘窄边栏")
+        for width in (1280, 1440):
+            await p.set_viewport_size({"width": width, "height": 930})
+            await p.locator("main").first.wait_for()
+            for opened in (False, True):
+                if await rail.is_visible() != opened:
+                    await p.keyboard.press("Escape")
+                    await p.keyboard.press("]")
+                await expect(rail).to_be_visible(visible=opened)
+                await p.wait_for_timeout(450)
+                overflow = await p.evaluate("() => [document.documentElement,document.querySelector('main')].map(e=>e.scrollWidth-e.clientWidth)")
+                assert max(overflow) <= 1 and not m.errors, (path, width, opened, overflow, m.errors)
+        await p.close()
+
+
+async def overview_budget(b):
+    deck_ready = asyncio.Event()
+
+    class OverviewQA(QA):
+        async def req(self, r):
+            path = urlparse(r.request.url).path
+            if path.endswith("/system/health"):
+                # 正常首屏的请求预算包含一次健康检查，不能用默认 503 触发离线重连。
+                self.requests.append(path)
+                return await r.fulfill(json={
+                    "status": "ok", "session": "closed", "is_market_live": False, "providers": [],
+                    "lake_stats": {"covered_symbols": 100, "daily_bar_rows": 1000, "index_bar_rows": 10},
+                })
+            if path.endswith("/breadth-distribution"):
+                self.requests.append(path)
+                return await r.fulfill(json={
+                    "sample_count": 100, "up_count": 60, "flat_count": 5, "down_count": 35,
+                    "total_amount_yi": 12000, "median_pct": 0.8, "buckets": [], "limit_up_count": 2,
+                    "limit_down_count": 1, "broken_board_count": 0, "big_drawdown_count": 0,
+                    "yellow_white_scissors": {"yellow_line_pct": 1, "white_line_pct": 0.5,
+                                               "scissors_diff": 0.5, "structure_label": "样本"},
+                    "crowding": {"top5_pct_turnover_share": 12.5},
+                })
+            if path.endswith("/indices"):
+                self.requests.append(path)
+                return await r.fulfill(json={"items": [], "indices": [], "buckets": []})
+            if path.startswith("/api/v1/overview/"):
+                self.requests.append(path)
+                if path.endswith("/personal"):
+                    await deck_ready.wait()
+                data = {"macro": {"global_anchors":[],"mapping_hints":[]}, "global_macro": {"lake_stats":{"row_count":0}}, "sync": {"coverage":{},"latest_closed_day":DT1}} if path.endswith("market") else {
+                    "logs": {"items":[]}, "plan": {"items":[]}, "portfolio": {"positions":[]}, "watchlist": {"items":[]}, "deck": {"breadth":{"total_amount_yi":0}, "deck":{}, "indices":[], "alerts":[], "top_signals":[], "portfolio_summary":{"stop_warnings":[], "position_ratio_pct":0}, "watchlist_alerts":[]}}
+                return await r.fulfill(json={"ok":True, "code":"OK", "data":data, "meta":{"request_id":"fixture"}})
+            return await super().req(r)
+    m = OverviewQA()
+    p = await m.setup(b, "/", width=1280)
+    try:
+        await expect(p.get_by_text("正在加载驾驶舱…")).to_be_visible()
+        await expect(p.get_by_text("样本成交 1.20万亿")).to_be_visible()
+    finally:
+        deck_ready.set()
+    await expect(p.get_by_text("今日涨跌概况")).to_be_visible()
+    await p.wait_for_timeout(1700)
+    assert m.requests.count("/api/v1/system/health") == 1
+    assert len(m.requests) <= 5 and sum("/overview/" in path for path in m.requests) == 2, m.requests
+    assert not m.errors, m.errors
+    await p.close()
+
+
+async def virtual_screener(b):
+    class ScreenerQA(QA):
+        async def req(self, route):
+            path = urlparse(route.request.url).path
+            if path.endswith("/screener/strategies"):
+                return await route.fulfill(json={"strategies": []})
+            if path.endswith("/screener/run"):
+                rows = [{"symbol": f"{600000+i}.SH", "name": f"样本{i}", "price": 10, "pct_chg": 1, "reasons": [],
+                             "volume_ratio": 1, "ret_20d": 1, "bias20": 1, "rsi14": 45, "score": 100-i/10} for i in range(500)]
+                return await route.fulfill(json={"matches": rows, "matched_count": 500, "scanned_count": 500,
+                                                     "strategy_name": "本地测试", "strategy_id": "test", "as_of": DT1})
+            return await super().req(route)
+    m = ScreenerQA()
+    p = await m.setup(b, "/screener", width=1440)
+    # 等待模板请求完成和离线状态栏挂载，避免按下与松开鼠标之间按钮被布局位移。
+    await expect(p.get_by_text("0 套策略", exact=True)).to_be_visible()
+    await expect(p.get_by_text("无法连接本地后端 API", exact=False)).to_be_visible()
+    async with p.expect_response(lambda r: urlparse(r.url).path.endswith("/screener/run"), timeout=20000) as scan:
+        await p.get_by_role("button", name="按当前条件扫描").press("Enter")
+    response = await scan.value
+    assert response.ok and len((await response.json())["matches"]) == 500
+    table = p.locator("table[aria-rowcount='501']")
+    await table.wait_for()
+    assert 0 < await table.locator("tbody tr[aria-rowindex]").count() < 60
+    first = table.locator("tr[aria-rowindex='2']")
+    await first.focus()
+    await p.keyboard.press("ArrowDown")
+    await expect(table.locator("tr[aria-rowindex='3']")).to_be_focused()
+    await table.evaluate("el => el.parentElement.scrollTop = el.parentElement.scrollHeight")
+    await expect(table.locator("tr[aria-rowindex='501']")).to_be_visible()
+    assert not m.errors, m.errors
+    await p.close()
+
+
+TESTS = (workspaces, virtual_screener, overview_budget, review, missing_review, switch, sizer, socket, settings, mobile, watchlist_search, legacy_routes)
 
 
 async def run():
