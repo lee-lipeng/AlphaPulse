@@ -13,7 +13,9 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
+
+ToolAccessLevel = Literal["read_only", "sandbox_simulate", "propose_mutation"]
 
 if TYPE_CHECKING:
     from app.container import AppContainer
@@ -35,6 +37,7 @@ class ToolDefinition:
     pages: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     read_only: bool = True
+    access_level: ToolAccessLevel = "read_only"
     timeout_sec: float = 25.0
     summarizer: ToolSummarizer | None = None
     builtin: bool = True
@@ -76,6 +79,7 @@ class ToolDefinition:
             "pages": list(self.pages),
             "tags": list(self.tags),
             "read_only": self.read_only,
+            "access_level": self.access_level,
             "timeout_sec": self.timeout_sec,
             "builtin": self.builtin,
             "version": self.version,
@@ -94,6 +98,7 @@ class BaseDataTool(ABC):
     pages: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
     read_only: bool = True
+    access_level: Literal["read_only", "sandbox_simulate", "propose_mutation"] = "read_only"
     timeout_sec: float = 25.0
     version: str = "1.0.0"
 
@@ -109,6 +114,11 @@ class BaseDataTool(ABC):
         """将插件类转换为统一 `ToolDefinition`。"""
         if not self.tool_name:
             raise ValueError(f"工具插件 {type(self).__name__} 未定义 tool_name")
+        resolved_access: Literal["read_only", "sandbox_simulate", "propose_mutation"] = (
+            "propose_mutation"
+            if (not self.read_only and self.access_level == "read_only")
+            else self.access_level
+        )
         return ToolDefinition(
             name=self.tool_name,
             label=self.label or self.tool_name,
@@ -119,6 +129,7 @@ class BaseDataTool(ABC):
             pages=tuple(self.pages),
             tags=tuple(self.tags),
             read_only=self.read_only,
+            access_level=resolved_access,
             timeout_sec=self.timeout_sec,
             summarizer=self.summarize,
             builtin=False,

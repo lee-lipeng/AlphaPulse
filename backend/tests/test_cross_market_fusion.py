@@ -296,7 +296,7 @@ async def test_p1_p2_p3_container_and_tools_wired(tmp_path: Path) -> None:
     )
     assert c.fusion_engine is not None
     assert c.intraday_strategy_engine._fusion is c.fusion_engine
-    assert c.short_term_engine._fusion is c.fusion_engine
+    assert c.short_term_engine._fusion_provider() is c.fusion_engine
     assert c.automation_engine._fusion is c.fusion_engine
     assert c.screener_engine._fusion is c.fusion_engine
 

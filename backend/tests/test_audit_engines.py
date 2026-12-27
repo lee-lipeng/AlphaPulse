@@ -822,6 +822,11 @@ async def test_w1_13_regulatory_redlines_date_aligned_off_by_one_and_live_index(
         )
         assert len(items) == 1
         assert items[0]["dev_10d_pct"] == pytest.approx(100.0, abs=0.05)
+        assert items[0]["actual_benchmark"] == "000001.SH"
+        changed = await engine._compute_regulatory_redlines(
+            [{"symbol": "600519.SH", "name": "贵州茅台", "continuous_boards": 3, "price": 20.0}]
+        )
+        assert changed[0]["dev_10d_pct"] == pytest.approx(90.0, abs=0.05)
     finally:
         lake.close()
 

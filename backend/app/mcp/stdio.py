@@ -30,7 +30,7 @@ def _write_jsonrpc_line(obj: dict[str, Any] | list[dict[str, Any]]) -> None:
 
 async def run_mcp_stdio(
     *,
-    rpc_url: str = "http://127.0.0.1:18000/api/v1/mcp/rpc",
+    rpc_url: str | None = None,
     api_key: str = "",
     standalone: bool = False,
 ) -> None:
@@ -46,6 +46,9 @@ async def run_mcp_stdio(
             container = AppContainer()
             await container.startup()
         else:
+            from app.core.config import get_settings
+
+            rpc_url = rpc_url or get_settings().mcp_rpc_url
             headers = {"Content-Type": "application/json"}
             if api_key.strip():
                 headers["Authorization"] = f"Bearer {api_key.strip()}"

@@ -57,7 +57,8 @@ class _MockShortTermQuoteProvider(BaseDataProvider):
     async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
         out: list[QuoteSnapshot] = []
         for idx, s in enumerate(symbols):
-            pct = round(9.98 if idx == 0 else (4.2 - (idx % 9) * 0.9), 2)
+            # 第一只触板后回落一分钱，第二只真实封板。同时校验两个池的边界。
+            pct = (9.98, 10.0)[idx] if idx < 2 else round(4.2 - (idx % 9) * 0.9, 2)
             prev = 50.0 + idx
             price = round(prev * (1.0 + pct / 100.0), 2)
             open_p = round(prev * (1.0 + (pct * 0.45) / 100.0), 2)
@@ -68,7 +69,7 @@ class _MockShortTermQuoteProvider(BaseDataProvider):
                     price=price,
                     prev_close=prev,
                     open=open_p,
-                    high=round(max(price, open_p) * 1.015, 2),
+                    high=round(prev * 1.1, 2) if idx < 2 else round(max(price, open_p) * 1.015, 2),
                     low=round(min(price, open_p) * 0.985, 2),
                     change=round(price - prev, 2),
                     pct_chg=pct,
@@ -241,6 +242,8 @@ async def test_phase2_short_term_endpoints_e2e(
                 "混沌轮动期",
             }
             assert len(sent["ladder"]) > 0
+            assert [row["price"] for row in sent["pools"]["limit_up"]] == [56.10]
+            assert [row["price"] for row in sent["pools"]["broken"]] == [54.99]
             assert len(sent["dragon_tiger"]) > 0
             assert [(row["trade_date"], row["source"]) for row in sent["history"]] == [
                 ("2026-11-24", "live_eod")

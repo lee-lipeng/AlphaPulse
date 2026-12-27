@@ -74,6 +74,10 @@ def test_advice01_trade_plan_verdicts_and_rr_ratio() -> None:
         lu_pool=[],
         dt=dt_am,
     )
+    from app.schemas.market import GetStockTradePlanResponse
+
+    encoded = GetStockTradePlanResponse.model_validate(plan_core).model_dump(mode="json")
+    assert encoded["pullback_zone"] == plan_core["pullback_zone"]
     assert plan_core["verdict_code"] == "core_focus"
     assert plan_core["pullback_zone"][0] <= plan_core["pullback_zone"][1]
     assert plan_core["stop_loss_price"] < plan_core["current_price"] < plan_core["target_price_1"]

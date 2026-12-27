@@ -51,7 +51,8 @@ def test_alpha_uses_only_matched_benchmark_prices(missing: str) -> None:
         [(SYMBOL, "", "", stock)], ALWAYS, None, bench,
     )["horizons"][0]
     assert result["samples"] == 1
-    assert result["alpha_vs_hs300"] == (-0.19 if missing == "none" else None)
+    # L1 统一交易摩擦成本默认口径：双向佣金 0.05% + 印花税 0.05% + 双向滑点 0.20% = 0.30%
+    assert result["alpha_vs_hs300"] == (-0.3 if missing == "none" else None)
     assert result["benchmark_samples"] == (1 if missing == "none" else 0)
 
 
@@ -296,6 +297,171 @@ async def test_ai_calibration_uses_captured_raw_price_and_completed_exact_sessio
             rows = (await sess.execute(select(AiResearchReport).order_by(AiResearchReport.id))).scalars().all()
             assert [r.ret_t3 for r in rows] == [10., 0., None]
             assert [r.ret_t5 for r in rows] == [None, None, None]
+    finally:
+        lake.close()
+        await db.close()
+
+
+async def test_weekend_anchor_ex_div_recalculation_fuyao_ts_and_postmortem_index_alpha(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回归验证：周末归档锚定、除权日强算修正、扶摇 exchange_timestamp 及复盘指数 Alpha/复权精度。"""
+    from datetime import datetime
+
+    from app.core.calendar import CN_TZ
+    from app.engines.evolution.postmortem import DecisionPostMortemEngine
+    from app.providers.builtin.fuyao import _parse_snapshot_payload
+    from app.storage.models import DecisionSignalRecord
+
+    # 1. 周末批次时间仅可推算展示时间，不能充当交易所收盘凭证。
+    sat_ts_ms = int(datetime(2026, 11, 28, 18, 0, 0, tzinfo=CN_TZ).timestamp() * 1000)
+    snaps = _parse_snapshot_payload(
+        {
+            "timestamp": sat_ts_ms,
+            "item": [{"thscode": "600410.SH", "last_price": 20.9, "prev_price": 19.0}],
+        },
+        source="fuyao",
+        asset_kind="a_share",
+    )
+    assert len(snaps) == 1
+    close = datetime(2026, 11, 27, 15, 0, tzinfo=CN_TZ)
+    assert snaps[0].updated_at == close
+    assert snaps[0].exchange_timestamp is None
+    assert not snaps[0].is_final_for(close.date())
+    final_time = close.replace(minute=30)
+    settled = _parse_snapshot_payload(
+        {
+            "timestamp": sat_ts_ms,
+            "item": [{"thscode": "600410.SH", "last_price": 20.9, "prev_price": 19.0,
+                      "trade_time": int(final_time.timestamp() * 1000)}],
+        },
+        source="fuyao",
+        asset_kind="a_share",
+    )
+    assert settled[0].exchange_timestamp == final_time
+    assert settled[0].is_final_for(close.date())
+
+    # 2. 周末归档的 AI 研报能正常锚定至前一交易日并补齐 T+3/T+5/T+10，且 force_recalculate 修正跨除息错算
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    lake = MarketDataLake(tmp_path / "lake.duckdb", tmp_path / "parquet")
+    await db.initialize()
+    lake.initialize()
+    monkeypatch.setattr(trading_calendar, "latest_completed_trading_day", lambda: date(2026, 12, 18))
+    monkeypatch.setattr(trading_calendar, "is_trading_day", lambda d: d.weekday() < 5)
+    try:
+        svc = MultiAgentResearchService(None, None, None, None, None, None, db=db, lake=lake)
+        # 2026-11-27 (Fri) 起 15 个工作日；2026-12-09 起 10 送 10 (adj_factor: 1.0 -> 2.0)
+        tdays = [
+            date(2026, 11, 27),
+            date(2026, 11, 30), date(2026, 12, 1), date(2026, 12, 2),
+            date(2026, 12, 3), date(2026, 12, 4),
+            date(2026, 12, 7), date(2026, 12, 8), date(2026, 12, 9),
+            date(2026, 12, 10), date(2026, 12, 11),
+            date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 16),
+            date(2026, 12, 17), date(2026, 12, 18),
+        ]
+        bar_rows = []
+        idx_rows = []
+        for i, d in enumerate(tdays):
+            fac = 2.0 if d >= date(2026, 12, 9) else 1.0
+            # 真实复权后价格：day 0=20.0, day 3=24.0 (+20%), day 5=26.0 (+30%), day 10=22.0 (+10%)
+            true_px = 20.0 + (4.0 if i == 3 else (6.0 if i == 5 else (2.0 if i >= 10 else i * 0.5)))
+            raw_px = true_px / fac
+            bar_rows.append(
+                dict(
+                    symbol="600410.SH",
+                    trade_date=d,
+                    open=raw_px,
+                    high=raw_px,
+                    low=raw_px,
+                    close=raw_px,
+                    volume=100_000.0,
+                    amount=100_000.0 * raw_px,
+                    adj_factor=fac,
+                )
+            )
+            idx_px = 3000.0 + i * 30.0  # T+1=+1%, T+3=+3%
+            idx_rows.append(
+                dict(
+                    symbol="000001.SH",
+                    trade_date=d,
+                    open=idx_px,
+                    high=idx_px,
+                    low=idx_px,
+                    close=idx_px,
+                    volume=1_000_000.0,
+                    amount=1e9,
+                    adj_factor=1.0,
+                )
+            )
+        lake.upsert_daily_bars(bar_rows, is_index=False)
+        lake.upsert_daily_bars(idx_rows, is_index=True)
+
+        async with db.session() as sess:
+            # 模拟周日 2026-11-29 归档，且历史 T+10 缺失、T+3 被污染为错误值
+            sess.add(
+                AiResearchReport(
+                    symbol="600410.SH",
+                    name="华胜天成",
+                    trade_date="2026-11-29",
+                    base_price=20.0,
+                    ret_t3=99.99,
+                    ret_t5=30.0,
+                    ret_t10=None,
+                    verdict="右侧趋势优选",
+                    engine_mode="quant",
+                    dossier_json='{"stance": "bullish"}',
+                )
+            )
+
+        bf = await svc.backfill_research_report_returns(limit=20, force_recalculate=True)
+        assert bf["updated"] == 1
+        reports = await svc.list_research_reports(symbol="600410.SH", limit=5)
+        rep = reports[0]
+        assert rep["anchor_trade_date"] == "2026-11-27"
+        assert rep["t3_date"] == "2026-12-02"
+        assert rep["t5_date"] == "2026-12-04"
+        assert rep["t10_date"] == "2026-12-11"
+        assert rep["ret_t3"] == 20.0
+        assert rep["ret_t5"] == 30.0
+        assert rep["ret_t10"] == 10.0
+
+        # 3. DecisionPostMortemEngine 应从 index_daily_bars 读取指数并按 adj_factor 换算，除权不误触发止损
+        from app.core.policy_registry import PolicyRegistry
+
+        pm = DecisionPostMortemEngine(db=db, lake=lake, policy_registry=PolicyRegistry(db))
+        async with db.session() as sess:
+            sess.add(
+                DecisionSignalRecord(
+                    decision_id="test:600410:div",
+                    trade_date="2026-12-08",
+                    triggered_at="14:30:00",
+                    source_engine="trend_sides",
+                    strategy_code="right_trend",
+                    strategy_name="右侧趋势",
+                    symbol="600410.SH",
+                    name="华胜天成",
+                    direction="buy",
+                    verdict_label="右侧趋势优选",
+                    ref_price=23.5,  # 2026-12-08 raw/true=23.5
+                    stop_loss_price=19.0,  # 除权后 2026-12-09 raw=12.0 < 19.0，但真实复权价 24.0 > 19.0 不应打止损！
+                    outcome_status="pending",
+                )
+            )
+        await pm.sync_and_backfill_decisions(days=30, force=True)
+        async with db.read_session() as sess:
+            rec = (
+                await sess.execute(
+                    select(DecisionSignalRecord).where(
+                        DecisionSignalRecord.decision_id == "test:600410:div"
+                    )
+                )
+            ).scalar_one()
+            assert rec.index_ret_t1 is not None and rec.index_ret_t1 > 0
+            assert rec.index_ret_t3 is not None and rec.index_ret_t3 > 0
+            assert rec.excess_alpha_t1 is not None
+            assert rec.hit_stop_loss is False
+            assert rec.ret_t1_close is not None and rec.ret_t1_close > 0
     finally:
         lake.close()
         await db.close()

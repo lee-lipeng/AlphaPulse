@@ -83,7 +83,7 @@ class GlobalMacroICService:
             "dollar_smile_label": banner.get("dollar_smile_label"),
             "risk_temperature": banner.get("risk_temperature"),
             "black_swan_count": len(overview.get("black_swan_alerts") or []),
-            "total_nodes": 7,
+            "total_nodes": 9 if use_llm else 7,
         }
 
         specialists: list[tuple[str, str, str]] = [
@@ -126,7 +126,7 @@ class GlobalMacroICService:
             if focus_question.strip():
                 sliced["user_focus_question"] = focus_question.strip()
             text, mode = await self._call_llm_safe(
-                system_prompt=(
+                node_id=f"macro.{role_id}", system_prompt=(
                     f"你是华尔街顶级买方投委会的【{role_name}】，职责：{mandate}。\n"
                     "纪律：1) 严格只引用输入 JSON 中真实存在的数值，若某项为 null 则明确说明暂缺，绝不编造；"
                     "2) 用 3-4 条高信息密度中文要点输出，直接点出对风险资产与股市的因果传导，控制在 220 字以内。"
@@ -177,7 +177,7 @@ class GlobalMacroICService:
             if not use_llm:
                 return role_id, role_name, fallback, "quant"
             text, mode = await self._call_llm_safe(
-                system_prompt=stance_prompt,
+                node_id=f"macro.{role_id}", system_prompt=stance_prompt,
                 user_content=json.dumps(debate_ctx, ensure_ascii=False),
                 fallback=fallback,
                 tier=tier,
@@ -205,10 +205,14 @@ class GlobalMacroICService:
             bear_fb,
         )
 
+        from app.ai.runtime import PromptRegistry, SharedBlackboard
+        board = SharedBlackboard(topic="macro", facts=debate_ctx)
         debate_reports: dict[str, str] = {}
         for coro in asyncio.as_completed([bull_task, bear_task]):
             rid, rname, content, mode = await coro
             debate_reports[rid] = content
+            if mode == "llm":
+                board.post_claim(rid, content)
             rec = {
                 "phase": "debate",
                 "role_id": rid,
@@ -221,6 +225,22 @@ class GlobalMacroICService:
                 "type": "agent_report",
                 **rec,
             }
+
+        if len(board.claims) == 2:
+            yield {"type": "stage", "stage": "rebuttal", "message": "宏观多空双方正在交叉核对首轮论据"}
+            context = json.dumps({"facts": board.facts, "claims": board.claims}, ensure_ascii=False)
+            sides = [("macro_bull", "宏观进攻派", "宏观风控官"), ("macro_bear", "宏观风控官", "宏观进攻派")]
+            answers = await asyncio.gather(*(self._call_llm_safe(
+                node_id=f"macro.{role}.rebuttal", system_prompt=PromptRegistry.build_rebuttal_prompt(title=title, opponent_title=opponent),
+                user_content=context, fallback="", tier=tier,
+            ) for role, title, opponent in sides))
+            for (role, title, _), (text, mode) in zip(sides, answers, strict=True):
+                if mode != "llm" or not text:
+                    continue
+                board.post_rebuttal(role, text)
+                rec = dict(phase="rebuttal", role_id=role + "_rebuttal", role_name=title + "复核", mode=mode, content=text)
+                node_records.append(rec)
+                yield {"type": "agent_report", **rec}
 
         yield {
             "type": "stage",
@@ -238,12 +258,13 @@ class GlobalMacroICService:
                 "banner": banner,
                 "playbook": playbook,
                 "black_swan_alerts": overview.get("black_swan_alerts") or [],
+                "rebuttals": board.rebuttals,
                 "bull_case": debate_reports.get("macro_bull", ""),
                 "bear_case": debate_reports.get("macro_bear", ""),
                 "user_focus_question": focus_question.strip(),
             }
             cio_raw, cio_mode = await self._call_llm_safe(
-                system_prompt=(
+                node_id="macro.cio", system_prompt=(
                     "你是华尔街顶级买方基金的【全球宏观首席策略官（Global CIO）】。\n"
                     "请综合多空双方论据与确定性宏观数据，签发一份专业、前瞻、可落地的《全球宏观与股市配置策略书》（Markdown 格式，500字以内）：\n"
                     "必须包含四个小节：\n"
@@ -436,24 +457,15 @@ class GlobalMacroICService:
         system_prompt: str,
         user_content: str,
         fallback: str,
+        node_id: str = "macro.cio",
         tier: Literal["default", "fast", "reasoning"] = "default",
     ) -> tuple[str, str]:
-        try:
-            res = await self._llm.chat_completion(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-                tier=tier,
-                temperature=0.25,
-                max_tokens=900,
-            )
-            txt = (res.get("content") or "").strip()
-            if txt:
-                return txt, "llm"
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"全球宏观 AI 投委会 LLM 节点回退至确定性量化引擎: {exc}")
-        return fallback, "quant_fallback"
+        from app.ai.runtime import run_analyst
+
+        return await run_analyst(
+            self._llm, node_id, system_prompt=system_prompt, user_content=user_content,
+            fallback=fallback, tier=tier, max_tokens=900,
+        )
 
     def _slice_overview(self, role_id: str, ov: dict[str, Any]) -> dict[str, Any]:
         if role_id == "liquidity_strategist":
@@ -541,7 +553,7 @@ class GlobalMacroICService:
             rai = cr.get("open_rai") or {}
             alerts = ov.get("black_swan_alerts") or []
             lines = [
-                f"- **桥水增长-通胀四象限**：当前位于「{q.get('label')}」（增长分 {q.get('growth_score'):+.1f} / 通胀分 {q.get('inflation_score'):+.1f}）。",
+                f"- **桥水增长-通胀四象限**：当前位于「{q.get('label')}」（增长分 {_fmt_opt(q.get('growth_score'))} / 通胀分 {_fmt_opt(q.get('inflation_score'))}）。",
                 f"- **风险与 Open-RAI 雷达**：综合风险温度 `{cr.get('risk_temperature')}/100`；Open-RAI `{_fmt_opt(rai.get('score'))}`（{rai.get('regime_label', '待同步')}）；CBOE VIX `{_fmt_opt(rc.get('vix'))}`、HY OAS `{_fmt_opt(rc.get('hy_oas_pct'), '%')}`、萨姆规则 `{_fmt_opt(rc.get('sahm_rule'), 'pp')}`。",
                 f"- **黑天鹅监测**：当前触发 {len(alerts)} 项宏观黑天鹅预警。" + (f" 首要警报：{alerts[0]['title']}。" if alerts else " 暂未触发极端系统性黑天鹅红线。"),
             ]

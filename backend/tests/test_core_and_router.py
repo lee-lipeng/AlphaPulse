@@ -478,3 +478,157 @@ async def test_verified_alert_quote_falls_back_without_tripping_standard_feed() 
         assert source == "verified" and len(quotes) == 1
     _, source = await router.fetch_spot_quotes(["600519.SH"])
     assert source == "mock_fallback"
+
+
+def test_cninfo_official_parser_and_push2_cooldown_isolation() -> None:
+    """验证巨潮资讯官方证券目录解析、东财 push2 限流隔离与 AKShare 禁用高危 55 页快照。"""
+    import httpx
+
+    from app.core.http import Push2CooldownGuard, Push2RateLimitedError
+    from app.providers.builtin.akshare_provider import AkShareProvider
+    from app.providers.builtin.cninfo import CninfoOfficialProvider
+    from app.providers.builtin.eastmoney import EastmoneyDirectProvider
+
+    # 1. 巨潮官方列表：覆盖沪/深/北交所，剔除 B 股与重复码，准确标记 ST
+    raw_rows = [
+        {"code": "600519", "zwjc": "贵州茅台", "category": "A股"},
+        {"code": "000001", "zwjc": "平安银行", "category": "A股"},
+        {"code": "830799", "zwjc": "艾融软件", "category": "A股"},
+        {"code": "600001", "zwjc": "*ST测试", "category": "A股"},
+        {"code": "200002", "zwjc": "万科B", "category": "B股"},
+        {"code": "900901", "zwjc": "仪电B股", "category": "A股"},
+        {"code": "600519", "zwjc": "贵州茅台", "category": "A股"},
+    ]
+    parsed = CninfoOfficialProvider._parse_stock_list(raw_rows, seen=set())
+    by_sym = {x.symbol: x for x in parsed}
+    assert set(by_sym.keys()) == {"600519.SH", "000001.SZ", "830799.BJ", "600001.SH"}
+    assert by_sym["600001.SH"].is_st is True
+    assert CninfoOfficialProvider.capabilities == {DataCapability.SECURITY_LIST}
+
+    # 2. 东财 push2 退出通用行情路由，AKShare 禁用 SPOT_QUOTE
+    assert DataCapability.SPOT_QUOTE not in EastmoneyDirectProvider.capabilities
+    assert DataCapability.DAILY_BAR not in EastmoneyDirectProvider.capabilities
+    assert DataCapability.SECURITY_LIST not in EastmoneyDirectProvider.capabilities
+    assert DataCapability.SPOT_QUOTE not in AkShareProvider.capabilities
+
+    # 3. Push2 冷却哨兵：断连即熔断，非断连不误判，重置后恢复
+    guard = Push2CooldownGuard(base_cooldown_sec=300.0)
+    assert guard.is_cooling() is False
+    assert Push2CooldownGuard.is_disconnect_error(
+        httpx.RemoteProtocolError("Server disconnected without sending a response.")
+    )
+    assert not Push2CooldownGuard.is_disconnect_error(ValueError("bad json"))
+    guard.mark_disconnected("Server disconnected")
+    assert guard.is_cooling() is True
+    with pytest.raises(Push2RateLimitedError):
+        guard.ensure_ready()
+    guard.reset()
+    assert guard.is_cooling() is False
+
+
+@pytest.mark.asyncio
+async def test_router_empty_consensus_no_breaker_penalty_and_period_singleflight() -> None:
+    """验证停牌/无行情标的连续双源返回空时不误杀健康源熔断器，且多周期 K 线具备并发单飞与短缓存。"""
+    import asyncio
+
+    class _EmptySpotProvider(BaseDataProvider):
+        capabilities = {DataCapability.SPOT_QUOTE}
+
+        def __init__(self, pid: str, prio: int) -> None:
+            self.provider_id = pid
+            self.display_name = pid
+            self.priority = prio
+            self.calls = 0
+
+        async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
+            self.calls += 1
+            return []
+
+    class _CountingPeriodProvider(BaseDataProvider):
+        provider_id = "period_fast"
+        display_name = "Period Fast"
+        priority = 10
+        capabilities = {DataCapability.PERIOD_BAR}
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def fetch_period_bars(
+            self,
+            symbol: str,
+            period: str = "5m",
+            count: int = 240,
+            is_index: bool = False,
+            adjust: str = "qfq",
+        ) -> list[dict[str, object]]:
+            self.calls += 1
+            await asyncio.sleep(0.05)
+            return [
+                {"time": f"2026-12-25 09:{30 + i:02d}", "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.05, "volume": 1000.0, "amount": 10050.0}
+                for i in range(20)
+            ]
+
+    pm = PluginManager()
+    p1 = _EmptySpotProvider("src_a", 10)
+    p2 = _EmptySpotProvider("src_b", 20)
+    p3 = _EmptySpotProvider("src_c", 30)
+    p_bar = _CountingPeriodProvider()
+    for p in (p1, p2, p3, p_bar):
+        pm.register(PluginDescriptor(plugin_id=p.provider_id, name=p.display_name, category=PluginCategory.PROVIDER, instance=p))
+
+    router = DataRouter(pm)
+    # 连续两个健康源返回空 -> 判定标的暂无行情并短路，绝不穿透第 3 个源，且零失败扣分
+    quotes, src = await router.fetch_spot_quotes(["999999.SH"])
+    assert quotes == []
+    assert src == "empty_verified"
+    assert p1.calls == 1
+    assert p2.calls == 1
+    assert p3.calls == 0
+    health = {h["provider_id"]: h["health"] for h in router.get_health_snapshot()}
+    assert health["src_a"]["failure_calls"] == 0
+    assert health["src_b"]["failure_calls"] == 0
+
+    # 多协程同时请求同一只票 1m 分时 -> Singleflight 合并为 1 次上游调用 + 短 TTL 缓存命中
+    res_list = await asyncio.gather(*[router.fetch_period_bars("600519.SH", period="1m") for _ in range(5)])
+    assert all(len(r[0]) == 20 and r[1] == "period_fast" for r in res_list)
+    assert p_bar.calls == 1
+    res_cached, src_cached = await router.fetch_period_bars("600519.SH", period="1m")
+    assert len(res_cached) == 20 and src_cached == "period_fast"
+    assert p_bar.calls == 1
+
+
+def test_market_data_lake_vectorized_bulk_upsert(tmp_path: Path) -> None:
+    """验证 DuckDB >=300 行向量化批量写入路径正确处理混合 None 与幂等替换。"""
+    from datetime import timedelta
+
+    lake = MarketDataLake(tmp_path / "vec_lake.duckdb", tmp_path / "parquet")
+    lake.initialize()
+    try:
+        base_dt = date(2025, 1, 1)
+        rows = [
+            {
+                "symbol": f"{600000 + s:06d}.SH",
+                "trade_date": base_dt + timedelta(days=i),
+                "open": 10.0,
+                "high": 10.5,
+                "low": 9.8,
+                "close": 10.2,
+                "volume": 100_000.0,
+                "amount": 1_020_000.0 if i % 2 == 0 else None,
+                "pct_chg": None if i < 50 else 1.25,
+                "turnover_rate": None,
+                "adj_factor": 1.0,
+            }
+            for s in range(5)
+            for i in range(80)
+        ]
+        written = lake.upsert_daily_bars(rows)
+        assert written == 400
+        # keep_existing=True 二次幂等写入应为 0 行
+        skipped = lake.upsert_daily_bars(rows, keep_existing=True)
+        assert skipped == 0
+        df = lake.get_daily_bars("600000.SH", limit=100, adjust="none")
+        assert len(df) == 80
+        assert float(df["pct_chg"][-1]) == pytest.approx(1.25)
+    finally:
+        lake.close()

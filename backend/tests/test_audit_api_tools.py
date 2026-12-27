@@ -27,8 +27,8 @@ from sqlalchemy import select
 
 from app.api.sse_utils import safe_json_dumps, sanitize_json_value
 from app.api.ws import market_websocket, ws_hub
-from app.core.calendar import CN_TZ
 from app.container import AppContainer
+from app.core.calendar import CN_TZ
 from app.core.config import Settings
 from app.core.plugin_manager import PluginCategory, PluginManager
 from app.main import create_app
@@ -661,7 +661,8 @@ async def test_w2_06_async_paths_offload_duckdb_via_run_async(
         async def _stub_ensure_daily_bars(*args: Any, **kwargs: Any) -> tuple[pl.DataFrame, str]:
             return pl.DataFrame(hist_rows), "stub_lake"
 
-        async def _stub_spot_quotes(symbols: list[str]) -> tuple[list[QuoteSnapshot], str]:
+        async def _stub_spot_quotes(symbols: list[str], *, require_orderbook: bool) -> tuple[list[QuoteSnapshot], str]:
+            assert require_orderbook
             return [
                 QuoteSnapshot(
                     symbol=symbols[0],

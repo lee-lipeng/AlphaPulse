@@ -30,11 +30,11 @@ def test_limit_prices_and_regulatory_benchmarks() -> None:
     # 场内 ETF 3位小数 10%
     assert calc_limit_prices(3.956, "510300.SH", "沪深300ETF") == (4.352, 3.56)
 
-    # 严重异常波动官方对标指数映射
+    # 严重异常波动官方对标指数映射（深证A指 399107 / 创业板综 399102 / 上证A指 000002 / 科创50 000688）
     assert get_regulatory_benchmark("688256.SH") == "000688.SH"
-    assert get_regulatory_benchmark("300308.SZ") == "399006.SZ"
-    assert get_regulatory_benchmark("600519.SH") == "000001.SH"
-    assert get_regulatory_benchmark("002594.SZ") == "399001.SZ"
+    assert get_regulatory_benchmark("300308.SZ") == "399102.SZ"
+    assert get_regulatory_benchmark("600519.SH") == "000002.SH"
+    assert get_regulatory_benchmark("002594.SZ") == "399107.SZ"
 
 
 @pytest.mark.asyncio

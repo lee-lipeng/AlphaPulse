@@ -83,7 +83,7 @@ async def test_ws_resting_session_only_fetches_missing_quotes(
             return reference
 
     monkeypatch.setattr(ws, "datetime", LunchClock)
-    fetch = AsyncMock(side_effect=lambda symbols: (
+    fetch = AsyncMock(side_effect=lambda symbols, *, require_orderbook: (
         [
             QuoteSnapshot(
                 symbol=s, name=s, price=3, prev_close=2,
@@ -109,7 +109,49 @@ async def test_ws_resting_session_only_fetches_missing_quotes(
         assert fetch.await_count == 1
         await hub.update_symbols(cid, ["688981.SH"])
         assert (await asyncio.wait_for(sub.queue.get(), 1))["items"][0]["symbol"] == "688981.SH"
-        fetch.assert_awaited_with(["688981.SH"])
+        fetch.assert_awaited_with(["688981.SH"], require_orderbook=True)
         assert fetch.await_count == 2
     finally:
         await hub.unregister(cid)
+
+
+def test_quote_frame_includes_orderbook_and_session_changes() -> None:
+    from app.api.ws import _ClientSub
+
+    sub = _ClientSub(Mock(), symbols=["A"])
+    quotes = {"A": {"symbol": "A", "price": 2, "bids": [{"volume_lots": 10}]}}
+    assert sub.quote_frame(quotes, "morning", True, "qa")["incremental"] is False
+    quotes["A"]["updated_at"] = "10:05"
+    assert sub.quote_frame(quotes, "morning", True, "qa") is None
+    quotes["A"]["bids"] = [{"volume_lots": 11}]
+    assert sub.quote_frame(quotes, "morning", True, "qa")["items"] == [quotes["A"]]
+    assert sub.quote_frame(quotes, "lunch", False, "qa")["is_live"] is False
+
+
+def test_browser_market_socket_authentication(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+
+    from fastapi import FastAPI, WebSocketDisconnect
+    from fastapi.testclient import TestClient
+
+    from app.api import ws
+
+    app = FastAPI()
+    app.include_router(ws.router)
+    settings = SimpleNamespace(external_api_key="test/key+", cors_origins=["http://localhost"])
+    monkeypatch.setattr(ws, "get_container", lambda: SimpleNamespace(settings=settings))
+    hub = ws.MarketBroadcastHub()
+    monkeypatch.setattr(ws, "ws_hub", hub)
+    monkeypatch.setattr(hub, "_bus_subscribed", True)
+    monkeypatch.setattr(hub, "_poll_loop", AsyncMock())
+    token = base64.urlsafe_b64encode(settings.external_api_key.encode()).decode().rstrip("=")
+    with TestClient(app) as client:
+        for value in ["auth.bad", "auth.!", "auth."]:
+            with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+                "/ws/market", subprotocols=["alphapulse", value]
+            ):
+                pytest.fail("无效凭证不应建立连接")
+        with client.websocket_connect("/ws/market", subprotocols=["alphapulse", "auth." + token]) as socket:
+            assert socket.accepted_subprotocol == "alphapulse"
+            socket.send_json({"action": "ping"})
+            assert socket.receive_json() == {"type": "pong"}

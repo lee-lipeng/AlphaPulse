@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import TYPE_CHECKING, Any
@@ -31,7 +32,7 @@ MCP_STATIC_RESOURCES: list[dict[str, Any]] = [
     {
         "uri": "alphapulse://market/overview",
         "name": "市场全景与全市场涨跌分布",
-        "description": "10 大核心指数实时快照 + 全市场 5300+ A 股涨跌分布直方图与黄白线剪刀差",
+        "description": "核心指数快照、沪深北 A 股涨跌分布、分市场样本数、实际来源和黄白线剪刀差",
         "mimeType": "application/json",
         "_tool": "get_market_overview",
         "_args": {},
@@ -71,7 +72,7 @@ MCP_STATIC_RESOURCES: list[dict[str, Any]] = [
     {
         "uri": "alphapulse://market/news",
         "name": "四源财经快讯与催化流",
-        "description": "财联社 + 金十数据 + 东方财富 + 同花顺扶摇四源去重快讯与 S/A/B/C 分级",
+        "description": "财联社 + 金十数据 + 上市公司公告 + 同花顺扶摇四源去重快讯与 S/A/B/C 分级",
         "mimeType": "application/json",
         "_tool": "get_news_catalyst",
         "_args": {"limit": 30},
@@ -114,6 +115,14 @@ MCP_STATIC_RESOURCES: list[dict[str, Any]] = [
         "description": "模拟持仓实时盈亏、移动止盈教练与隐性赛道集中度体检",
         "mimeType": "application/json",
         "_tool": "get_portfolio_overview",
+        "_args": {},
+    },
+    {
+        "uri": "alphapulse://system/data-sources",
+        "name": "多源路由健康与开放网关状态",
+        "description": "已注册数据源优先级、整板扫描范围（scan_markets）、熔断状态、调用耗时、push2 限流守卫与工具网关遥测",
+        "mimeType": "application/json",
+        "_tool": "get_system_overview",
         "_args": {},
     },
 ]
@@ -222,9 +231,12 @@ class AlphaPulseMcpServer:
         return list(MCP_PROMPTS)
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
-        """执行指定统一数据工具并返回结构化字典结果（工具不存在或失败时抛出 ValueError / RuntimeError）。"""
-        if self._registry.get_definition(name) is None:
+        """执行指定统一数据工具并返回结构化字典结果（外部 MCP 禁止直接触发策略提案写工具）。"""
+        defn = self._registry.get_definition(name)
+        if defn is None:
             raise ValueError(f"未知的 MCP 工具: {name}")
+        if defn.access_level == "propose_mutation":
+            raise PermissionError(f"安全边界拦截：外部 MCP 不允许直接执行变更提案工具 [{name}]，请在本地终端操作")
         res = await self._registry.execute(name, arguments or {})
         if not res.ok:
             raise RuntimeError(res.error or f"工具 {name} 执行失败")
@@ -375,25 +387,43 @@ class AlphaPulseMcpServer:
             elif method == "tools/call":
                 tool_name = str(params.get("name") or "")
                 tool_args = params.get("arguments") or {}
-                if self._registry.get_definition(tool_name) is None:
+                defn = self._registry.get_definition(tool_name)
+                if defn is None:
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "error": {"code": -32602, "message": f"未知的 MCP 工具: {tool_name}"},
                     }
+                if defn.access_level == "propose_mutation":
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32602,
+                            "message": f"安全边界拦截：外部 MCP 不允许直接执行变更提案工具 [{tool_name}]，请在本地终端操作",
+                        },
+                    }
                 exec_res = await self._registry.execute(
                     tool_name, tool_args if isinstance(tool_args, dict) else {}
                 )
                 if exec_res.ok:
-                    tool_out = exec_res.data or {}
+                    from app.api.sse_utils import safe_json_dumps, sanitize_json_value
+
+                    tool_out = sanitize_json_value(exec_res.data or {})
                     result = {
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps(tool_out, ensure_ascii=False, indent=2, default=str),
+                                "text": safe_json_dumps(tool_out),
                             }
                         ],
                         "structuredContent": tool_out,
+                        "meta": {
+                            "tool": exec_res.tool,
+                            "label": exec_res.label,
+                            "duration_ms": exec_res.duration_ms,
+                            "summary": exec_res.summary,
+                        },
                         "isError": False,
                     }
                 else:
@@ -446,13 +476,12 @@ class AlphaPulseMcpServer:
     async def handle_jsonrpc_payload(
         self, payload: dict[str, Any] | list[dict[str, Any]]
     ) -> dict[str, Any] | list[dict[str, Any]] | None:
-        """处理单个对象或 JSON-RPC 2.0 批处理数组。"""
+        """处理单个对象或 JSON-RPC 2.0 批处理数组（批内并发执行并保持原顺序）。"""
         if isinstance(payload, list):
-            responses: list[dict[str, Any]] = []
-            for item in payload:
-                if isinstance(item, dict):
-                    resp = await self.handle_jsonrpc(item)
-                    if resp is not None:
-                        responses.append(resp)
+            dict_items = [item for item in payload if isinstance(item, dict)]
+            if not dict_items:
+                return None
+            raw_res = await asyncio.gather(*(self.handle_jsonrpc(it) for it in dict_items))
+            responses = [r for r in raw_res if r is not None]
             return responses if responses else None
         return await self.handle_jsonrpc(payload)

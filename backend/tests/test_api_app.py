@@ -41,7 +41,7 @@ async def test_api_core_endpoints_e2e(tmp_path: Path, monkeypatch: pytest.Monkey
             body = r_health.json()
             assert body["status"] == "ok"
             provider_ids = {p["provider_id"] for p in body["providers"]}
-            assert {"fuyao", "tencent", "akshare", "baostock"}.issubset(provider_ids)
+            assert {"fuyao", "tencent", "akshare", "baostock", "sse", "szse", "bse"}.issubset(provider_ids)
 
             # 2. 拼音首字母证券检索（种子数据：gzmt -> 贵州茅台）
             for keyword in ("600519", "茅台", "GZMT", "guizhoumaotai", "gui zhou mao tai", "maotai"):

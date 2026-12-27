@@ -5,7 +5,15 @@ from datetime import datetime
 import pytest
 
 from app.core import calendar
-from app.engines import market_sync, short_term
+from app.engines import (
+    market_sync,
+    short_term_anomaly,
+    short_term_auction,
+    short_term_capital,
+    short_term_journal,
+    short_term_premarket,
+    short_term_review,
+)
 
 
 @pytest.fixture
@@ -25,7 +33,7 @@ def freeze_market_clock(monkeypatch):
         if at.utcoffset() is None:
             raise ValueError("The market test time must include a time zone")
         current = at
-        for module in (calendar, market_sync, short_term):
+        for module in (calendar, market_sync, short_term_auction, short_term_anomaly, short_term_capital, short_term_journal, short_term_premarket, short_term_review):
             monkeypatch.setattr(module, "datetime", FrozenDateTime)
 
     return freeze

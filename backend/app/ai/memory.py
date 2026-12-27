@@ -12,14 +12,53 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
+from datetime import date, datetime
 from typing import Any
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, or_, select
 
+from app.core.calendar import CN_TZ
 from app.core.symbol import normalize_symbol
 from app.storage.db import DatabaseManager
+from app.storage.memory_index import matching_ids
 from app.storage.models import AiResearchReport, TradeExecution, TradeJournalEntry
+
+# A 股产业链同义词群（Memory 2.0：让不同措辞的同赛道历史教训可跨词召回）
+_THEME_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("半导体", "芯片", "光刻机", "封装", "存储芯片", "国产替代", "集成电路"),
+    ("人工智能", "ai", "算力", "cpo", "光模块", "服务器", "液冷", "大模型", "智算"),
+    ("机器人", "人形机器人", "减速器", "丝杠", "具身智能", "灵巧手"),
+    ("低空经济", "无人机", "evtol", "飞行汽车", "通航"),
+    ("华为", "鸿蒙", "昇腾", "海思", "鲲鹏", "星闪"),
+    ("新能源", "锂电池", "固态电池", "光伏", "储能", "风电"),
+    ("军工", "商业航天", "卫星互联网", "大飞机", "导弹"),
+    ("医药", "创新药", "医疗器械", "生物医药", "cxo", "中药"),
+    ("红利", "银行", "电力", "煤炭", "高股息", "石油"),
+    ("券商", "金融科技", "互金", "多元金融", "并购重组"),
+)
+
+
+def _expand_theme_aliases(theme: str) -> set[str]:
+    clean = (theme or "").strip().lower()
+    if len(clean) < 2:
+        return set()
+    aliases = {clean}
+    for grp in _THEME_SYNONYM_GROUPS:
+        if any(tok in clean or clean in tok for tok in grp):
+            aliases.update(grp)
+    return aliases
+
+
+def _time_decay_factor(trade_date_str: str, *, half_life_days: float = 45.0) -> float:
+    """时间指数衰减权重（45天半衰期，最低保留 0.35）。"""
+    try:
+        d = date.fromisoformat(str(trade_date_str)[:10])
+        age = max(0, (datetime.now(CN_TZ).date() - d).days)
+        return max(0.35, math.exp(-math.log(2.0) * age / max(7.0, half_life_days)))
+    except ValueError:
+        return 0.75
 
 
 class ReflectiveMemoryService:
@@ -51,30 +90,26 @@ class ReflectiveMemoryService:
         stage_kw = (market_stage or "").strip()
         strat_kw = (strategy_tag or "").strip()
 
-        async with self._db.session() as sess:
-            exec_rows = (
-                await sess.execute(
-                    select(TradeExecution)
-                    .where(TradeExecution.realized_pnl_pct.is_not(None))
-                    .order_by(desc(TradeExecution.trade_date), desc(TradeExecution.id))
-                    .limit(200)
-                )
-            ).scalars().all()
-            journal_rows = (
-                await sess.execute(
-                    select(TradeJournalEntry)
-                    .order_by(desc(TradeJournalEntry.trade_date), desc(TradeJournalEntry.id))
-                    .limit(120)
-                )
-            ).scalars().all()
-            report_rows = (
-                await sess.execute(
-                    select(AiResearchReport)
-                    .where(AiResearchReport.ret_t5.is_not(None))
-                    .order_by(desc(AiResearchReport.id))
-                    .limit(120)
-                )
-            ).scalars().all()
+        aliases = _expand_theme_aliases(theme_kw)
+        async with self._db.read_session() as sess:
+            async def recall(model: Any, terms: set[str], limit: int, condition: Any = True) -> list[Any]:
+                order = (desc(model.trade_date), desc(model.id))
+                recent = select(model.id).where(condition).order_by(*order).limit(limit)
+                criteria = [model.id.in_(recent)]
+                if std_sym:
+                    criteria.append(model.symbol == std_sym)
+                if model is TradeJournalEntry:
+                    criteria.append(model.mistake_tag == "AI提案驳回反馈")
+                ids = await matching_ids(sess, model.__tablename__, terms, self._db.memory_indexed)
+                if ids:
+                    criteria.append(model.id.in_(ids))
+                query = select(model).where(condition, or_(*criteria)).order_by(*order).limit(limit + 400)
+                return list((await sess.scalars(query)).all())
+
+            exec_rows = await recall(TradeExecution, aliases | {stage_kw, strat_kw}, 200,
+                                     TradeExecution.realized_pnl_pct.is_not(None))
+            journal_rows = await recall(TradeJournalEntry, aliases | {stage_kw, strat_kw}, 120)
+            report_rows = await recall(AiResearchReport, {stage_kw}, 120, AiResearchReport.ret_t5.is_not(None))
 
         return self.build_memory_brief_deterministic(
             exec_rows=exec_rows,
@@ -125,6 +160,7 @@ class ReflectiveMemoryService:
         matched_execs: list[Any] = []
         has_query_filter = bool(symbol or theme or market_stage or strategy_tag)
 
+        theme_aliases = _expand_theme_aliases(theme)
         # 1. 检索历史已完结交易流水
         for e in exec_rows:
             rel = 0.0
@@ -139,7 +175,7 @@ class ReflectiveMemoryService:
                 rel += 2.5
                 match_tags.append(f"同策略({e.strategy_tag})")
             blob = f"{e.name or ''} {e.thesis or ''} {e.strategy_tag or ''}"
-            if theme and len(theme) >= 2 and theme in blob:
+            if any(tok in blob.lower() for tok in theme_aliases):
                 rel += 2.5
                 match_tags.append(f"同题材({theme})")
 
@@ -149,7 +185,7 @@ class ReflectiveMemoryService:
             if rel > 0 and pnl_pct <= -2.5:
                 scored_lessons.append(
                     (
-                        rel + (2.0 if pnl_pct <= -5.0 else 1.0),
+                        (rel + (2.0 if pnl_pct <= -5.0 else 1.0)) * _time_decay_factor(str(e.trade_date)),
                         {
                             "source": "execution",
                             "trade_date": str(e.trade_date),
@@ -177,19 +213,26 @@ class ReflectiveMemoryService:
             if symbol and str(j.symbol) == symbol:
                 rel += 5.0
                 match_tags.append("同标的错题")
-            j_blob = f"{j.name or ''} {j.reflection or ''} {j.next_plan or ''} {mtag}"
-            if theme and len(theme) >= 2 and theme in j_blob:
-                rel += 2.5
-                match_tags.append(f"同题材({theme})")
-            if market_stage and market_stage in j_blob:
+            j_blob = f"{j.name or ''} {j.reflection or ''} {j.next_plan or ''} {mtag}".lower()
+            if theme_aliases and any(tok in j_blob for tok in theme_aliases):
+                rel += 2.6
+                match_tags.append(f"同赛道({theme})")
+            if market_stage and market_stage.lower() in j_blob:
                 rel += 2.0
                 match_tags.append(f"同环境({market_stage})")
+            if strategy_tag and strategy_tag in str(getattr(j, "entry_pattern", "")):
+                rel += 2.5
+                match_tags.append(f"同策略({strategy_tag})")
+            if mtag == "AI提案驳回反馈":
+                rel += 2.2
+                match_tags.append("AI治理驳回约束")
 
             if (rel > 0 or (jpnl is not None and jpnl <= -4.0)) and (j.reflection or mtag):
                 boost = 1.8 if (jpnl is not None and jpnl <= -3.0) else 0.5
+                decay = _time_decay_factor(str(j.trade_date))
                 scored_lessons.append(
                     (
-                        rel + boost,
+                        (rel + boost) * decay,
                         {
                             "source": "journal",
                             "trade_date": str(j.trade_date),
@@ -218,45 +261,7 @@ class ReflectiveMemoryService:
         ]
 
         # 3. 检索历史 AI 辩论研报中的 T+5 误判案例（防止 AI 重复相同盲区）
-        for r in report_rows:
-            rt5 = float(r.ret_t5) if r.ret_t5 is not None else None
-            if rt5 is None:
-                continue
-            stance = "neutral"
-            rep_stage = ""
-            try:
-                dj = json.loads(r.dossier_json or "{}")
-                if isinstance(dj, dict):
-                    stance = str(dj.get("stance") or "neutral")
-                    rep_stage = str(dj.get("sentiment_stage") or "")
-            except json.JSONDecodeError:
-                pass
-
-            rel = 0.0
-            match_tags = []
-            if symbol and str(r.symbol) == symbol:
-                rel += 5.0
-                match_tags.append("同标的研报")
-            if market_stage and rep_stage and market_stage in rep_stage:
-                rel += 2.0
-                match_tags.append(f"同环境({rep_stage})")
-
-            if rel > 0 and stance == "bullish" and rt5 <= -3.0:
-                scored_lessons.append(
-                    (
-                        rel + 2.2,
-                        {
-                            "source": "ai_report",
-                            "trade_date": str(r.trade_date),
-                            "severity": "warn",
-                            "match_basis": "·".join(match_tags),
-                            "summary": (
-                                f"{r.trade_date} AI 曾对 {r.name or r.symbol} 给出【{r.verdict}】偏多结论，"
-                                f"但 T+5 实际回撤 {rt5:+.1f}%，本次需重点核验量价承接与证伪止损位"
-                            ),
-                        },
-                    )
-                )
+        _score_report_memories(report_rows, market_stage, symbol, scored_lessons)
 
         # 4. 聚合匹配交易统计与风险偏误警示
         sample_cnt = len(matched_execs)
@@ -329,3 +334,50 @@ class ReflectiveMemoryService:
             "risk_bias_warning": risk_bias_warning,
             "personal_edge_note": personal_edge_note,
         }
+
+
+def _score_report_memories(
+    report_rows: list[Any],
+    market_stage: str,
+    symbol: str,
+    scored_lessons: list[tuple[float, dict[str, Any]]],
+) -> None:
+    for r in report_rows:
+        rt5 = float(r.ret_t5) if r.ret_t5 is not None else None
+        if rt5 is None:
+            continue
+        stance = "neutral"
+        rep_stage = ""
+        try:
+            dj = json.loads(r.dossier_json or "{}")
+            if isinstance(dj, dict):
+                stance = str(dj.get("stance") or "neutral")
+                rep_stage = str(dj.get("sentiment_stage") or "")
+        except json.JSONDecodeError:
+            pass
+
+        rel = 0.0
+        match_tags = []
+        if symbol and str(r.symbol) == symbol:
+            rel += 5.0
+            match_tags.append("同标的研报")
+        if market_stage and rep_stage and market_stage in rep_stage:
+            rel += 2.0
+            match_tags.append(f"同环境({rep_stage})")
+
+        if rel > 0 and stance == "bullish" and rt5 <= -3.0:
+            scored_lessons.append(
+                (
+                    (rel + 2.2) * _time_decay_factor(str(r.trade_date)),
+                    {
+                        "source": "ai_report",
+                        "trade_date": str(r.trade_date),
+                        "severity": "warn",
+                        "match_basis": "·".join(match_tags),
+                        "summary": (
+                            f"{r.trade_date} AI 曾对 {r.name or r.symbol} 给出【{r.verdict}】偏多结论，"
+                            f"但 T+5 实际回撤 {rt5:+.1f}%，本次需重点核验量价承接与证伪止损位"
+                        ),
+                    },
+                )
+            )

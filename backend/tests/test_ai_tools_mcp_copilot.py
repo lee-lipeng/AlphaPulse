@@ -311,7 +311,7 @@ async def test_tool_registry_plugin_extensibility_and_compaction(
             "get_page_snapshot",
             "query_fuyao_mcp",
         }.issubset(builtin_names)
-        assert len(container.tool_registry.list_page_mappings()) == 17
+        assert len(container.tool_registry.list_page_mappings()) == 18
 
         # 2. 验证中文简称/拼音/代码统一解析
         sym1, _ = await resolve_symbol_or_name(container, "贵州茅台")
@@ -398,7 +398,10 @@ async def test_copilot_function_calling_and_dual_fallbacks(
             ) -> AsyncIterator[dict[str, Any]]:
                 captured_messages.append(list(messages))
                 if len(captured_messages) == 1:
-                    assert tools is not None and len(tools) >= 22
+                    assert tools is not None and 0 < len(tools) <= 15
+                    names = {item["function"]["name"] for item in tools}
+                    assert {"get_sentiment_cycle", "get_stock_kline_analysis", "get_news_catalyst"} <= names
+                    assert len(names) == len(tools)
                     # 第一轮并发调用：连板情绪 + 贵州茅台 K线 + AI算力消息
                     yield {
                         "type": "round_end",
@@ -525,6 +528,8 @@ async def test_mcp_protocol_resources_prompts_and_open_rest_gateway(
         home_dir=tmp_path / "home",
         data_dir=tmp_path / "data",
         plugins_dir=tmp_path / "plugins",
+        host="::",
+        port=18275,
         external_api_key="test-secret-key-999",
     )
     container = AppContainer(settings=settings)
@@ -607,7 +612,7 @@ async def test_mcp_protocol_resources_prompts_and_open_rest_gateway(
 
             r_pages = await client.get("/api/v1/tools/pages", headers=auth_headers)
             assert r_pages.status_code == 200
-            assert len(r_pages.json()["items"]) == 17
+            assert len(r_pages.json()["items"]) == 18
 
             # 单工具调用（X-API-Key 同样生效）
             r_invoke = await client.post(
@@ -642,7 +647,9 @@ async def test_mcp_protocol_resources_prompts_and_open_rest_gateway(
             assert r_status.status_code == 200
             st_body = r_status.json()
             assert st_body["auth_required"] is True
-            assert "stdio_snippet" in st_body
+            assert st_body["rpc_endpoint"] == "http://[::1]:18275/api/v1/mcp/rpc"
+            assert st_body["tools_rest_endpoint"] == "http://[::1]:18275/api/v1/tools"
+            assert st_body["stdio_snippet"]["mcpServers"]["alphapulse"]["args"][-1] == st_body["rpc_endpoint"]
             assert len(st_body["resources"]) >= 10
 
             r_notif = await client.post(
@@ -703,3 +710,188 @@ async def test_mcp_protocol_resources_prompts_and_open_rest_gateway(
             assert "贵州茅台" in sse_text
     finally:
         await container.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_tool_registry_readonly_singleflight_telemetry_and_mcp_mutation_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证只读工具并发单飞合并、运行遥测、MCP 变更写工具拦截与 /mcp/status 数据源健康汇总。"""
+    import asyncio
+
+    from app.tools.base import ToolDefinition
+
+    settings = Settings(
+        home_dir=tmp_path / "home",
+        data_dir=tmp_path / "data",
+        plugins_dir=tmp_path / "plugins",
+    )
+    container = AppContainer(settings=settings)
+    await container.startup()
+    monkeypatch.setattr("app.container._container", container)
+    monkeypatch.setattr("app.api.v1.mcp.get_container", lambda: container)
+    monkeypatch.setattr("app.api.v1.tools.get_container", lambda: container)
+
+    call_count = 0
+
+    async def _slow_readonly(c: AppContainer, args: dict[str, Any]) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        await asyncio.sleep(0.06)
+        return {"echo": args.get("q", ""), "run_no": call_count}
+
+    async def _mutation_tool(c: AppContainer, args: dict[str, Any]) -> dict[str, Any]:
+        return {"mutated": True}
+
+    container.tool_registry.register(
+        ToolDefinition(
+            name="test_sf_readonly",
+            label="单飞只读测试工具",
+            category="system",
+            description="用于验证只读单飞合并",
+            input_schema={"type": "object", "properties": {"q": {"type": "string"}}},
+            handler=_slow_readonly,
+            read_only=True,
+            access_level="read_only",
+        )
+    )
+    container.tool_registry.register(
+        ToolDefinition(
+            name="test_blocked_mutation",
+            label="受限变更提案工具",
+            category="system",
+            description="外部 MCP 禁止直接调用",
+            input_schema={"type": "object", "properties": {}},
+            handler=_mutation_tool,
+            read_only=False,
+            access_level="propose_mutation",
+        )
+    )
+
+    try:
+        # 1. 3 个并发只读调用应合并为 1 次底层执行
+        results = await asyncio.gather(
+            container.tool_registry.execute("test_sf_readonly", {"q": "alpha"}),
+            container.tool_registry.execute("test_sf_readonly", {"q": "alpha"}),
+            container.tool_registry.execute("test_sf_readonly", {"q": "alpha"}),
+        )
+        assert call_count == 1
+        assert all(r.ok and r.data == {"echo": "alpha", "run_no": 1} for r in results)
+
+        rt = container.tool_registry.get_runtime_stats()
+        assert rt["coalesced_calls"] >= 2
+        assert rt["by_tool"]["test_sf_readonly"]["calls"] == 3
+        assert rt["by_tool"]["test_sf_readonly"]["coalesced_count"] == 2
+
+        # 2. MCP JSON-RPC tools/call 严格拦截 propose_mutation 工具
+        mcp_block = await container.mcp_server.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": "test_blocked_mutation", "arguments": {}},
+            }
+        )
+        assert mcp_block is not None
+        assert "error" in mcp_block
+        assert mcp_block["error"]["code"] == -32602
+        assert "安全边界拦截" in mcp_block["error"]["message"]
+
+        # 3. 新增 MCP 只读资源 alphapulse://system/data-sources 返回多源与 push2 状态
+        ds_res = await container.mcp_server.handle_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "resources/read",
+                "params": {"uri": "alphapulse://system/data-sources"},
+            }
+        )
+        assert ds_res is not None
+        ds_payload = json.loads(ds_res["result"]["contents"][0]["text"])
+        assert "providers" in ds_payload
+        scans = {p["provider_id"]: p["scan_markets"] for p in ds_payload["providers"]}
+        assert scans["tencent"] == scans["sina"] == ["SH", "SZ", "BJ"]
+        assert scans["sse"] == ["SH"] and scans["bse"] == ["BJ"]
+        assert scans["szse"] == []
+        assert "push2_cooldown" in ds_payload
+        assert "tool_runtime" in ds_payload
+
+        # 4. /api/v1/mcp/status 与 /api/v1/tools 返回同步后的多源摘要与运行遥测
+        app = create_app()
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r_st = await client.get("/api/v1/mcp/status")
+            assert r_st.status_code == 200
+            st = r_st.json()
+            assert st["data_sources_summary"]["total_count"] == len(scans)
+            labels = {p["provider_id"]: p["short_name"] for p in ds_payload["providers"]}
+            assert all(labels.values())
+            assert {p["provider_id"]: p["short_name"] for p in st["data_sources_summary"]["providers"]} == labels
+            assert {p["provider_id"]: p["scan_markets"] for p in st["data_sources_summary"]["providers"]} == scans
+            assert "push2_cooldown" in st["data_sources_summary"]
+            assert st["tool_runtime"]["coalesced_calls"] >= 2
+            assert "fuyao_mcp" in st
+
+            r_tl = await client.get("/api/v1/tools")
+            assert r_tl.status_code == 200
+            tl = r_tl.json()
+            assert tl["gateway_runtime"]["coalesced_calls"] >= 2
+    finally:
+        await container.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_fuyao_mcp_probe_singleflight_and_domain_latencies(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证扶摇六域 MCP 探测具备并发单飞、5 分钟缓存与逐域耗时遥测。"""
+    import asyncio
+
+    from app.mcp.fuyao_client import FuyaoMcpClient
+
+    post_calls = 0
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "result": {
+                    "tools": [{"name": "mock_tool", "description": "desc"}]
+                }
+            }
+
+    class _FakeClient:
+        async def post(self, url: str, **kwargs: Any) -> _FakeResp:
+            nonlocal post_calls
+            post_calls += 1
+            await asyncio.sleep(0.03)
+            return _FakeResp()
+
+    monkeypatch.setattr("app.mcp.fuyao_client.shared_http_pool.get_client", lambda: _FakeClient())
+
+    client = FuyaoMcpClient(api_key="test-fuyao-key")
+    # 并发 3 次 probe 应合并为 1 轮（6 个域共 6 次 POST）
+    p1, p2, p3 = await asyncio.gather(client.probe(), client.probe(), client.probe())
+    assert post_calls == 6
+    assert p1["online"] is True
+    assert p1["domains"]["a-share"] == 1
+    assert "domain_latencies_ms" in p1 and "a-share" in p1["domain_latencies_ms"]
+    assert p2["total_duration_ms"] == p1["total_duration_ms"]
+    assert p3["online"] is True
+
+    # 缓存期内不再发起网络请求
+    p4 = await client.probe()
+    assert post_calls == 6
+    assert p4["online"] is True
+
+    # 本地摘要准确反映缓存态
+    local_st = client.get_local_status()
+    assert local_st["configured"] is True
+    assert local_st["cached_online"] is True
+    assert local_st["cached_tool_count"] == 6
+
+    # force_refresh=True 强制重探
+    await client.probe(force_refresh=True)
+    assert post_calls == 12

@@ -10,11 +10,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from app.core.calendar import CN_TZ
 from app.core.plugin_manager import PluginCategory
 from app.tools.base import BaseDataTool, ToolDefinition, ToolExecutionResult
 
@@ -37,7 +40,7 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
             "get_portfolio_overview",
             "get_portfolio_performance_analytics",
         ],
-        "description": "核心指数、全市场5300+涨跌分布、黄白线剪刀差、五维周期顶底共振灯、宏观择时、自选股与模拟持仓",
+        "description": "核心指数、沪深北全市场涨跌分布与实际来源、黄白线剪刀差、五维周期顶底共振灯、宏观择时、自选股与模拟持仓",
     },
     "intraday": {
         "page_id": "intraday",
@@ -142,8 +145,21 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
         "page_id": "agents",
         "label": "AI 深度研报",
         "route": "/agents",
-        "tools": ["get_archived_research_reports", "get_system_overview"],
+        "tools": ["get_archived_research_reports", "get_system_overview", "get_evolution_health_and_policies"],
         "description": "已归档AI多空辩论研报与发布后真实收益回溯、双向MCP生态与数据工具状态",
+    },
+    "evolution": {
+        "page_id": "evolution",
+        "label": "AI 进化中心",
+        "route": "/evolution",
+        "tools": [
+            "get_evolution_health_and_policies",
+            "get_decision_postmortem_and_timing_gate",
+            "get_market_cycle_regime_diagnosis",
+            "get_lhb_seat_drift_alerts",
+            "simulate_policy_evolution",
+        ],
+        "description": "顺指数大周期 Regime 感知、八大可演化策略参数矩阵与版本回滚、快慢双环进化提案、Shadow 双轨影子赛马及龙虎榜席位五态动力学雷达",
     },
     "review": {
         "page_id": "review",
@@ -151,6 +167,7 @@ PAGE_TOOL_MAPPING: dict[str, dict[str, Any]] = {
         "route": "/review",
         "tools": [
             "get_daily_review",
+            "get_decision_postmortem_and_timing_gate",
             "get_post_market_sentiment_replay",
             "get_deep_market_insight",
             "get_portfolio_performance_analytics",
@@ -191,6 +208,8 @@ _LEGACY_PAGE_ALIASES: dict[str, str] = {
     "策略选股工厂": "screener",
     "多角色投研": "agents",
     "AI深度研报": "agents",
+    "AI进化中心": "evolution",
+    "自进化中心": "evolution",
     "推送通道": "notifications",
     "系统配置": "settings",
 }
@@ -230,6 +249,8 @@ class AlphaPulseToolRegistry:
     def __init__(self, container: AppContainer) -> None:
         self._c = container
         self._builtin_tools: dict[str, ToolDefinition] = {}
+        self._inflight: dict[str, asyncio.Task[ToolExecutionResult]] = {}
+        self._metrics: dict[str, dict[str, Any]] = {}
 
     def register(self, definition: ToolDefinition) -> None:
         """注册一个内置或动态数据工具（同名覆盖，支持热更新）。"""
@@ -286,9 +307,13 @@ class AlphaPulseToolRegistry:
         """按名称获取已注册的可用工具定义。"""
         return self._collect_all_definitions().get(name)
 
-    def to_mcp_tools(self) -> list[dict[str, Any]]:
-        """导出供 MCP `tools/list` 使用的工具列表。"""
-        return [t.to_mcp_tool() for t in self.list_definitions()]
+    def to_mcp_tools(self, *, include_mutations: bool = False) -> list[dict[str, Any]]:
+        """导出供 MCP `tools/list` 使用的工具列表（默认隔离策略变更提案工具以保护外部边界）。"""
+        return [
+            t.to_mcp_tool()
+            for t in self.list_definitions()
+            if include_mutations or t.access_level != "propose_mutation"
+        ]
 
     def to_openai_tools(
         self, *, category: str | None = None, page: str | None = None
@@ -313,28 +338,77 @@ class AlphaPulseToolRegistry:
         """返回全终端页面与数据工具映射清单。"""
         return list(PAGE_TOOL_MAPPING.values())
 
-    async def execute(
+    def _record_metric(
         self,
-        name: str,
-        arguments: dict[str, Any] | None = None,
+        tool_name: str,
         *,
-        timeout_override: float | None = None,
-    ) -> ToolExecutionResult:
-        """安全执行指定工具，统一处理超时、异常隔离、耗时统计与人类可读摘要。"""
-        t0 = time.perf_counter()
-        args = arguments if isinstance(arguments, dict) else {}
-        defn = self.get_definition(name)
-        if defn is None:
-            return ToolExecutionResult(
-                tool=name,
-                label=name,
-                ok=False,
-                duration_ms=0,
-                error=f"未知或未启用的数据工具: {name}",
-                arguments=args,
-            )
+        ok: bool,
+        duration_ms: int,
+        coalesced: bool = False,
+    ) -> None:
+        m = self._metrics.get(tool_name)
+        if m is None:
+            m = {
+                "calls": 0,
+                "ok_count": 0,
+                "error_count": 0,
+                "coalesced_count": 0,
+                "total_duration_ms": 0,
+                "last_duration_ms": 0,
+                "last_ok": True,
+                "last_called_at": "",
+            }
+            self._metrics[tool_name] = m
+        m["calls"] += 1
+        if ok:
+            m["ok_count"] += 1
+        else:
+            m["error_count"] += 1
+        if coalesced:
+            m["coalesced_count"] += 1
+        m["total_duration_ms"] += max(0, int(duration_ms))
+        m["last_duration_ms"] = max(0, int(duration_ms))
+        m["last_ok"] = ok
+        m["last_called_at"] = datetime.now(CN_TZ).strftime("%H:%M:%S")
 
-        timeout = float(timeout_override or defn.timeout_sec or 25.0)
+    def get_runtime_stats(self) -> dict[str, Any]:
+        """返回统一工具网关运行期调用遥测（总次数、单飞合并数、工具级均耗与最近耗时）。"""
+        total_calls = 0
+        ok_calls = 0
+        error_calls = 0
+        coalesced_calls = 0
+        total_ms = 0
+        by_tool: dict[str, dict[str, Any]] = {}
+        for tname, m in self._metrics.items():
+            c = int(m["calls"])
+            total_calls += c
+            ok_calls += int(m["ok_count"])
+            error_calls += int(m["error_count"])
+            coalesced_calls += int(m["coalesced_count"])
+            total_ms += int(m["total_duration_ms"])
+            by_tool[tname] = {
+                "calls": c,
+                "ok_count": int(m["ok_count"]),
+                "error_count": int(m["error_count"]),
+                "coalesced_count": int(m["coalesced_count"]),
+                "avg_duration_ms": round(m["total_duration_ms"] / c, 1) if c else 0.0,
+                "last_duration_ms": int(m["last_duration_ms"]),
+                "last_ok": bool(m["last_ok"]),
+                "last_called_at": str(m["last_called_at"]),
+            }
+        return {
+            "total_calls": total_calls,
+            "ok_calls": ok_calls,
+            "error_calls": error_calls,
+            "coalesced_calls": coalesced_calls,
+            "avg_duration_ms": round(total_ms / total_calls, 1) if total_calls else 0.0,
+            "by_tool": by_tool,
+        }
+
+    async def _run_definition(
+        self, defn: ToolDefinition, args: dict[str, Any], timeout: float
+    ) -> ToolExecutionResult:
+        t0 = time.perf_counter()
         try:
             raw_data = await asyncio.wait_for(defn.handler(self._c, args), timeout=timeout)
             data = raw_data if isinstance(raw_data, dict) else {"value": raw_data}
@@ -378,6 +452,88 @@ class AlphaPulseToolRegistry:
                 error=f"{type(exc).__name__}: {exc}",
                 arguments=args,
             )
+
+    async def execute(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        timeout_override: float | None = None,
+    ) -> ToolExecutionResult:
+        """安全执行指定工具，对只读工具自动启用并发单飞合并（Singleflight）并记录运行遥测。"""
+        args = arguments if isinstance(arguments, dict) else {}
+        defn = self.get_definition(name)
+        if defn is None:
+            return ToolExecutionResult(
+                tool=name,
+                label=name,
+                ok=False,
+                duration_ms=0,
+                error=f"未知或未启用的数据工具: {name}",
+                arguments=args,
+            )
+
+        timeout = float(timeout_override or defn.timeout_sec or 25.0)
+
+        # 对只读工具按 (tool_name, canonical_args) 合并并发重复请求，防止 MCP / REST Batch 惊群打穿透上游
+        if defn.read_only and defn.access_level == "read_only":
+            try:
+                canon_args = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
+            except Exception:  # noqa: BLE001
+                canon_args = str(args)
+            sf_key = f"{defn.name}:{canon_args}"
+            existing = self._inflight.get(sf_key)
+            if existing is not None and not existing.done():
+                t_wait = time.perf_counter()
+                try:
+                    shared_res = await asyncio.wait_for(asyncio.shield(existing), timeout=timeout)
+                    wait_ms = int((time.perf_counter() - t_wait) * 1000)
+                    self._record_metric(
+                        defn.name, ok=shared_res.ok, duration_ms=wait_ms, coalesced=True
+                    )
+                    return shared_res
+                except TimeoutError:
+                    wait_ms = int((time.perf_counter() - t_wait) * 1000)
+                    self._record_metric(defn.name, ok=False, duration_ms=wait_ms, coalesced=True)
+                    return ToolExecutionResult(
+                        tool=defn.name,
+                        label=defn.label,
+                        ok=False,
+                        duration_ms=wait_ms,
+                        error=f"工具 {defn.label} 查询超时（>{timeout:.0f}s）",
+                        arguments=args,
+                    )
+
+            inner_timeout = max(timeout, float(defn.timeout_sec or 25.0))
+
+            async def _leader() -> ToolExecutionResult:
+                try:
+                    return await self._run_definition(defn, args, inner_timeout)
+                finally:
+                    self._inflight.pop(sf_key, None)
+
+            task = asyncio.create_task(_leader())
+            self._inflight[sf_key] = task
+            t_wait = time.perf_counter()
+            try:
+                res = await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+            except TimeoutError:
+                wait_ms = int((time.perf_counter() - t_wait) * 1000)
+                self._record_metric(defn.name, ok=False, duration_ms=wait_ms)
+                return ToolExecutionResult(
+                    tool=defn.name,
+                    label=defn.label,
+                    ok=False,
+                    duration_ms=wait_ms,
+                    error=f"工具 {defn.label} 查询超时（>{timeout:.0f}s）",
+                    arguments=args,
+                )
+            self._record_metric(defn.name, ok=res.ok, duration_ms=res.duration_ms)
+            return res
+
+        res = await self._run_definition(defn, args, timeout)
+        self._record_metric(defn.name, ok=res.ok, duration_ms=res.duration_ms)
+        return res
 
     async def execute_batch(
         self,

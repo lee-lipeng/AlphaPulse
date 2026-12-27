@@ -58,6 +58,10 @@ _TOOL_UNSUPPORTED_MARKERS = (
 
 # 智能降级预取的中文意图关键词映射
 _INTENT_KEYWORDS: list[tuple[tuple[str, ...], str]] = [
+    (("买卖点复盘", "走势复盘", "偏差原因", "错因", "深度归因", "滞后性", "滞后风险", "进化时机", "要不要进化", "该不该进化", "洗盘打损", "卖飞"), "get_decision_postmortem_and_timing_gate"),
+    (("进化", "参数调优", "策略优化", "降权", "回滚", "影子测试", "提案", "策略健康", "策略退化"), "get_evolution_health_and_policies"),
+    (("顺指数", "当前周期", "周期行情", "大盘周期", "regime", "电风扇周期"), "get_market_cycle_regime_diagnosis"),
+    (("砸盘", "格局", "加仓概率", "次日行为", "席位漂移", "异动席位", "席位异动", "龙虎榜席位", "席位动力学", "五态", "游资席位", "马甲", "毒药同车", "黑马席位", "营业部习惯"), "get_lhb_seat_drift_alerts"),
     (("诱多", "出货", "带动性", "中军", "20cm", "套利", "补涨", "同板块对比", "联动分时"), "get_sector_linkage_compare"),
     (("进攻方向", "退潮方向", "跷跷板", "电风扇", "负反馈", "人气榜", "人气飙升"), "get_intraday_sector_radar"),
     (("卡位", "共振带动", "压异动", "次日剧本", "辨识度", "席位画像", "量化席位", "拉萨"), "get_post_market_sentiment_replay"),
@@ -152,23 +156,48 @@ class CopilotAgentService:
             except Exception:  # noqa: BLE001
                 compact_state = ""
 
+        pol_reg = getattr(self._c, "policy_registry", None)
+        regime_line = ""
+        if pol_reg is not None:
+            from app.core.policy_registry import REGIME_LABELS
+
+            cur_reg = pol_reg.current_regime
+            debate_pol = pol_reg.get_policy("ai.debate_policy", regime=cur_reg)
+            hint = str((debate_pol.regime_playbook_hint if debate_pol is not None else "") or "")
+            evo_rules = list((debate_pol.evolution_guidelines if debate_pol is not None else []) or [])
+            rules_block = (
+                "\n- 历史误判演化审校铁律：\n" + "\n".join(f"  · {g}" for g in evo_rules[:5])
+                if evo_rules
+                else ""
+            )
+            regime_line = (
+                f"\n- 当前顺指数大周期：{REGIME_LABELS.get(cur_reg, cur_reg)} (`{cur_reg}`) · 自治等级：`{pol_reg.autonomy_level}`"
+                + (f"\n- 顺周期作战纲领：{hint}" if hint else "")
+                + rules_block
+            )
+
         tool_guidance = (
-            "【实时数据工具调用规则】\n"
+            "【实时数据与自进化工具调用规则】\n"
             "1. 你已挂载 AlphaPulse 全部真实量化与消息面数据工具，禁止凭记忆或猜测编造任何价格、涨跌幅、连板数、涨停家数、资金额、财务指标或新闻！\n"
             "2. 只要问题涉及实时行情、个股走势/指标/基本面/排雷/交易计划、连板天梯/涨跌停四池/龙虎榜/情绪、集合竞价、盘中异动/主力资金、盘中策略、国家队宽基 ETF、宏观外盘、消息面快讯、选股、自选/持仓或复盘，必须先调用对应工具获取真实数据后再分析。\n"
-            "3. 同一轮可并行发起多个工具调用以提高分析深度与响应速度（例如分析个股时可并行调 `get_stock_kline_analysis`、`analyze_left_right`、`get_stock_fundamentals_and_risk`、`get_stock_trade_plan`、`get_news_catalyst`）。\n"
-            "4. 若用户提及股票中文名但你不确定代码，可直接传入中文名或先调 `search_securities` 确认标准代码。\n"
-            f"5. 当用户询问“当前页面展示的数据 / 结合我当前页面分析”时，请调用 `get_page_snapshot(page='{page_id}', focus_symbol='{focus_symbol}')` 或当前页面核心工具（{page_tools}）。"
+            "3. 涉及龙虎榜席位操作习惯与次日砸盘/格局/加仓概率时，优先调用 `get_stock_lhb_game_forecast`、`get_seat_behavior_profile` 或 `get_lhb_seat_drift_alerts` 获取五态概率与协同军团数据。\n"
+            "4. 当用户要求排查策略回撤、复盘买卖点偏差、调整策略权重/阈值、顺周期优化或更新龙虎榜席位标签时：\n"
+            "   - 先调用 `get_decision_postmortem_and_timing_gate`、`get_evolution_health_and_policies` 与 `get_market_cycle_regime_diagnosis`，深度核验买卖点触发理由、真实走势偏差根因（严格区分大盘突杀/洗盘打损/冲高未兑现/买点追高/席位陷阱/偶发噪点）与反滞后进化时机门控；\n"
+            "   - 若时机门控判定为静默观察、滞后风险暂缓、大盘突杀外因或冷却期，必须向用户如实说明“为何此时不宜盲目改策略”，严禁见错就改；\n"
+            "   - 仅当确属内生结构性缺陷且滞后风险可控时，再调用 `simulate_policy_evolution` 在沙箱中执行 Gate 1 红线与 Gate 2 反事实盲测，通过后调用 `propose_policy_evolution` 或 `propose_lhb_seat_label_evolution` 生成带证据的定向提案卡！\n"
+            "5. 同一轮可并行发起多个工具调用以提高分析深度与响应速度。\n"
+            f"6. 当用户询问“当前页面展示的数据 / 结合我当前页面分析”时，请调用 `get_page_snapshot(page='{page_id}', focus_symbol='{focus_symbol}')` 或当前页面核心工具（{page_tools}）。"
             if enable_tools
             else "请严格基于下文中注入的【已获取真实数据】作答，禁止编造任何未提供的数值。"
         )
 
         return (
-            "你是 AlphaPulse A 股专业量化投研智能助手（AI Copilot）。\n"
+            "你是 AlphaPulse A 股专业量化投研与自主进化智能中枢（AI Copilot Agent）。\n"
             "【当前终端实时上下文】\n"
             f"- 当前时间：{now_str}（有效数据交易日：{eff_td}，市场时段：{session}）\n"
             f"- 用户当前所在页面：{page_context}（page_id: `{page_id}`，对应核心工具：{page_tools}）\n"
             f"- 当前页面焦点证券：{focus_symbol or '无'}"
+            f"{regime_line}"
             f"{compact_state}\n\n"
             f"{tool_guidance}\n\n"
             "【输出规范】\n"
@@ -406,7 +435,19 @@ class CopilotAgentService:
         page_id = resolve_page_id(raw_page)
         page_label = PAGE_TOOL_MAPPING.get(page_id, {}).get("label", page_context or "市场全景")
 
-        openai_tools = self._registry.to_openai_tools() if enable_tools else []
+        from app.ai.runtime import DynamicToolRouter
+
+        openai_tools = (
+            DynamicToolRouter.select_openai_tools(
+                self._registry,
+                page_id=page_id,
+                question=clean_q,
+                focus_symbol=effective_focus,
+                max_tools=15,
+            )
+            if enable_tools
+            else []
+        )
         cfg = self._c.llm_config_mgr.current if getattr(self._c, "llm_config_mgr", None) else None
         model_label = cfg.default_model if cfg else "unknown"
         gateway_mode = cfg.gateway_mode if cfg else "unknown"
@@ -541,6 +582,29 @@ class CopilotAgentService:
                         "summary": res.summary,
                         "error": res.error,
                     }
+                    # 当 AI 副驾驶通过超短线受控写工具生成交互确认执行卡时，直接推送前端渲染一键确认卡
+                    if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("action_card"), dict):
+                        yield {
+                            "type": "action_card",
+                            "card": res.data["action_card"],
+                        }
+                    # 当 AI 副驾驶通过受控进化工具成功创建了策略提案时，直接推送前端交互式提案卡片
+                    if res.ok and isinstance(res.data, dict) and res.data.get("proposal_id"):
+                        yield {
+                            "type": "proposal_card",
+                            "proposal": {
+                                "proposal_id": res.data.get("proposal_id"),
+                                "domain": res.data.get("domain"),
+                                "domain_label": res.data.get("domain_label") or res.data.get("domain"),
+                                "regime": res.data.get("regime"),
+                                "regime_label": res.data.get("regime_label") or res.data.get("regime"),
+                                "title": res.data.get("title"),
+                                "status": res.data.get("status"),
+                                "risk_level": res.data.get("risk_level") or "medium",
+                                "diff": res.data.get("diff") or {},
+                                "verdict": ((res.data.get("simulation") or {}).get("verdict")) or res.summary,
+                            },
+                        }
                     messages.append(
                         {
                             "role": "tool",

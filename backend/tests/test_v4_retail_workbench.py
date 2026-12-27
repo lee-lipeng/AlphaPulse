@@ -27,7 +27,7 @@ import pytest
 from app.core.calendar import CN_TZ
 from app.core.plugin_manager import PluginManager
 from app.core.symbol import MarketBoard
-from app.engines.automation import AutomationAlertEngine
+from app.engines.automation import BUILTIN_STRUCTURAL_RULES, AutomationAlertEngine
 from app.engines.backtest import PortfolioBacktestEngine
 from app.engines.intraday_strategy import IntradayRegimeGate
 from app.engines.macro_timing import MacroTimingEngine
@@ -658,9 +658,9 @@ async def test_portfolio_backtest_engine_t1_and_lake_health(tmp_path: Path) -> N
             is_index=True,
         )
 
-        # 验证数据湖健康体检与主力资金批量聚合
+        # 验证数据湖健康体检覆盖全量 30 表与主力资金批量聚合
         health = lake.get_health_dashboard()
-        assert len(health["tables"]) == 19
+        assert len(health["tables"]) == 30
         assert health["total_symbols"] == 15
         assert health["mature_symbols_120d"] == 15
         assert health["mature_ratio_pct"] == 100.0
@@ -805,7 +805,10 @@ async def test_automation_v4_rules_derivatives_alerts_and_personal_brief(tmp_pat
         )
 
         rules = await auto.list_alert_rules()
-        assert len(rules) == 22
+        assert len(rules) == len(BUILTIN_STRUCTURAL_RULES)
+        assert {(r["symbol"], r["rule_type"]) for r in rules} == {
+            (r["symbol"], r["rule_type"]) for r in BUILTIN_STRUCTURAL_RULES
+        }
         rule_types = {r["rule_type"] for r in rules}
         for rt in (
             "breakout_20d",
@@ -859,4 +862,5 @@ def test_v4_ai_tools_and_page_mapping_registered() -> None:
         "get_data_lake_health",
     ):
         assert tool_name in names, f"缺少 V4 工具: {tool_name}"
-    assert len(PAGE_TOOL_MAPPING) == 17
+    assert len(PAGE_TOOL_MAPPING) >= 18
+    assert "linkage" in PAGE_TOOL_MAPPING

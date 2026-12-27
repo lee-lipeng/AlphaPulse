@@ -328,3 +328,45 @@ async def test_akshare_index_fallback_uses_market_prefix_and_supported_keywords(
     bars = await provider.fetch_daily_bars("000001.SH", PREVIOUS, TRADE_DATE, is_index=True)
     assert len(bars) == 1
     assert bars[0].close == 3240 and bars[0].amount == 3e10
+
+
+def test_historical_cutoff_is_applied_before_window_limit(lake):
+    with lake.write_connection() as conn:
+        for day in (PREVIOUS, TRADE_DATE):
+            conn.execute(
+                "INSERT INTO sentiment_daily VALUES (?, 50, '中性', 20, 5, 10, 2, 1, 20, 50, 1000, 1, 'live')",
+                [day],
+            )
+            conn.execute(
+                "INSERT INTO market_breadth_daily VALUES (?, 50, 50, 50, 50, 10, 5, 5, '中性')",
+                [day],
+            )
+            conn.execute(
+                "INSERT INTO option_daily_stats (underlying, trade_date) VALUES ('A', ?), ('B', ?)",
+                [day, day],
+            )
+    for read in (lake.get_sentiment_history, lake.get_market_breadth_history, lake.get_option_daily_stats_history):
+        assert {r["trade_date"] for r in read(limit=1)} == {TRADE_DATE.isoformat()}
+        assert {r["trade_date"] for r in read(limit=1, end_date=PREVIOUS)} == {PREVIOUS.isoformat()}
+    options = lake.get_option_daily_stats_history(limit=1, end_date=PREVIOUS)
+    assert [r["underlying"] for r in options] == ["A", "B"]
+    assert lake.get_option_daily_stats_history("B", 1, end_date=PREVIOUS) == options[1:]
+
+
+def test_limit_pool_tolerance_orderbook_and_duplicate_quotes():
+    from app.engines.short_term_pools import limit_state, supplement_pools
+    from app.providers.base import OrderBookLevel
+
+    q = _quote("600000.SH", datetime(2026, 12, 14, 15, tzinfo=CN_TZ), price=10.99)
+    q.pct_chg = 9.9
+    assert not any(limit_state(q))
+    q.price = q.high = 11
+    assert limit_state(q).limit_up
+    q.asks = [OrderBookLevel(price=11, volume_lots=1)]
+    assert limit_state(q).broken
+    q.price = 9
+    q.pct_chg = -10
+    up, broken, down = [], [], []
+    supplement_pools({}, [q, q], {}, up, broken, down, bse_only=False)
+    assert not up and len(broken) == len(down) == 1
+    assert broken[0]["broken_count"] == 1 and down[0]["broken_count"] == 0

@@ -244,6 +244,12 @@ async def test_black_swan_alerts_and_automation_dispatch(
 
     monkeypatch.setattr(c.notifier_dispatcher, "dispatch", _fake_dispatch)
 
+    # 固定两次巡检的跨市场输入，避免第二轮新增实时事件干扰冷却断言。
+    async def _fixed_resonance() -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(c.fusion_engine, "get_cross_layer_resonance", _fixed_resonance)
+    monkeypatch.setattr(c.fusion_engine, "evaluate_cross_layer_alerts", lambda _: [])
     res = await c.automation_engine.run_global_macro_black_swan_alerts(push=True, force=False)
     rule_types = {a["rule_type"] for a in res["alerts"]}
     assert {

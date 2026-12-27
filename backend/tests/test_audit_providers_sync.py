@@ -512,8 +512,12 @@ def test_w1_11_auto_sync_breadth_per_window_denominators_and_none(tmp_path: Path
 # W1-19 + W4-01 + W4-02: 东财 & 新浪资金流、跌停池封板时间修复
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_w1_19_eastmoney_leader_pct_and_dt_seal_time() -> None:
+async def test_w1_19_eastmoney_leader_pct_and_dt_seal_time(monkeypatch: pytest.MonkeyPatch) -> None:
     """东财板块资金流不以 f3 冒充领涨股涨幅；跌停池封板时间优先 lbt 且严格校验合法 HHMMSS。"""
+    from app.core.http import Push2CooldownGuard
+
+    monkeypatch.setattr("app.providers.builtin.eastmoney.push2_cooldown_guard", Push2CooldownGuard())
+
     em = EastmoneyDirectProvider()
     await em.close()
 

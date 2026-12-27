@@ -312,8 +312,12 @@ def test_duckdb_new_short_term_tables_roundtrip(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sector_linkage_roles_and_bull_trap_detection(tmp_path: Path) -> None:
+async def test_sector_linkage_roles_and_bull_trap_detection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """验证同主线五类角色严格去重拆分、带动性评分，以及独狼脉冲+主力顶背离+中军跳水诱多拦截。"""
+    from app.core.http import Push2CooldownGuard
+
+    monkeypatch.setattr("app.engines.sector_linkage.push2_cooldown_guard", Push2CooldownGuard())
+
     db = DatabaseManager(f"sqlite+aiosqlite:///{(tmp_path / 'biz.db').as_posix()}")
     await db.initialize()
     lake = MarketDataLake(tmp_path / "lake.duckdb", tmp_path / "pq")
@@ -452,6 +456,16 @@ async def test_sector_linkage_roles_and_bull_trap_detection(tmp_path: Path) -> N
         )
         assert len(fin_cockpit["overlay_series"]) >= 1
         assert len(fin_cockpit["overlay_series"][0]["points"]) == 2
+
+        # 验证批量 1m 分时曲线接口（含指数参照与重复代码去重）
+        batch_1m = await engine2.get_batch_intraday_1m(
+            ["000158.SZ", "000158", "002261.SZ"],
+            include_index=True,
+            now=datetime(2026, 12, 23, 10, 30, tzinfo=CN_TZ),
+        )
+        assert "000158.SZ" in batch_1m["series"]
+        assert len(batch_1m["series"]["000158.SZ"]["points"]) == 2
+        assert batch_1m["series"]["000158.SZ"]["points"][0]["vwap_pct"] is not None
 
         # 验证负反馈监控墙正确融合官方短线四池跌停/炸板计数
         radar = await engine2.get_intraday_radar(now=datetime(2026, 12, 23, 10, 30, tzinfo=CN_TZ))
@@ -690,6 +704,7 @@ def test_copilot_tools_and_openapi_registered() -> None:
         "/api/v1/intraday/linkage-compare",
         "/api/v1/intraday/sector-radar",
         "/api/v1/intraday/capture-frame",
+        "/api/v1/intraday/batch-1m",
         "/api/v1/short-term/post-replay",
         "/api/v1/short-term/post-replay/archive-1m",
         "/api/v1/short-term/hot-rank",

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections.abc import AsyncIterator
@@ -169,7 +170,7 @@ class LLMGatewayService:
         kwargs: dict[str, Any] = {
             "model": model,
             "extra_headers": {"User-Agent": self._ua},
-            "timeout": 90,
+            "timeout": 90 if tier == "reasoning" else 50,
         }
 
         if cfg.gateway_mode == "magpie":
@@ -200,17 +201,38 @@ class LLMGatewayService:
         tier: Literal["default", "fast", "reasoning"] = "default",
         model_override: str | None = None,
         temperature: float = 0.3,
+        max_tokens: int | None = None,
+        max_retries: int = 2,
     ) -> dict[str, Any]:
-        """执行一次非流式文本补全，返回正文与用量统计。"""
+        """执行一次非流式文本补全（带 429/5xx 瞬态指数退避重试），返回正文与用量统计。"""
         self._check_budget()
         litellm = _get_litellm()
         kwargs = self._resolve_call_kwargs(tier=tier, model_override=model_override)
-        resp = await litellm.acompletion(
-            messages=messages,
-            temperature=temperature,
-            stream=False,
-            **kwargs,
-        )
+        if max_tokens is not None and max_tokens > 0:
+            kwargs["max_tokens"] = int(max_tokens)
+        last_exc: Exception | None = None
+        resp: Any = None
+        for attempt in range(max(1, int(max_retries) + 1)):
+            try:
+                resp = await litellm.acompletion(
+                    messages=messages,
+                    temperature=temperature,
+                    stream=False,
+                    **kwargs,
+                )
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                msg = str(exc).lower()
+                is_transient = any(
+                    tok in msg
+                    for tok in ("429", "rate limit", "timeout", "timed out", "502", "503", "504", "connection")
+                )
+                if not is_transient or attempt >= max_retries:
+                    raise
+                await asyncio.sleep(0.6 * (2**attempt))
+        if resp is None and last_exc is not None:
+            raise last_exc
         content = resp.choices[0].message.content or ""
         usage = getattr(resp, "usage", None)
         p_tok = int(getattr(usage, "prompt_tokens", 0) or 0) if usage else 0
