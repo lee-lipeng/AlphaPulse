@@ -64,6 +64,76 @@ function playAlertChime(priority: string) {
   }
 }
 
+const ALERT_WATERMARK_KEY = "alphapulse.alerts_watermark.v1";
+
+interface AlertWatermark {
+  clearedBeforeMs: number;
+  clearedMaxLogId: number;
+  readBeforeMs: number;
+  readMaxLogId: number;
+}
+
+function loadAlertWatermark(): AlertWatermark {
+  const empty: AlertWatermark = {
+    clearedBeforeMs: 0,
+    clearedMaxLogId: 0,
+    readBeforeMs: 0,
+    readMaxLogId: 0,
+  };
+  if (typeof window === "undefined") return empty;
+  try {
+    const raw = window.localStorage.getItem(ALERT_WATERMARK_KEY);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<AlertWatermark>;
+    return {
+      clearedBeforeMs: Number(parsed.clearedBeforeMs) || 0,
+      clearedMaxLogId: Number(parsed.clearedMaxLogId) || 0,
+      readBeforeMs: Number(parsed.readBeforeMs) || 0,
+      readMaxLogId: Number(parsed.readMaxLogId) || 0,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function saveAlertWatermark(wm: AlertWatermark) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(ALERT_WATERMARK_KEY, JSON.stringify(wm));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function extractAlertLogId(id: string): number {
+  const m = /^log-(\d+)$/.exec(id || "");
+  return m ? Number(m[1]) || 0 : 0;
+}
+
+function maxAlertCursor(items: LiveAlertEvent[]): { maxMs: number; maxLogId: number } {
+  let maxMs = 0;
+  let maxLogId = 0;
+  for (const item of items) {
+    const ts = Date.parse(item.created_at || "");
+    if (Number.isFinite(ts) && ts > maxMs) maxMs = ts;
+    const lid = extractAlertLogId(item.id);
+    if (lid > maxLogId) maxLogId = lid;
+  }
+  return { maxMs, maxLogId };
+}
+
+function isAlertAtOrBefore(item: LiveAlertEvent, beforeMs: number, maxLogId: number): boolean {
+  const lid = extractAlertLogId(item.id);
+  if (lid > 0 && maxLogId > 0 && lid <= maxLogId) return true;
+  if (beforeMs > 0) {
+    const ts = Date.parse(item.created_at || "");
+    if (!Number.isFinite(ts) || ts <= beforeMs) return true;
+  }
+  return false;
+}
+
+let alertWatermark: AlertWatermark = loadAlertWatermark();
+
 export const useMarketSocketStore = create<MarketSocketState>((set) => ({
   connected: false,
   source: "",
@@ -77,8 +147,32 @@ export const useMarketSocketStore = create<MarketSocketState>((set) => ({
   soundEnabled:
     typeof window !== "undefined" ? window.localStorage.getItem("ap_alert_sound") !== "off" : true,
   activeP0Banner: null,
-  markAlertsRead: () => set({ unreadAlerts: 0 }),
-  clearAlerts: () => set({ alerts: [], unreadAlerts: 0, activeP0Banner: null }),
+  markAlertsRead: () =>
+    set((prev) => {
+      const { maxMs, maxLogId } = maxAlertCursor(prev.alerts);
+      alertWatermark = {
+        ...alertWatermark,
+        readBeforeMs: Math.max(alertWatermark.readBeforeMs, Date.now(), maxMs),
+        readMaxLogId: Math.max(alertWatermark.readMaxLogId, maxLogId),
+      };
+      saveAlertWatermark(alertWatermark);
+      return { unreadAlerts: 0 };
+    }),
+  clearAlerts: () =>
+    set((prev) => {
+      const { maxMs, maxLogId } = maxAlertCursor(prev.alerts);
+      const nextClearedMs = Math.max(alertWatermark.clearedBeforeMs, Date.now(), maxMs);
+      const nextClearedId = Math.max(alertWatermark.clearedMaxLogId, maxLogId);
+      alertWatermark = {
+        clearedBeforeMs: nextClearedMs,
+        clearedMaxLogId: nextClearedId,
+        readBeforeMs: Math.max(alertWatermark.readBeforeMs, nextClearedMs),
+        readMaxLogId: Math.max(alertWatermark.readMaxLogId, nextClearedId),
+      };
+      saveAlertWatermark(alertWatermark);
+      pendingAlerts = [];
+      return { alerts: [], unreadAlerts: 0, activeP0Banner: null };
+    }),
   hydrateAlerts: (items) =>
     set((prev) => {
       if (!items.length) return prev;
@@ -87,6 +181,11 @@ export const useMarketSocketStore = create<MarketSocketState>((set) => ({
       );
       const fresh: LiveAlertEvent[] = [];
       for (const item of items) {
+        if (
+          isAlertAtOrBefore(item, alertWatermark.clearedBeforeMs, alertWatermark.clearedMaxLogId)
+        ) {
+          continue;
+        }
         const key = `${item.topic}|${item.title}|${(item.created_at || "").slice(0, 16)}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -96,9 +195,15 @@ export const useMarketSocketStore = create<MarketSocketState>((set) => ({
       const merged = [...prev.alerts, ...fresh]
         .sort((a, b) => Date.parse(b.created_at || "") - Date.parse(a.created_at || ""))
         .slice(0, MAX_ALERTS_KEPT);
+      const unreadFreshCount = fresh.filter(
+        (item) => !isAlertAtOrBefore(item, alertWatermark.readBeforeMs, alertWatermark.readMaxLogId)
+      ).length;
       return {
         alerts: merged,
-        unreadAlerts: prev.alerts.length === 0 ? Math.min(9, fresh.length) : prev.unreadAlerts,
+        unreadAlerts:
+          prev.alerts.length === 0
+            ? Math.min(9, unreadFreshCount)
+            : Math.min(9, prev.unreadAlerts + unreadFreshCount),
       };
     }),
   toggleSound: () =>
