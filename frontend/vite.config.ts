@@ -1,6 +1,19 @@
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+
+function localPort(value: string | undefined, fallback: number): number {
+  if (!value?.trim()) return fallback;
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("开发端口必须是 1 至 65535 的整数");
+  }
+  return port;
+}
+
+// 与本地后端共用端口设置，只在 Vite 配置进程读取，不向浏览器注入后端环境变量。
+const ports = loadEnv("development", "../backend", ["ALPHAPULSE_PORT", "ALPHAPULSE_WEB_PORT"]);
+const backend = "127.0.0.1:" + localPort(ports.ALPHAPULSE_PORT, 18000);
 
 /**
  * Vite 构建配置：
@@ -11,15 +24,18 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     host: "127.0.0.1",
-    port: 15173,
+    port: localPort(ports.ALPHAPULSE_WEB_PORT, 15173),
     strictPort: true,
+    warmup: {
+      clientFiles: ["./src/main.tsx", "./src/index.css", "./src/App.tsx", "./src/pages/OverviewPage.tsx"],
+    },
     proxy: {
       "/api": {
-        target: "http://127.0.0.1:18000",
+        target: "http://" + backend,
         changeOrigin: true,
       },
       "/ws": {
-        target: "ws://127.0.0.1:18000",
+        target: "ws://" + backend,
         ws: true,
       },
     },

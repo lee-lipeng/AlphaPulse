@@ -4,6 +4,7 @@
  * - 支持实时输入「拟买入金额」，即时重算组合相关性、同行业暴露与在险热度增量。
  */
 
+import { Select } from "../ui/FormControls";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Activity, Radar, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
@@ -90,16 +91,16 @@ export function StockHologramPanel({ symbol }: StockHologramPanelProps) {
         <div className="flex flex-wrap items-center gap-2">
           <label className="inline-flex items-center gap-1 text-2xs text-muted">
             拟买金额
-            <select
+            <Select
               value={plannedAmount}
               onChange={(e) => setPlannedAmount(Number(e.target.value))}
-              className="num rounded-[2px] border border-line bg-canvas px-1.5 py-0.5 text-2xs text-fg"
+              className="num rounded-xs border border-line bg-canvas px-1.5 py-0.5 text-2xs text-fg"
             >
               <option value={20000}>2万</option>
               <option value={50000}>5万</option>
               <option value={100000}>10万</option>
               <option value={200000}>20万</option>
-            </select>
+            </Select>
           </label>
           <Button
             size="sm"
@@ -119,7 +120,7 @@ export function StockHologramPanel({ symbol }: StockHologramPanelProps) {
           {data.dimensions.map((d) => (
             <div
               key={d.key}
-              className="rounded-[2px] border border-line bg-canvas p-2.5"
+              className="rounded-xs border border-line bg-canvas p-2.5"
               title={d.detail}
             >
               <div className="flex items-center justify-between gap-1 text-2xs">
@@ -144,7 +145,7 @@ export function StockHologramPanel({ symbol }: StockHologramPanelProps) {
         </div>
 
         {/* 底部结论 + 买前组合边际影响条 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[2px] border border-line bg-canvas/70 px-3 py-2 text-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xs border border-line bg-canvas/70 px-3 py-2 text-2xs">
           <div className="flex items-center gap-1.5 text-fg">
             {data.verdict_tone === "danger" ? (
               <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-down" />

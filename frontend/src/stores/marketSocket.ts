@@ -1,3 +1,4 @@
+import { isOlderQuote } from "../lib/quoteTime";
 /**
  * 全局共享实时行情与站内实时告警 WebSocket（v4.0 单连接 + 引用计数 + 后台保活）：
  * - 修复后台标签页 rAF 冻结引发的 45s 误杀：实时更新 lastRawMessageAt 并在后台跳过假死切断；
@@ -7,7 +8,7 @@
  */
 
 import { create } from "zustand";
-import { buildWsUrl } from "../lib/env";
+import { buildWsUrl, getExternalApiKey } from "../lib/env";
 import type { QuoteSnapshot } from "../types/market";
 
 export interface LiveAlertEvent {
@@ -31,8 +32,36 @@ interface MarketSocketState {
   quotes: Record<string, QuoteSnapshot>;
   alerts: LiveAlertEvent[];
   unreadAlerts: number;
+  soundEnabled: boolean;
+  activeP0Banner: LiveAlertEvent | null;
   markAlertsRead: () => void;
   clearAlerts: () => void;
+  hydrateAlerts: (items: LiveAlertEvent[]) => void;
+  toggleSound: () => void;
+  dismissP0Banner: () => void;
+}
+
+function playAlertChime(priority: string) {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = priority === "P0" ? "triangle" : "sine";
+    osc.frequency.setValueAtTime(priority === "P0" ? 880 : 660, ctx.currentTime);
+    if (priority === "P0") {
+      osc.frequency.setValueAtTime(1046, ctx.currentTime + 0.12);
+    }
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.3);
+  } catch {
+    // 忽略浏览器自动播放策略限制
+  }
 }
 
 export const useMarketSocketStore = create<MarketSocketState>((set) => ({
@@ -45,8 +74,44 @@ export const useMarketSocketStore = create<MarketSocketState>((set) => ({
   quotes: {},
   alerts: [],
   unreadAlerts: 0,
+  soundEnabled:
+    typeof window !== "undefined" ? window.localStorage.getItem("ap_alert_sound") !== "off" : true,
+  activeP0Banner: null,
   markAlertsRead: () => set({ unreadAlerts: 0 }),
-  clearAlerts: () => set({ alerts: [], unreadAlerts: 0 }),
+  clearAlerts: () => set({ alerts: [], unreadAlerts: 0, activeP0Banner: null }),
+  hydrateAlerts: (items) =>
+    set((prev) => {
+      if (!items.length) return prev;
+      const seen = new Set(
+        prev.alerts.map((a) => `${a.topic}|${a.title}|${(a.created_at || "").slice(0, 16)}`)
+      );
+      const fresh: LiveAlertEvent[] = [];
+      for (const item of items) {
+        const key = `${item.topic}|${item.title}|${(item.created_at || "").slice(0, 16)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        fresh.push(item);
+      }
+      if (!fresh.length) return prev;
+      const merged = [...prev.alerts, ...fresh]
+        .sort((a, b) => Date.parse(b.created_at || "") - Date.parse(a.created_at || ""))
+        .slice(0, MAX_ALERTS_KEPT);
+      return {
+        alerts: merged,
+        unreadAlerts: prev.alerts.length === 0 ? Math.min(9, fresh.length) : prev.unreadAlerts,
+      };
+    }),
+  toggleSound: () =>
+    set((s) => {
+      const next = !s.soundEnabled;
+      try {
+        window.localStorage.setItem("ap_alert_sound", next ? "on" : "off");
+      } catch {
+        // ignore
+      }
+      return { soundEnabled: next };
+    }),
+  dismissP0Banner: () => set({ activeP0Banner: null }),
 }));
 
 const MAX_SUBSCRIPTIONS = 100;
@@ -78,9 +143,7 @@ function sameLevels(a?: QuoteSnapshot["bids"], b?: QuoteSnapshot["bids"]): boole
 
 function shouldUpdateQuote(old: QuoteSnapshot | undefined, next: QuoteSnapshot): boolean {
   if (!old) return true;
-  const stamp = Date.parse(next.updated_at);
-  const prevStamp = Date.parse(old.updated_at);
-  if (Number.isFinite(prevStamp) && (!Number.isFinite(stamp) || stamp < prevStamp)) return false;
+  if (isOlderQuote(next, old)) return false;
   if (!sameLevels(old.bids, next.bids) || !sameLevels(old.asks, next.asks)) return true;
   const a = old.sparkline;
   const b = next.sparkline;
@@ -136,6 +199,20 @@ function flushPending() {
         : prev.alerts;
     const nextUnread =
       newAlerts.length > 0 ? prev.unreadAlerts + newAlerts.length : prev.unreadAlerts;
+    const latestUrgent = newAlerts.find((a) => a.priority === "P0") || null;
+    if (newAlerts.length > 0 && prev.soundEnabled) {
+      const topAl = latestUrgent || newAlerts[0];
+      if (topAl.priority === "P0" || topAl.priority === "P1") {
+        playAlertChime(topAl.priority);
+      }
+    }
+    if (latestUrgent && typeof Notification !== "undefined" && Notification.permission === "granted") {
+      try {
+        new Notification(latestUrgent.title, { body: latestUrgent.summary });
+      } catch {
+        // ignore
+      }
+    }
 
     return {
       ...prev,
@@ -143,6 +220,7 @@ function flushPending() {
       quotes: nextQuotes,
       alerts: nextAlerts,
       unreadAlerts: nextUnread,
+      activeP0Banner: latestUrgent ?? prev.activeP0Banner,
     };
   });
 }
@@ -221,7 +299,11 @@ function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   window.clearTimeout(reconnectTimer);
 
-  const socket = new WebSocket(buildWsUrl("/ws/market"));
+  const url = buildWsUrl("/ws/market");
+  const key = getExternalApiKey();
+  const token = btoa(Array.from(new TextEncoder().encode(key), (byte) => String.fromCharCode(byte)).join(""))
+    .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  const socket = token ? new WebSocket(url, ["alphapulse", `auth.${token}`]) : new WebSocket(url);
   ws = socket;
   lastSentKey = "";
 
@@ -300,10 +382,17 @@ function connect() {
 }
 
 function resetSocketQuotes() {
-  // 清空上一连接未发布的行情，防止断线回退到 REST 后又被旧帧覆盖。
+  // 断线重连期间保留上次已渲染的报价缓存仅标记重连中，彻底消除全屏报价闪烁倒退
   pendingQuotes = [];
   pendingMeta = {};
-  useMarketSocketStore.setState({ connected: false, isLive: false, source: "", quotes: {} });
+  useMarketSocketStore.setState({ connected: false, isLive: false, warning: "行情通道重连中..." });
+}
+
+export function refreshMarketConnection() {
+  if (!refCounts.size) return;
+  disconnect();
+  attempt = 0;
+  if (!document.hidden) connect();
 }
 
 function disconnect() {

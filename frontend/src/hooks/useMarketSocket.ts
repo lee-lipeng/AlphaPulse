@@ -6,6 +6,7 @@
  * - useMarketConnection()：顶栏轻量读取全局连接状态、时段与数据源告警。
  */
 
+import { isOlderQuote, quoteTime } from "../lib/quoteTime";
 import { useEffect, useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { retainSymbols, useMarketSocketStore } from "../stores/marketSocket";
@@ -44,15 +45,26 @@ export function useMarketConnection() {
   );
 }
 
-/** 丢弃较旧的推送，REST 与 WS 同时刻时保留含盘口的推送。 */
+/** 丢弃较旧的推送，并优先融合含真实五档盘口（bids/asks）的快照，避免无盘口源覆盖五档。 */
 export function preferSocketQuote(socket?: QuoteSnapshot, rest?: QuoteSnapshot | null) {
   if (!socket) return rest ?? undefined;
   if (!rest) return socket;
-  const snapshotTime = Date.parse(rest.updated_at);
-  const socketTime = Date.parse(socket.updated_at);
-  return Number.isFinite(snapshotTime) && (!Number.isFinite(socketTime) || socketTime < snapshotTime)
-    ? rest
-    : socket;
+  if (socket.symbol !== rest.symbol) return rest;
+  const primary = isOlderQuote(socket, rest) ? rest : socket;
+  const secondary = primary === rest ? socket : rest;
+  const primaryHasOb = (primary.bids?.length ?? 0) > 0 || (primary.asks?.length ?? 0) > 0;
+  const secondaryHasOb = (secondary.bids?.length ?? 0) > 0 || (secondary.asks?.length ?? 0) > 0;
+  if (!primaryHasOb && secondaryHasOb && Math.abs(quoteTime(primary) - quoteTime(secondary)) <= 30_000) {
+    return {
+      ...primary,
+      bids: secondary.bids,
+      asks: secondary.asks,
+      committee_ratio: primary.committee_ratio ?? secondary.committee_ratio,
+      outer_vol: primary.outer_vol ?? secondary.outer_vol,
+      inner_vol: primary.inner_vol ?? secondary.inner_vol,
+    };
+  }
+  return primary;
 }
 
 export function useMarketSocket(symbols: readonly string[]) {

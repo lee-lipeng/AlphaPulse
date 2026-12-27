@@ -4,6 +4,7 @@
  * - FreshnessBadge + AutoRefreshControl：展示最后成功更新时间、过期告警与刷新频率选择器。
  */
 
+import { Select } from "./FormControls";
 import { useEffect, useState, type ReactNode } from "react";
 import { AlertCircle, Inbox, RefreshCw } from "lucide-react";
 import { useRefreshPolicy, type RefreshPageKey } from "../../hooks/useRefreshPolicy";
@@ -92,7 +93,7 @@ export function AutoRefreshControl({
           }}
           title={intervalMs ? `每 ${Math.round(intervalMs / 1000)} 秒自动刷新` : "自动刷新已暂停"}
         />
-        <select
+        <Select
           aria-label="自动刷新频率"
           value={autoRefresh ? selectValue : "off"}
           disabled={!autoRefresh}
@@ -111,7 +112,7 @@ export function AutoRefreshControl({
           <option value="30000">30s 轮询</option>
           <option value="60000">60s 轮询</option>
           <option value="off">暂停自动</option>
-        </select>
+        </Select>
       </div>
 
       <Button

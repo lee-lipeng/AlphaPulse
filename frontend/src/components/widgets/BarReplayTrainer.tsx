@@ -5,6 +5,7 @@
  * - 实时在图表上标注 B/S 买卖点并统计策略收益 vs 同期买入持有超额、最大回撤与胜率。
  */
 
+import { estimateSimulatedFee } from "../../lib/simulatedFees";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createChart,
@@ -209,7 +210,7 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
       }
       const qty = lots * 100;
       const amt = qty * px;
-      const fee = Math.max(5, amt * 0.00025);
+      const fee = estimateSimulatedFee(amt, "buy");
       if (cash < amt + fee) return;
       const newShares = shares + qty;
       const newCost = (avgCost * shares + amt + fee) / newShares;
@@ -240,7 +241,7 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
       const qty = Math.min(sellableShares, rawLots * 100);
       const px = currentBar.close;
       const amt = qty * px;
-      const fee = Math.max(5, amt * 0.00025) + amt * 0.0005;
+      const fee = estimateSimulatedFee(amt, "sell");
       const pnlPct = avgCost > 0 ? (((amt - fee) / qty / avgCost) - 1) * 100 : 0;
       const rem = shares - qty;
       setCash((c) => c + amt - fee);
@@ -438,7 +439,7 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
       <div className="space-y-3 p-3 text-xs">
         {/* 实时战绩 KPI 条 */}
         <div className="grid grid-cols-2 gap-2 md:grid-cols-6">
-          <div className="rounded-[3px] border border-line bg-canvas p-2">
+          <div className="rounded-sm border border-line bg-canvas p-2">
             <div className="text-2xs text-faint">当前模拟价 / 均成本</div>
             <div className="num mt-0.5 font-semibold text-fg-strong">
               {currentBar ? formatPrice(currentBar.close, precision) : "—"}
@@ -447,14 +448,14 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
               持仓 {shares}股{lockedShares > 0 ? ` (T+1锁${lockedShares})` : ""}
             </div>
           </div>
-          <div className="rounded-[3px] border border-line bg-canvas p-2">
+          <div className="rounded-sm border border-line bg-canvas p-2">
             <div className="text-2xs text-faint">训练账户总权益</div>
             <div className="num mt-0.5 font-semibold text-fg-strong">
               ¥{Math.round(equity).toLocaleString("zh-CN")}
             </div>
             <div className="num text-2xs text-faint">可用现金 ¥{Math.round(cash).toLocaleString("zh-CN")}</div>
           </div>
-          <div className="rounded-[3px] border border-line bg-canvas p-2">
+          <div className="rounded-sm border border-line bg-canvas p-2">
             <div className="text-2xs text-faint">你的操盘收益</div>
             <div className={`num mt-0.5 text-sm font-semibold ${trendClass(strategyRetPct)}`}>
               {formatPct(strategyRetPct)}
@@ -463,19 +464,19 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
               超额 {formatPct(strategyRetPct - buyHoldRetPct)}
             </div>
           </div>
-          <div className="rounded-[3px] border border-line bg-canvas p-2">
+          <div className="rounded-sm border border-line bg-canvas p-2">
             <div className="text-2xs text-faint">同期买入持有基准</div>
             <div className={`num mt-0.5 text-sm font-semibold ${trendClass(buyHoldRetPct)}`}>
               {formatPct(buyHoldRetPct)}
             </div>
             <div className="text-2xs text-faint">衡量择时真实贡献</div>
           </div>
-          <div className="rounded-[3px] border border-line bg-canvas p-2">
+          <div className="rounded-sm border border-line bg-canvas p-2">
             <div className="text-2xs text-faint">最大动态回撤</div>
             <div className="num mt-0.5 font-semibold text-danger">{maxDdPct.toFixed(2)}%</div>
             <div className="text-2xs text-faint">峰值 ¥{Math.round(peakEquity).toLocaleString("zh-CN")}</div>
           </div>
-          <div className="rounded-[3px] border border-line bg-canvas p-2">
+          <div className="rounded-sm border border-line bg-canvas p-2">
             <div className="text-2xs text-faint">平仓胜率 / 交易</div>
             <div className="num mt-0.5 font-semibold text-accent">
               {winRatePct != null ? `${winRatePct.toFixed(0)}%` : "—"}
@@ -487,10 +488,10 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
         </div>
 
         {/* 回放图表画布 */}
-        <div ref={chartWrapRef} className="w-full rounded-[3px] border border-line bg-canvas" />
+        <div ref={chartWrapRef} className="w-full rounded-sm border border-line bg-canvas" />
 
         {/* 操盘与单步控制栏 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-[3px] border border-line bg-canvas px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-line bg-canvas px-3 py-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <Button size="sm" variant="primary" disabled={isFinished} onClick={stepForward}>
               <FastForward className="h-3.5 w-3.5" />
@@ -504,7 +505,7 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
               {autoPlay ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
               {autoPlay ? "暂停" : "自动推进"}
             </Button>
-            <div className="inline-flex overflow-hidden rounded-[3px] border border-line bg-surface text-2xs">
+            <div className="inline-flex overflow-hidden rounded-sm border border-line bg-surface text-2xs">
               {(["1x", "2x", "4x"] as const).map((sp) => (
                 <button
                   key={sp}
@@ -543,7 +544,7 @@ export function BarReplayTrainer({ symbol, name, bars, precision = 2, onClose }:
         </div>
 
         {showTradesLog && trades.length > 0 && (
-          <div className="max-h-40 overflow-y-auto rounded-[3px] border border-line">
+          <div className="max-h-40 overflow-y-auto rounded-sm border border-line">
             <table className="dt w-full text-2xs">
               <thead>
                 <tr>

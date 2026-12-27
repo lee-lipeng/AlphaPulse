@@ -14,13 +14,17 @@ import { create } from "zustand";
 interface CopilotContextState {
   route: string;
   extras: Record<string, unknown>;
+  pendingPrompt: string | null;
   setPageExtras: (route: string, extras: Record<string, unknown>) => void;
   clearPageExtras: (route?: string) => void;
+  requestAsk: (prompt: string) => void;
+  consumePendingPrompt: () => string | null;
 }
 
-export const useCopilotContext = create<CopilotContextState>((set) => ({
+export const useCopilotContext = create<CopilotContextState>((set, get) => ({
   route: "",
   extras: {},
+  pendingPrompt: null,
   setPageExtras: (route, extras) => set({ route, extras }),
   clearPageExtras: (route) =>
     set((state) => {
@@ -29,9 +33,26 @@ export const useCopilotContext = create<CopilotContextState>((set) => ({
       }
       return state;
     }),
+  requestAsk: (prompt) => {
+    const clean = prompt.trim();
+    if (!clean) return;
+    set({ pendingPrompt: clean });
+  },
+  consumePendingPrompt: () => {
+    const cur = get().pendingPrompt;
+    if (!cur) return null;
+    set({ pendingPrompt: null });
+    return cur;
+  },
 }));
 
 const ROUTE_TO_PAGE_ID: Array<[string, string]> = [
+  ["/battle", "intraday"],
+  ["/short-term", "sentiment"],
+  ["/stock", "technical"],
+  ["/markets", "trend"],
+  ["/macro", "global"],
+  ["/research-ai", "agents"],
   ["/intraday", "intraday"],
   ["/auction", "auction"],
   ["/anomaly", "anomaly"],

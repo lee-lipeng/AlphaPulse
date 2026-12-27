@@ -156,7 +156,7 @@ export function MultiFactorPanel({
               type="button"
               onClick={applyAdaptiveProfile}
               title={adaptiveQuery.data.rationale}
-              className="inline-flex items-center gap-1 rounded-[3px] border border-ok/60 bg-ok/10 px-2 py-0.5 text-2xs font-medium text-ok transition-colors hover:bg-ok/20"
+              className="inline-flex items-center gap-1 rounded-sm border border-ok/60 bg-ok/10 px-2 py-0.5 text-2xs font-medium text-ok transition-colors hover:bg-ok/20"
             >
               <Compass className="h-3 w-3" />
               一键装载宏观自适应模板
@@ -168,7 +168,7 @@ export function MultiFactorPanel({
               type="button"
               onClick={() => applyPreset(p)}
               title={p.description}
-              className={`rounded-[3px] border px-2 py-0.5 text-2xs transition-colors ${
+              className={`rounded-sm border px-2 py-0.5 text-2xs transition-colors ${
                 presetName === p.name
                   ? "border-accent bg-accent-deep text-accent"
                   : "border-line bg-canvas text-muted hover:border-line-strong hover:text-fg"
@@ -186,7 +186,7 @@ export function MultiFactorPanel({
             {factors.map((f, idx) => (
               <div
                 key={`${f.field}-${idx}`}
-                className="flex flex-wrap items-center gap-1.5 rounded-[3px] border border-line bg-canvas px-2 py-1"
+                className="flex flex-wrap items-center gap-1.5 rounded-sm border border-line bg-canvas px-2 py-1"
               >
                 <Select
                   aria-label="因子字段"
@@ -265,7 +265,7 @@ export function MultiFactorPanel({
             </Button>
           </div>
 
-          <div className="flex flex-col justify-between gap-2 rounded-[3px] border border-line bg-canvas p-2.5 @[760px]/main:col-span-4">
+          <div className="flex flex-col justify-between gap-2 rounded-sm border border-line bg-canvas p-2.5 @[760px]/main:col-span-4">
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-2xs text-muted">横截面标准化</span>
@@ -353,7 +353,7 @@ export function MultiFactorPanel({
               </span>
               <span className="num text-faint">数据口径：{result.as_of}</span>
             </div>
-            <div className="max-h-[340px] overflow-auto rounded-[3px] border border-line">
+            <div className="max-h-[340px] overflow-auto rounded-sm border border-line">
               <table className="dt">
                 <thead>
                   <tr>
@@ -395,7 +395,7 @@ export function MultiFactorPanel({
                             const rq = m.rrg_quadrant.toLowerCase();
                             return (
                               <span
-                                className={`ml-1 rounded-[2px] border px-1 py-0.5 text-[10px] ${
+                                className={`ml-1 rounded-xs border px-1 py-0.5 text-2xs ${
                                   rq === "leading" || rq === "improving"
                                     ? "border-up/40 text-up"
                                     : "border-line text-faint"
@@ -413,7 +413,7 @@ export function MultiFactorPanel({
                           })()}
                           {m.macro_alignment && m.macro_alignment !== "宏观中性" && (
                             <span
-                              className={`ml-1 rounded-[2px] border px-1 py-0.5 text-[10px] ${
+                              className={`ml-1 rounded-xs border px-1 py-0.5 text-2xs ${
                                 m.macro_alignment.includes("逆风")
                                   ? "border-warn/40 text-warn"
                                   : "border-accent/40 text-accent"

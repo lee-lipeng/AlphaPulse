@@ -47,7 +47,8 @@ export function Sidebar({
   const renderLink = (item: NavItem) => {
     const Icon = item.icon;
     const isTechnicalRoute =
-      item.id === "technical" && location.pathname.startsWith("/technical");
+      item.id === "technical" &&
+      (location.pathname.startsWith("/stock") || location.pathname.startsWith("/technical"));
     return (
       <NavLink
         key={item.id}
@@ -111,17 +112,14 @@ export function Sidebar({
           role="presentation"
           onClick={onCloseMobile}
           style={{ zIndex: "var(--z-dropdown)" }}
-          className="fixed inset-0 bg-black/50 backdrop-blur-[2px] md:hidden"
+          className="fixed inset-0 bg-black/55 backdrop-blur-xs md:hidden"
         />
       )}
+      {mobileOpen && (
       <aside
         aria-label="主工作台导航"
-        style={mobileOpen ? { zIndex: "var(--z-modal)" } : undefined}
-        className={`flex shrink-0 flex-col border-r border-line bg-panel transition-[width] duration-150 ${
-          mobileOpen
-            ? "fixed inset-y-0 left-0 w-[224px] shadow-2xl md:relative md:inset-auto md:shadow-none"
-            : "relative hidden md:flex"
-        } ${effectiveCollapsed ? "md:w-[58px]" : "md:w-[214px]"}`}
+        style={{ zIndex: "var(--z-modal)", background: "var(--fey-glass-bg)" }}
+        className="fixed inset-y-0 left-0 flex w-[248px] shrink-0 flex-col border-r border-line shadow-2xl backdrop-blur-xl md:hidden"
       >
         {/* 品牌头（桌面端无边框模式下同步作为左侧可拖拽标题栏区域） */}
         <div
@@ -142,7 +140,7 @@ export function Sidebar({
                 AlphaPulse
               </span>
               <span className="num rounded bg-surface px-1.5 py-0.5 text-2xs text-faint">
-                v{health?.version ?? "1.2.0"}
+                v{health?.version ?? "2.0.0"}
               </span>
             </div>
           )}
@@ -223,6 +221,7 @@ export function Sidebar({
           )}
         </div>
       </aside>
+      )}
     </>
   );
 }

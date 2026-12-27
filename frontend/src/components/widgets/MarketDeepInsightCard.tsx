@@ -308,7 +308,13 @@ export function MarketDeepInsightCard({
 
             <div className="flex flex-wrap items-center gap-2">
               <span className="num text-xs text-faint">
-                截至 {data.trade_date} · 近 {data.lookback_days} 个交易日
+                日频归档基准 {data.trade_date} · 近 {data.lookback_days} 日
+              </span>
+              <span
+                className="tag text-2xs text-muted"
+                title="跨日深度研判基于日频收盘归档与近 N 日序列计算，盘中请结合顶部实时指数与盘中总闸门对照"
+              >
+                日频基准
               </span>
               {!compact ? (
                 <>
@@ -448,7 +454,7 @@ export function MarketDeepInsightCard({
                     <p className="mt-1 text-xs leading-relaxed text-muted">{ins.evidence}</p>
                   )}
                 </div>
-                <div className="mt-2 rounded-[3px] border border-line bg-canvas/70 px-2.5 py-1.5 text-xs leading-relaxed text-fg">
+                <div className="mt-2 rounded-sm border border-line bg-canvas/70 px-2.5 py-1.5 text-xs leading-relaxed text-fg">
                   <span className="mr-1 font-medium text-accent">操作参考：</span>
                   {ins.action_hint}
                 </div>

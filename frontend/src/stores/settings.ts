@@ -11,6 +11,7 @@ import { persist } from "zustand/middleware";
 export type Density = "standard" | "compact";
 
 export type ThemeId =
+  | "fey-atelier"
   | "obsidian-pro"
   | "midnight-cyan"
   | "bloomberg-amber"
@@ -32,9 +33,9 @@ export interface CustomQuoteColors {
 }
 
 export const DEFAULT_CUSTOM_QUOTE_COLORS: CustomQuoteColors = {
-  up: "#f04b56",
-  down: "#18ba79",
-  flat: "#8c9cb5",
+  up: "#f45b69",
+  down: "#22c58b",
+  flat: "#8b8f9f",
   accent: "",
 };
 
@@ -117,58 +118,58 @@ export interface ThemeMeta {
 
 export const THEME_CATALOG: readonly ThemeMeta[] = [
   {
-    id: "obsidian-pro",
-    name: "黑曜精工",
-    subtitle: "现代机构旗舰（默认）",
+    id: "fey-atelier",
+    name: "暗夜画廊",
+    subtitle: "Fey 旗舰微光（默认）",
     isLight: false,
-    canvas: "#090c12",
-    panel: "#101520",
-    accent: "#e5a93c",
+    canvas: "#08080c",
+    panel: "#14151e",
+    accent: "#a78bfa",
+  },
+  {
+    id: "obsidian-pro",
+    name: "曜石精工",
+    subtitle: "深靛锻金沉稳",
+    isLight: false,
+    canvas: "#07090d",
+    panel: "#10131c",
+    accent: "#e8b24a",
   },
   {
     id: "midnight-cyan",
     name: "深海极光",
     subtitle: "量化科技护眼",
     isLight: false,
-    canvas: "#070d17",
-    panel: "#0d1626",
+    canvas: "#060a12",
+    panel: "#0d1524",
     accent: "#38bdf8",
   },
   {
     id: "bloomberg-amber",
     name: "彭博黑金",
-    subtitle: "经典高对比终端",
+    subtitle: "经典紧凑高对比",
     isLight: false,
-    canvas: "#050505",
-    panel: "#0c0c0e",
+    canvas: "#050507",
+    panel: "#0d0d11",
     accent: "#ff9f1c",
   },
   {
     id: "vermilion-dragon",
     name: "朱砂玄黑",
-    subtitle: "A股超短战神",
+    subtitle: "A股超短进攻",
     isLight: false,
-    canvas: "#0c090a",
-    panel: "#141012",
-    accent: "#f43f5e",
+    canvas: "#0b080a",
+    panel: "#140f12",
+    accent: "#fb7185",
   },
   {
     id: "daylight-ivory",
-    name: "宣纸晴空",
-    subtitle: "日间清爽浅色",
+    name: "晨曦瓷玉",
+    subtitle: "日间杂志暖白",
     isLight: true,
-    canvas: "#f5f7fa",
+    canvas: "#f4f4f1",
     panel: "#ffffff",
-    accent: "#2563eb",
-  },
-  {
-    id: "nordic-slate",
-    name: "雾凇灰蓝",
-    subtitle: "柔和多屏常驻",
-    isLight: false,
-    canvas: "#171c25",
-    panel: "#1f2633",
-    accent: "#7dd3fc",
+    accent: "#6d28d9",
   },
 ] as const;
 
@@ -193,6 +194,7 @@ interface SettingsState {
   quoteColorMode: QuoteColorMode;
   customQuoteColors: CustomQuoteColors;
   density: Density;
+  showBottomTape: boolean;
   tickFlash: boolean;
   autoRefresh: boolean;
   refreshOverrides: Record<string, RefreshOverride>;
@@ -202,6 +204,7 @@ interface SettingsState {
   setCustomQuoteColors: (patch: Partial<CustomQuoteColors>) => void;
   resetCustomQuoteColors: () => void;
   setDensity: (d: Density) => void;
+  setShowBottomTape: (on: boolean) => void;
   setTickFlash: (on: boolean) => void;
   setAutoRefresh: (on: boolean) => void;
   setRefreshOverride: (page: string, value: RefreshOverride) => void;
@@ -219,14 +222,15 @@ export const COPILOT_MAX_WIDTH = 560;
 export const useSettings = create<SettingsState>()(
   persist(
     (set) => ({
-      theme: "obsidian-pro",
+      theme: "fey-atelier",
       quoteColorMode: "cn_red_up",
       customQuoteColors: { ...DEFAULT_CUSTOM_QUOTE_COLORS },
       density: "standard",
+      showBottomTape: true,
       tickFlash: true,
       autoRefresh: true,
       refreshOverrides: {},
-      copilotWidth: 420,
+      copilotWidth: 400,
       setTheme: (theme) => set({ theme }),
       setQuoteColorMode: (quoteColorMode) => set({ quoteColorMode }),
       setCustomQuoteColors: (patch) =>
@@ -256,6 +260,7 @@ export const useSettings = create<SettingsState>()(
           customQuoteColors: { ...DEFAULT_CUSTOM_QUOTE_COLORS },
         }),
       setDensity: (density) => set({ density }),
+      setShowBottomTape: (showBottomTape) => set({ showBottomTape }),
       setTickFlash: (tickFlash) => set({ tickFlash }),
       setAutoRefresh: (autoRefresh) => set({ autoRefresh }),
       setRefreshOverride: (page, value) =>
@@ -272,16 +277,23 @@ export const useSettings = create<SettingsState>()(
     }),
     {
       name: "alphapulse.settings",
-      version: 3,
-      migrate: (persistedState) => {
+      version: 4,
+      migrate: (persistedState, version) => {
         const prev = (persistedState && typeof persistedState === "object"
           ? persistedState
           : {}) as Partial<SettingsState>;
-        const validThemes = new Set<string>(THEME_CATALOG.map((t) => t.id));
+        const validThemes = new Set<string>([...THEME_CATALOG.map((t) => t.id), "nordic-slate"]);
         const validModes = new Set<string>(QUOTE_MODE_OPTIONS.map((m) => m.value));
+        const migratedTheme =
+          version < 4 && (!prev.theme || prev.theme === "obsidian-pro")
+            ? "fey-atelier"
+            : validThemes.has(String(prev.theme || ""))
+              ? (prev.theme as ThemeId)
+              : "fey-atelier";
         return {
           ...prev,
-          theme: validThemes.has(String(prev.theme || "")) ? (prev.theme as ThemeId) : "obsidian-pro",
+          theme: migratedTheme,
+          showBottomTape: typeof prev.showBottomTape === "boolean" ? prev.showBottomTape : true,
           quoteColorMode: validModes.has(String(prev.quoteColorMode || ""))
             ? (prev.quoteColorMode as QuoteColorMode)
             : "cn_red_up",
@@ -292,12 +304,13 @@ export const useSettings = create<SettingsState>()(
         const prev = (persistedState && typeof persistedState === "object"
           ? persistedState
           : {}) as Partial<SettingsState>;
-        const validThemes = new Set<string>(THEME_CATALOG.map((t) => t.id));
+        const validThemes = new Set<string>([...THEME_CATALOG.map((t) => t.id), "nordic-slate"]);
         const validModes = new Set<string>(QUOTE_MODE_OPTIONS.map((m) => m.value));
         return {
           ...currentState,
           ...prev,
           theme: validThemes.has(String(prev.theme || "")) ? (prev.theme as ThemeId) : currentState.theme,
+          showBottomTape: typeof prev.showBottomTape === "boolean" ? prev.showBottomTape : currentState.showBottomTape,
           quoteColorMode: validModes.has(String(prev.quoteColorMode || ""))
             ? (prev.quoteColorMode as QuoteColorMode)
             : currentState.quoteColorMode,

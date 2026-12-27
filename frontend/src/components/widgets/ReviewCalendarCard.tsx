@@ -139,7 +139,7 @@ export function ReviewCalendarCard({ selectedDate, onSelectDate }: Props) {
                       )}
                     </span>
                   </div>
-                  <div className="num truncate text-[10px] font-semibold">
+                  <div className="num truncate text-2xs font-semibold">
                     {cell.realized_pnl_yuan !== 0
                       ? `${cell.realized_pnl_yuan > 0 ? "+" : ""}${Math.round(cell.realized_pnl_yuan)}`
                       : cell.trade_count > 0

@@ -60,7 +60,7 @@ export class ErrorBoundary extends Component<Props, State> {
                 ? "检测到前端模块分片加载失败，刷新页面即可载入最新版本。"
                 : "异常已被隔离在当前视图内，其他工作台与实时行情连接不受影响。"}
             </p>
-            <pre className="num max-h-28 overflow-auto rounded-[2px] border border-line bg-canvas px-2.5 py-1.5 text-xs text-faint">
+            <pre className="num max-h-28 overflow-auto rounded-xs border border-line bg-canvas px-2.5 py-1.5 text-xs text-faint">
               {error.message || String(error)}
             </pre>
             <div className="flex items-center gap-2 pt-1">

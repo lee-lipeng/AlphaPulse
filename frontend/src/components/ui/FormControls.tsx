@@ -191,7 +191,7 @@ export const SecretInput = forwardRef<HTMLInputElement, SecretInputProps>(functi
         onClick={() => setRevealed((v) => !v)}
         aria-label={toggleLabel}
         title={revealed ? "隐藏内容" : "显示内容"}
-        className="absolute right-1.5 inline-flex h-5 w-5 items-center justify-center rounded-[2px] text-faint transition-colors hover:text-fg-strong"
+        className="absolute right-1.5 inline-flex h-5 w-5 items-center justify-center rounded-xs text-faint transition-colors hover:text-fg-strong"
       >
         {revealed ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
       </button>

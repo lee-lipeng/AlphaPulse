@@ -49,11 +49,14 @@ export function ConfirmPopover({
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const popW = 264;
+    const popH = 148;
     const pad = 10;
-    let left = align === "right" ? rect.right - popW : rect.left;
+    const clampedAnchorRight = Math.min(window.innerWidth - pad, Math.max(pad + popW, rect.right));
+    let left = align === "right" ? clampedAnchorRight - popW : rect.left;
     left = Math.max(pad, Math.min(window.innerWidth - popW - pad, left));
     const belowSpace = window.innerHeight - rect.bottom;
-    const top = belowSpace > 150 ? rect.bottom + 6 : Math.max(pad, rect.top - 132);
+    const rawTop = belowSpace > popH + 8 ? rect.bottom + 6 : rect.top - popH - 6;
+    const top = Math.max(pad, Math.min(window.innerHeight - popH - pad, rawTop));
     setPos({ top, left });
   }, [align]);
 

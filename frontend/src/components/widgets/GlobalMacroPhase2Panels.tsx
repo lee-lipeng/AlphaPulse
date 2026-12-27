@@ -102,19 +102,19 @@ export function FedWatchPathPanel({ fedwatch }: { fedwatch?: FedWatchPanel }) {
       ) : (
         <div className="space-y-3 p-3">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-            <div className="rounded-[3px] border border-line bg-canvas p-2">
+            <div className="rounded-sm border border-line bg-canvas p-2">
               <div className="text-2xs text-faint">当前基准 (EFFR)</div>
               <div className="num mt-0.5 text-sm font-semibold text-fg-strong">
                 {fmtNum(fedwatch.current_rate, "%")}
               </div>
             </div>
-            <div className="rounded-[3px] border border-line bg-canvas p-2">
+            <div className="rounded-sm border border-line bg-canvas p-2">
               <div className="text-2xs text-faint">第 8 次会议终端预期</div>
               <div className="num mt-0.5 text-sm font-semibold text-accent">
                 {fmtNum(fedwatch.terminal_rate, "%")}
               </div>
             </div>
-            <div className="rounded-[3px] border border-line bg-canvas p-2">
+            <div className="rounded-sm border border-line bg-canvas p-2">
               <div className="text-2xs text-faint">未来 12M 累计变动</div>
               <div
                 className={`num mt-0.5 text-sm font-semibold ${
@@ -128,7 +128,7 @@ export function FedWatchPathPanel({ fedwatch }: { fedwatch?: FedWatchPanel }) {
                 {fmtSigned(fedwatch.cum_12m_change_bp, "bp", 0)}
               </div>
             </div>
-            <div className="rounded-[3px] border border-line bg-canvas p-2">
+            <div className="rounded-sm border border-line bg-canvas p-2">
               <div className="text-2xs text-faint">7 日鹰鸽再定价</div>
               <div
                 className={`num mt-0.5 text-sm font-semibold ${
@@ -142,7 +142,7 @@ export function FedWatchPathPanel({ fedwatch }: { fedwatch?: FedWatchPanel }) {
                 {fmtSigned(fedwatch.repricing_7d_bp, "bp", 0)}
               </div>
             </div>
-            <div className="rounded-[3px] border border-line bg-canvas p-2">
+            <div className="rounded-sm border border-line bg-canvas p-2">
               <div className="text-2xs text-faint">30 日鹰鸽再定价</div>
               <div
                 className={`num mt-0.5 text-sm font-semibold ${
@@ -286,7 +286,7 @@ export function OecdImfBisPanel({
             <div className="space-y-2.5 p-3">
               <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
                 {oecd.summary.map((item) => (
-                  <div key={item.region} className="rounded-[3px] border border-line bg-canvas px-2 py-1.5">
+                  <div key={item.region} className="rounded-sm border border-line bg-canvas px-2 py-1.5">
                     <div className="flex items-center justify-between text-2xs text-faint">
                       <span>{item.name}</span>
                       <span
@@ -363,7 +363,7 @@ export function OecdImfBisPanel({
                       <td className="num py-2 text-right text-fg">{fmtNum(row.dsr_pct, "%", 1)}</td>
                       <td className="py-2 text-right">
                         <span
-                          className={`rounded-[2px] px-1.5 py-0.5 text-2xs ${
+                          className={`rounded-xs px-1.5 py-0.5 text-2xs ${
                             row.status.includes("警示")
                               ? "bg-danger/15 text-danger"
                               : row.status.includes("去杠杆")

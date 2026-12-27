@@ -1,38 +1,33 @@
 /**
- * 终端交易动线导航配置与 G 序列快捷键映射表（v4.0）：
- * - 默认落地页 `/`（行情首页）置于首位，修正首页与导航首位错位；
- * - 底部系统运维工具收拢至侧栏页脚，降低主列表视觉压迫。
+ * 终端交易动线导航配置与 G 序列快捷键映射表（v6.0 Fey Atelier 悬浮灵动岛版）：
+ * - 为顶部悬浮灵动导航岛提供 2-3 字精简短标签（shortLabel），9 大核心工作台在 1280px+ 屏宽一行舒展居中；
+ * - 全部历史路由均在 App.tsx 保留自动重定向，保证书签与桌面端托盘菜单零断链。
  */
 
 import {
-  Activity,
   BarChart3,
-  Bell,
   Bot,
   ClipboardCheck,
   Compass,
   Crosshair,
   Flame,
   Globe,
-  Landmark,
   LayoutDashboard,
-  Newspaper,
-  Radar,
-  Scale,
   Settings,
   SlidersHorizontal,
-  TrendingUp,
 } from "lucide-react";
 
 export interface NavItem {
   id: string;
   to: string;
   label: string;
+  /** 顶部悬浮灵动导航岛用的精简短标签 */
+  shortLabel: string;
   icon: typeof LayoutDashboard;
   keywords: string;
   /** G + 单键序列快捷键字母（大写） */
   chordKey: string;
-  /** 是否作为底部运维快捷入口展示 */
+  /** 是否收束为右侧齿轮入口（系统中心） */
   footer?: boolean;
 }
 
@@ -49,132 +44,93 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
         {
           id: "overview",
           to: "/",
-          label: "行情首页",
+          label: "市场总览",
+          shortLabel: "市场总览",
           icon: LayoutDashboard,
           keywords: "overview 首页 行情 市场 全景 大盘 指数 自选 持仓 盯盘",
           chordKey: "O",
         },
         {
-          id: "intraday",
-          to: "/intraday",
-          label: "盘中机会",
+          id: "battle",
+          to: "/battle",
+          label: "盘中实战室",
+          shortLabel: "盘中实战",
           icon: Crosshair,
-          keywords: "intraday 盘中 机会 策略 套利 弱转强 vwap 首阴 尾盘 封单 做t",
-          chordKey: "X",
+          keywords: "battle intraday auction monitor 盘中 机会 实战 策略 集合竞价 弱转强 多股 盯盘墙 分时",
+          chordKey: "B",
         },
         {
-          id: "auction",
-          to: "/auction",
-          label: "集合竞价",
-          icon: Activity,
-          keywords: "auction 集合竞价 早盘 弱转强 抢筹 核按钮 盘前",
-          chordKey: "A",
-        },
-        {
-          id: "anomaly",
-          to: "/anomaly",
-          label: "资金异动",
+          id: "short-term",
+          to: "/short-term",
+          label: "短线情绪与联动",
+          shortLabel: "短线情绪",
           icon: Flame,
-          keywords: "anomaly 异动 主力 资金 流向 火箭 板块共振",
-          chordKey: "M",
-        },
-        {
-          id: "linkage",
-          to: "/linkage",
-          label: "短线联动",
-          icon: Radar,
-          keywords: "linkage 联动 分时 对比 前排 中军 20cm 补涨 诱多 出货 进攻 退潮 跷跷板 电风扇 人气",
-          chordKey: "L",
-        },
-        {
-          id: "sentiment",
-          to: "/sentiment",
-          label: "涨停连板",
-          icon: TrendingUp,
-          keywords: "sentiment 连板 天梯 涨停 炸板 情绪 龙虎榜",
+          keywords: "sentiment linkage anomaly 连板 天梯 涨停 炸板 情绪 龙虎榜 板块 联动 资金 异动",
           chordKey: "S",
         },
       ],
     },
     {
-      groupLabel: "个股与板块",
+      groupLabel: "深度投研",
       items: [
         {
           id: "technical",
-          to: `/technical/${encodeURIComponent(lastSymbol)}`,
+          to: `/stock/${encodeURIComponent(lastSymbol)}`,
           label: "个股分析",
+          shortLabel: "个股分析",
           icon: BarChart3,
-          keywords: "technical kline 个股 分析 k线 筹码 技术 诊股 相似走势",
+          keywords: "stock technical kline 个股 分析 k线 筹码 技术 诊股 相似走势 作战卡",
           chordKey: "T",
         },
         {
-          id: "trend",
-          to: "/trend",
-          label: "趋势与板块",
+          id: "markets",
+          to: "/markets",
+          label: "趋势 · ETF · 期权",
+          shortLabel: "趋势ETF",
           icon: Compass,
-          keywords: "trend 趋势 板块 左侧 右侧 市场宽度 风格轮动 止损 rrg",
-          chordKey: "D",
+          keywords: "markets trend etf options 趋势 板块 rrg 左右侧 国家队 宽基 期权 期指 中金所 可转债",
+          chordKey: "M",
         },
         {
-          id: "global-macro",
-          to: "/global-macro",
-          label: "全球宏观",
+          id: "macro",
+          to: "/macro",
+          label: "全球宏观与资讯",
+          shortLabel: "宏观资讯",
           icon: Globe,
-          keywords: "global macro 全球 宏观 美联储 流动性 央行 利率 周期 四象限 美元 资金流 投委会 黑天鹅",
+          keywords: "macro global news 全球 宏观 美联储 流动性 利率 四象限 资讯 公告 电报 财联社 金十",
           chordKey: "W",
         },
         {
-          id: "national",
-          to: "/national-etf",
-          label: "ETF与国家队",
-          icon: Landmark,
-          keywords: "etf 国家队 汇金 证金 宽基 份额 护盘 可转债 轮动",
-          chordKey: "E",
-        },
-        {
-          id: "options",
-          to: "/options",
-          label: "期权与期指",
-          icon: Scale,
-          keywords: "options 期权 期指 股票期权 多空单 机构 中金所 中信 pcr qvix 痛点 gamma 龙虎榜",
-          chordKey: "Q",
-        },
-        {
-          id: "news",
-          to: "/news",
-          label: "资讯与公告",
-          icon: Newspaper,
-          keywords: "news 资讯 消息 公告 电报 财联社 金十 快讯",
-          chordKey: "N",
+          id: "screener",
+          to: "/screener",
+          label: "选股与回测",
+          shortLabel: "选股回测",
+          icon: SlidersHorizontal,
+          keywords: "screener backtest 选股 条件 策略 因子 dsl 回测 扫描",
+          chordKey: "F",
         },
       ],
     },
     {
-      groupLabel: "选股与复盘",
+      groupLabel: "复盘与 AI",
       items: [
-        {
-          id: "screener",
-          to: "/screener",
-          label: "条件选股",
-          icon: SlidersHorizontal,
-          keywords: "screener 选股 条件 策略 因子 dsl 回测 扫描",
-          chordKey: "F",
-        },
-        {
-          id: "agents",
-          to: "/agents",
-          label: "AI 深度研报",
-          icon: Bot,
-          keywords: "agents ai 研报 多角色 多空 辩论 智能体 mcp",
-          chordKey: "I",
-        },
         {
           id: "review",
           to: "/review",
-          label: "每日复盘",
+          label: "复盘与进化",
+          shortLabel: "复盘进化",
           icon: ClipboardCheck,
-          keywords: "review 复盘 笔记 日志 错题本 盈亏日历 飞书简报",
+          keywords: "review evolution 复盘 笔记 错题本 作战计划 自进化 策略参数 周期 影子赛马 龙虎榜 席位五态",
           chordKey: "V",
+        },
+        {
+          id: "agents",
+          to: "/research-ai",
+          label: "AI 深度研报",
+          shortLabel: "AI研报",
+          icon: Bot,
+          keywords: "agents ai 研报 多角色 多空 辩论 智能体 交叉质询",
+          chordKey: "I",
         },
       ],
     },
@@ -182,20 +138,12 @@ export function buildNavGroups(lastSymbol: string): NavGroup[] {
       groupLabel: "系统设置",
       items: [
         {
-          id: "notifications",
-          to: "/notifications",
-          label: "预警与推送",
-          icon: Bell,
-          keywords: "notify 推送 预警 提醒 通知 飞书 微信 钉钉 邮箱 定时",
-          chordKey: "P",
-          footer: true,
-        },
-        {
           id: "settings",
           to: "/settings",
-          label: "系统设置",
+          label: "系统与集成中心",
+          shortLabel: "设置",
           icon: Settings,
-          keywords: "settings 系统 设置 配置 magpie litellm 模型 扶摇 插件 诊断 密度",
+          keywords: "settings notify mcp 系统 设置 预警 推送 飞书 配置 运行时 调度 模型 插件 开放接口",
           chordKey: "C",
           footer: true,
         },

@@ -237,7 +237,7 @@ export function MacroICDebatePanel() {
       <div className="space-y-3 p-3">
         {/* 历史策略书归档列表 */}
         {showArchive && (
-          <div className="rounded-[3px] border border-line bg-canvas p-2.5">
+          <div className="rounded-sm border border-line bg-canvas p-2.5">
             <div className="mb-2 flex items-center justify-between text-xs">
               <span className="font-semibold text-fg-strong">已归档全球宏观 AI 投委会历史策略书</span>
               <span className="text-2xs text-faint">点击任意记录回看完整 7 节点与导出 Markdown</span>
@@ -252,7 +252,7 @@ export function MacroICDebatePanel() {
                   <div
                     key={item.id}
                     onClick={() => void handleLoadArchive(item.id)}
-                    className={`flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-[3px] border px-2.5 py-1.5 text-xs transition-colors hover:border-accent ${
+                    className={`flex cursor-pointer flex-wrap items-center justify-between gap-2 rounded-sm border px-2.5 py-1.5 text-xs transition-colors hover:border-accent ${
                       activeReportId === item.id ? "border-accent bg-accent/10" : "border-line bg-panel"
                     }`}
                   >
@@ -261,7 +261,7 @@ export function MacroICDebatePanel() {
                         <span className="num text-2xs text-faint">#{item.id}</span>
                         <span className="num text-2xs text-muted">{item.as_of}</span>
                         <span
-                          className={`rounded-[2px] border px-1.5 py-0.5 text-[10px] font-medium ${stanceBadgeClass(item.stance)}`}
+                          className={`rounded-xs border px-1.5 py-0.5 text-2xs font-medium ${stanceBadgeClass(item.stance)}`}
                         >
                           {item.verdict || "中性均衡"}
                         </span>
@@ -339,7 +339,7 @@ export function MacroICDebatePanel() {
               key={idx}
               type="button"
               onClick={() => setFocusQuestion(q)}
-              className="rounded-[2px] border border-line bg-canvas px-2 py-1 text-left text-2xs text-muted transition-colors hover:border-accent hover:text-fg-strong"
+              className="rounded-xs border border-line bg-canvas px-2 py-1 text-left text-2xs text-muted transition-colors hover:border-accent hover:text-fg-strong"
             >
               <Sparkles className="mr-1 inline h-3 w-3 text-accent" />
               {q}
@@ -349,14 +349,14 @@ export function MacroICDebatePanel() {
 
         {/* 实时阶段进度 */}
         {(running || stageMsg) && (
-          <div className="flex items-center justify-between gap-2 rounded-[3px] border border-line bg-canvas px-3 py-1.5 text-xs">
+          <div className="flex items-center justify-between gap-2 rounded-sm border border-line bg-canvas px-3 py-1.5 text-xs">
             <span className="inline-flex items-center gap-2 text-fg">
               {running && <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />}
               <span>{stageMsg}</span>
             </span>
             {doneMeta && (
               <span
-                className={`rounded-[2px] border px-2 py-0.5 text-2xs font-medium ${stanceBadgeClass(doneMeta.stance)}`}
+                className={`rounded-xs border px-2 py-0.5 text-2xs font-medium ${stanceBadgeClass(doneMeta.stance)}`}
               >
                 {doneMeta.verdict}
                 {doneMeta.confidence != null ? ` · 置信度 ${doneMeta.confidence}%` : ""}
@@ -367,7 +367,7 @@ export function MacroICDebatePanel() {
 
         {/* 阶段三：CIO 终审策略书（置顶突出展示） */}
         {verdict && (
-          <div className="rounded-[3px] border border-accent/40 bg-canvas p-3">
+          <div className="rounded-sm border border-accent/40 bg-canvas p-3">
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-line pb-2">
               <span className="text-xs font-semibold text-fg-strong">{verdict.role_name}</span>
               <span className="text-2xs text-faint">
@@ -388,7 +388,7 @@ export function MacroICDebatePanel() {
               return (
                 <div
                   key={d.role_id}
-                  className={`rounded-[3px] border bg-canvas p-3 ${
+                  className={`rounded-sm border bg-canvas p-3 ${
                     isBull ? "border-up/35" : "border-down/35"
                   }`}
                 >
@@ -420,7 +420,7 @@ export function MacroICDebatePanel() {
         {analysts.length > 0 && (
           <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
             {analysts.map((a) => (
-              <div key={a.role_id} className="rounded-[3px] border border-line bg-canvas p-2.5">
+              <div key={a.role_id} className="rounded-sm border border-line bg-canvas p-2.5">
                 <div className="mb-1 flex items-center justify-between text-xs">
                   <span className="font-semibold text-fg-strong">{a.role_name}</span>
                   <span className="text-2xs text-faint">{a.mode === "llm" ? "LLM" : "量化"}</span>

@@ -21,6 +21,7 @@ import {
   type DesktopBackendStatus,
 } from "../../lib/env";
 import { hasActiveOverlay } from "../../stores/overlayStack";
+import { useCopilotContext } from "../../stores/copilotContext";
 import { useLinkageDrawer } from "../../stores/linkageDrawer";
 import { useQuickPeek } from "../../stores/quickPeek";
 import { useRecents } from "../../stores/recents";
@@ -28,7 +29,10 @@ import { applyDensity, applyTheme, useSettings } from "../../stores/settings";
 import { toast } from "../../stores/toast";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { ToastViewport } from "../ui/ToastViewport";
+import { StockContextMenu } from "../modals/StockContextMenu";
 import { buildNavGroups } from "./navConfig";
+import { BottomTickerBar } from "./BottomTickerBar";
+import { ChordPaletteHud, ScrollToTopButton } from "./ChordHudAndScrollTop";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
 import { WatchlistMiniRail } from "./WatchlistMiniRail";
@@ -50,7 +54,6 @@ const ShortcutHelpModal = lazy(() =>
   import("./ShortcutHelpModal").then((m) => ({ default: m.ShortcutHelpModal }))
 );
 
-const STORAGE_SIDEBAR_KEY = "alphapulse.sidebar_collapsed";
 const STORAGE_LAST_SYM_KEY = "alphapulse.last_symbol";
 const STORAGE_COPILOT_OPEN_KEY = "alphapulse.copilot_open";
 const STORAGE_MINI_RAIL_KEY = "alphapulse.mini_rail_open";
@@ -66,22 +69,16 @@ export function TerminalLayout() {
   const theme = useSettings((s) => s.theme);
   const quoteColorMode = useSettings((s) => s.quoteColorMode);
   const customQuoteColors = useSettings((s) => s.customQuoteColors);
+  const showBottomTape = useSettings((s) => s.showBottomTape);
+  const setShowBottomTape = useSettings((s) => s.setShowBottomTape);
   const recordRoute = useRecents((s) => s.recordRoute);
   const peekOpen = useQuickPeek((s) => s.open);
   const linkageOpen = useLinkageDrawer((s) => s.open);
+  const pendingCopilotPrompt = useCopilotContext((s) => s.pendingPrompt);
 
   const mainRef = useRef<HTMLElement | null>(null);
   const scrollPositionsRef = useRef<Map<string, number>>(new Map());
   const chordTimerRef = useRef<number | undefined>(undefined);
-  const autoCollapsedByCopilotRef = useRef(false);
-
-  const [collapsed, setCollapsed] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem(STORAGE_SIDEBAR_KEY) === "1";
-    } catch {
-      return false;
-    }
-  });
 
   const [lastSymbol, setLastSymbol] = useState<string>(() => {
     try {
@@ -114,10 +111,6 @@ export function TerminalLayout() {
     } catch {
       // ignore
     }
-    if (autoCollapsedByCopilotRef.current) {
-      autoCollapsedByCopilotRef.current = false;
-      setCollapsed(false);
-    }
   }, []);
 
   const toggleMiniRail = useCallback(() => {
@@ -141,26 +134,6 @@ export function TerminalLayout() {
       return next;
     });
   }, [copilotOpen, closeCopilot]);
-
-  // 窄视口展开右侧抽屉（AI 副驾驶或自选窄栏）时自动收起左侧栏，防止主工作区过度挤压
-  useEffect(() => {
-    const rightOpen = copilotOpen || miniRailOpen;
-    if (!rightOpen) return;
-    const syncNarrowCollapse = () => {
-      if (window.innerWidth < 1440) {
-        setCollapsed((wasCollapsed) => {
-          if (!wasCollapsed) {
-            autoCollapsedByCopilotRef.current = true;
-            return true;
-          }
-          return wasCollapsed;
-        });
-      }
-    };
-    syncNarrowCollapse();
-    window.addEventListener("resize", syncNarrowCollapse);
-    return () => window.removeEventListener("resize", syncNarrowCollapse);
-  }, [copilotOpen, miniRailOpen]);
 
   // 监听桌面端 Tauri 托盘发出的安全路由事件（同时兼容 string 与 { path } 载荷，替代不安全的 eval pushState）
   useEffect(() => {
@@ -203,8 +176,12 @@ export function TerminalLayout() {
     applyTheme(theme, quoteColorMode, customQuoteColors);
   }, [theme, quoteColorMode, customQuoteColors]);
 
-  // 提取当前路由下的焦点证券（兼容 /technical/:symbol 与 ?symbol= 参数）
+  // 提取当前路由下的焦点证券（兼容 /stock/:symbol、/technical/:symbol 与 ?symbol= 参数）
   const activeFocusSymbol = useMemo(() => {
+    if (location.pathname.startsWith("/stock/")) {
+      const sym = decodeURIComponent(location.pathname.replace("/stock/", "")).trim();
+      if (sym) return sym;
+    }
     if (location.pathname.startsWith("/technical/")) {
       const sym = decodeURIComponent(location.pathname.replace("/technical/", "")).trim();
       if (sym) return sym;
@@ -224,11 +201,22 @@ export function TerminalLayout() {
   }, [activeFocusSymbol]);
 
   const toggleSidebar = useCallback(() => {
-    autoCollapsedByCopilotRef.current = false;
-    setCollapsed((prev) => {
+    setShowBottomTape(!showBottomTape);
+  }, [showBottomTape, setShowBottomTape]);
+
+  const toggleCopilot = useCallback(() => {
+    setCopilotOpen((prev) => {
       const next = !prev;
+      if (next) {
+        setMiniRailOpen(false);
+        try {
+          window.localStorage.setItem(STORAGE_MINI_RAIL_KEY, "0");
+        } catch {
+          // ignore
+        }
+      }
       try {
-        window.localStorage.setItem(STORAGE_SIDEBAR_KEY, next ? "1" : "0");
+        window.sessionStorage.setItem(STORAGE_COPILOT_OPEN_KEY, next ? "1" : "0");
       } catch {
         // ignore
       }
@@ -236,30 +224,18 @@ export function TerminalLayout() {
     });
   }, []);
 
-  const toggleCopilot = useCallback(() => {
-    setCopilotOpen((prev) => {
-      const next = !prev;
-      try {
-        window.sessionStorage.setItem(STORAGE_COPILOT_OPEN_KEY, next ? "1" : "0");
-      } catch {
-        // ignore
-      }
-      // 在窄视口打开停靠副驾驶时自动收起左侧栏，关闭后若未手动改动则自动恢复展开态
-      if (next && window.innerWidth < 1480) {
-        setCollapsed((wasCollapsed) => {
-          if (!wasCollapsed) {
-            autoCollapsedByCopilotRef.current = true;
-            return true;
-          }
-          return wasCollapsed;
-        });
-      } else if (!next && autoCollapsedByCopilotRef.current) {
-        autoCollapsedByCopilotRef.current = false;
-        setCollapsed(false);
-      }
-      return next;
-    });
-  }, []);
+  // 跨模块触发「一键问 AI」时自动展开右侧 AI 停靠栏并互斥收起盯盘窄栏
+  useEffect(() => {
+    if (!pendingCopilotPrompt) return;
+    setMiniRailOpen(false);
+    setCopilotOpen(true);
+    try {
+      window.localStorage.setItem(STORAGE_MINI_RAIL_KEY, "0");
+      window.sessionStorage.setItem(STORAGE_COPILOT_OPEN_KEY, "1");
+    } catch {
+      // ignore
+    }
+  }, [pendingCopilotPrompt]);
 
   const navGroups = useMemo(() => buildNavGroups(lastSymbol), [lastSymbol]);
   const flatNavItems = useMemo(() => navGroups.flatMap((g) => g.items), [navGroups]);
@@ -267,7 +243,9 @@ export function TerminalLayout() {
   const currentPageLabel = useMemo(() => {
     const matched = flatNavItems.find((n) => {
       if (n.to === "/") return location.pathname === "/";
-      if (n.id === "technical") return location.pathname.startsWith("/technical");
+      if (n.id === "technical") {
+        return location.pathname.startsWith("/stock") || location.pathname.startsWith("/technical");
+      }
       return location.pathname.startsWith(n.to);
     });
     return matched?.label || "投研终端";
@@ -275,7 +253,9 @@ export function TerminalLayout() {
 
   // 记录最近访问路由并同步窗口标题（个股页加载行情后会进一步覆写实时价格标题）
   useEffect(() => {
-    if (!location.pathname.startsWith("/technical/")) {
+    const isStockPage =
+      location.pathname.startsWith("/stock/") || location.pathname.startsWith("/technical/");
+    if (!isStockPage) {
       document.title = `${currentPageLabel} · AlphaPulse`;
     } else {
       document.title = `${activeFocusSymbol || "个股分析"} · AlphaPulse`;
@@ -394,6 +374,11 @@ export function TerminalLayout() {
       const upper = e.key.toUpperCase();
 
       if (chordArmed) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          disarmChord();
+          return;
+        }
         e.preventDefault();
         disarmChord();
         const hit = flatNavItems.find((item) => item.chordKey === upper);
@@ -419,7 +404,7 @@ export function TerminalLayout() {
         e.preventDefault();
         setChordArmed(true);
         window.clearTimeout(chordTimerRef.current);
-        chordTimerRef.current = window.setTimeout(() => setChordArmed(false), 1400);
+        chordTimerRef.current = window.setTimeout(() => setChordArmed(false), 2400);
       }
     };
 
@@ -441,9 +426,9 @@ export function TerminalLayout() {
   ]);
 
   return (
-    <div className="flex h-screen w-full max-w-full overflow-hidden bg-canvas text-fg">
+    <div className="fey-stage flex h-screen w-full max-w-full flex-col overflow-hidden text-fg">
       <Sidebar
-        collapsed={collapsed}
+        collapsed={false}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
         onToggle={toggleSidebar}
@@ -451,61 +436,83 @@ export function TerminalLayout() {
         health={health}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col">
-        <TopBar
-          health={health}
-          healthError={healthError}
-          backendPhase={desktopBackendStatus?.phase}
-          backendMessage={desktopBackendStatus?.message}
-          copilotOpen={copilotOpen}
-          miniRailOpen={miniRailOpen && !copilotOpen}
-          chordArmed={chordArmed}
-          onOpenCommand={() => setCmdOpen(true)}
-          onOpenMobileNav={() => setMobileNavOpen(true)}
-          onToggleCopilot={toggleCopilot}
-          onToggleMiniRail={toggleMiniRail}
-          onOpenShortcutHelp={() => setHelpOpen(true)}
-        />
+      <TopBar
+        health={health}
+        healthError={healthError}
+        backendPhase={desktopBackendStatus?.phase}
+        backendMessage={desktopBackendStatus?.message}
+        navGroups={navGroups}
+        copilotOpen={copilotOpen}
+        miniRailOpen={miniRailOpen && !copilotOpen}
+        chordArmed={chordArmed}
+        onOpenCommand={() => setCmdOpen(true)}
+        onOpenMobileNav={() => setMobileNavOpen(true)}
+        onToggleCopilot={toggleCopilot}
+        onToggleMiniRail={toggleMiniRail}
+      />
 
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          <main
-            ref={mainRef}
-            onScroll={(e) => {
-              scrollPositionsRef.current.set(location.key, e.currentTarget.scrollTop);
-            }}
-            className="@container/main main-scroll-shell min-w-0 flex-1 overflow-y-auto p-4"
-          >
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <main
+          ref={mainRef}
+          onScroll={(e) => {
+            scrollPositionsRef.current.set(location.key, e.currentTarget.scrollTop);
+          }}
+          className="@container/main main-scroll-shell min-w-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+        >
+          <div className="mx-auto w-full max-w-[1460px]">
             <ErrorBoundary resetKey={location.pathname}>
               <Outlet />
             </ErrorBoundary>
-          </main>
+          </div>
+        </main>
 
-          <WatchlistMiniRail
-            open={miniRailOpen && !copilotOpen}
-            onClose={() => {
-              setMiniRailOpen(false);
-              try {
-                window.localStorage.setItem(STORAGE_MINI_RAIL_KEY, "0");
-              } catch {
-                // ignore
-              }
-            }}
-          />
+        <WatchlistMiniRail
+          open={miniRailOpen && !copilotOpen}
+          onSwitchToCopilot={toggleCopilot}
+          onClose={() => {
+            setMiniRailOpen(false);
+            try {
+              window.localStorage.setItem(STORAGE_MINI_RAIL_KEY, "0");
+            } catch {
+              // ignore
+            }
+          }}
+        />
 
-          {copilotOpen && (
-            <ErrorBoundary resetKey="copilot-drawer">
-              <Suspense fallback={null}>
-                <CopilotDrawer
-                  open={copilotOpen}
-                  onClose={closeCopilot}
-                  pageContext={currentPageLabel}
-                  focusSymbol={activeFocusSymbol}
-                />
-              </Suspense>
-            </ErrorBoundary>
-          )}
-        </div>
+        {copilotOpen && (
+          <ErrorBoundary resetKey="copilot-drawer">
+            <Suspense fallback={null}>
+              <CopilotDrawer
+                open={copilotOpen}
+                onClose={closeCopilot}
+                onSwitchToWatchlist={toggleMiniRail}
+                pageContext={currentPageLabel}
+                focusSymbol={activeFocusSymbol}
+              />
+            </Suspense>
+          </ErrorBoundary>
+        )}
       </div>
+
+      <BottomTickerBar health={health} onOpenShortcutHelp={() => setHelpOpen(true)} />
+
+      <ChordPaletteHud
+        armed={chordArmed}
+        items={flatNavItems}
+        onSelect={(to) => {
+          window.clearTimeout(chordTimerRef.current);
+          setChordArmed(false);
+          navigate(to);
+        }}
+        onCancel={() => {
+          window.clearTimeout(chordTimerRef.current);
+          setChordArmed(false);
+        }}
+      />
+
+      <ScrollToTopButton mainRef={mainRef} resetKey={location.pathname} />
+
+      <StockContextMenu />
 
       {peekOpen && (
         <ErrorBoundary resetKey="stock-quick-peek">
@@ -531,7 +538,7 @@ export function TerminalLayout() {
             flatNavItems={flatNavItems}
             lastSymbol={lastSymbol}
             focusSymbol={activeFocusSymbol}
-            sidebarCollapsed={collapsed}
+            sidebarCollapsed={!showBottomTape}
             onToggleSidebar={toggleSidebar}
             onToggleCopilot={toggleCopilot}
             onOpenShortcutHelp={() => setHelpOpen(true)}

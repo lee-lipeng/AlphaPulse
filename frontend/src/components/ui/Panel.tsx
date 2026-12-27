@@ -77,7 +77,7 @@ export function Panel({
                 onClick={toggle}
                 aria-expanded={!collapsed}
                 aria-label={collapsed ? "展开面板" : "折叠面板"}
-                className="rounded-[2px] p-0.5 text-faint transition-colors hover:bg-raised hover:text-fg-strong"
+                className="rounded-xs p-0.5 text-faint transition-colors hover:bg-raised hover:text-fg-strong"
               >
                 {collapsed ? (
                   <ChevronRight className="h-3.5 w-3.5" />

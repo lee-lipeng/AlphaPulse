@@ -6,18 +6,10 @@
  * 4. 全球 13 只核心 ETF 5D/20D/60D 动量排行 + 5 大华尔街跨资产资金流比率。
  */
 
-import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { Activity, AlertTriangle, ArrowUpRight, Flame, Layers, ShieldAlert, TrendingUp } from "lucide-react";
 import { Panel } from "../ui/primitives";
-import { useEChart } from "../../hooks/useEChart";
-import { api } from "../../lib/api";
-import { getDynamicChartPalette } from "../../lib/chartTokens";
-import { buildChartTooltip } from "../../lib/echartsRegistry";
-import type {
-  GlobalMacroFlowsPositioningPanel,
-  OpenRaiPanel,
-} from "../../types/globalMacro";
+import type { GlobalMacroFlowsPositioningPanel, OpenRaiPanel } from "../../types/globalMacro";
+import { useMacroFlowCharts } from "./useMacroFlowCharts";
 
 function fmtSigned(val: number | null | undefined, suffix = "", digits = 2): string {
   if (val == null || Number.isNaN(val)) return "—";
@@ -58,143 +50,10 @@ export function GlobalMacroFlowsTab({
   openRai?: OpenRaiPanel;
   flows?: GlobalMacroFlowsPositioningPanel;
 }) {
-  const cotList = flows?.cot_positioning ?? [];
-  const [selectedCotCode, setSelectedCotCode] = useState<string>("097741");
-
-  const activeCotCode =
-    cotList.some((c) => c.market_code === selectedCotCode)
-      ? selectedCotCode
-      : (cotList[0]?.market_code ?? "");
-
-  const cotHistoryQuery = useQuery({
-    queryKey: ["global-macro-cot-history", activeCotCode],
-    queryFn: ({ signal }) => api.getGlobalMacroCotHistory(activeCotCode, 156, { signal }),
-    enabled: Boolean(activeCotCode && flows?.cot_available),
-    staleTime: 300_000,
-    retry: 0,
-  });
-
-  // ECharts A: Open-RAI 180日历史曲线
-  const raiChartRef = useEChart(
-    (tokens) => {
-      const hist = openRai?.history ?? [];
-      if (!openRai?.available || hist.length === 0) return null;
-      return {
-        tooltip: buildChartTooltip(),
-        grid: { left: 42, right: 20, top: 22, bottom: 26 },
-        xAxis: {
-          type: "category",
-          data: hist.map((p) => p.date),
-          axisLabel: { color: tokens.faint, fontSize: 10, fontFamily: tokens.fontMono },
-          axisLine: { lineStyle: { color: tokens.line } },
-        },
-        yAxis: {
-          type: "value",
-          min: -3,
-          max: 3,
-          axisLabel: { color: tokens.faint, fontSize: 10, fontFamily: tokens.fontMono },
-          splitLine: { lineStyle: { color: tokens.line } },
-        },
-        series: [
-          {
-            name: "Open-RAI 风险偏好",
-            type: "line",
-            showSymbol: false,
-            smooth: true,
-            lineStyle: { width: 2.2, color: tokens.accent },
-            areaStyle: { color: getDynamicChartPalette(tokens).accentArea },
-            markLine: {
-              silent: true,
-              symbol: "none",
-              label: { fontSize: 10, color: tokens.muted },
-              data: [
-                { yAxis: 1.2, name: "过热", lineStyle: { color: tokens.warn, type: "dashed" } },
-                { yAxis: 0, name: "中性", lineStyle: { color: tokens.lineStrong, type: "solid" } },
-                { yAxis: -1.5, name: "极度恐慌", lineStyle: { color: tokens.up, type: "dashed" } },
-              ],
-            },
-            data: hist.map((p) => p.score),
-          },
-        ],
-      };
-    },
-    [openRai]
-  );
-
-  // ECharts B: CFTC COT 选中合约 3 年 (156W) 净头寸走势钻取图
-  const cotDetailChartRef = useEChart(
-    (tokens) => {
-      const hist = cotHistoryQuery.data?.history ?? [];
-      if (hist.length === 0) return null;
-      const isTff = hist[0]?.report_type === "tff";
-      return {
-        tooltip: buildChartTooltip(),
-        legend: { top: 4, textStyle: { color: tokens.muted, fontSize: 11 } },
-        grid: { left: 58, right: 20, top: 34, bottom: 26 },
-        xAxis: {
-          type: "category",
-          data: hist.map((h) => h.report_date),
-          axisLabel: { color: tokens.faint, fontSize: 10, fontFamily: tokens.fontMono },
-          axisLine: { lineStyle: { color: tokens.line } },
-        },
-        yAxis: {
-          type: "value",
-          scale: true,
-          axisLabel: {
-            color: tokens.faint,
-            fontSize: 10,
-            fontFamily: tokens.fontMono,
-            formatter: (v: number) => `${(v / 1000).toFixed(0)}k`,
-          },
-          splitLine: { lineStyle: { color: tokens.line } },
-        },
-        series: isTff
-          ? [
-              {
-                name: "对冲基金 (Leveraged Funds)",
-                type: "line",
-                showSymbol: false,
-                lineStyle: { width: 2.2, color: tokens.warn },
-                data: hist.map((h) => h.lev_funds_net),
-              },
-              {
-                name: "长线机构 (Asset Manager)",
-                type: "line",
-                showSymbol: false,
-                lineStyle: { width: 2.0, color: tokens.accent },
-                data: hist.map((h) => h.asset_mgr_net),
-              },
-            ]
-          : [
-              {
-                name: "管理基金 (Managed Money)",
-                type: "line",
-                showSymbol: false,
-                lineStyle: { width: 2.2, color: tokens.warn },
-                data: hist.map((h) => h.managed_money_net),
-              },
-              {
-                name: "产业商业净头寸 (Prod/Merc)",
-                type: "line",
-                showSymbol: false,
-                lineStyle: { width: 1.8, color: tokens.accent, type: "dashed" },
-                data: hist.map((h) => h.asset_mgr_net),
-              },
-            ],
-      };
-    },
-    [cotHistoryQuery.data]
-  );
-
-  const yc = flows?.yen_carry_fragility;
-  const ycBarColor =
-    (yc?.score ?? 0) >= 75
-      ? "bg-danger"
-      : (yc?.score ?? 0) >= 55
-        ? "bg-warn"
-        : (yc?.score ?? 0) >= 35
-          ? "bg-accent"
-          : "bg-ok";
+  const {
+    cotList, setSelectedCotCode, activeCotCode, cotHistoryQuery, raiChartRef,
+    cotDetailChartRef, yc, ycBarColor,
+  } = useMacroFlowCharts({ openRai, flows });
 
   return (
     <div className="space-y-4">
@@ -237,7 +96,7 @@ export function GlobalMacroFlowsTab({
                     20日动量 <span className="num text-fg-strong">{fmtSigned(openRai.momentum_20d, "", 2)}</span>
                   </span>
                 </div>
-                <span className="rounded-[2px] border border-line bg-canvas px-2 py-0.5 text-2xs text-fg">
+                <span className="rounded-xs border border-line bg-canvas px-2 py-0.5 text-2xs text-fg">
                   {openRai.regime_label}
                 </span>
               </div>
@@ -246,7 +105,7 @@ export function GlobalMacroFlowsTab({
                 {openRai.components.map((c) => (
                   <div
                     key={c.key}
-                    className="flex items-center justify-between rounded-[3px] border border-line bg-canvas px-2 py-1 text-2xs"
+                    className="flex items-center justify-between rounded-sm border border-line bg-canvas px-2 py-1 text-2xs"
                   >
                     <span className="truncate text-muted" title={c.name}>
                       {c.name.split(" (")[0]}
@@ -286,7 +145,7 @@ export function GlobalMacroFlowsTab({
                     <span className="num text-2xl font-bold text-fg-strong">{yc.score.toFixed(1)}</span>
                     <span className="text-xs text-faint">/ 100</span>
                     <span
-                      className={`rounded-[2px] px-1.5 py-0.5 text-2xs font-medium ${
+                      className={`rounded-xs px-1.5 py-0.5 text-2xs font-medium ${
                         yc.level === "critical"
                           ? "bg-danger/15 text-danger"
                           : yc.level === "high"
@@ -314,7 +173,7 @@ export function GlobalMacroFlowsTab({
               </div>
 
               <div className="grid grid-cols-2 gap-2">
-                <div className="rounded-[3px] border border-line bg-canvas p-2">
+                <div className="rounded-sm border border-line bg-canvas p-2">
                   <div className="text-2xs text-faint">美元/日元 USD/JPY</div>
                   <div className="num mt-0.5 text-sm font-semibold text-fg-strong">
                     {yc.usdjpy_price != null ? yc.usdjpy_price.toFixed(2) : "—"}
@@ -325,20 +184,20 @@ export function GlobalMacroFlowsTab({
                     )}
                   </div>
                 </div>
-                <div className="rounded-[3px] border border-line bg-canvas p-2">
+                <div className="rounded-sm border border-line bg-canvas p-2">
                   <div className="text-2xs text-faint">CFTC 日元杠杆基金 52W 分位</div>
                   <div className="num mt-0.5 text-sm font-semibold text-fg-strong">
                     {yc.jpy_cot_pctile_52w != null ? `${yc.jpy_cot_pctile_52w.toFixed(1)}%` : "—"}
                     <span className="ml-1.5 text-2xs text-muted">{fmtContracts(yc.jpy_lev_net)}</span>
                   </div>
                 </div>
-                <div className="rounded-[3px] border border-line bg-canvas p-2">
+                <div className="rounded-sm border border-line bg-canvas p-2">
                   <div className="text-2xs text-faint">美日政策利差</div>
                   <div className="num mt-0.5 text-sm font-semibold text-fg-strong">
                     {yc.us_jp_policy_spread_bp != null ? `${yc.us_jp_policy_spread_bp.toFixed(0)}bp` : "—"}
                   </div>
                 </div>
-                <div className="rounded-[3px] border border-line bg-canvas p-2">
+                <div className="rounded-sm border border-line bg-canvas p-2">
                   <div className="text-2xs text-faint">CBOE VIX 波动率</div>
                   <div className="num mt-0.5 text-sm font-semibold text-fg-strong">
                     {yc.vix != null ? yc.vix.toFixed(2) : "—"}
@@ -346,7 +205,7 @@ export function GlobalMacroFlowsTab({
                 </div>
               </div>
 
-              <div className="rounded-[3px] border border-line bg-canvas p-2.5 text-xs">
+              <div className="rounded-sm border border-line bg-canvas p-2.5 text-xs">
                 <div className="font-semibold text-fg-strong">套息压力因子拆解</div>
                 <ul className="mt-1 space-y-1 text-2xs text-muted">
                   {yc.factors.map((f, i) => (
@@ -410,7 +269,7 @@ export function GlobalMacroFlowsTab({
                       >
                         <td className="py-1.5 pr-2">
                           <div className="flex items-center gap-1.5">
-                            <span className="rounded-[2px] bg-surface px-1 py-0.5 text-[10px] text-faint">
+                            <span className="rounded-xs bg-surface px-1 py-0.5 text-2xs text-faint">
                               {assetClassLabel(row.asset_class)}
                             </span>
                             <span className="font-medium text-fg-strong">{row.market_name}</span>
@@ -453,7 +312,7 @@ export function GlobalMacroFlowsTab({
                         </td>
                         <td className="py-1.5 text-right">
                           <span
-                            className={`rounded-[2px] px-1.5 py-0.5 text-2xs font-medium ${
+                            className={`rounded-xs px-1.5 py-0.5 text-2xs font-medium ${
                               row.crowding_tag.includes("极端拥挤")
                                 ? "bg-warn/20 text-warn"
                                 : row.crowding_tag.includes("拥挤")
@@ -464,7 +323,7 @@ export function GlobalMacroFlowsTab({
                             {row.crowding_tag}
                           </span>
                           {row.divergence_flag && (
-                            <span className="ml-1 rounded-[2px] bg-accent/15 px-1 py-0.5 text-[10px] text-accent">
+                            <span className="ml-1 rounded-xs bg-accent/15 px-1 py-0.5 text-2xs text-accent">
                               分歧
                             </span>
                           )}
@@ -476,7 +335,7 @@ export function GlobalMacroFlowsTab({
               </table>
             </div>
 
-            <div className="rounded-[3px] border border-line bg-canvas p-2.5 xl:col-span-5">
+            <div className="rounded-sm border border-line bg-canvas p-2.5 xl:col-span-5">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-fg-strong">
                   {cotHistoryQuery.data?.market_name || "COT 历史净头寸钻取"}（近 3 年周度）
@@ -571,7 +430,7 @@ export function GlobalMacroFlowsTab({
               <div className="p-4 text-center text-xs text-faint">暂无跨资产比率数据</div>
             ) : (
               flows?.cross_asset_ratios.map((r) => (
-                <div key={r.pair} className="rounded-[3px] border border-line bg-canvas p-2.5">
+                <div key={r.pair} className="rounded-sm border border-line bg-canvas p-2.5">
                   <div className="flex items-center justify-between">
                     <div>
                       <span className="num text-xs font-semibold text-accent">{r.pair}</span>

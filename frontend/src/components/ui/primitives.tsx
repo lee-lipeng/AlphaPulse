@@ -29,9 +29,11 @@ import {
   X,
 } from "lucide-react";
 import { useQuickPeek } from "../../stores/quickPeek";
+import { QuickAlertPopover } from "../widgets/QuickAlertPopover";
 
 export * from "./Button";
 export * from "./FormControls";
+export * from "./SecuritySearchInput";
 export * from "./ToastViewport";
 export * from "./ConfirmPopover";
 export * from "./Panel";
@@ -40,6 +42,7 @@ export * from "./TickCell";
 export * from "./Tooltip";
 export * from "./ErrorBoundary";
 export * from "./useRowNavigation";
+export * from "./feyPrimitives";
 
 export function PageHeader({
   title,
@@ -51,9 +54,11 @@ export function PageHeader({
   children?: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="fey-page-header flex flex-wrap items-center justify-between gap-2.5">
       <div className="min-w-0">
-        <h1 className="text-md font-semibold tracking-tight text-fg-strong">{title}</h1>
+        <h1 className="fey-page-header-title text-md font-semibold tracking-tight text-fg-strong">
+          {title}
+        </h1>
         {meta && <div className="mt-0.5 text-xs text-faint">{meta}</div>}
       </div>
       {children && <div className="flex flex-wrap items-center gap-2">{children}</div>}
@@ -86,7 +91,7 @@ export function Notice({
     <div
       role={meta.role}
       style={style}
-      className="flex items-start justify-between gap-3 rounded-[3px] border border-l-2 border-line bg-panel px-3 py-2 text-sm text-fg"
+      className="flex items-start justify-between gap-3 rounded-sm border border-l-2 border-line bg-panel px-3 py-2 text-sm text-fg"
     >
       <div className="flex min-w-0 flex-1 items-start gap-2">
         <Icon
@@ -408,7 +413,7 @@ export function MicroBar({
         <span
           aria-hidden="true"
           style={{ width: `${ratio.toFixed(1)}%`, backgroundColor: bg }}
-          className="pointer-events-none absolute inset-y-0 right-0 rounded-[2px]"
+          className="pointer-events-none absolute inset-y-0 right-0 rounded-xs"
         />
       )}
       <span className="relative z-[1]">{children}</span>
@@ -418,12 +423,22 @@ export function MicroBar({
 
 export function QuickSymActions({
   symbol,
+  name,
+  price,
+  theme,
   alwaysVisible = false,
   overlay = false,
+  hideAlert = false,
+  compactIconsOnly = false,
 }: {
   symbol: string;
+  name?: string;
+  price?: number;
+  theme?: string;
   alwaysVisible?: boolean;
   overlay?: boolean;
+  hideAlert?: boolean;
+  compactIconsOnly?: boolean;
 }) {
   const navigate = useNavigate();
   const openPeek = useQuickPeek((s) => s.openPeek);
@@ -450,28 +465,35 @@ export function QuickSymActions({
             : [{ symbol }];
           openPeek(symbol, "", list);
         }}
-        className="inline-flex items-center rounded-[2px] border border-line-strong bg-canvas px-1 py-0.5 text-2xs leading-tight text-muted transition-colors hover:border-accent hover:text-accent"
+        className="inline-flex items-center rounded-xs border border-line-strong bg-canvas px-1 py-0.5 text-2xs leading-tight text-muted transition-colors hover:border-accent hover:text-accent"
         title="速览分时与日K (行聚焦按 Space)"
         aria-label={`速览 ${symbol}`}
       >
         <Eye className="h-3 w-3" />
       </button>
-      <button
-        type="button"
-        onClick={() => navigate(`/trend?symbol=${encodeURIComponent(symbol)}`)}
-        className="rounded-[2px] border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs leading-tight text-muted transition-colors hover:border-accent hover:text-accent"
-        title="进入左右侧双视角评测"
-      >
-        左右侧
-      </button>
-      <button
-        type="button"
-        onClick={() => navigate(`/agents?symbol=${encodeURIComponent(symbol)}`)}
-        className="rounded-[2px] border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs leading-tight text-muted transition-colors hover:border-accent hover:text-accent"
-        title="发起7节点多角色多空辩论"
-      >
-        辩论
-      </button>
+      {!hideAlert && (
+        <QuickAlertPopover symbol={symbol} name={name} price={price} theme={theme} compact />
+      )}
+      {!compactIconsOnly && (
+        <>
+          <button
+            type="button"
+            onClick={() => navigate(`/trend?symbol=${encodeURIComponent(symbol)}`)}
+            className="rounded-xs border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs leading-tight text-muted transition-colors hover:border-accent hover:text-accent"
+            title="进入左右侧双视角评测"
+          >
+            左右侧
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate(`/agents?symbol=${encodeURIComponent(symbol)}`)}
+            className="rounded-xs border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs leading-tight text-muted transition-colors hover:border-accent hover:text-accent"
+            title="发起7节点多角色多空辩论"
+          >
+            辩论
+          </button>
+        </>
+      )}
     </span>
   );
 }

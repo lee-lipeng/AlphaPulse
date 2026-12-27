@@ -1,42 +1,40 @@
 /**
- * 顶栏状态与控制条（TopBar v4.0）：
- * - 将 1 秒交易倒计时独立抽离为叶子组件 SessionClock，彻底杜绝每秒触发整条顶栏与指数磁带重渲染；
- * - 新增实时告警铃铛浮层（LiveAlertsBell），消费后端 EventBus -> WebSocket 直推告警；
- * - 集成 Ctrl+K 搜索命令框、核心指数磁带、模型路由、主题调色盘、自选窄栏开关 (])、快捷键帮助与 AI 助手开关。
+ * Fey Atelier 悬浮灵动顶栏（TopBar v6.0）：
+ * - 左侧：品牌标识 + 窄屏菜单按钮 + 独立 1s 交易时段时钟胶囊（不触发整条顶栏重渲染）；
+ * - 中部：居中磨砂悬浮灵动导航岛（9 大高频工作台短字一行全呈 + ⌘K 全局融合搜索触发器）；
+ * - 右侧：实时预警铃铛、主题皮肤调色盘、系统中心齿轮、统一右侧停靠坞（自选 / AI 助手）与 Tauri 窗口控制。
  */
 
-import { memo, useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { useIsFetching } from "@tanstack/react-query";
+import { memo, useEffect, useMemo, useState } from "react";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
+import { useIsFetching, useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
-  Bell,
   Bot,
-  CheckCheck,
-  Keyboard,
   Loader2,
   Menu,
   PanelRight,
   Search,
-  Trash2,
+  Settings,
   WifiOff,
 } from "lucide-react";
-import { useMarketConnection } from "../../hooks/useMarketSocket";
+import { useMarketConnection, useMarketSocket } from "../../hooks/useMarketSocket";
+import { api } from "../../lib/api";
+import { evaluatePlanLiveState } from "../../lib/battlePlanEval";
 import {
   handleDesktopDragMouseDown,
   handleDesktopTitleDoubleClick,
   isTauriRuntime,
 } from "../../lib/env";
-import { computeSessionCountdown, formatLocalTime, formatSessionLabel } from "../../lib/format";
-import { useMarketSocketStore } from "../../stores/marketSocket";
+import { computeSessionCountdown, formatSessionLabel } from "../../lib/format";
 import type { SystemHealth } from "../../types/market";
 import { IconButton } from "../ui/Button";
 import { Kbd } from "../ui/Tooltip";
-import { MarketTape } from "./MarketTape";
+import type { NavGroup } from "./navConfig";
 import { ThemePopover } from "./ThemePopover";
+import { LiveAlertsBell } from "./TopBar.LiveAlertsBell";
 import { WindowControls } from "./WindowControls";
 
-/** 独立 1s 倒计时叶子组件：仅自身每秒更新，不波及 TopBar 与 MarketTape */
 const SessionClock = memo(function SessionClock({
   session,
   healthError,
@@ -44,6 +42,7 @@ const SessionClock = memo(function SessionClock({
   statusDotColor,
   connected,
   source,
+  onNavigate,
 }: {
   session: string;
   healthError: boolean;
@@ -51,6 +50,7 @@ const SessionClock = memo(function SessionClock({
   statusDotColor: string;
   connected: boolean;
   source: string;
+  onNavigate: (to: string) => void;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -63,10 +63,21 @@ const SessionClock = memo(function SessionClock({
   }, [session]);
 
   const countdown = computeSessionCountdown(session, nowMs);
+  const cnTime = new Date(nowMs).toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    timeZone: "Asia/Shanghai",
+  });
+  const isAuctionWindow =
+    session === "auction_cancel" ||
+    session === "auction_locked" ||
+    session === "auction_match";
+  const isTailWindow = session === "afternoon" && cnTime >= "14:25" && cnTime <= "15:00";
 
   return (
     <div
-      className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted"
+      className="hidden shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-line bg-surface/70 px-2.5 py-1 text-muted min-[1360px]:inline-flex"
       title={
         connected
           ? `实时行情推送已连接 (${source || "主行情源"})`
@@ -74,164 +85,56 @@ const SessionClock = memo(function SessionClock({
       }
     >
       <span className="dot shrink-0" style={{ background: statusDotColor }} />
-      <span className="text-xs font-medium text-fg">
+      <span className="text-2xs font-medium text-fg">
         {backendPhase === "extracting"
-          ? "初始化引擎"
+          ? "初始化"
           : backendPhase === "starting"
-            ? "启动后端中"
+            ? "启动中"
             : healthError
-              ? "后端离线"
+              ? "离线"
               : formatSessionLabel(session)}
       </span>
       {countdown ? (
         <span
-          className={`num hidden text-2xs sm:inline ${
+          className={`num text-2xs ${
             countdown.isUrgent ? "font-semibold text-accent" : "text-faint"
           }`}
         >
           {countdown.label}
         </span>
       ) : (
-        <span className="num hidden text-2xs text-faint sm:inline">
-          {new Date(nowMs).toLocaleTimeString("zh-CN", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: false,
-            timeZone: "Asia/Shanghai",
-          })}
-        </span>
+        <span className="num hidden text-2xs text-faint 2xl:inline">{cnTime}</span>
+      )}
+      {isAuctionWindow && (
+        <button
+          type="button"
+          onClick={() => onNavigate("/battle?tab=auction")}
+          className="rounded-full bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-accent-strong transition-colors hover:bg-accent/25"
+          title="早盘竞价黄金窗口：一键直达集合竞价分析"
+        >
+          竞价 →
+        </button>
+      )}
+      {isTailWindow && (
+        <button
+          type="button"
+          onClick={() => onNavigate("/battle")}
+          className="rounded-full bg-warn/15 px-1.5 py-0.5 text-2xs font-medium text-warn transition-colors hover:bg-warn/25"
+          title="尾盘 14:25–15:00 关键窗口：一键直达盘中作战室"
+        >
+          尾盘 →
+        </button>
       )}
     </div>
   );
 });
-
-/** 顶栏实时预警铃铛浮层 */
-function LiveAlertsBell() {
-  const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
-  const boxRef = useRef<HTMLDivElement | null>(null);
-  const alerts = useMarketSocketStore((s) => s.alerts);
-  const unread = useMarketSocketStore((s) => s.unreadAlerts);
-  const markRead = useMarketSocketStore((s) => s.markAlertsRead);
-  const clearAlerts = useMarketSocketStore((s) => s.clearAlerts);
-
-  useEffect(() => {
-    if (!open) return;
-    markRead();
-    const onDown = (e: MouseEvent) => {
-      if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [open, markRead]);
-
-  return (
-    <div ref={boxRef} className="relative">
-      <IconButton
-        aria-label="查看盘中实时预警通知"
-        aria-expanded={open}
-        title="盘中实时预警通知"
-        onClick={() => setOpen((v) => !v)}
-        className={`relative ${open ? "border-accent text-accent" : ""}`}
-      >
-        <Bell className="h-3.5 w-3.5" />
-        {unread > 0 && (
-          <span className="num absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-danger px-1 text-[9px] font-bold text-white">
-            {unread > 9 ? "9+" : unread}
-          </span>
-        )}
-      </IconButton>
-
-      {open && (
-        <div
-          role="dialog"
-          aria-label="盘中实时告警中心"
-          style={{ zIndex: "var(--z-dropdown)" }}
-          className="overlay-surface animate-overlay-in absolute right-0 top-10 w-[336px] overflow-hidden"
-        >
-          <div className="flex items-center justify-between border-b border-line bg-surface/60 px-3 py-2">
-            <span className="text-xs font-semibold text-fg-strong">
-              实时告警流 ({alerts.length})
-            </span>
-            <div className="flex items-center gap-1.5">
-              {alerts.length > 0 && (
-                <button
-                  type="button"
-                  onClick={clearAlerts}
-                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-faint hover:bg-raised hover:text-fg"
-                >
-                  <Trash2 className="h-3 w-3" />
-                  清空
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  setOpen(false);
-                  navigate("/notifications");
-                }}
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-2xs text-accent hover:bg-raised"
-              >
-                <CheckCheck className="h-3 w-3" />
-                管理规则
-              </button>
-            </div>
-          </div>
-
-          <div className="max-h-72 divide-y divide-line overflow-y-auto">
-            {alerts.length === 0 ? (
-              <div className="px-4 py-8 text-center text-xs text-faint">
-                暂无盘中实时触发告警，命中价格/封单/护盘预警后将在此秒级提醒
-              </div>
-            ) : (
-              alerts.map((al) => (
-                <div key={al.id} className="px-3 py-2.5 transition-colors hover:bg-raised/60">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate text-xs font-semibold text-fg-strong">
-                      <span
-                        className={`mr-1.5 rounded px-1 py-0.5 text-2xs ${
-                          al.priority === "P0"
-                            ? "bg-danger/15 text-danger"
-                            : al.priority === "P1"
-                              ? "bg-warn/15 text-warn"
-                              : "bg-surface text-muted"
-                        }`}
-                      >
-                        {al.priority}
-                      </span>
-                      {al.title}
-                    </span>
-                    <span className="num shrink-0 text-2xs text-faint">
-                      {formatLocalTime(al.created_at).slice(-8)}
-                    </span>
-                  </div>
-                  {al.summary && (
-                    <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted">
-                      {al.summary}
-                    </p>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
 
 interface Props {
   health?: SystemHealth | null;
   healthError?: boolean;
   backendPhase?: string;
   backendMessage?: string;
+  navGroups: NavGroup[];
   copilotOpen: boolean;
   miniRailOpen?: boolean;
   chordArmed: boolean;
@@ -239,7 +142,6 @@ interface Props {
   onOpenMobileNav?: () => void;
   onToggleCopilot: () => void;
   onToggleMiniRail?: () => void;
-  onOpenShortcutHelp: () => void;
 }
 
 export function TopBar({
@@ -247,6 +149,7 @@ export function TopBar({
   healthError = false,
   backendPhase,
   backendMessage,
+  navGroups,
   copilotOpen,
   miniRailOpen = false,
   chordArmed,
@@ -254,11 +157,47 @@ export function TopBar({
   onOpenMobileNav,
   onToggleCopilot,
   onToggleMiniRail,
-  onOpenShortcutHelp,
 }: Props) {
   const navigate = useNavigate();
+  const location = useLocation();
   const fetchingCount = useIsFetching();
   const wsConn = useMarketConnection();
+
+  const primaryNavItems = useMemo(
+    () => navGroups.flatMap((g) => g.items.filter((i) => !i.footer)),
+    [navGroups]
+  );
+
+  // 订阅当日盘前作战计划实时触发状态
+  const todayPlanQuery = useQuery({
+    queryKey: ["battle-plan", "today"],
+    queryFn: ({ signal }) => api.getBattlePlan(undefined, { signal }),
+    staleTime: 45_000,
+  });
+  const planSyms = useMemo(
+    () => (todayPlanQuery.data?.items || []).map((p) => p.symbol),
+    [todayPlanQuery.data?.items]
+  );
+  const planWs = useMarketSocket(planSyms);
+  const livePlanTrigger = useMemo(() => {
+    const items = todayPlanQuery.data?.items || [];
+    let firstInvalidated: { symbol: string; name: string; detail: string } | null = null;
+    let firstReady: { symbol: string; name: string; detail: string } | null = null;
+    let invCnt = 0;
+    let readyCnt = 0;
+    for (const p of items) {
+      const livePx = planWs.quotes[p.symbol]?.price ?? p.live_price;
+      const st = evaluatePlanLiveState(p, livePx);
+      if (st?.code === "invalidated") {
+        invCnt += 1;
+        if (!firstInvalidated) firstInvalidated = { symbol: p.symbol, name: p.name, detail: st.detail };
+      } else if (st?.code === "ready" || st?.code === "target_hit") {
+        readyCnt += 1;
+        if (!firstReady) firstReady = { symbol: p.symbol, name: p.name, detail: st.detail };
+      }
+    }
+    return { invCnt, readyCnt, firstInvalidated, firstReady };
+  }, [todayPlanQuery.data?.items, planWs.quotes]);
 
   const activeSession = wsConn.session !== "closed" ? wsConn.session : health?.session || "closed";
   const isMarketLive = wsConn.isLive || Boolean(health?.is_market_live);
@@ -276,6 +215,7 @@ export function TopBar({
         : "var(--color-accent)";
 
   const isDesktop = isTauriRuntime();
+  const isSettingsActive = location.pathname.startsWith("/settings");
 
   return (
     <div className="shrink-0">
@@ -283,12 +223,12 @@ export function TopBar({
         style={{ zIndex: "var(--z-header)" }}
         onMouseDown={handleDesktopDragMouseDown}
         onDoubleClick={handleDesktopTitleDoubleClick}
-        className={`relative flex h-12 min-w-0 select-none items-center justify-between gap-2 overflow-x-clip border-b border-line bg-panel sm:gap-3 ${
-          isDesktop ? "pl-3 pr-0 sm:pl-4" : "px-3 sm:px-4"
+        className={`relative flex h-[54px] min-w-0 select-none items-center justify-between gap-2 overflow-x-clip border-b border-line/70 backdrop-blur-md sm:gap-3 ${
+          isDesktop ? "pl-3 pr-0 sm:pl-4" : "px-3 sm:px-5"
         }`}
       >
-        {/* 左侧：窄屏抽屉开关 + 统一命令与证券极速搜索触发器 */}
-        <div className="flex min-w-0 shrink items-center gap-2">
+        {/* 左侧：窄屏菜单 + AlphaPulse 品牌徽标 + 交易时钟胶囊 */}
+        <div className="flex shrink-0 items-center gap-2.5">
           {onOpenMobileNav && (
             <IconButton
               aria-label="打开导航菜单"
@@ -301,27 +241,26 @@ export function TopBar({
           )}
           <button
             type="button"
-            onClick={onOpenCommand}
-            className="flex h-8 w-32 min-w-0 items-center justify-between gap-1.5 rounded-[var(--radius-sm)] border border-line-strong bg-canvas px-2.5 text-sm text-faint transition-colors hover:border-line-hover hover:text-muted sm:w-40 lg:w-48 2xl:w-60"
+            onClick={() => navigate("/")}
+            className="flex shrink-0 items-center gap-2 text-left transition-opacity hover:opacity-90"
+            title="返回市场总览 (G O)"
           >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <Search className="h-3.5 w-3.5 shrink-0 text-accent" />
-              <span className="truncate">搜证券 / 命令</span>
+            <span
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[10px] shadow-sm"
+              style={{
+                background: "linear-gradient(135deg, var(--color-up), var(--color-accent))",
+              }}
+            >
+              <img
+                src="/logo.png"
+                alt="AlphaPulse"
+                className="h-4 w-4 rounded-xs object-contain"
+              />
             </span>
-            <Kbd className="hidden shrink-0 lg:inline-flex">Ctrl+K</Kbd>
+            <span className="hidden text-sm font-semibold tracking-tight text-fg-strong sm:inline">
+              AlphaPulse
+            </span>
           </button>
-        </div>
-
-        {/* 中部：全局核心指数实时磁带 */}
-        <MarketTape />
-
-        {/* 右侧：G 键引导、交易时钟、模型网关、告警铃铛、主题、自选窄栏、快捷键、AI助手 */}
-        <div className="flex shrink-0 items-center gap-1.5 text-sm sm:gap-2">
-          {chordArmed && (
-            <span className="num rounded-[var(--radius-xs)] border border-accent bg-accent-deep px-2 py-0.5 text-2xs font-medium text-accent-strong">
-              G- 等待模块键…
-            </span>
-          )}
 
           <SessionClock
             session={activeSession}
@@ -330,27 +269,108 @@ export function TopBar({
             statusDotColor={statusDotColor}
             connected={wsConn.connected}
             source={wsConn.source}
+            onNavigate={(to) => navigate(to)}
           />
+        </div>
 
-          <span className="hidden h-3.5 w-px bg-line-strong xl:inline-block" />
-
+        {/* 中部：Fey Atelier 磨砂悬浮灵动导航岛（9 大高频工作台一行直达 + ⌘K 命令搜索） */}
+        <nav
+          aria-label="主工作台灵动导航"
+          data-no-drag
+          className="fey-glass no-scrollbar hidden max-w-full min-w-0 items-center gap-0.5 overflow-x-auto rounded-full px-1.5 py-1 md:flex"
+        >
+          {primaryNavItems.map((item) => {
+            const isTechnicalRoute =
+              item.id === "technical" &&
+              (location.pathname.startsWith("/stock") ||
+                location.pathname.startsWith("/technical"));
+            return (
+              <NavLink
+                key={item.id}
+                to={item.to}
+                end={item.to === "/"}
+                title={`${item.label} (快捷键 G ${item.chordKey})`}
+                className={({ isActive }) => {
+                  const active = isActive || isTechnicalRoute;
+                  return `shrink-0 rounded-full px-1.5 py-1 text-xs whitespace-nowrap transition-colors lg:px-2 xl:px-2.5 ${
+                    active
+                      ? "bg-accent-soft font-semibold text-accent-strong"
+                      : "text-muted hover:bg-hover/70 hover:text-fg-strong"
+                  }`;
+                }}
+              >
+                {item.shortLabel}
+              </NavLink>
+            );
+          })}
+          <span className="mx-1 h-3.5 w-px shrink-0 bg-line-strong" aria-hidden="true" />
           <button
             type="button"
-            onClick={() => navigate("/settings")}
-            className="hidden max-w-[175px] shrink-0 items-center gap-1.5 rounded-[var(--radius-sm)] px-2 py-1 text-xs text-muted transition-colors hover:bg-raised hover:text-fg-strong xl:flex 2xl:max-w-[215px]"
-            title={`模型网关: ${health?.llm_default_model || "未配置"}（点击进入系统配置）`}
+            onClick={onOpenCommand}
+            aria-label="搜证券 / 命令"
+            title="搜索证券 / 执行命令 (Ctrl+K)"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-2 py-1 text-xs text-muted transition-colors hover:bg-hover/70 hover:text-fg-strong xl:px-2.5"
           >
-            <span className="shrink-0 text-faint">
-              {health?.llm_mode === "magpie" ? "Magpie" : "LLM"}
-            </span>
-            <span className="num truncate text-fg">
-              {health?.llm_default_model?.replace(/^openai\//, "") || "未配置"}
-            </span>
+            <Search className="h-3.5 w-3.5 text-accent" />
+            <span className="hidden 2xl:inline">搜索</span>
+            <Kbd className="hidden xl:inline-flex">Ctrl+K</Kbd>
           </button>
+        </nav>
+
+        {/* 右侧：窄屏搜索 + 计划提醒 + G键提示 + 告警铃铛 + 主题 + 设置齿轮 + 右侧停靠坞 + 窗口按钮 */}
+        <div data-no-drag className="flex shrink-0 items-center gap-1.5 text-sm">
+          <IconButton
+            aria-label="搜证券 / 命令"
+            title="搜证券 / 命令 (Ctrl+K)"
+            onClick={onOpenCommand}
+            className="md:hidden"
+          >
+            <Search className="h-3.5 w-3.5 text-accent" />
+          </IconButton>
+
+          {chordArmed && (
+            <span className="num rounded-full border border-accent bg-accent-soft px-2 py-0.5 text-2xs font-medium text-accent-strong">
+              G- …
+            </span>
+          )}
+
+          {livePlanTrigger.invCnt > 0 && livePlanTrigger.firstInvalidated && (
+            <button
+              type="button"
+              onClick={() =>
+                navigate(`/stock/${encodeURIComponent(livePlanTrigger.firstInvalidated!.symbol)}`)
+              }
+              className="hidden shrink-0 items-center gap-1 rounded-full bg-danger/15 px-2 py-0.5 text-2xs font-semibold text-danger hover:bg-danger/25 2xl:inline-flex"
+              title={`今日作战计划触发作废：${livePlanTrigger.firstInvalidated.name} · ${livePlanTrigger.firstInvalidated.detail}`}
+            >
+              破位 {livePlanTrigger.invCnt}
+            </button>
+          )}
+          {livePlanTrigger.invCnt === 0 && livePlanTrigger.readyCnt > 0 && livePlanTrigger.firstReady && (
+            <button
+              type="button"
+              onClick={() =>
+                navigate(`/stock/${encodeURIComponent(livePlanTrigger.firstReady!.symbol)}`)
+              }
+              className="hidden shrink-0 items-center gap-1 rounded-full bg-accent-soft px-2 py-0.5 text-2xs font-semibold text-accent-strong hover:bg-accent/25 2xl:inline-flex"
+              title={`今日作战计划触发就绪：${livePlanTrigger.firstReady.name} · ${livePlanTrigger.firstReady.detail}`}
+            >
+              就绪 {livePlanTrigger.readyCnt}
+            </button>
+          )}
 
           <LiveAlertsBell />
 
           <ThemePopover />
+
+          <IconButton
+            aria-label="系统与集成中心"
+            title="系统与集成中心 (G C)"
+            onClick={() => navigate("/settings")}
+            className={isSettingsActive ? "border-accent text-accent" : ""}
+          >
+            <Settings className="h-3.5 w-3.5" />
+          </IconButton>
 
           {onToggleMiniRail && (
             <IconButton
@@ -364,24 +384,16 @@ export function TopBar({
             </IconButton>
           )}
 
-          <IconButton
-            aria-label="查看键盘快捷键帮助 (?)"
-            title="键盘快捷键一览 (?)"
-            onClick={onOpenShortcutHelp}
-          >
-            <Keyboard className="h-3.5 w-3.5" />
-          </IconButton>
-
           <button
             type="button"
             onClick={onToggleCopilot}
+            aria-label="AI助手"
             aria-pressed={copilotOpen}
-            className={`btn btn-sm shrink-0 ${copilotOpen ? "btn-primary" : ""}`}
+            className={`btn btn-sm shrink-0 rounded-full ${copilotOpen ? "btn-primary" : ""}`}
             title="停靠/收起全局 AI 助手 (Ctrl+J)"
           >
             <Bot className="h-3.5 w-3.5 text-accent" />
-            <span>AI助手</span>
-            <Kbd className="hidden xl:inline-flex">Ctrl+J</Kbd>
+            <span className="hidden sm:inline">AI助手</span>
           </button>
 
           <WindowControls />
@@ -393,7 +405,7 @@ export function TopBar({
       {(isBackendBooting || healthError || wsConn.warning) && (
         <div
           role="status"
-          className="flex items-center justify-between gap-2 border-b border-line bg-surface px-4 py-1.5 text-xs"
+          className="flex items-center justify-between gap-2 border-b border-line bg-surface/80 px-4 py-1.5 text-xs backdrop-blur-sm"
         >
           <span
             className={`inline-flex items-center gap-1.5 ${

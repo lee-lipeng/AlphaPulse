@@ -15,16 +15,19 @@ interface Props {
 }
 
 const GLOBAL_SHORTCUTS: Array<{ keys: string[]; desc: string }> = [
-  { keys: ["Ctrl+K"], desc: "打开统一命令与证券检索中心" },
+  { keys: ["Ctrl+K"], desc: "打开统一命令、证券检索与 AI 问答" },
   { keys: ["Ctrl+J"], desc: "停靠 / 收起右侧 AI 助手" },
-  { keys: ["["], desc: "折叠 / 展开左侧工作台导航栏" },
+  { keys: ["["], desc: "显示 / 隐藏底部实时行情脉冲带" },
   { keys: ["]"], desc: "展开 / 收起右侧快捷盯盘窄栏" },
+  { keys: ["Alt+1~5"], desc: "切换当前复合工作台的子标签页" },
+  { keys: ["Alt+[", "Alt+]"], desc: "个股分析页按自选/最近顺序上下切票" },
+  { keys: ["右键标的"], desc: "唤起 Fey 全局标的快捷上下文菜单" },
   { keys: ["R"], desc: "立即刷新当前工作台数据" },
   { keys: ["?"], desc: "打开 / 关闭快捷键帮助面板" },
   { keys: ["Ctrl+S"], desc: "保存当前复盘手记或配置表单" },
   { keys: ["Space"], desc: "聚焦行情行时打开标的极速预览" },
   { keys: ["↑", "↓", "Enter"], desc: "在数据表格行间移动焦点并打开标的" },
-  { keys: ["Esc"], desc: "关闭当前最上层浮层或面板" },
+  { keys: ["Esc"], desc: "关闭当前最上层浮层或取消 G 序列" },
 ];
 
 export function ShortcutHelpModal({ open, onClose, navGroups }: Props) {
@@ -63,7 +66,7 @@ export function ShortcutHelpModal({ open, onClose, navGroups }: Props) {
         <div className="grid grid-cols-1 gap-4 p-4 md:grid-cols-2">
           <div className="space-y-2">
             <div className="text-xs font-semibold text-accent">全局控制与表格交互</div>
-            <div className="divide-y divide-line rounded-[3px] border border-line bg-panel px-3">
+            <div className="divide-y divide-line rounded-sm border border-line bg-panel px-3">
               {GLOBAL_SHORTCUTS.map((item) => (
                 <div
                   key={item.desc}
@@ -84,7 +87,7 @@ export function ShortcutHelpModal({ open, onClose, navGroups }: Props) {
             <div className="text-xs font-semibold text-accent">
               G 序列模块秒跳（先按 G，再按模块键）
             </div>
-            <div className="divide-y divide-line rounded-[3px] border border-line bg-panel px-3">
+            <div className="divide-y divide-line rounded-sm border border-line bg-panel px-3">
               {navGroups
                 .flatMap((g) => g.items)
                 .map((nav) => (

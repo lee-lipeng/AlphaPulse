@@ -27,7 +27,7 @@ export function ToastViewport() {
     <div
       aria-live="polite"
       style={{ zIndex: "var(--z-toast)" }}
-      className="pointer-events-none fixed right-4 bottom-4 flex w-full max-w-[360px] flex-col gap-2"
+      className="pointer-events-none fixed right-4 top-14 flex w-full max-w-[360px] flex-col gap-2"
     >
       {items.map((item) => {
         const meta = TONE_META[item.tone];
@@ -66,7 +66,7 @@ export function ToastViewport() {
               type="button"
               onClick={() => dismiss(item.id)}
               aria-label="关闭通知"
-              className="mt-0.5 rounded-[2px] p-0.5 text-faint transition-colors hover:text-fg-strong"
+              className="mt-0.5 rounded-xs p-0.5 text-faint transition-colors hover:text-fg-strong"
             >
               <X className="h-3.5 w-3.5" />
             </button>

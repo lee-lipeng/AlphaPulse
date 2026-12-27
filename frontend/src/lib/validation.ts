@@ -7,8 +7,8 @@ const SYMBOL_RE = /^\d{6}(\.(SH|SZ|BJ))?$/i;
 
 export function validateSymbolCode(raw: string): string | null {
   const s = raw.trim();
-  if (!s) return "请输入 6 位证券代码";
-  if (!SYMBOL_RE.test(s)) return "代码格式应为 6 位数字（如 600519 或 600519.SH）";
+  if (!s) return "请通过代码 / 名称 / 拼音选择有效证券";
+  if (!SYMBOL_RE.test(s)) return "请从下拉列表选择有效证券，或输入 6 位代码（如 600519）";
   return null;
 }
 

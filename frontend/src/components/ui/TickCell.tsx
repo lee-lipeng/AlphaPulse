@@ -63,7 +63,7 @@ export function TickCell({
   return (
     <span
       key={flashKey}
-      className={`inline-block rounded-[2px] px-1 -mx-1 ${flashClass} ${className}`.trim()}
+      className={`inline-block rounded-xs px-1 -mx-1 ${flashClass} ${className}`.trim()}
     >
       {children}
     </span>

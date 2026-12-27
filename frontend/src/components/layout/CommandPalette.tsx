@@ -8,9 +8,10 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { CornerDownLeft, Loader2, Search, X } from "lucide-react";
+import { CornerDownLeft, Loader2, Search, Sparkles, X } from "lucide-react";
 import { useSecuritySearch } from "../../hooks/useSecuritySearch";
 import { boardLabel } from "../../lib/format";
+import { useCopilotContext } from "../../stores/copilotContext";
 import { useFocusTrap, useOverlayDismiss } from "../../stores/overlayStack";
 import { useRecents } from "../../stores/recents";
 import { useSettings } from "../../stores/settings";
@@ -134,9 +135,9 @@ export function CommandPalette({
       },
       {
         id: "cmd-sidebar",
-        label: sidebarCollapsed ? "展开 · 左侧工作台导航栏" : "折叠 · 左侧导航为窄图标轨",
+        label: sidebarCollapsed ? "显示 · 底部实时行情脉冲带" : "隐藏 · 底部实时行情脉冲带",
         hint: "[",
-        keywords: "sidebar 折叠 展开 导航 侧边栏",
+        keywords: "tape bottom ticker 行情 底栏 脉冲 导航",
         run: onToggleSidebar,
       },
       {
@@ -240,10 +241,25 @@ export function CommandPalette({
       item,
     }));
 
+    const trimmedRaw = query.trim();
+    const askAiEntry: PaletteEntry[] =
+      trimmedRaw.length >= 2 && !/^\d{1,6}$/.test(trimmedRaw)
+        ? [
+            {
+              kind: "command",
+              group: "指令",
+              id: "cmd-ask-ai-direct",
+              label: `问 AI 副驾驶 · 「${trimmedRaw}」`,
+              hint: "AI 直达",
+              action: () => useCopilotContext.getState().requestAsk(trimmedRaw),
+            },
+          ]
+        : [];
+
     const looksLikeTicker = /^\d{1,6}/.test(q);
     return looksLikeTicker
-      ? [...secEntries, ...matchedCommands]
-      : [...matchedCommands, ...secEntries];
+      ? [...secEntries, ...matchedCommands, ...askAiEntry]
+      : [...matchedCommands, ...secEntries, ...askAiEntry];
   }, [query, recentSecurities, recentRoutes, allCommands, results, navigate]);
 
   // 结果变化时若越界或用户尚未手动移动焦点，归一化 activeIdx
@@ -335,7 +351,7 @@ export function CommandPalette({
                 }
               }
             }}
-            placeholder="输入代码/名称/拼音搜证券，或输入「竞价 / 密度 / 复盘」执行命令…"
+            placeholder="输入代码/名称/拼音搜证券，输入指令或自然语言直接问 AI…"
             className="w-full bg-transparent text-base text-fg-strong outline-none placeholder:text-faint"
           />
           {query && (
@@ -346,7 +362,7 @@ export function CommandPalette({
                 setQuery("");
                 setActiveIdx(0);
               }}
-              className="text-xs text-faint hover:text-fg"
+              className="shrink-0 whitespace-nowrap text-xs text-faint hover:text-fg"
             >
               清空
             </button>
@@ -404,7 +420,16 @@ export function CommandPalette({
                       }`}
                     >
                       <div className="flex min-w-0 items-center gap-2">
-                        <span className="tag text-2xs text-accent">指令</span>
+                        <span className="tag inline-flex items-center gap-1 text-2xs text-accent">
+                          {entry.id === "cmd-ask-ai-direct" ? (
+                            <>
+                              <Sparkles className="h-2.5 w-2.5" />
+                              AI
+                            </>
+                          ) : (
+                            "指令"
+                          )}
+                        </span>
                         <span className="truncate font-medium">{entry.label}</span>
                       </div>
                       <span className="num flex shrink-0 items-center gap-1 text-xs text-faint">
@@ -454,21 +479,21 @@ export function CommandPalette({
                         <button
                           type="button"
                           onClick={() => executeSecurityJump(entry.item, "kline")}
-                          className="rounded-[2px] border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs text-fg hover:border-accent hover:text-accent"
+                          className="rounded-xs border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs text-fg hover:border-accent hover:text-accent"
                         >
                           K线
                         </button>
                         <button
                           type="button"
                           onClick={() => executeSecurityJump(entry.item, "trend")}
-                          className="rounded-[2px] border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs text-muted hover:border-accent hover:text-accent"
+                          className="rounded-xs border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs text-muted hover:border-accent hover:text-accent"
                         >
                           左右侧
                         </button>
                         <button
                           type="button"
                           onClick={() => executeSecurityJump(entry.item, "agents")}
-                          className="rounded-[2px] border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs text-muted hover:border-accent hover:text-accent"
+                          className="rounded-xs border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs text-muted hover:border-accent hover:text-accent"
                         >
                           辩论
                         </button>

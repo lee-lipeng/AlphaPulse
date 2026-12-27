@@ -27,11 +27,13 @@ export function ThemePopover() {
   const quoteColorMode = useSettings((s) => s.quoteColorMode);
   const customQuoteColors = useSettings((s) => s.customQuoteColors);
   const density = useSettings((s) => s.density);
+  const showBottomTape = useSettings((s) => s.showBottomTape);
   const setTheme = useSettings((s) => s.setTheme);
   const setQuoteColorMode = useSettings((s) => s.setQuoteColorMode);
   const setCustomQuoteColors = useSettings((s) => s.setCustomQuoteColors);
   const resetCustomQuoteColors = useSettings((s) => s.resetCustomQuoteColors);
   const setDensity = useSettings((s) => s.setDensity);
+  const setShowBottomTape = useSettings((s) => s.setShowBottomTape);
 
   // 点击外部或按 Escape 关闭浮层并还原未保存的悬停预览
   useEffect(() => {
@@ -97,19 +99,19 @@ export function ThemePopover() {
                   type="button"
                   onMouseEnter={() => applyTheme(item.id, quoteColorMode, customQuoteColors)}
                   onClick={() => handleSelectTheme(item.id)}
-                  className={`flex items-center gap-2 rounded-[5px] border px-2 py-1.5 text-left transition-colors ${
+                  className={`flex items-center gap-2 rounded-[var(--radius-sm)] border px-2 py-1.5 text-left transition-colors ${
                     active
-                      ? "border-accent bg-accent-deep/80"
-                      : "border-line-strong bg-canvas/70 hover:border-line-hover hover:bg-raised"
+                      ? "border-accent bg-accent-soft"
+                      : "border-line bg-canvas/50 hover:border-line-hover hover:bg-raised"
                   }`}
                 >
                   {/* 双色微缩预览色块 */}
                   <span
-                    className="relative flex h-6 w-6 shrink-0 items-end justify-end overflow-hidden rounded-[4px] border border-line-strong"
+                    className="relative flex h-6 w-6 shrink-0 items-end justify-end overflow-hidden rounded-[var(--radius-xs)] border border-line-strong"
                     style={{ background: item.canvas }}
                   >
                     <span
-                      className="h-3.5 w-3.5 rounded-tl-[3px]"
+                      className="h-3.5 w-3.5 rounded-tl-[4px]"
                       style={{ background: item.panel }}
                     />
                     <span
@@ -171,10 +173,10 @@ export function ThemePopover() {
                       setQuoteColorMode(opt.value);
                       applyTheme(theme, opt.value, customQuoteColors);
                     }}
-                    className={`flex items-center justify-between rounded-[4px] border px-2 py-1 text-2xs transition-colors ${
+                    className={`flex items-center justify-between rounded-[var(--radius-xs)] border px-2 py-1 text-2xs transition-colors ${
                       active
-                        ? "border-accent bg-accent-deep font-medium text-accent-strong"
-                        : "border-line-strong bg-canvas text-muted hover:border-line-hover hover:text-fg-strong"
+                        ? "border-accent bg-accent-soft font-medium text-accent-strong"
+                        : "border-line bg-canvas/60 text-muted hover:border-line-hover hover:text-fg-strong"
                     }`}
                   >
                     <span>{opt.label}</span>
@@ -188,7 +190,7 @@ export function ThemePopover() {
             </div>
 
             {quoteColorMode === "custom" && (
-              <div className="mt-2 space-y-2 rounded-[4px] border border-line bg-canvas/80 p-2">
+              <div className="mt-2 space-y-2 rounded-[var(--radius-sm)] border border-line bg-canvas/70 p-2">
                 <div className="grid grid-cols-3 gap-1.5">
                   {(
                     [
@@ -199,7 +201,7 @@ export function ThemePopover() {
                   ).map(({ key, label }) => (
                     <label
                       key={key}
-                      className="flex cursor-pointer items-center justify-between gap-1 rounded-[3px] border border-line-strong bg-panel px-1.5 py-1 text-2xs text-muted hover:border-line-hover"
+                      className="flex cursor-pointer items-center justify-between gap-1 rounded-sm border border-line-strong bg-panel px-1.5 py-1 text-2xs text-muted hover:border-line-hover"
                     >
                       <span className="truncate">{label}</span>
                       <input
@@ -215,7 +217,7 @@ export function ThemePopover() {
                           setCustomQuoteColors({ [key]: e.target.value });
                           applyTheme(theme, "custom", next);
                         }}
-                        className="h-4 w-5 cursor-pointer rounded-[2px] border-0 bg-transparent p-0"
+                        className="h-4 w-5 cursor-pointer rounded-xs border-0 bg-transparent p-0"
                       />
                     </label>
                   ))}
@@ -234,7 +236,7 @@ export function ThemePopover() {
                           setCustomQuoteColors({ up: useUp, down: useDown, flat: useFlat });
                           applyTheme(theme, "custom", next);
                         }}
-                        className="inline-flex items-center gap-1 rounded-[3px] border border-line bg-panel px-1.5 py-0.5 text-[10px] text-muted hover:border-line-hover hover:text-fg"
+                        className="inline-flex items-center gap-1 rounded-sm border border-line bg-panel px-1.5 py-0.5 text-2xs text-muted hover:border-line-hover hover:text-fg"
                         title={p.desc}
                       >
                         <span className="h-1.5 w-1.5 rounded-full" style={{ background: useUp }} />
@@ -248,7 +250,7 @@ export function ThemePopover() {
             )}
 
             {/* 可选自定义界面强调色 + 实时效果条 */}
-            <div className="mt-2 flex items-center justify-between gap-2 rounded-[4px] border border-line bg-canvas/60 px-2 py-1 text-2xs">
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-line bg-canvas/55 px-2 py-1 text-2xs">
               <span className="num flex items-center gap-2">
                 <span className="up font-semibold">+3.28% 涨</span>
                 <span className="flat">0.00%</span>
@@ -265,31 +267,52 @@ export function ThemePopover() {
                     setCustomQuoteColors({ accent: e.target.value });
                     applyTheme(theme, quoteColorMode, next);
                   }}
-                  className="h-4 w-4 cursor-pointer rounded-[2px] border-0 bg-transparent p-0"
+                  className="h-4 w-4 cursor-pointer rounded-xs border-0 bg-transparent p-0"
                 />
               </label>
             </div>
           </div>
 
-          {/* 界面密度快捷开关 */}
-          <div className="mt-2.5 flex items-center justify-between border-t border-line pt-2.5">
-            <span className="text-2xs font-medium text-muted">表格与控件密度</span>
-            <div className="seg seg-sm">
-              {(
-                [
-                  { value: "standard", label: "标准" },
-                  { value: "compact", label: "紧凑" },
-                ] as Array<{ value: Density; label: string }>
-              ).map((d) => (
+          {/* 界面密度与底栏行情条快捷开关 */}
+          <div className="mt-2.5 space-y-2 border-t border-line pt-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-2xs font-medium text-muted">表格与控件密度</span>
+              <div className="seg seg-sm">
+                {(
+                  [
+                    { value: "standard", label: "标准" },
+                    { value: "compact", label: "紧凑" },
+                  ] as Array<{ value: Density; label: string }>
+                ).map((d) => (
+                  <button
+                    key={d.value}
+                    type="button"
+                    data-active={density === d.value}
+                    onClick={() => setDensity(d.value)}
+                  >
+                    {d.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-2xs font-medium text-muted">底部实时行情脉冲带</span>
+              <div className="seg seg-sm">
                 <button
-                  key={d.value}
                   type="button"
-                  data-active={density === d.value}
-                  onClick={() => setDensity(d.value)}
+                  data-active={showBottomTape}
+                  onClick={() => setShowBottomTape(true)}
                 >
-                  {d.label}
+                  显示
                 </button>
-              ))}
+                <button
+                  type="button"
+                  data-active={!showBottomTape}
+                  onClick={() => setShowBottomTape(false)}
+                >
+                  隐藏
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -8,34 +8,42 @@ function isMissing(val: number | null | undefined): val is null | undefined {
   return val === null || val === undefined || !Number.isFinite(val);
 }
 
-export function formatPrice(val: number | null | undefined, digits = 2): string {
-  return isMissing(val) ? EMPTY : val.toFixed(digits);
+function snapZero(val: number, digits = 2): number {
+  const eps = 0.5 * Math.pow(10, -digits);
+  return Math.abs(val) < eps ? 0 : val;
 }
 
-/** 带符号数值，如 +12.30 / -0.85 */
+export function formatPrice(val: number | null | undefined, digits = 2): string {
+  if (isMissing(val)) return EMPTY;
+  return snapZero(val, digits).toFixed(digits);
+}
+
+/** 带符号数值，如 +12.30 / -0.85（自动归零消除 -0.00） */
 export function formatSigned(val: number | null | undefined, digits = 2): string {
   if (isMissing(val)) return EMPTY;
-  return `${val > 0 ? "+" : ""}${val.toFixed(digits)}`;
+  const clean = snapZero(val, digits);
+  return `${clean > 0 ? "+" : ""}${clean.toFixed(digits)}`;
 }
 
-export function formatPct(val: number | null | undefined): string {
+export function formatPct(val: number | null | undefined, digits = 2): string {
   if (isMissing(val)) return EMPTY;
-  return `${val > 0 ? "+" : ""}${val.toFixed(2)}%`;
+  const clean = snapZero(val, digits);
+  return `${clean > 0 ? "+" : ""}${clean.toFixed(digits)}%`;
 }
 
 export function formatAmount(yuan: number | null | undefined): string {
-  if (isMissing(yuan) || yuan === 0) return EMPTY;
+  if (isMissing(yuan) || Math.abs(yuan) < 0.5) return EMPTY;
   const abs = Math.abs(yuan);
-  if (abs >= 1e12) return `${(yuan / 1e12).toFixed(2)}万亿`;
-  if (abs >= 1e8) return `${(yuan / 1e8).toFixed(2)}亿`;
-  if (abs >= 1e4) return `${(yuan / 1e4).toFixed(1)}万`;
-  return yuan.toFixed(0);
+  if (abs >= 1e12) return `${snapZero(yuan / 1e12, 2).toFixed(2)}万亿`;
+  if (abs >= 1e8) return `${snapZero(yuan / 1e8, 2).toFixed(2)}亿`;
+  if (abs >= 1e4) return `${snapZero(yuan / 1e4, 1).toFixed(1)}万`;
+  return snapZero(yuan, 0).toFixed(0);
 }
 
-/** 带符号金额格式化：缺失返回 "—"，零值返回 "0.00"，避免出现 "+—" */
+/** 带符号金额格式化：缺失返回 "—"，零值返回 "0.00"，避免出现 "+—" 或 "-0.0亿" */
 export function formatSignedAmount(yuan: number | null | undefined): string {
   if (isMissing(yuan)) return EMPTY;
-  if (yuan === 0) return "0.00";
+  if (Math.abs(yuan) < 0.5) return "0.00";
   if (yuan > 0) return `+${formatAmount(yuan)}`;
   return formatAmount(yuan);
 }

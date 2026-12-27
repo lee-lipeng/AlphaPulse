@@ -75,7 +75,7 @@ export function PreTradeChecklistCard({
           <button
             type="button"
             onClick={() => setNonce((n) => n + 1)}
-            className="inline-flex items-center gap-1 rounded-[3px] border border-line bg-canvas px-1.5 py-0.5 text-2xs text-muted hover:border-accent hover:text-accent"
+            className="inline-flex items-center gap-1 rounded-sm border border-line bg-canvas px-1.5 py-0.5 text-2xs text-muted hover:border-accent hover:text-accent"
             title="按当前价位重新体检"
           >
             <RefreshCw className={`h-3 w-3 ${query.isFetching ? "animate-spin" : ""}`} />
@@ -90,14 +90,14 @@ export function PreTradeChecklistCard({
         <div className="p-3 text-xs text-faint">暂无法加载买前体检报告</div>
       ) : (
         <div className="space-y-2.5 p-3 text-xs">
-          <div className={`flex flex-wrap items-center justify-between gap-2 rounded-[3px] border px-2.5 py-1.5 ${toneStyle}`}>
+          <div className={`flex flex-wrap items-center justify-between gap-2 rounded-sm border px-2.5 py-1.5 ${toneStyle}`}>
             <span className="font-semibold">{d.verdict}</span>
             <span className="num text-2xs">
               通过 {d.pass_count} · 警示 {d.warn_count} · 阻断 {d.block_count}
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5 rounded-[3px] border border-line bg-canvas px-2 py-1.5 text-2xs">
+          <div className="grid grid-cols-3 gap-1.5 rounded-sm border border-line bg-canvas px-2 py-1.5 text-2xs">
             <div>
               <span className="text-faint">盈亏比：</span>
               <span
@@ -143,7 +143,7 @@ export function PreTradeChecklistCard({
               return (
                 <div
                   key={item.id}
-                  className="flex items-start gap-2 rounded-[3px] border border-line/70 bg-canvas/70 px-2 py-1.5"
+                  className="flex items-start gap-2 rounded-sm border border-line/70 bg-canvas/70 px-2 py-1.5"
                 >
                   <Icon className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${iconColor}`} />
                   <div className="min-w-0 flex-1">

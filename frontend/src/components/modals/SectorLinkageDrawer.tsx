@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Flame, RefreshCw, X } from "lucide-react";
 import { api } from "../../lib/api";
+import { useRefreshPolicy } from "../../hooks/useRefreshPolicy";
 import { useLinkageDrawer } from "../../stores/linkageDrawer";
 import { useFocusTrap, useOverlayDismiss } from "../../stores/overlayStack";
 import { DataState, SkeletonMetrics } from "../ui/primitives";
@@ -29,6 +30,7 @@ export function SectorLinkageDrawer() {
   useOverlayDismiss("sector-linkage-drawer", open, closeLinkage);
   useFocusTrap(dialogRef, open);
 
+  const refreshPolicy = useRefreshPolicy("anomaly");
   const query = useQuery({
     queryKey: ["sector-linkage-compare", activeConcept, activeSymbol, tradeDate || ""],
     queryFn: ({ signal }) =>
@@ -42,7 +44,8 @@ export function SectorLinkageDrawer() {
         { signal }
       ),
     enabled: open,
-    staleTime: 12_000,
+    staleTime: 10_000,
+    refetchInterval: open && !tradeDate ? refreshPolicy.intervalMs : false,
   });
 
   if (!open) return null;

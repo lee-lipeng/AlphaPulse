@@ -109,7 +109,7 @@ function StockMarginMiniChart({ history }: { history: StockMarginDailyItem[] }) 
 
   if (history.length === 0) {
     return (
-      <div className="flex h-[155px] items-center justify-center rounded-[3px] border border-dashed border-line text-xs text-faint">
+      <div className="flex h-[155px] items-center justify-center rounded-sm border border-dashed border-line text-xs text-faint">
         非两融标的或暂无近期融资融券明细
       </div>
     );
@@ -153,7 +153,7 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
           <button
             type="button"
             onClick={() => navigate("/options")}
-            className="inline-flex items-center gap-1 rounded-[3px] border border-line bg-canvas px-2 py-0.5 text-2xs text-muted transition-colors hover:border-accent hover:text-accent"
+            className="inline-flex items-center gap-1 rounded-sm border border-line bg-canvas px-2 py-0.5 text-2xs text-muted transition-colors hover:border-accent hover:text-accent"
           >
             期权雷达全景
             <ArrowRight className="h-3 w-3" />
@@ -168,7 +168,7 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
       ) : (
         <div className="space-y-3 p-3 text-xs">
           {/* 制度口径与锚定映射摘要 */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[3px] border border-line bg-canvas px-2.5 py-1.5 text-2xs text-muted">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-line bg-canvas px-2.5 py-1.5 text-2xs text-muted">
             <span>
               <strong className="text-fg">锚定衍生品：</strong>
               {d.mapping.anchor_etf_name}（{d.mapping.anchor_etf}）· 中金所{" "}
@@ -188,7 +188,7 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
           {/* V4 四维资金画像：主力资金 + 两融杠杆 + 机构龙虎榜 + 换手率 */}
           {d.capital_profile && (
             <div
-              className={`rounded-[3px] border px-2.5 py-2 text-2xs ${
+              className={`rounded-sm border px-2.5 py-2 text-2xs ${
                 d.capital_profile.tone === "danger"
                   ? "border-danger/50 bg-danger/10"
                   : d.capital_profile.tone === "ok"
@@ -242,7 +242,7 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
               </div>
 
               {d.stock_margin.latest && (
-                <div className="grid grid-cols-3 gap-1.5 rounded-[3px] border border-line bg-canvas p-2">
+                <div className="grid grid-cols-3 gap-1.5 rounded-sm border border-line bg-canvas p-2">
                   <div>
                     <div className="text-2xs text-faint">融资余额 / 占比</div>
                     <div className="num font-semibold text-fg-strong">
@@ -287,7 +287,7 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
               <StockMarginMiniChart history={d.stock_margin.history} />
 
               {/* 近期机构龙虎榜买卖 */}
-              <div className="rounded-[3px] border border-line bg-canvas p-2">
+              <div className="rounded-sm border border-line bg-canvas p-2">
                 <div className="flex items-center justify-between">
                   <span className="text-2xs font-medium text-fg">近 90 日龙虎榜机构专用席位</span>
                   {d.stock_org_lhb.summary.appearances > 0 ? (
@@ -331,7 +331,7 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
                 锚定期权 ({d.anchor_option.name}) 与中金所机构多空环境
               </div>
 
-              <div className="grid grid-cols-3 gap-1.5 rounded-[3px] border border-line bg-canvas p-2">
+              <div className="grid grid-cols-3 gap-1.5 rounded-sm border border-line bg-canvas p-2">
                 <div>
                   <div className="text-2xs text-faint">持仓 / 成交 PCR</div>
                   <div className="num font-semibold text-fg-strong">
@@ -369,7 +369,7 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
               </div>
 
               {/* 中金所对应期指 & 股指期权前20机构多空变动 */}
-              <div className="space-y-1.5 rounded-[3px] border border-line bg-canvas p-2">
+              <div className="space-y-1.5 rounded-sm border border-line bg-canvas p-2">
                 {[
                   { label: `期指 ${d.anchor_cffex_futures.product}`, box: d.anchor_cffex_futures },
                   { label: `股指期权 ${d.anchor_cffex_option.product}`, box: d.anchor_cffex_option },
@@ -399,7 +399,7 @@ export function StockDerivativesPanel({ symbol }: { symbol: string }) {
               </div>
 
               {/* 多空共振/背离因子清单 */}
-              <div className="space-y-1 rounded-[3px] border border-line bg-canvas p-2 text-2xs">
+              <div className="space-y-1 rounded-sm border border-line bg-canvas p-2 text-2xs">
                 {d.fusion.divergence_alerts.map((a, i) => (
                   <div key={`div-${i}`} className="flex items-start gap-1 text-warn">
                     <ShieldAlert className="mt-0.5 h-3 w-3 shrink-0" />

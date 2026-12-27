@@ -52,7 +52,7 @@ export function MacroAnaloguesCard() {
         {query.isLoading && !data ? (
           <div className="py-5 text-center text-faint">正在对齐 DuckDB 跨市场历史状态向量…</div>
         ) : !data || !data.available ? (
-          <div className="rounded-[2px] border border-line bg-canvas px-3 py-4 text-center text-2xs text-faint">
+          <div className="rounded-xs border border-line bg-canvas px-3 py-4 text-center text-2xs text-faint">
             {data?.reason || "跨市场历史样本尚未完整覆盖，同步全球宏观与国内指数日线后自动呈现历史相似日后验统计。"}
           </div>
         ) : (
@@ -60,10 +60,20 @@ export function MacroAnaloguesCard() {
             {/* 20D 后验大类资产胜率与中位数汇总卡片 */}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               {Object.entries(data.forward_summary).map(([key, stat]) => (
-                <div key={key} className="rounded-[2px] border border-line bg-canvas px-3 py-2">
+                <div key={key} className="rounded-xs border border-line bg-canvas px-3 py-2">
                   <div className="flex items-center justify-between text-2xs text-muted">
                     <span className="font-medium text-fg-strong">{ASSET_LABELS[key] || key}</span>
-                    <span className="num">样本 {stat.samples} 次</span>
+                    <span className="inline-flex items-center gap-1">
+                      {stat.samples < 5 && (
+                        <span
+                          className="rounded-xs border border-warn/50 bg-warn/10 px-1 text-2xs text-warn"
+                          title="相似历史样本不足 5 次，统计置信度较低，仅作辅助参考"
+                        >
+                          低置信度
+                        </span>
+                      )}
+                      <span className="num">样本 {stat.samples} 次</span>
+                    </span>
                   </div>
                   <div className="mt-1 flex items-baseline justify-between gap-2">
                     <span className={`num text-base font-semibold ${trendClass(stat.median_ret_pct)}`}>
@@ -78,7 +88,7 @@ export function MacroAnaloguesCard() {
             </div>
 
             {/* Top 5 历史相似窗口明细表 */}
-            <div className="overflow-x-auto rounded-[2px] border border-line">
+            <div className="overflow-x-auto rounded-xs border border-line">
               <table className="dt w-full text-2xs">
                 <thead>
                   <tr>

@@ -7,341 +7,42 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Compass, ExternalLink, Loader2, Star, X } from "lucide-react";
-import { useEChart } from "../../hooks/useEChart";
+import { ArrowDown, ArrowUp, Compass, Copy, ExternalLink, Loader2, Radar, ShieldAlert, Sparkles, Star, X } from "lucide-react";
 import { api } from "../../lib/api";
-import { getDynamicChartPalette } from "../../lib/chartTokens";
-import { buildChartTooltip } from "../../lib/echartsRegistry";
-import {
-  CANONICAL_1M_HHMM,
-  computeIntradayAxisMeta,
-  normalizeIntraday1mBars,
-} from "../../lib/intradayChart";
-import {
-  boardLabel,
-  formatAmount,
-  formatPct,
-  formatPrice,
-  priceDigitsOf,
-  trendClass,
-} from "../../lib/format";
+import { boardLabel, formatAmount, formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
+import { useCopilotContext } from "../../stores/copilotContext";
+import { useLinkageDrawer } from "../../stores/linkageDrawer";
 import { isTopOverlay, useOverlayDismiss } from "../../stores/overlayStack";
 import { useQuickPeek } from "../../stores/quickPeek";
 import { toast } from "../../stores/toast";
-import type { KlineBar } from "../../types/market";
 import { Button } from "../ui/Button";
 import { Kbd } from "../ui/Tooltip";
-
-function MiniIntradayChart({
-  bars,
-  vwap,
-  prevClose,
-  upLimit,
-  downLimit,
-  precision,
-}: {
-  bars: KlineBar[];
-  vwap?: Array<number | null>;
-  prevClose?: number;
-  upLimit?: number;
-  downLimit?: number;
-  precision: number;
-}) {
-  const domRef = useEChart(
-    (t) => {
-      if (bars.length === 0) return null;
-      const normalized = normalizeIntraday1mBars(bars, vwap, prevClose);
-      if (normalized.bars.length === 0) return null;
-
-      const p = getDynamicChartPalette(t);
-      const totalSlots = CANONICAL_1M_HHMM.length;
-      const closes: Array<number | null> = Array.from({ length: totalSlots }, (_, i) =>
-        i < normalized.bars.length ? normalized.bars[i].close : null
-      );
-      const vwapPts: Array<number | null> = Array.from({ length: totalSlots }, (_, i) =>
-        i < normalized.cleanVwap.length ? normalized.cleanVwap[i] : null
-      );
-
-      // A股标准对称分时坐标轴：严格按 241 槽位对齐，以昨收为中轴展开，左右轴同源步长绝不错行
-      const axisMeta = computeIntradayAxisMeta({
-        bars: normalized.bars,
-        cleanVwap: normalized.cleanVwap,
-        prevClose,
-        upLimit,
-        downLimit,
-        marginRatio: 0,
-      });
-      const refPrev = axisMeta?.refPrev ?? 0;
-      const isSinglePoint = normalized.bars.length === 1;
-
-      let yMin: number | undefined;
-      let yMax: number | undefined;
-      let yInterval: number | undefined;
-      if (axisMeta) {
-        const rawStep = Math.max(1e-6, (axisMeta.upper - axisMeta.lower) / 4);
-        const step = Number(rawStep.toFixed(precision + 4));
-        const symmetric = Math.abs(axisMeta.prevLinePct - 50) < 0.05;
-        if (symmetric) {
-          yMin = Number((refPrev - step * 2).toFixed(precision + 4));
-          yMax = Number((refPrev + step * 2).toFixed(precision + 4));
-        } else {
-          yMin = Number(axisMeta.lower.toFixed(precision + 4));
-          yMax = Number((yMin + step * 4).toFixed(precision + 4));
-        }
-        yInterval = step;
-      }
-
-      const formatPctTick = (val: number) => {
-        if (refPrev <= 0) return "";
-        const pct = ((val - refPrev) / refPrev) * 100;
-        if (Math.abs(pct) < 0.005) return "0.00%";
-        return `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`;
-      };
-
-      const hasVwap = vwapPts.some((v) => v != null);
-
-      return {
-        backgroundColor: "transparent",
-        animation: false,
-        tooltip: buildChartTooltip({
-          trigger: "axis",
-          formatter: (params: unknown) => {
-            const list = Array.isArray(params) ? params : [params];
-            const first = list[0] as
-              | { dataIndex?: number; axisValueLabel?: string }
-              | undefined;
-            const idx = first?.dataIndex ?? -1;
-            if (idx < 0 || idx >= normalized.bars.length) return "";
-            const px = closes[idx];
-            if (px == null) return "";
-            const vw = vwapPts[idx];
-            const pct = refPrev > 0 ? ((px - refPrev) / refPrev) * 100 : 0;
-            const pctStr = `${pct > 0 ? "+" : ""}${pct.toFixed(2)}%`;
-            const pctColor = pct > 0.005 ? t.up : pct < -0.005 ? t.down : t.muted;
-            const hhmm = CANONICAL_1M_HHMM[idx] || first?.axisValueLabel || "";
-            const lines = [
-              `<div style="font-size:11px;color:${t.muted};margin-bottom:2px">${hhmm}</div>`,
-              `<div>分时 <strong style="color:${pctColor}">${px.toFixed(precision)}</strong> <span style="color:${pctColor}">(${pctStr})</span></div>`,
-            ];
-            if (vw != null) {
-              lines.push(
-                `<div>均价 <strong style="color:${p.vwap}">${vw.toFixed(precision)}</strong></div>`
-              );
-            }
-            return lines.join("");
-          },
-        }),
-        grid: { left: 48, right: 48, top: 10, bottom: 20 },
-        xAxis: {
-          type: "category",
-          boundaryGap: false,
-          data: CANONICAL_1M_HHMM as unknown as string[],
-          axisLine: { lineStyle: { color: t.line } },
-          axisTick: { show: false },
-          axisLabel: {
-            color: t.faint,
-            fontSize: 9,
-            interval: 0,
-            showMinLabel: true,
-            showMaxLabel: true,
-            formatter: (_val: string, idx: number) => {
-              if (idx === 0) return "09:30";
-              if (idx === 60) return "10:30";
-              if (idx === 120) return "11:30";
-              if (idx === 180) return "14:00";
-              if (idx === 240) return "15:00";
-              return "";
-            },
-          },
-        },
-        yAxis: [
-          {
-            type: "value",
-            scale: true,
-            min: yMin,
-            max: yMax,
-            interval: yInterval,
-            axisLabel: {
-              color: (val: number) =>
-                refPrev > 0 && val > refPrev + 1e-4
-                  ? t.up
-                  : refPrev > 0 && val < refPrev - 1e-4
-                    ? t.down
-                    : t.muted,
-              fontSize: 9,
-              fontFamily: t.fontMono,
-              formatter: (v: number) => v.toFixed(precision),
-            },
-            splitLine: { lineStyle: { color: p.gridLine } },
-          },
-          {
-            type: "value",
-            position: "right",
-            scale: true,
-            min: yMin,
-            max: yMax,
-            interval: yInterval,
-            axisLabel: {
-              color: (val: number) =>
-                refPrev > 0 && val > refPrev + 1e-4
-                  ? t.up
-                  : refPrev > 0 && val < refPrev - 1e-4
-                    ? t.down
-                    : t.muted,
-              fontSize: 9,
-              fontFamily: t.fontMono,
-              formatter: formatPctTick,
-            },
-            splitLine: { show: false },
-          },
-        ],
-        series: [
-          ...(hasVwap
-            ? [
-                {
-                  name: "均价",
-                  type: "line",
-                  yAxisIndex: 0,
-                  showSymbol: isSinglePoint,
-                  symbol: isSinglePoint ? "circle" : "none",
-                  symbolSize: 4,
-                  connectNulls: false,
-                  lineStyle: { color: p.vwap, width: 1.3 },
-                  itemStyle: { color: p.vwap },
-                  data: vwapPts,
-                },
-              ]
-            : []),
-          {
-            name: "分时",
-            type: "line",
-            yAxisIndex: 0,
-            showSymbol: isSinglePoint,
-            symbol: isSinglePoint ? "circle" : "none",
-            symbolSize: 5,
-            connectNulls: false,
-            lineStyle: { color: p.intradayPrice, width: 1.6 },
-            itemStyle: { color: p.intradayPrice },
-            areaStyle: { color: p.intradayAreaTop },
-            data: closes,
-            markLine:
-              refPrev > 0
-                ? {
-                    silent: true,
-                    symbol: "none",
-                    lineStyle: { color: t.lineStrong, type: "dashed", width: 1 },
-                    label: { show: false },
-                    data: [{ yAxis: refPrev }],
-                  }
-                : undefined,
-          },
-          {
-            name: "_pct_axis_anchor",
-            type: "line",
-            yAxisIndex: 1,
-            silent: true,
-            showSymbol: false,
-            tooltip: { show: false },
-            lineStyle: { opacity: 0 },
-            data: [],
-          },
-        ],
-      };
-    },
-    [bars, vwap, prevClose, upLimit, downLimit, precision]
-  );
-
-  return <div ref={domRef} className="h-[180px] w-full" />;
-}
-
-function MiniDailyCandleChart({
-  bars,
-  ma5,
-  ma20,
-  precision,
-}: {
-  bars: KlineBar[];
-  ma5?: Array<number | null>;
-  ma20?: Array<number | null>;
-  precision: number;
-}) {
-  const domRef = useEChart(
-    (t) => {
-      if (bars.length === 0) return null;
-      const p = getDynamicChartPalette(t);
-      const slice = bars.slice(-60);
-      const offset = Math.max(0, bars.length - 60);
-      const dates = slice.map((b) => b.time.slice(5));
-      const ohlc = slice.map((b) => [b.open, b.close, b.low, b.high]);
-      const m5 = (ma5 || []).slice(offset);
-      const m20 = (ma20 || []).slice(offset);
-      return {
-        backgroundColor: "transparent",
-        animation: false,
-        tooltip: buildChartTooltip({ trigger: "axis" }),
-        grid: { left: 46, right: 8, top: 10, bottom: 20 },
-        xAxis: {
-          type: "category",
-          data: dates,
-          axisLine: { lineStyle: { color: t.line } },
-          axisTick: { show: false },
-          axisLabel: {
-            color: t.faint,
-            fontSize: 9,
-            interval: Math.max(1, Math.floor(dates.length / 4)),
-          },
-        },
-        yAxis: {
-          type: "value",
-          scale: true,
-          axisLabel: {
-            color: t.faint,
-            fontSize: 9,
-            fontFamily: t.fontMono,
-            formatter: (v: number) => v.toFixed(precision),
-          },
-          splitLine: { lineStyle: { color: p.gridLine } },
-        },
-        series: [
-          {
-            name: "日K",
-            type: "candlestick",
-            data: ohlc,
-            itemStyle: {
-              color: t.up,
-              color0: t.down,
-              borderColor: t.up,
-              borderColor0: t.down,
-            },
-          },
-          {
-            name: "MA5",
-            type: "line",
-            symbol: "none",
-            lineStyle: { color: p.ma5, width: 1 },
-            data: m5,
-          },
-          {
-            name: "MA20",
-            type: "line",
-            symbol: "none",
-            lineStyle: { color: p.ma20, width: 1 },
-            data: m20,
-          },
-        ],
-      };
-    },
-    [bars, ma5, ma20, precision]
-  );
-
-  return <div ref={domRef} className="h-[180px] w-full" />;
-}
+import { QuickAlertPopover } from "../widgets/QuickAlertPopover";
+import { RedlineSandboxModal } from "../widgets/RedlineSandboxModal";
+import { MiniIntradayChart, MiniDailyCandleChart } from "./StockQuickPeekModal.Charts";
 
 export function StockQuickPeekModal() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const openLinkage = useLinkageDrawer((s) => s.openLinkage);
   const { open, symbol, name, list, closePeek, step } = useQuickPeek();
   const [addingWatch, setAddingWatch] = useState(false);
+  const [sandboxSym, setSandboxSym] = useState<string | null>(null);
+
+  const watchQuery = useQuery({
+    queryKey: ["watchlist"],
+    queryFn: ({ signal }) => api.getWatchlist({ signal }),
+    enabled: open,
+    staleTime: 30_000,
+  });
+
+  const existingWatchItem = useMemo(
+    () =>
+      (watchQuery.data?.items || []).find(
+        (w) => w.symbol.toUpperCase() === symbol.toUpperCase()
+      ) ?? null,
+    [watchQuery.data?.items, symbol]
+  );
 
   const dayQuery = useQuery({
     queryKey: ["quick-peek-day", symbol],
@@ -397,25 +98,36 @@ export function StockQuickPeekModal() {
   const dayData = dayQuery.data;
   const minData = minQuery.data;
   const q = dayData?.quote || minData?.quote;
-  const displayName = dayData?.name || name || symbol;
+  const rawNameCandidates = [dayData?.name, minData?.name, q?.name, name, existingWatchItem?.name];
+  const resolvedName =
+    rawNameCandidates.find(
+      (cand) => Boolean(cand && cand.trim() && cand.trim().toUpperCase() !== symbol.toUpperCase())
+    ) || "";
+  const displayName = resolvedName || symbol;
   const digits = priceDigitsOf(symbol, dayData?.board);
   const pctCls = trendClass(q?.pct_chg);
   const concepts = dayData?.concepts || [];
   const bid1 = q?.bids?.[0];
   const ask1 = q?.asks?.[0];
 
-  const handleAddWatchlist = async () => {
+  const handleToggleWatchlist = async () => {
     setAddingWatch(true);
     try {
-      await api.addWatchlist({
-        symbol,
-        name: displayName,
-        group_name: "核心观察",
-      });
-      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
-      toast.ok(`已将 ${displayName} (${symbol}) 加入自选`);
+      if (existingWatchItem) {
+        await api.deleteWatchlist(existingWatchItem.id);
+        await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+        toast.ok(`已将 ${displayName} (${symbol}) 移出自选`);
+      } else {
+        await api.addWatchlist({
+          symbol,
+          name: displayName,
+          group_name: "核心观察",
+        });
+        await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+        toast.ok(`已将 ${displayName} (${symbol}) 加入自选`);
+      }
     } catch (err) {
-      toast.error((err as Error).message || "加入自选失败");
+      toast.error((err as Error).message || "更新自选失败");
     } finally {
       setAddingWatch(false);
     }
@@ -438,7 +150,22 @@ export function StockQuickPeekModal() {
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-panel px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-2.5">
             <span className="text-md font-semibold text-fg-strong">{displayName}</span>
-            <span className="num text-xs text-muted">{symbol}</span>
+            {displayName.toUpperCase() !== symbol.toUpperCase() && (
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard
+                    ?.writeText(symbol)
+                    .then(() => toast.ok(`已复制代码 ${symbol}`, { durationMs: 1600 }))
+                    .catch(() => toast.error("复制失败"));
+                }}
+                className="num inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-xs text-muted transition-colors hover:bg-hover hover:text-accent"
+                title="点击复制证券代码"
+              >
+                <span>{symbol}</span>
+                <Copy className="h-2.5 w-2.5 opacity-70" />
+              </button>
+            )}
             {dayData?.board && <span className="tag">{boardLabel(dayData.board)}</span>}
             {q && (
               <>
@@ -511,21 +238,56 @@ export function StockQuickPeekModal() {
             )}
           </div>
 
-          <div className="num flex items-center gap-3 text-2xs">
+          <div className="num flex flex-wrap items-center gap-3 text-2xs">
+            {q?.volume_ratio != null && (
+              <span className="text-muted">
+                量比 <strong className="text-fg-strong">{q.volume_ratio.toFixed(2)}</strong>
+              </span>
+            )}
+            {q?.turnover_rate != null && (
+              <span className="text-muted">
+                换手 <strong className="text-fg-strong">{q.turnover_rate.toFixed(2)}%</strong>
+              </span>
+            )}
+            {bid1 && dayData?.up_limit && q && q.price >= dayData.up_limit - 0.005 && (
+              <span className="text-up">
+                封单 <strong>{formatAmount(bid1.price * bid1.volume_lots * 100)}</strong>
+              </span>
+            )}
             {bid1 && (
               <span className="text-muted">
-                买一{" "}
-                <strong className="up">{formatPrice(bid1.price, digits)}</strong> ({bid1.volume_lots}手)
+                买一 <strong className="up">{formatPrice(bid1.price, digits)}</strong> ({bid1.volume_lots}手)
               </span>
             )}
             {ask1 && (
               <span className="text-muted">
-                卖一{" "}
-                <strong className="down">{formatPrice(ask1.price, digits)}</strong> ({ask1.volume_lots}手)
+                卖一 <strong className="down">{formatPrice(ask1.price, digits)}</strong> ({ask1.volume_lots}手)
               </span>
             )}
           </div>
         </div>
+
+        {/* 五档微观盘口横向紧凑条 */}
+        {q && ((q.bids && q.bids.length > 0) || (q.asks && q.asks.length > 0)) && (
+          <div className="num grid grid-cols-2 gap-px border-b border-line bg-line text-2xs">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 bg-panel px-4 py-1">
+              <span className="font-semibold text-up">买五</span>
+              {(q.bids || []).slice(0, 5).map((lv, idx) => (
+                <span key={`b-${idx}`} className="text-muted">
+                  B{idx + 1} <strong className="up">{formatPrice(lv.price, digits)}</strong>/{lv.volume_lots}
+                </span>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 bg-panel px-4 py-1">
+              <span className="font-semibold text-down">卖五</span>
+              {(q.asks || []).slice(0, 5).map((lv, idx) => (
+                <span key={`a-${idx}`} className="text-muted">
+                  S{idx + 1} <strong className="down">{formatPrice(lv.price, digits)}</strong>/{lv.volume_lots}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* 双图并排：左 1m 分时均价 / 右近 60 日 K 线 */}
         <div className="grid grid-cols-1 gap-px bg-line md:grid-cols-2">
@@ -589,10 +351,38 @@ export function StockQuickPeekModal() {
               <Kbd>Space</Kbd> / <Kbd>Esc</Kbd> 关闭
             </span>
           </div>
-          <div className="flex items-center gap-1.5">
-            <Button size="sm" loading={addingWatch} onClick={() => void handleAddWatchlist()}>
-              <Star className="h-3 w-3 text-accent" />
-              +自选
+          <div className="flex flex-wrap items-center gap-1.5">
+            <QuickAlertPopover
+              symbol={symbol}
+              name={q?.name || name}
+              price={q?.price}
+              theme={dayData?.industry}
+              compact={false}
+            />
+            <Button
+              size="sm"
+              onClick={() => {
+                closePeek();
+                openLinkage({ symbol, concept: concepts[0] || dayData?.industry || "" });
+              }}
+            >
+              <Radar className="h-3 w-3 text-accent" />
+              联动分时
+            </Button>
+            <Button size="sm" onClick={() => setSandboxSym(symbol)}>
+              <ShieldAlert className="h-3 w-3 text-warn" />
+              压异动
+            </Button>
+            <Button
+              size="sm"
+              loading={addingWatch}
+              onClick={() => void handleToggleWatchlist()}
+              title={existingWatchItem ? `当前分组：${existingWatchItem.group_name}（点击移出自选）` : "加入核心观察自选组"}
+            >
+              <Star
+                className={`h-3 w-3 ${existingWatchItem ? "fill-accent text-accent" : "text-accent"}`}
+              />
+              {existingWatchItem ? "已自选" : "+自选"}
             </Button>
             <Button
               size="sm"
@@ -603,6 +393,21 @@ export function StockQuickPeekModal() {
             >
               <Compass className="h-3 w-3 text-accent" />
               左右侧
+            </Button>
+            <Button
+              size="sm"
+              onClick={() => {
+                closePeek();
+                useCopilotContext
+                  .getState()
+                  .requestAsk(
+                    `请结合当前最新行情、分时承接与日K筹码，深度诊断 ${displayName} (${symbol}) 的短线走势与买卖策略。`
+                  );
+              }}
+              title="直接唤醒右侧 AI 副驾驶诊断该标的"
+            >
+              <Sparkles className="h-3 w-3 text-accent" />
+              AI 诊股
             </Button>
             <Button
               size="sm"
@@ -618,6 +423,7 @@ export function StockQuickPeekModal() {
           </div>
         </div>
       </div>
+      <RedlineSandboxModal symbol={sandboxSym} onClose={() => setSandboxSym(null)} />
     </div>
   );
 }

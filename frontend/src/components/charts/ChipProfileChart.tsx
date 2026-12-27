@@ -132,7 +132,10 @@ export function ChipProfileChart({ chip, bars = [], precision = 2, height = 380 
               position: "insideEndTop",
               formatter: `POC ${formatPrice(vpvr.pocPrice, precision)}`,
               color: t.accent,
-              fontSize: 10,
+              backgroundColor: t.panel,
+              padding: [1, 3],
+              borderRadius: 2,
+              fontSize: 9,
               fontFamily: t.fontMono,
             },
           },
@@ -382,7 +385,7 @@ export function ChipProfileChart({ chip, bars = [], precision = 2, height = 380 
           <button
             type="button"
             onClick={() => setPreferredMode("cyq")}
-            className={`rounded-[2px] px-2 py-0.5 transition-colors ${
+            className={`rounded-xs px-2 py-0.5 transition-colors ${
               mode === "cyq"
                 ? "bg-accent/15 font-medium text-accent"
                 : "text-muted hover:text-fg-strong"
@@ -393,7 +396,7 @@ export function ChipProfileChart({ chip, bars = [], precision = 2, height = 380 
           <button
             type="button"
             onClick={() => setPreferredMode("vpvr")}
-            className={`rounded-[2px] px-2 py-0.5 transition-colors ${
+            className={`rounded-xs px-2 py-0.5 transition-colors ${
               mode === "vpvr"
                 ? "bg-accent/15 font-medium text-accent"
                 : "text-muted hover:text-fg-strong"
@@ -406,29 +409,29 @@ export function ChipProfileChart({ chip, bars = [], precision = 2, height = 380 
       <div ref={domRef} style={{ height }} className="w-full" />
       {mode === "vpvr" && vpvr ? (
         <div className="grid grid-cols-2 gap-x-2 gap-y-1 border-t border-line bg-canvas/40 px-2.5 py-2 text-2xs">
-          <div className="flex items-center justify-between">
-            <span className="text-faint">POC 控制点</span>
+          <div className="flex items-center justify-between gap-1 whitespace-nowrap">
+            <span className="text-faint">POC</span>
             <span className="num font-semibold text-accent">
               {formatPrice(vpvr.pocPrice, precision)}
             </span>
           </div>
-          <div className="flex items-center justify-between">
-            <span className="text-faint">价位状态</span>
-            <span className="font-medium text-fg-strong">{vpvrPosLabel}</span>
+          <div className="flex items-center justify-between gap-1 whitespace-nowrap">
+            <span className="text-faint">状态</span>
+            <span className="truncate font-medium text-fg-strong">{vpvrPosLabel}</span>
           </div>
-          <div className="flex items-center justify-between">
-            <span className="text-faint">VAH 上轨</span>
+          <div className="flex items-center justify-between gap-1 whitespace-nowrap">
+            <span className="text-faint">VAH</span>
             <span className="num font-medium text-fg">{formatPrice(vpvr.vahPrice, precision)}</span>
           </div>
-          <div className="flex items-center justify-between">
-            <span className="text-faint">VAL 下轨</span>
+          <div className="flex items-center justify-between gap-1 whitespace-nowrap">
+            <span className="text-faint">VAL</span>
             <span className="num font-medium text-fg">{formatPrice(vpvr.valPrice, precision)}</span>
           </div>
         </div>
       ) : (
         chip && (
           <div className="grid grid-cols-2 gap-x-2 gap-y-1 border-t border-line bg-canvas/40 px-2.5 py-2 text-2xs">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-1 whitespace-nowrap">
               <span className="text-faint">获利盘</span>
               <span
                 className={`num font-semibold ${
@@ -442,18 +445,18 @@ export function ChipProfileChart({ chip, bars = [], precision = 2, height = 380 
                 {chip.profit_ratio.toFixed(1)}%
               </span>
             </div>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-1 whitespace-nowrap">
               <span className="text-faint">90%集中</span>
               <span className="num font-medium text-fg">{chip.concentration_90.toFixed(1)}%</span>
             </div>
-            <div className="flex items-center justify-between">
-              <span className="text-faint">平均成本</span>
+            <div className="flex items-center justify-between gap-1 whitespace-nowrap">
+              <span className="text-faint">均成本</span>
               <span className="num font-medium text-accent">
                 {formatPrice(chip.avg_cost, precision)}
               </span>
             </div>
-            <div className="flex items-center justify-between">
-              <span className="text-faint">主筹码峰</span>
+            <div className="flex items-center justify-between gap-1 whitespace-nowrap">
+              <span className="text-faint">主筹峰</span>
               <span className="num font-medium text-fg">
                 {formatPrice(chip.peak_price, precision)}
               </span>

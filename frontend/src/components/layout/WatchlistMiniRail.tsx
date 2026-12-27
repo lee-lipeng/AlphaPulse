@@ -7,23 +7,37 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Eye, ShieldAlert, X } from "lucide-react";
+import { Activity, ArrowUpDown, Bot, Calculator, Eye, ShieldAlert, X } from "lucide-react";
+import { useBatchIntradayCurves } from "../../hooks/useBatchIntradayCurves";
 import { preferSocketQuote, useMarketSocket } from "../../hooks/useMarketSocket";
 import { api } from "../../lib/api";
+import { evaluatePlanLiveState } from "../../lib/battlePlanEval";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { useQuickPeek } from "../../stores/quickPeek";
+import { IntradaySparkline } from "../charts/IntradaySparkline";
 import { WatchlistAddForm } from "../widgets/WatchlistAddForm";
+import { QuickAlertPopover } from "../widgets/QuickAlertPopover";
+import { RedlineSandboxModal } from "../widgets/RedlineSandboxModal";
 import { Segmented, TickCell } from "../ui/primitives";
+import { InlineT0Calculator } from "./WatchlistMiniRail.InlineT0Calculator";
+
+type WatchSortMode = "default" | "pct_desc" | "pct_asc" | "alert";
 
 interface Props {
   open: boolean;
   onClose: () => void;
+  onSwitchToCopilot?: () => void;
 }
 
-export function WatchlistMiniRail({ open, onClose }: Props) {
+export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
   const navigate = useNavigate();
   const openPeek = useQuickPeek((s) => s.openPeek);
   const [tab, setTab] = useState<"watch" | "portfolio">("watch");
+  const [groupFilter, setGroupFilter] = useState<string>("ALL");
+  const [sortMode, setSortMode] = useState<WatchSortMode>("default");
+  const [showSparklines, setShowSparklines] = useState(false);
+  const [openT0Sym, setOpenT0Sym] = useState<string | null>(null);
+  const [redlineSym, setRedlineSym] = useState<string | null>(null);
 
   const watchQuery = useQuery({
     queryKey: ["watchlist"],
@@ -39,6 +53,36 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
     staleTime: 25_000,
   });
 
+  const sentimentQuery = useQuery({
+    queryKey: ["sentiment-ladder", true],
+    queryFn: ({ signal }) => api.getSentimentLadder({ signal }, true),
+    enabled: open,
+    staleTime: 90_000,
+  });
+
+  const battlePlanQuery = useQuery({
+    queryKey: ["battle-plan", "today"],
+    queryFn: ({ signal }) => api.getBattlePlan(undefined, { signal }),
+    enabled: open,
+    staleTime: 45_000,
+  });
+
+  const planBySym = useMemo(() => {
+    const m = new Map<string, (NonNullable<typeof battlePlanQuery.data>["items"])[number]>();
+    for (const p of battlePlanQuery.data?.items || []) m.set(p.symbol.toUpperCase(), p);
+    return m;
+  }, [battlePlanQuery.data?.items]);
+
+  const redlineBySym = useMemo(() => {
+    const m = new Map<string, { dev10: number }>();
+    for (const item of sentimentQuery.data?.regulatory_watch || []) {
+      m.set(item.symbol.toUpperCase(), {
+        dev10: item.dev_10d_pct,
+      });
+    }
+    return m;
+  }, [sentimentQuery.data?.regulatory_watch]);
+
   const watchItems = watchQuery.data?.items || [];
   const positions = pfQuery.data?.positions || [];
 
@@ -52,15 +96,59 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
 
   const ws = useMarketSocket(subSyms);
 
+  const watchGroups = useMemo(() => {
+    const set = new Set<string>();
+    watchItems.forEach((w) => {
+      if (w.group_name) set.add(w.group_name);
+    });
+    return Array.from(set);
+  }, [watchItems]);
+
+  const filteredWatchItems = useMemo(() => {
+    const base =
+      groupFilter === "ALL"
+        ? watchItems
+        : watchItems.filter((w) => w.group_name === groupFilter);
+    if (sortMode === "default") return base;
+    const copy = [...base];
+    const getPct = (w: (typeof base)[number]) =>
+      preferSocketQuote(ws.quotes[w.symbol], w.quote)?.pct_chg ?? -999;
+    const hasHit = (w: (typeof base)[number]) => {
+      const q = preferSocketQuote(ws.quotes[w.symbol], w.quote);
+      if (!q) return 0;
+      if (
+        (w.alert_above != null && q.price >= w.alert_above) ||
+        (w.alert_below != null && q.price <= w.alert_below)
+      ) {
+        return 2;
+      }
+      return w.alert_above != null || w.alert_below != null ? 1 : 0;
+    };
+    copy.sort((a, b) => {
+      if (sortMode === "pct_desc") return getPct(b) - getPct(a);
+      if (sortMode === "pct_asc") return getPct(a) - getPct(b);
+      return hasHit(b) - hasHit(a) || getPct(b) - getPct(a);
+    });
+    return copy;
+  }, [watchItems, groupFilter, sortMode, ws.quotes]);
+
+  const sparkSymbols = useMemo(
+    () => (open && showSparklines ? subSyms.slice(0, 20) : []),
+    [open, showSparklines, subSyms]
+  );
+  const { seriesMap: sparkMap } = useBatchIntradayCurves(sparkSymbols, {
+    enabled: sparkSymbols.length > 0,
+  });
+
   if (!open) return null;
 
-  const peekWatchList = watchItems.map((w) => ({ symbol: w.symbol, name: w.name }));
+  const peekWatchList = filteredWatchItems.map((w) => ({ symbol: w.symbol, name: w.name }));
   const peekPfList = positions.map((p) => ({ symbol: p.symbol, name: p.name }));
 
   return (
     <aside
       aria-label="自选与持仓盯盘窄边栏"
-      className="flex h-full w-[252px] shrink-0 flex-col border-l border-line bg-panel"
+      className="fey-glass my-2.5 mr-2.5 flex h-[calc(100%-20px)] w-[268px] shrink-0 flex-col overflow-hidden rounded-[var(--radius-panel)]"
     >
       <div className="flex items-center justify-between gap-1.5 border-b border-line px-2.5 py-2">
         <Segmented<"watch" | "portfolio">
@@ -73,32 +161,108 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
             { value: "portfolio", label: `持仓 (${positions.length})` },
           ]}
         />
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded p-1 text-faint hover:bg-raised hover:text-fg-strong"
-          title="收起盯盘窄栏 (])"
-          aria-label="收起盯盘窄栏"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
+        <div className="flex items-center gap-0.5">
+          {onSwitchToCopilot && (
+            <button
+              type="button"
+              onClick={onSwitchToCopilot}
+              className="rounded-xs p-1 text-muted transition-colors hover:bg-raised hover:text-accent"
+              title="切换至 AI 副驾驶 (Ctrl+J)"
+              aria-label="切换至 AI 副驾驶"
+            >
+              <Bot className="h-3.5 w-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-xs p-1 text-faint hover:bg-raised hover:text-fg-strong"
+            title="收起盯盘窄栏 (])"
+            aria-label="收起盯盘窄栏"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
-      {/* 自选快捷行内录入 */}
+      {/* 自选快捷行内录入 + 分组过滤 / 排序 / 迷你分时开关 */}
       {tab === "watch" && (
-        <div className="border-b border-line px-2.5 py-2">
-          <WatchlistAddForm groupName="核心观察" compact />
+        <div className="space-y-1.5 border-b border-line px-2.5 py-2">
+          <WatchlistAddForm groupName={groupFilter === "ALL" ? "核心观察" : groupFilter} compact />
+          <div className="flex items-center justify-between gap-1 text-2xs">
+            <button
+              type="button"
+              onClick={() => {
+                const order: WatchSortMode[] = ["default", "pct_desc", "pct_asc", "alert"];
+                const next = order[(order.indexOf(sortMode) + 1) % order.length];
+                setSortMode(next);
+              }}
+              className="inline-flex items-center gap-1 rounded-xs border border-line bg-canvas px-1.5 py-0.5 text-muted hover:border-accent hover:text-fg-strong"
+              title="切换自选排序方式"
+            >
+              <ArrowUpDown className="h-2.5 w-2.5" />
+              {sortMode === "default"
+                ? "默认序"
+                : sortMode === "pct_desc"
+                  ? "涨幅↓"
+                  : sortMode === "pct_asc"
+                    ? "跌幅↓"
+                    : "预警优先"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSparklines((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 transition-colors ${
+                showSparklines
+                  ? "border-accent bg-accent-deep/50 text-accent"
+                  : "border-line bg-canvas text-muted hover:text-fg-strong"
+              }`}
+              title="在每只自选股下方叠加 1m 实时分时缩略曲线"
+            >
+              <Activity className="h-2.5 w-2.5" />
+              分时线
+            </button>
+          </div>
+          {watchGroups.length > 1 && (
+            <div className="flex flex-wrap gap-1">
+              <button
+                type="button"
+                onClick={() => setGroupFilter("ALL")}
+                className={`rounded-xs border px-1.5 py-0.2 text-2xs ${
+                  groupFilter === "ALL"
+                    ? "border-accent bg-accent-deep/50 text-accent-strong"
+                    : "border-line text-faint hover:text-fg"
+                }`}
+              >
+                全部
+              </button>
+              {watchGroups.map((g) => (
+                <button
+                  key={g}
+                  type="button"
+                  onClick={() => setGroupFilter(g)}
+                  className={`rounded-xs border px-1.5 py-0.2 text-2xs ${
+                    groupFilter === g
+                      ? "border-accent bg-accent-deep/50 text-accent-strong"
+                      : "border-line text-faint hover:text-fg"
+                  }`}
+                >
+                  {g}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
       <div className="min-h-0 flex-1 divide-y divide-line overflow-y-auto">
         {tab === "watch" ? (
-          watchItems.length === 0 ? (
+          filteredWatchItems.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-faint">
               暂无自选股，可在上方搜索证券后添加
             </div>
           ) : (
-            watchItems.map((w) => {
+            filteredWatchItems.map((w) => {
               const q = preferSocketQuote(ws.quotes[w.symbol], w.quote);
               const digits = priceDigitsOf(w.symbol);
               const pctCls = trendClass(q?.pct_chg);
@@ -106,11 +270,13 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
                 q &&
                 ((w.alert_above != null && q.price >= w.alert_above) ||
                   (w.alert_below != null && q.price <= w.alert_below));
+              const spark = sparkMap[w.symbol];
               return (
                 <div
                   key={w.id}
-                  className="group flex items-center justify-between gap-1.5 px-2.5 py-2 transition-colors hover:bg-raised"
+                  className="group px-2.5 py-2 transition-colors hover:bg-raised"
                 >
+                <div className="flex items-center justify-between gap-1.5">
                   <button
                     type="button"
                     onClick={() => navigate(`/technical/${encodeURIComponent(w.symbol)}`)}
@@ -120,16 +286,73 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
                       <span className="truncate text-xs font-medium text-fg-strong">
                         {w.name || w.symbol}
                       </span>
+                      {w.group_name && w.group_name !== "默认" && (
+                        <span className="shrink-0 rounded-xs border border-line px-1 text-2xs text-faint">
+                          {w.group_name}
+                        </span>
+                      )}
                       {hitAlert && (
                         <ShieldAlert
                           className="h-3 w-3 shrink-0 text-warn"
                           aria-label="触发预警价"
                         />
                       )}
+                      {(() => {
+                        const rl = redlineBySym.get(w.symbol.toUpperCase());
+                        if (!rl) return null;
+                        return (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setRedlineSym(w.symbol);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setRedlineSym(w.symbol);
+                              }
+                            }}
+                            className="shrink-0 rounded-xs border border-danger/60 bg-danger/10 px-1 text-2xs font-semibold text-danger hover:bg-danger/20"
+                            title={`临近交易所严重异动监管红线（10日偏离 ${rl.dev10.toFixed(1)}%），点击打开 5 日压异动沙盘`}
+                          >
+                            异动红线
+                          </span>
+                        );
+                      })()}
+                      {(() => {
+                        const bp = planBySym.get(w.symbol.toUpperCase());
+                        const st = bp ? evaluatePlanLiveState(bp, q?.price) : null;
+                        if (!st) return null;
+                        return (
+                          <span
+                            className={`shrink-0 rounded-xs border px-1 text-2xs font-semibold ${
+                              st.code === "invalidated"
+                                ? "border-danger/60 bg-danger/15 text-danger"
+                                : st.code === "target_hit"
+                                  ? "border-[var(--color-up)] text-up"
+                                  : "border-accent bg-accent-deep/60 text-accent-strong"
+                            }`}
+                            title={st.detail}
+                          >
+                            {st.label}
+                          </span>
+                        );
+                      })()}
                     </div>
-                    <div className="num text-2xs text-faint">{w.symbol}</div>
+                    <div className="num flex items-center gap-1.5 text-2xs text-faint">
+                      <span>{w.symbol}</span>
+                      {w.alert_above != null && (
+                        <span className="text-up">↑{formatPrice(w.alert_above, digits)}</span>
+                      )}
+                      {w.alert_below != null && (
+                        <span className="text-down">↓{formatPrice(w.alert_below, digits)}</span>
+                      )}
+                    </div>
                   </button>
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="flex shrink-0 items-center gap-1">
                     <div className="text-right">
                       <TickCell
                         value={q?.price}
@@ -141,6 +364,17 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
                         {q ? formatPct(q.pct_chg) : "—"}
                       </span>
                     </div>
+                    <QuickAlertPopover
+                      symbol={w.symbol}
+                      name={w.name}
+                      price={q?.price}
+                      watchlistId={w.id}
+                      initialGroup={w.group_name}
+                      initialNote={w.note}
+                      initialAbove={w.alert_above}
+                      initialBelow={w.alert_below}
+                      compact
+                    />
                     <button
                       type="button"
                       onClick={() => openPeek(w.symbol, w.name, peekWatchList)}
@@ -151,6 +385,17 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
                       <Eye className="h-3.5 w-3.5" />
                     </button>
                   </div>
+                </div>
+                {showSparklines && (
+                  <div className="mt-1">
+                    <IntradaySparkline
+                      points={spark?.points}
+                      pctChg={q?.pct_chg}
+                      height={26}
+                      interactive={false}
+                    />
+                  </div>
+                )}
                 </div>
               );
             })
@@ -181,14 +426,49 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
                     onClick={() => navigate(`/technical/${encodeURIComponent(pos.symbol)}`)}
                     className="min-w-0 flex-1 text-left"
                   >
-                    <div className="truncate text-xs font-medium text-fg-strong">
-                      {pos.name || pos.symbol}
+                    <div className="flex items-center gap-1">
+                      <span className="truncate text-xs font-medium text-fg-strong">
+                        {pos.name || pos.symbol}
+                      </span>
+                      {pos.available_shares != null && pos.available_shares < pos.shares && (
+                        <span
+                          className="shrink-0 rounded-xs border border-warn/50 px-1 text-2xs text-warn"
+                          title={`T+1 可卖 ${pos.available_shares} 股 / 冻结 ${pos.frozen_shares ?? pos.shares - pos.available_shares} 股`}
+                        >
+                          {pos.available_shares === 0 ? "T+1冻结" : `可卖${pos.available_shares}`}
+                        </span>
+                      )}
+                      {(() => {
+                        const rl = redlineBySym.get(pos.symbol.toUpperCase());
+                        if (!rl) return null;
+                        return (
+                          <span
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setRedlineSym(pos.symbol);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setRedlineSym(pos.symbol);
+                              }
+                            }}
+                            className="shrink-0 rounded-xs border border-danger/60 bg-danger/10 px-1 text-2xs font-semibold text-danger hover:bg-danger/20"
+                            title={`持仓临近交易所严重异动红线（10日偏离 ${rl.dev10.toFixed(1)}%），点击打开压异动沙盘`}
+                          >
+                            红线
+                          </span>
+                        );
+                      })()}
                     </div>
                     <div className="num text-2xs text-faint">
                       成本 {formatPrice(pos.avg_cost, digits)} · {pos.weight_pct.toFixed(0)}%仓
                     </div>
                   </button>
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-0.5">
                     <div className="text-right">
                       <TickCell
                         value={px}
@@ -200,6 +480,28 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
                         盈 {formatPct(pnlPct)}
                       </span>
                     </div>
+                    <QuickAlertPopover
+                      symbol={pos.symbol}
+                      name={pos.name}
+                      price={px}
+                      theme={pos.theme}
+                      compact
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenT0Sym((prev) => (prev === pos.symbol ? null : pos.symbol))
+                      }
+                      className={`rounded p-1 transition-colors ${
+                        openT0Sym === pos.symbol
+                          ? "bg-accent-deep/60 text-accent"
+                          : "text-faint hover:bg-canvas hover:text-accent"
+                      }`}
+                      title="展开日内做 T 摊薄成本试算"
+                      aria-label={`做T试算 ${pos.name || pos.symbol}`}
+                    >
+                      <Calculator className="h-3.5 w-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => openPeek(pos.symbol, pos.name, peekPfList)}
@@ -211,23 +513,40 @@ export function WatchlistMiniRail({ open, onClose }: Props) {
                     </button>
                   </div>
                 </div>
-                {distStop !== null && (
+                {(distStop !== null || pos.target_price != null) && (
                   <div
-                    className={`num mt-1 flex items-center justify-between text-2xs ${
+                    className={`num mt-1 flex flex-wrap items-center justify-between gap-1 text-2xs ${
                       stopDanger ? "font-semibold text-danger" : "text-faint"
                     }`}
                   >
-                    <span>止损 {formatPrice(pos.stop_loss, digits)}</span>
                     <span>
-                      {distStop <= 0 ? "⚠ 已破止损" : `距止损 +${distStop.toFixed(1)}%`}
+                      {pos.stop_loss != null ? `止损 ${formatPrice(pos.stop_loss, digits)}` : ""}
+                      {pos.target_price != null
+                        ? `${pos.stop_loss != null ? " · " : ""}止盈 ${formatPrice(pos.target_price, digits)}`
+                        : ""}
                     </span>
+                    {distStop !== null && (
+                      <span>
+                        {distStop <= 0 ? "⚠ 已破止损" : `距止损 +${distStop.toFixed(1)}%`}
+                      </span>
+                    )}
                   </div>
+                )}
+                {openT0Sym === pos.symbol && (
+                  <InlineT0Calculator
+                    shares={pos.shares}
+                    availableShares={pos.available_shares}
+                    avgCost={pos.avg_cost}
+                    livePrice={px}
+                    digits={digits}
+                  />
                 )}
               </div>
             );
           })
         )}
       </div>
+      <RedlineSandboxModal symbol={redlineSym} onClose={() => setRedlineSym(null)} />
     </aside>
   );
 }

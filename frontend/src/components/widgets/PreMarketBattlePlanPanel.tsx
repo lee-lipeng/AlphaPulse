@@ -19,29 +19,36 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { api } from "../../lib/api";
+import { useRefreshPolicy } from "../../hooks/useRefreshPolicy";
 import { sanitizeExternalUrl } from "../../lib/env";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { Button, QuickSymActions, interactiveRowProps } from "../ui/primitives";
+import { BattlePlanSheet } from "./BattlePlanSheet";
 
 interface PreMarketBattlePlanPanelProps {
   /** 可选指定交易日（每日复盘页查看某日时透传）。 */
   tradeDate?: string;
   /** 是否默认强制展开（如未传则在 08:30–09:30 盘前窗口自动展开）。 */
   defaultExpanded?: boolean;
+  /** 在复盘页等非盘中盯盘场景禁用高频轮询，避免 2.5s 竞价轮询风暴。 */
+  disableAutoRefresh?: boolean;
 }
 
 export function PreMarketBattlePlanPanel({
   tradeDate,
   defaultExpanded,
+  disableAutoRefresh = false,
 }: PreMarketBattlePlanPanelProps) {
   const navigate = useNavigate();
   const [expanded, setExpanded] = useState<boolean>(Boolean(defaultExpanded));
   const [userToggled, setUserToggled] = useState(false);
 
+  const refreshPolicy = useRefreshPolicy("auction");
   const planQuery = useQuery({
     queryKey: ["pre-market-plan", tradeDate || "today"],
     queryFn: ({ signal }) => api.getPreMarketPlan(tradeDate, { signal }),
-    staleTime: 30_000,
+    staleTime: 15_000,
+    refetchInterval: tradeDate || disableAutoRefresh ? false : refreshPolicy.intervalMs,
     placeholderData: keepPreviousData,
   });
 
@@ -133,13 +140,15 @@ export function PreMarketBattlePlanPanel({
 
       {expanded && (
         <div className="space-y-3 p-3">
+          {/* v5.0 可交互盘前/盘中作战计划单（支持行内改价、竞价区间预设与一键同步预警） */}
+          <BattlePlanSheet tradeDate={tradeDate} disableAutoRefresh={disableAutoRefresh} />
           {planQuery.isLoading && !plan ? (
             <div className="py-6 text-center text-xs text-faint">正在聚合隔夜外盘、持仓公告与昨日观察池…</div>
           ) : plan ? (
             <>
               {/* P1 机构联席晨报融合条：全球宏观四象限 + 最新 Macro IC 共识 + 72h 高危日历与六层共振 */}
               {plan.institutional_brief && (
-                <div className="grid grid-cols-1 gap-2.5 rounded-[2px] border border-accent/30 bg-accent/5 p-2.5 lg:grid-cols-12">
+                <div className="grid grid-cols-1 gap-2.5 rounded-xs border border-accent/30 bg-accent/5 p-2.5 lg:grid-cols-12">
                   <div className="space-y-1 lg:col-span-5">
                     <div className="flex flex-wrap items-center gap-1.5 text-2xs">
                       <span className="font-semibold text-fg-strong">机构联席晨报 · 全球与事件护栏</span>
@@ -221,7 +230,7 @@ export function PreMarketBattlePlanPanel({
                         return (
                           <span
                             key={ly.short_name}
-                            className="num rounded-[2px] border border-line bg-panel px-1.5 py-0.5 text-2xs"
+                            className="num rounded-xs border border-line bg-panel px-1.5 py-0.5 text-2xs"
                           >
                             <span className="text-muted">{ly.short_name}</span>{" "}
                             <strong
@@ -272,7 +281,7 @@ export function PreMarketBattlePlanPanel({
 
               {/* 宫格 1 & 宫格 4：开盘策略基调 + 隔夜全球跨市场映射 */}
               <div className="grid grid-cols-1 gap-3 lg:grid-cols-12">
-                <div className="rounded-[2px] border border-line bg-canvas p-3 lg:col-span-5">
+                <div className="rounded-xs border border-line bg-canvas p-3 lg:col-span-5">
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-fg-strong">
                       {plan.opening_tone.level === "cautious" ? (
@@ -298,7 +307,7 @@ export function PreMarketBattlePlanPanel({
                   </ul>
                 </div>
 
-                <div className="rounded-[2px] border border-line bg-canvas p-3 lg:col-span-7">
+                <div className="rounded-xs border border-line bg-canvas p-3 lg:col-span-7">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-fg-strong">
                       隔夜全球跨市场映射（A50 / 金龙 / 半导体 / 汇率 / 商品）
@@ -316,7 +325,7 @@ export function PreMarketBattlePlanPanel({
                       plan.global_mapping.global_anchors.slice(0, 10).map((g) => (
                         <span
                           key={g.code}
-                          className="num inline-flex items-center gap-1 rounded-[2px] border border-line bg-panel px-2 py-0.5 text-2xs"
+                          className="num inline-flex items-center gap-1 rounded-xs border border-line bg-panel px-2 py-0.5 text-2xs"
                         >
                           <span className="text-muted">{g.name}</span>
                           <span className="text-fg">{g.price}</span>
@@ -337,7 +346,7 @@ export function PreMarketBattlePlanPanel({
 
               {/* 宫格 2 & 宫格 3：昨日复盘观察池实时兑现表 + 持仓/自选隔夜公告红黄灯扫描 */}
               <div className="grid grid-cols-1 gap-3 xl:grid-cols-12">
-                <div className="rounded-[2px] border border-line bg-canvas xl:col-span-7">
+                <div className="rounded-xs border border-line bg-canvas xl:col-span-7">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2 text-xs">
                     <span className="font-semibold text-fg-strong">
                       昨日复盘观察池实时核验
@@ -437,7 +446,7 @@ export function PreMarketBattlePlanPanel({
                   </div>
                 </div>
 
-                <div className="rounded-[2px] border border-line bg-canvas xl:col-span-5">
+                <div className="rounded-xs border border-line bg-canvas xl:col-span-5">
                   <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2 text-xs">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-fg-strong">
                       <AlertTriangle className="h-3.5 w-3.5 text-warn" />

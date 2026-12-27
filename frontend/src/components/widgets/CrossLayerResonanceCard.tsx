@@ -20,6 +20,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { api } from "../../lib/api";
+import { useRefreshPolicy } from "../../hooks/useRefreshPolicy";
 import { toast } from "../../stores/toast";
 import { Button } from "../ui/primitives";
 
@@ -48,6 +49,7 @@ function scoreBarColor(score: number, available: boolean): string {
 export function CrossLayerResonanceCard({ compact = false }: CrossLayerResonanceCardProps) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const refreshPolicy = useRefreshPolicy("overview");
   const [refreshing, setRefreshing] = useState(false);
   const refreshAbortRef = useRef<AbortController | null>(null);
 
@@ -57,7 +59,7 @@ export function CrossLayerResonanceCard({ compact = false }: CrossLayerResonance
     queryKey: ["cross-layer-resonance"],
     queryFn: ({ signal }) => api.getCrossLayerResonance(false, { signal }),
     staleTime: 25_000,
-    refetchInterval: 45_000,
+    refetchInterval: refreshPolicy.intervalMs,
   });
 
   const handleForceRefresh = async () => {
@@ -192,7 +194,7 @@ export function CrossLayerResonanceCard({ compact = false }: CrossLayerResonance
                 key={layer.layer_id}
                 type="button"
                 onClick={() => navigate(layer.route)}
-                className="group flex flex-col justify-between rounded-[2px] border border-line bg-canvas p-2.5 text-left transition-colors hover:border-accent/60 hover:bg-raised/60"
+                className="group flex flex-col justify-between rounded-xs border border-line bg-canvas p-2.5 text-left transition-colors hover:border-accent/60 hover:bg-raised/60"
                 title={layer.summary}
               >
                 <div className="flex items-center justify-between gap-1">
@@ -254,7 +256,7 @@ export function CrossLayerResonanceCard({ compact = false }: CrossLayerResonance
                   : "border-warn/40 bg-warn/5";
               const titleCls = isOpp ? "text-up" : isCrit ? "text-down" : "text-warn";
               return (
-                <div key={div.code} className={`rounded-[2px] border px-3 py-2 text-xs ${borderCls}`}>
+                <div key={div.code} className={`rounded-xs border px-3 py-2 text-xs ${borderCls}`}>
                   <div className={`flex items-center gap-1.5 font-semibold ${titleCls}`}>
                     {isOpp ? (
                       <Sparkles className="h-3.5 w-3.5 shrink-0" />
@@ -270,7 +272,7 @@ export function CrossLayerResonanceCard({ compact = false }: CrossLayerResonance
             })}
           </div>
         ) : (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[2px] border border-line bg-canvas/70 px-3 py-1.5 text-2xs text-muted">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xs border border-line bg-canvas/70 px-3 py-1.5 text-2xs text-muted">
             <span>{data.headline}</span>
             {evGuard && evGuard.upcoming_macro_events.length > 0 && (
               <span className="num text-warn">

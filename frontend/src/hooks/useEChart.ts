@@ -100,6 +100,12 @@ export function useEChart(
     }
 
     chart.setOption(option, { notMerge: true, lazyUpdate: true });
+    // 首帧渲染后补一次 rAF 自适应 resize，避免切 Tab/Grid 容器刚挂载时图表宽度未撑满
+    window.cancelAnimationFrame(rafRef.current);
+    rafRef.current = window.requestAnimationFrame(() => {
+      const inst = chartRef.current;
+      if (inst && !inst.isDisposed()) inst.resize();
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, themeKey, previewTick]);
 
