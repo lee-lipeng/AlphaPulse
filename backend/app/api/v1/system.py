@@ -333,12 +333,16 @@ async def reset_runtime_config() -> dict[str, Any]:
 
 @router.post("/lake-hydrate", response_model=responses.TriggerLakeHydrateResponse, response_model_exclude_unset=True)
 async def trigger_lake_hydrate(batch_size: int = 80) -> dict[str, Any]:
-    """手动一键触发一批活跃股日线历史水合补齐。"""
+    """手动一键触发一批活跃股历史日线补齐。"""
     c = get_container()
     safe_batch = max(10, min(int(batch_size), 200))
-    res = await c.market_sync.hydrate_lake_batch(batch_size=safe_batch)
+    hydrated = await c.market_sync.hydrate_lake_batch(batch_size=safe_batch)
     health = await c.lake.run_async(c.lake.get_health_dashboard)
-    return {"ok": True, "result": res, "health": health}
+    return {
+        "ok": True,
+        "result": {"hydrated_count": int(hydrated), "batch_size": safe_batch},
+        "health": health,
+    }
 
 
 @router.post("/lake-sync-eod", response_model=responses.TriggerLakeSyncEodResponse, response_model_exclude_unset=True)

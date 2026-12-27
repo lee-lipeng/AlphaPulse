@@ -89,5 +89,17 @@ async def test_api_core_endpoints_e2e(tmp_path: Path, monkeypatch: pytest.Monkey
             r_plg = await client.get("/api/v1/system/plugins")
             assert r_plg.status_code == 200
             assert len(r_plg.json()["items"]) >= 8
+
+            # 7. 手动补齐历史日K（验证响应契约与结构化 result，杜绝 ResponseValidationError 500）
+            async def _fake_hydrate(batch_size: int = 60) -> int:
+                return min(3, batch_size)
+
+            monkeypatch.setattr(container.market_sync, "hydrate_lake_batch", _fake_hydrate)
+            r_hyd = await client.post("/api/v1/system/lake-hydrate", params={"batch_size": 20})
+            assert r_hyd.status_code == 200, r_hyd.text
+            hyd_body = r_hyd.json()
+            assert hyd_body["ok"] is True
+            assert hyd_body["result"] == {"hydrated_count": 3, "batch_size": 20}
+            assert "tables" in hyd_body["health"]
     finally:
         await container.shutdown()

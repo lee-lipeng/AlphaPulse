@@ -19,12 +19,12 @@ export function renderDataLake(state: NonNullable<ReturnType<typeof useSettingsP
     title={
       <span className="inline-flex items-center gap-1.5">
         <Database className="h-3.5 w-3.5 text-accent" />
-        本地 DuckDB 数据湖健康体检与一键补齐
+        本地行情数据库体检与一键补齐
       </span>
     }
     meta={
       lakeHealth
-        ? `成熟日线池(≥120日) ${lakeHealth.mature_symbols_120d} / ${lakeHealth.total_symbols} 只 (${lakeHealth.mature_ratio_pct.toFixed(1)}%)`
+        ? `完整日K覆盖(≥120日) ${lakeHealth.mature_symbols_120d} / ${lakeHealth.total_symbols} 只 (${lakeHealth.mature_ratio_pct.toFixed(1)}%)`
         : "检查中..."
     }
     actions={
@@ -33,22 +33,25 @@ export function renderDataLake(state: NonNullable<ReturnType<typeof useSettingsP
           size="sm"
           loading={busyAction === "lake-eod"}
           onClick={() => void handleLakeAction("eod")}
+          title="将今日全市场 5,300+ 只股票收盘价、涨跌幅与主力资金同步至本地数据库"
         >
-          全市场 EOD 落湖
+          同步今日收盘快照
         </Button>
         <Button
           size="sm"
           loading={busyAction === "lake-hydrate"}
           onClick={() => void handleLakeAction("hydrate")}
+          title="为历史日K线不足 120 天的个股批量下载近一年日线，用于支撑选股、回测和均线计算（每次最多 80 只）"
         >
-          日线水合补齐(+80只)
+          补齐历史日K (+80只)
         </Button>
         <Button
           size="sm"
           loading={busyAction === "lake-options"}
           onClick={() => void handleLakeAction("options")}
+          title="回补近 15 个交易日的 ETF 期权统计与中金所股指期货机构持仓"
         >
-          期权/中金所回补15日
+          补齐期权/期指(15日)
         </Button>
       </div>
     }
@@ -57,7 +60,7 @@ export function renderDataLake(state: NonNullable<ReturnType<typeof useSettingsP
       <div className="space-y-3 p-3.5 text-xs">
         <div className="space-y-1">
           <div className="flex items-center justify-between text-2xs text-muted">
-            <span>120 日成熟历史日线覆盖度（支撑选股回测与组合实验）</span>
+            <span>近一年历史日K覆盖进度（满 120 个交易日即可参与选股与策略回测）</span>
             <span className="num font-semibold text-fg-strong">
               {lakeHealth.mature_symbols_120d} / {lakeHealth.total_symbols} ({lakeHealth.mature_ratio_pct.toFixed(1)}%)
             </span>

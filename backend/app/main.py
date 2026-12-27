@@ -281,13 +281,20 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-        """生产环境统一兜底未捕获异常，记录服务端日志并避免向客户端泄露内部堆栈。"""
+        """生产环境统一兜底未捕获异常，记录服务端日志并附带合法 CORS 头避免桌面端退化为 Failed to fetch。"""
         req_id = getattr(request.state, "request_id", "")
         logger.exception(f"未捕获服务端异常 [{request.method} {request.url.path}]: {exc}")
         detail = str(exc) if (settings.debug or settings.env != "production") else "服务内部错误，请查看服务端日志"
+        headers: dict[str, str] = {}
+        origin = request.headers.get("origin")
+        if origin and origin in settings.cors_origins:
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Access-Control-Allow-Credentials"] = "true"
+            headers["Vary"] = "Origin"
         return SanitizedJSONResponse(
             status_code=500,
             content={"ok": False, "code": "INTERNAL_ERROR", "detail": detail, "request_id": req_id},
+            headers=headers,
         )
 
     api_prefix = "/api/v1"

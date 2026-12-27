@@ -110,20 +110,34 @@ export function useSettingsPageState() {
     setBusyAction(`lake-${kind}`);
     try {
       if (kind === "hydrate") {
-        await api.triggerLakeHydrate(80);
-        toast.ok("已触发一批 80 只活跃股历史日线水合补齐");
+        const res = await api.triggerLakeHydrate(80);
+        const count = Number(res.result?.hydrated_count ?? 0);
+        const ratio = res.health?.mature_ratio_pct;
+        if (count > 0) {
+          toast.ok(
+            `历史日K补齐完成：本批新增补齐 ${count} 只股票${
+              ratio != null ? `（完整覆盖度 ${ratio.toFixed(1)}%）` : ""
+            }`
+          );
+        } else {
+          toast.info(
+            `本批暂无更多待补齐股票${
+              ratio != null ? `（当前完整日K覆盖度已达 ${ratio.toFixed(1)}%，剩余多为次新股）` : ""
+            }`
+          );
+        }
       } else if (kind === "eod") {
         await api.triggerLakeSyncEod();
-        toast.ok("全市场当日 EOD 快照与主力资金落湖完成");
+        toast.ok("今日全市场收盘快照与主力资金同步完成");
       } else {
         const res = await api.syncOptionsData(15);
         toast.ok(
-          `15日衍生品回补完成：期权 ${res.option_stats_rows} 条 · 中金所 ${res.cffex_position_rows} 条`
+          `近15日期权/期指补齐完成：期权 ${res.option_stats_rows} 条 · 中金所 ${res.cffex_position_rows} 条`
         );
       }
       await Promise.all([lakeHealthQuery.refetch(), healthQuery.refetch()]);
     } catch (err) {
-      toast.error((err as Error).message || "数据湖同步任务失败");
+      toast.error((err as Error).message || "本地行情库补齐任务失败");
     } finally {
       setBusyAction("");
     }
