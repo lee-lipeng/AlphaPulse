@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from app.api.sse_utils import safe_json_dumps
 from app.container import get_container
 from app.providers.macro.base import MACRO_SERIES_CATALOG
+from app.schemas import global_macro as responses
 
 router = APIRouter(prefix="/global-macro", tags=["全球宏观经济分析"])
 
@@ -63,7 +64,7 @@ class MacroBlackSwanCheckRequest(BaseModel):
     force: bool = Field(default=False, description="是否忽略冷却期强制推送")
 
 
-@router.get("/overview")
+@router.get("/overview", response_model=responses.GetGlobalMacroOverviewResponse, response_model_exclude_unset=True)
 async def get_global_macro_overview(
     include_live_anchors: bool = Query(default=True, description="是否包含实时全球股指/汇率/大宗锚点"),
 ) -> dict[str, Any]:
@@ -74,7 +75,7 @@ async def get_global_macro_overview(
     )
 
 
-@router.get("/catalog")
+@router.get("/catalog", response_model=responses.ListGlobalMacroCatalogResponse, response_model_exclude_unset=True)
 async def list_global_macro_catalog() -> dict[str, Any]:
     """返回全球宏观标准指标目录、量纲与国内无代理直连可用性标识。"""
     items = [
@@ -93,7 +94,7 @@ async def list_global_macro_catalog() -> dict[str, Any]:
     return {"count": len(items), "items": items}
 
 
-@router.get("/series/{series_id}")
+@router.get("/series/{series_id}", response_model=responses.GetGlobalMacroSeriesResponse, response_model_exclude_unset=True)
 async def get_global_macro_series(
     series_id: str,
     limit: int = Query(default=500, ge=10, le=5000),
@@ -103,7 +104,7 @@ async def get_global_macro_series(
     return await get_container().global_macro_engine.get_series_history(clean_id, limit=limit)
 
 
-@router.get("/calendar")
+@router.get("/calendar", response_model=responses.GetGlobalMacroCalendarResponse, response_model_exclude_unset=True)
 async def get_global_macro_calendar(
     limit: int = Query(default=80, ge=10, le=300),
 ) -> dict[str, Any]:
@@ -113,7 +114,7 @@ async def get_global_macro_calendar(
     return {"count": len(items), "items": items}
 
 
-@router.get("/cot")
+@router.get("/cot", response_model=responses.GetGlobalMacroCotResponse, response_model_exclude_unset=True)
 async def get_global_macro_cot() -> dict[str, Any]:
     """读取 11 大全球宏观期货最新一期 CFTC COT 聪明钱持仓与拥挤度。"""
     ov = await get_container().global_macro_engine.get_overview(
@@ -129,7 +130,7 @@ async def get_global_macro_cot() -> dict[str, Any]:
     }
 
 
-@router.get("/cot/{market_code}")
+@router.get("/cot/{market_code}", response_model=responses.GetGlobalMacroCotHistoryResponse, response_model_exclude_unset=True)
 async def get_global_macro_cot_history(
     market_code: str,
     limit: int = Query(default=156, ge=10, le=520),
@@ -138,7 +139,7 @@ async def get_global_macro_cot_history(
     return await get_container().global_macro_engine.get_cot_detail(market_code.strip(), limit=limit)
 
 
-@router.get("/fedwatch")
+@router.get("/fedwatch", response_model=responses.GetGlobalMacroFedwatchResponse, response_model_exclude_unset=True)
 async def get_global_macro_fedwatch() -> dict[str, Any]:
     """获取自研免密 FedWatch 美联储隐含利率路径与 7D/30D 鹰鸽再定价偏移。"""
     ov = await get_container().global_macro_engine.get_overview(
@@ -151,7 +152,7 @@ async def get_global_macro_fedwatch() -> dict[str, Any]:
     }
 
 
-@router.post("/sync")
+@router.post("/sync", response_model=responses.SyncGlobalMacroResponse, response_model_exclude_unset=True)
 async def sync_global_macro(req: GlobalMacroSyncRequest) -> dict[str, Any]:
     """手动触发全球宏观数据湖增量同步（国内免代理底座 + 海外官方源）。"""
     return await get_container().global_macro_engine.sync_data(
@@ -160,13 +161,13 @@ async def sync_global_macro(req: GlobalMacroSyncRequest) -> dict[str, Any]:
     )
 
 
-@router.get("/network-config")
+@router.get("/network-config", response_model=responses.GetGlobalMacroNetworkConfigResponse, response_model_exclude_unset=True)
 async def get_global_macro_network_config() -> dict[str, Any]:
     """读取全球宏观网络策略与脱敏配置（默认无代理直连优先）。"""
     return get_container().global_macro_engine.get_network_config_masked()
 
 
-@router.put("/network-config")
+@router.put("/network-config", response_model=responses.UpdateGlobalMacroNetworkConfigResponse, response_model_exclude_unset=True)
 async def update_global_macro_network_config(req: GlobalMacroNetworkConfigRequest) -> dict[str, Any]:
     """加密保存可选海外宏观代理或 FRED Key 并热生效（绝不影响国内行情池）。"""
     try:
@@ -178,7 +179,7 @@ async def update_global_macro_network_config(req: GlobalMacroNetworkConfigReques
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/alerts/check")
+@router.post("/alerts/check", response_model=responses.CheckGlobalMacroBlackSwanAlertsResponse, response_model_exclude_unset=True)
 async def check_global_macro_black_swan_alerts(req: MacroBlackSwanCheckRequest) -> dict[str, Any]:
     """执行 6 项全球宏观黑天鹅红线巡检，可选通过社交推送通道立即告警。"""
     c = get_container()
@@ -211,7 +212,7 @@ async def stream_global_macro_ic_debate(req: MacroICDebateRequest) -> StreamingR
     )
 
 
-@router.get("/ic-debate/reports")
+@router.get("/ic-debate/reports", response_model=responses.ListGlobalMacroIcReportsResponse, response_model_exclude_unset=True)
 async def list_global_macro_ic_reports(
     limit: int = Query(default=20, ge=1, le=60),
 ) -> dict[str, Any]:
@@ -220,7 +221,7 @@ async def list_global_macro_ic_reports(
     return {"count": len(items), "items": items}
 
 
-@router.get("/ic-debate/reports/{report_id}")
+@router.get("/ic-debate/reports/{report_id}", response_model=responses.GetGlobalMacroIcReportResponse, response_model_exclude_unset=True)
 async def get_global_macro_ic_report(report_id: int) -> dict[str, Any]:
     """读取单篇已归档全球宏观 AI 投委会完整 7 节点策略纪要。"""
     item = await get_container().macro_ic_service.get_archived_report(report_id)
@@ -229,7 +230,7 @@ async def get_global_macro_ic_report(report_id: int) -> dict[str, Any]:
     return item
 
 
-@router.delete("/ic-debate/reports/{report_id}")
+@router.delete("/ic-debate/reports/{report_id}", response_model=responses.DeleteGlobalMacroIcReportResponse, response_model_exclude_unset=True)
 async def delete_global_macro_ic_report(report_id: int) -> dict[str, Any]:
     """删除单篇已归档全球宏观 AI 投委会研报。"""
     ok = await get_container().macro_ic_service.delete_archived_report(report_id)

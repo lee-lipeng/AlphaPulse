@@ -21,6 +21,7 @@ from app.container import get_container
 from app.engines.market_insight import build_deep_market_insight
 from app.engines.short_term import ReviewUnavailableError
 from app.providers.router import AllProvidersFailedError
+from app.schemas import short_term as responses
 
 router = APIRouter(prefix="/short-term", tags=["短线盘中与情绪复盘"])
 
@@ -46,16 +47,71 @@ class ReviewAIStreamRequest(BaseModel):
 
 
 class JournalCreateRequest(BaseModel):
-    """新增个人交易日志 / 错题本请求体。"""
+    """新增个人交易日志 / 错题本请求体（拆分买点模式、情绪阶段与错因标签）。"""
 
     trade_date: str | None = None
     symbol: str = Field(..., min_length=1, max_length=16)
     name: str = ""
     direction: Literal["buy", "sell", "observe"] = "observe"
+    entry_pattern: str = Field(default="", max_length=48)
+    market_stage: str = Field(default="", max_length=32)
     mistake_tag: str = "严守纪律"
     pnl_pct: float | None = None
     reflection: str = ""
     next_plan: str = ""
+
+
+class JournalUpdateRequest(BaseModel):
+    """在线修订交易日志请求体。"""
+
+    direction: Literal["buy", "sell", "observe"] | None = None
+    entry_pattern: str | None = Field(default=None, max_length=48)
+    market_stage: str | None = Field(default=None, max_length=32)
+    mistake_tag: str | None = Field(default=None, max_length=64)
+    pnl_pct: float | None = None
+    reflection: str | None = None
+    next_plan: str | None = None
+
+
+class BattlePlanUpsertRequest(BaseModel):
+    """新增或覆盖盘前/盘中作战计划单请求体。"""
+
+    trade_date: str | None = None
+    symbol: str = Field(..., min_length=4, max_length=16)
+    name: str = ""
+    theme: str = ""
+    role: str = Field(default="核心前排", max_length=32)
+    auction_open_min_pct: float | None = None
+    auction_open_max_pct: float | None = None
+    auction_min_amount_wan: float | None = None
+    entry_trigger: str = Field(default="", max_length=160)
+    entry_price: float | None = None
+    stop_loss: float | None = None
+    target_price: float | None = None
+    position_pct: float | None = None
+    invalidation_rule: str = Field(default="", max_length=200)
+    status: Literal["pending", "auction_pass", "auction_fail", "triggered", "entered", "stopped", "abandoned"] = "pending"
+    notes: str = ""
+    sort_order: int = 0
+
+
+class BattlePlanPatchRequest(BaseModel):
+    """盘中行内局部修改作战计划单请求体。"""
+
+    role: str | None = None
+    theme: str | None = None
+    auction_open_min_pct: float | None = None
+    auction_open_max_pct: float | None = None
+    auction_min_amount_wan: float | None = None
+    entry_trigger: str | None = None
+    entry_price: float | None = None
+    stop_loss: float | None = None
+    target_price: float | None = None
+    position_pct: float | None = None
+    invalidation_rule: str | None = None
+    status: Literal["pending", "auction_pass", "auction_fail", "triggered", "entered", "stopped", "abandoned"] | None = None
+    notes: str | None = None
+    sort_order: int | None = None
 
 
 class LhbBranchLabelUpsertRequest(BaseModel):
@@ -74,7 +130,7 @@ class LhbBranchLabelUpsertRequest(BaseModel):
     note: str = Field("", max_length=180)
 
 
-@router.get("/auction")
+@router.get("/auction", response_model=responses.GetAuctionRadarResponse, response_model_exclude_unset=True)
 async def get_auction_radar() -> dict[str, Any]:
     """获取 09:15-09:20 试盘 vs 09:20-09:25 定盘集合竞价全景雷达。"""
     c = get_container()
@@ -84,7 +140,7 @@ async def get_auction_radar() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.get("/anomaly-capital")
+@router.get("/anomaly-capital", response_model=responses.GetAnomalyAndCapitalResponse, response_model_exclude_unset=True)
 async def get_anomaly_and_capital() -> dict[str, Any]:
     """获取盘中异动流、板块共振事件、主力资金流向与后北向时代宏观资金全景。"""
     c = get_container()
@@ -94,7 +150,7 @@ async def get_anomaly_and_capital() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.get("/sentiment-ladder")
+@router.get("/sentiment-ladder", response_model=responses.GetSentimentAndLadderResponse, response_model_exclude_unset=True)
 async def get_sentiment_and_ladder(
     exclude_st: bool = Query(True, description="是否默认剔除 ST/*ST 股不进入主板连板天梯"),
 ) -> dict[str, Any]:
@@ -106,7 +162,7 @@ async def get_sentiment_and_ladder(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.get("/review")
+@router.get("/review", response_model=responses.GetDailyReviewResponse, response_model_exclude_unset=True)
 async def get_daily_review(
     trade_date: str | None = Query(None, description="交易日 YYYY-MM-DD，默认最近交易日"),
 ) -> dict[str, Any]:
@@ -120,7 +176,35 @@ async def get_daily_review(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.get("/pre-market-plan")
+@router.post("/review/snapshot", response_model=responses.CaptureDailyReviewSnapshotResponse, response_model_exclude_unset=True)
+async def capture_daily_review_snapshot() -> dict[str, Any]:
+    """手动立即生成当日临时复盘快照（在 15:08 定时归档前提前抓取核心观察股分时、基因与复盘面板）。"""
+    c = get_container()
+    archived_bars = 0
+    replay_eng = getattr(c, "sentiment_replay_engine", None)
+    if replay_eng is not None:
+        try:
+            res_bars = await replay_eng.archive_eod_focus_1m_bars()
+            if isinstance(res_bars, dict):
+                archived_bars = int(res_bars.get("archived_symbols") or res_bars.get("saved") or 0)
+            await replay_eng.compute_and_persist_stock_genes()
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        review = await c.short_term_engine.get_daily_review(force_refresh=True)
+    except ReviewUnavailableError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {
+        "ok": True,
+        "trade_date": review.get("trade_date"),
+        "archived_focus_symbols": archived_bars,
+        "watch_pool_count": len(review.get("next_day_watch_pool") or []),
+    }
+
+
+@router.get("/pre-market-plan", response_model=responses.GetPreMarketPlanResponse, response_model_exclude_unset=True)
 async def get_pre_market_plan(
     trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD，默认当前有效交易日"),
 ) -> dict[str, Any]:
@@ -132,7 +216,7 @@ async def get_pre_market_plan(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.put("/review/note")
+@router.put("/review/note", response_model=responses.SaveDailyReviewNoteResponse, response_model_exclude_unset=True)
 async def save_daily_review_note(req: ReviewNoteSaveRequest) -> dict[str, Any]:
     """保存个人复盘笔记或 AI 复盘正文。"""
     c = get_container()
@@ -141,7 +225,7 @@ async def save_daily_review_note(req: ReviewNoteSaveRequest) -> dict[str, Any]:
     )
 
 
-@router.post("/review/push")
+@router.post("/review/push", response_model=responses.PushDailyReviewResponse, response_model_exclude_unset=True)
 async def push_daily_review(req: ReviewPushRequest | None = None) -> dict[str, Any]:
     """将指定交易日复盘摘要推送至已订阅的渠道，默认不包含个人笔记。"""
     c = get_container()
@@ -232,7 +316,7 @@ async def stream_ai_daily_review(req: ReviewAIStreamRequest) -> StreamingRespons
             "4. **明日条件推演剧本**：必须拆分为「转强确认剧本」与「走弱防守剧本」，明确写出明日早盘量能/关键均线/连板高标反馈的量化触发条件与仓位应对。"
         )
         try:
-            async for delta in c.llm_gateway.stream_stock_diagnosis(
+            async for delta in c.agent_runtime.stream_stock_diagnosis(
                 grounded_context=grounded_review,
                 user_question=question,
                 tier=req.tier,
@@ -259,14 +343,24 @@ async def stream_ai_daily_review(req: ReviewAIStreamRequest) -> StreamingRespons
     )
 
 
-@router.post("/journal")
+@router.post("/journal", response_model=responses.CreateJournalEntryResponse, response_model_exclude_unset=True)
 async def create_journal_entry(req: JournalCreateRequest) -> dict[str, Any]:
     """新增一条个人交易日志或错题本记录。"""
     c = get_container()
     return await c.short_term_engine.add_journal_entry(req.model_dump())
 
 
-@router.delete("/journal/{entry_id}")
+@router.put("/journal/{entry_id}", response_model=responses.UpdateJournalEntryResponse, response_model_exclude_unset=True)
+async def update_journal_entry(entry_id: int, req: JournalUpdateRequest) -> dict[str, Any]:
+    """在线修订个人交易日志（补录平仓盈亏、买点模式、情绪阶段与复盘反思）。"""
+    c = get_container()
+    res = await c.short_term_engine.update_journal_entry(entry_id, req.model_dump(exclude_unset=True))
+    if res is None:
+        raise HTTPException(status_code=404, detail="未找到该交易日志记录")
+    return res
+
+
+@router.delete("/journal/{entry_id}", response_model=responses.RemoveJournalEntryResponse, response_model_exclude_unset=True)
 async def remove_journal_entry(entry_id: int) -> dict[str, Any]:
     """删除一条个人交易日志记录。"""
     c = get_container()
@@ -276,7 +370,70 @@ async def remove_journal_entry(entry_id: int) -> dict[str, Any]:
     return {"deleted": True, "id": entry_id}
 
 
-@router.get("/post-replay")
+@router.get("/battle-plan", response_model=responses.ListDailyBattlePlanResponse, response_model_exclude_unset=True)
+async def list_daily_battle_plan(
+    trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD，默认今日"),
+) -> dict[str, Any]:
+    """读取盘前/盘中可交互作战计划单（自动融合实时行情与竞价状态提示）。"""
+    return await get_container().short_term_engine.list_battle_plan(trade_date)
+
+
+@router.post("/battle-plan", response_model=responses.UpsertDailyBattlePlanResponse, response_model_exclude_unset=True)
+async def upsert_daily_battle_plan(req: BattlePlanUpsertRequest) -> dict[str, Any]:
+    """新增或覆盖一条盘前/盘中作战计划单记录（可由盘后深度复盘/连板天梯一键写入）。"""
+    try:
+        return await get_container().short_term_engine.upsert_battle_plan_item(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.patch("/battle-plan/{item_id}", response_model=responses.PatchDailyBattlePlanResponse, response_model_exclude_unset=True)
+async def patch_daily_battle_plan(item_id: int, req: BattlePlanPatchRequest) -> dict[str, Any]:
+    """行内实时修改作战计划单的竞价区间、买点、止损、止盈或流转状态。"""
+    res = await get_container().short_term_engine.patch_battle_plan_item(
+        item_id, req.model_dump(exclude_unset=True)
+    )
+    if res is None:
+        raise HTTPException(status_code=404, detail="未找到该作战计划记录")
+    return res
+
+
+@router.delete("/battle-plan/{item_id}", response_model=responses.DeleteDailyBattlePlanResponse, response_model_exclude_unset=True)
+async def delete_daily_battle_plan(item_id: int) -> dict[str, Any]:
+    """删除一条作战计划单记录。"""
+    ok = await get_container().short_term_engine.delete_battle_plan_item(item_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到该作战计划记录")
+    return {"deleted": True, "id": item_id}
+
+
+@router.get("/redline-sandbox/{symbol}", response_model=responses.GetAbnormalRedlineSandboxResponse, response_model_exclude_unset=True)
+async def get_abnormal_redline_sandbox(
+    symbol: str,
+    hypothetical_bench_pct: float = Query(0.0, ge=-10.0, le=10.0, description="假设未来基准指数每日涨跌幅(%)"),
+) -> dict[str, Any]:
+    """精准「压异动」未来 5 日滚动基数沙盘推演器（按官方 399107/399102/000002/000688 基准精算）。"""
+    try:
+        return await get_container().short_term_engine.compute_abnormal_fluctuation_sandbox(
+            symbol, hypothetical_bench_pct=hypothetical_bench_pct
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/auction-curve/{symbol}", response_model=responses.GetStockAuctionCurveResponse, response_model_exclude_unset=True)
+async def get_stock_auction_curve(
+    symbol: str,
+    trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD"),
+) -> dict[str, Any]:
+    """获取单只标的 09:15–09:25 竞价微结构分秒曲线、9:20 鬼门关撤单率与最后 30 秒抢筹/砸盘差。"""
+    try:
+        return await get_container().short_term_engine.get_auction_curve(symbol, trade_date_str=trade_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/post-replay", response_model=responses.GetPostMarketReplayResponse, response_model_exclude_unset=True)
 async def get_post_market_replay(
     trade_date: str | None = Query(None, description="交易日 YYYY-MM-DD，默认当前有效交易日"),
     concept: str = Query("", description="可选：指定分时联动回放的主线概念名称"),
@@ -291,7 +448,7 @@ async def get_post_market_replay(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.post("/post-replay/archive-1m")
+@router.post("/post-replay/archive-1m", response_model=responses.TriggerEodFocus1MArchiveResponse, response_model_exclude_unset=True)
 async def trigger_eod_focus_1m_archive(
     trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD"),
 ) -> dict[str, Any]:
@@ -302,7 +459,7 @@ async def trigger_eod_focus_1m_archive(
     return {"archive": bars_res, "genes": gene_res}
 
 
-@router.get("/hot-rank")
+@router.get("/hot-rank", response_model=responses.GetHotRankSnapshotResponse, response_model_exclude_unset=True)
 async def get_hot_rank_snapshot(
     trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD"),
     limit: int = Query(50, ge=10, le=100, description="返回人气榜数量"),
@@ -322,7 +479,7 @@ async def get_hot_rank_snapshot(
     return {"items": rows, "surges": surges, "count": len(rows)}
 
 
-@router.get("/lhb-seats")
+@router.get("/lhb-seats", response_model=responses.GetLhbSeatProfilesResponse, response_model_exclude_unset=True)
 async def get_lhb_seat_profiles(
     trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD"),
 ) -> dict[str, Any]:
@@ -344,7 +501,7 @@ async def get_lhb_seat_profiles(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.get("/lhb-branches/stats")
+@router.get("/lhb-branches/stats", response_model=responses.GetLhbBranchStatsResponse, response_model_exclude_unset=True)
 async def get_lhb_branch_stats(
     limit: int = Query(80, ge=10, le=300, description="返回活跃营业部数量"),
 ) -> dict[str, Any]:
@@ -354,7 +511,7 @@ async def get_lhb_branch_stats(
     return {"count": len(items), "items": items}
 
 
-@router.post("/lhb-branches/sync")
+@router.post("/lhb-branches/sync", response_model=responses.SyncLhbBranchStatsResponse, response_model_exclude_unset=True)
 async def sync_lhb_branch_stats(
     period: Literal["近一月", "近三月", "近六月", "近一年"] = Query("近一月"),
 ) -> dict[str, Any]:
@@ -363,7 +520,7 @@ async def sync_lhb_branch_stats(
     return await c.sentiment_replay_engine.sync_active_branch_stats(period=period)
 
 
-@router.get("/lhb-branches/labels")
+@router.get("/lhb-branches/labels", response_model=responses.ListLhbBranchLabelsResponse, response_model_exclude_unset=True)
 async def list_lhb_branch_labels() -> dict[str, Any]:
     """列出可在线编辑的龙虎榜席位标签映射库（替代静态硬编码）。"""
     c = get_container()
@@ -371,7 +528,7 @@ async def list_lhb_branch_labels() -> dict[str, Any]:
     return {"count": len(items), "items": items}
 
 
-@router.post("/lhb-branches/labels")
+@router.post("/lhb-branches/labels", response_model=responses.UpsertLhbBranchLabelResponse, response_model_exclude_unset=True)
 async def upsert_lhb_branch_label(req: LhbBranchLabelUpsertRequest) -> dict[str, Any]:
     """在线新增或修改任意新晋游资/换马甲/量化席位标签，保存后实时生效。"""
     c = get_container()
@@ -383,7 +540,7 @@ async def upsert_lhb_branch_label(req: LhbBranchLabelUpsertRequest) -> dict[str,
     )
 
 
-@router.delete("/lhb-branches/labels/{label_id}")
+@router.delete("/lhb-branches/labels/{label_id}", response_model=responses.DeleteLhbBranchLabelResponse, response_model_exclude_unset=True)
 async def delete_lhb_branch_label(label_id: int) -> dict[str, Any]:
     """删除一条龙虎榜席位自定义标签。"""
     c = get_container()

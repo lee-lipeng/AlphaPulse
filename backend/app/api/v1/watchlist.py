@@ -17,6 +17,7 @@ from app.container import get_container
 from app.core.symbol import CORE_INDICES, Exchange, normalize_symbol
 from app.engines.market_sync import MAINSTREAM_ETFS
 from app.engines.short_term import UNIVERSE_NAME_MAP
+from app.schemas import watchlist as responses
 from app.storage.db import to_pinyin_abbr
 from app.storage.models import Security, WatchlistItem
 from app.tools.facade import query_watchlist
@@ -37,13 +38,13 @@ class WatchlistAddRequest(BaseModel):
     alert_below: float | None = None
 
 
-@router.get("")
+@router.get("", response_model=responses.ListWatchlistResponse, response_model_exclude_unset=True)
 async def list_watchlist() -> dict[str, Any]:
     """获取全部自选股并自动聚合最新实时盘口快照。"""
     return await query_watchlist(get_container())
 
 
-@router.post("")
+@router.post("", response_model=responses.AddWatchlistItemResponse, response_model_exclude_unset=True)
 async def add_watchlist_item(req: WatchlistAddRequest) -> dict[str, Any]:
     """添加标的至指定自选分组。"""
     c = get_container()
@@ -53,6 +54,41 @@ async def add_watchlist_item(req: WatchlistAddRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     clean_group = req.group_name.strip() or "核心观察"
+    sec_name = req.name.strip()
+    async with c.db.read_session() as sess:
+        exists = await sess.scalar(
+            select(WatchlistItem).where(
+                WatchlistItem.symbol == norm.standard,
+                WatchlistItem.group_name == clean_group,
+            )
+        )
+        if exists:
+            raise HTTPException(status_code=409, detail=f"{norm.standard} 已在分组 [{clean_group}] 中")
+
+        if not sec_name or sec_name.upper() == norm.standard.upper() or sec_name.isdigit():
+            sec = await sess.scalar(select(Security).where(Security.symbol == norm.standard))
+            sec_name = (
+                (sec.name if sec and sec.name and sec.name.upper() != norm.standard.upper() else "")
+                or _ETF_NAME_MAP.get(norm.standard, "")
+                or UNIVERSE_NAME_MAP.get(norm.standard, "")
+                or CORE_INDICES.get(norm.standard, "")
+            )
+
+    # FIX-08：若本地证券目录仍未命中真实中文名（例如冷门 ETF），在无 DB 会话状态下调用外网行情回填名称
+    fetched_sec_name = ""
+    if not sec_name or sec_name.upper() == norm.standard.upper() or sec_name.isdigit():
+        try:
+            quotes, _ = await c.data_router.fetch_spot_quotes([norm.standard])
+            if quotes:
+                q_nm = (quotes[0].name or "").strip()
+                if q_nm and q_nm.upper() != norm.standard.upper() and not q_nm.isdigit():
+                    sec_name = q_nm
+                    fetched_sec_name = q_nm
+        except Exception:  # noqa: BLE001
+            pass
+    if not sec_name:
+        sec_name = norm.standard
+
     async with c.db.session() as sess:
         exists = await sess.scalar(
             select(WatchlistItem).where(
@@ -63,48 +99,27 @@ async def add_watchlist_item(req: WatchlistAddRequest) -> dict[str, Any]:
         if exists:
             raise HTTPException(status_code=409, detail=f"{norm.standard} 已在分组 [{clean_group}] 中")
 
-        sec_name = req.name.strip()
-        if not sec_name or sec_name.upper() == norm.standard.upper() or sec_name.isdigit():
-            sec = await sess.scalar(select(Security).where(Security.symbol == norm.standard))
-            sec_name = (
-                (sec.name if sec and sec.name and sec.name.upper() != norm.standard.upper() else "")
-                or _ETF_NAME_MAP.get(norm.standard, "")
-                or UNIVERSE_NAME_MAP.get(norm.standard, "")
-                or CORE_INDICES.get(norm.standard, "")
+        if fetched_sec_name:
+            sec_row = await sess.scalar(
+                select(Security).where(Security.symbol == norm.standard)
             )
-
-        # FIX-08：若本地证券目录仍未命中真实中文名（例如冷门 ETF），实时调用行情接口回填名称并写入 Security 表
-        if not sec_name or sec_name.upper() == norm.standard.upper() or sec_name.isdigit():
-            try:
-                quotes, _ = await c.data_router.fetch_spot_quotes([norm.standard])
-                if quotes:
-                    q_nm = (quotes[0].name or "").strip()
-                    if q_nm and q_nm.upper() != norm.standard.upper() and not q_nm.isdigit():
-                        sec_name = q_nm
-                        sec_row = await sess.scalar(
-                            select(Security).where(Security.symbol == norm.standard)
-                        )
-                        if sec_row is None:
-                            sess.add(
-                                Security(
-                                    symbol=norm.standard,
-                                    code=norm.code,
-                                    name=sec_name,
-                                    pinyin_abbr=to_pinyin_abbr(sec_name),
-                                    exchange=norm.exchange.value,
-                                    board=norm.board.value,
-                                    industry="场内ETF" if norm.board.value == "etf" else "",
-                                    is_st="ST" in sec_name.upper(),
-                                    is_index=norm.is_index,
-                                )
-                            )
-                        else:
-                            sec_row.name = sec_name
-                            sec_row.pinyin_abbr = to_pinyin_abbr(sec_name)
-            except Exception:  # noqa: BLE001
-                pass
-        if not sec_name:
-            sec_name = norm.standard
+            if sec_row is None:
+                sess.add(
+                    Security(
+                        symbol=norm.standard,
+                        code=norm.code,
+                        name=fetched_sec_name,
+                        pinyin_abbr=to_pinyin_abbr(fetched_sec_name),
+                        exchange=norm.exchange.value,
+                        board=norm.board.value,
+                        industry="场内ETF" if norm.board.value == "etf" else "",
+                        is_st="ST" in fetched_sec_name.upper(),
+                        is_index=norm.is_index,
+                    )
+                )
+            else:
+                sec_row.name = fetched_sec_name
+                sec_row.pinyin_abbr = to_pinyin_abbr(fetched_sec_name)
 
         item = WatchlistItem(
             symbol=norm.standard,
@@ -126,7 +141,64 @@ class WatchlistAlertsPatch(BaseModel):
     alert_below: float | None = None
 
 
-@router.patch("/{item_id}/alerts")
+class WatchlistItemPatch(BaseModel):
+    """原地修改自选股分组、备注、排序权重或上下预警价（超短线实时盯盘改组/记计划）。"""
+
+    group_name: str | None = Field(default=None, max_length=32)
+    note: str | None = Field(default=None, max_length=255)
+    sort_order: int | None = None
+    alert_above: float | None = None
+    alert_below: float | None = None
+    clear_alert_above: bool = False
+    clear_alert_below: bool = False
+
+
+@router.patch("/{item_id}", response_model=responses.UpdateWatchlistItemResponse, response_model_exclude_unset=True)
+async def update_watchlist_item(item_id: int, req: WatchlistItemPatch) -> dict[str, Any]:
+    """原地修改自选股分组、备注、排序与价格预警线（无需删了重加）。"""
+    c = get_container()
+    async with c.db.session() as sess:
+        item = await sess.scalar(select(WatchlistItem).where(WatchlistItem.id == item_id))
+        if item is None:
+            raise HTTPException(status_code=404, detail="未找到该自选记录")
+        if req.group_name is not None:
+            new_grp = req.group_name.strip() or "核心观察"
+            if new_grp != item.group_name:
+                dup = await sess.scalar(
+                    select(WatchlistItem).where(
+                        WatchlistItem.symbol == item.symbol,
+                        WatchlistItem.group_name == new_grp,
+                        WatchlistItem.id != item.id,
+                    )
+                )
+                if dup is not None:
+                    raise HTTPException(status_code=409, detail=f"{item.symbol} 已在分组 [{new_grp}] 中")
+                item.group_name = new_grp
+        if req.note is not None:
+            item.note = req.note.strip()[:255]
+        if req.sort_order is not None:
+            item.sort_order = int(req.sort_order)
+        if req.clear_alert_above:
+            item.alert_above = None
+        elif req.alert_above is not None:
+            item.alert_above = float(req.alert_above) if req.alert_above > 0 else None
+        if req.clear_alert_below:
+            item.alert_below = None
+        elif req.alert_below is not None:
+            item.alert_below = float(req.alert_below) if req.alert_below > 0 else None
+        return {
+            "updated": True,
+            "id": item.id,
+            "symbol": item.symbol,
+            "group_name": item.group_name,
+            "note": item.note,
+            "sort_order": item.sort_order,
+            "alert_above": item.alert_above,
+            "alert_below": item.alert_below,
+        }
+
+
+@router.patch("/{item_id}/alerts", response_model=responses.UpdateWatchlistAlertsResponse, response_model_exclude_unset=True)
 async def update_watchlist_alerts(item_id: int, req: WatchlistAlertsPatch) -> dict[str, Any]:
     """设置或清除指定自选股的盘中突破/止损价格预警线。"""
     c = get_container()
@@ -240,7 +312,7 @@ def format_watchlist_export(items: list[WatchlistItem], fmt: str) -> tuple[str, 
     return "\ufeff" + buf.getvalue(), "text/csv; charset=utf-8", "alphapulse_watchlist.csv"
 
 
-@router.post("/import")
+@router.post("/import", response_model=responses.ImportWatchlistBatchResponse, response_model_exclude_unset=True)
 async def import_watchlist_batch(req: WatchlistImportRequest) -> dict[str, Any]:
     """批量导入通达信 .ebk / 同花顺文本 / 自由粘贴代码到指定自选分组。"""
     text = (req.raw_text or "").strip()
@@ -327,7 +399,7 @@ async def export_watchlist_file(
     )
 
 
-@router.delete("/{item_id}")
+@router.delete("/{item_id}", response_model=responses.RemoveWatchlistItemResponse, response_model_exclude_unset=True)
 async def remove_watchlist_item(item_id: int) -> dict[str, Any]:
     """从自选池移除指定记录。"""
     c = get_container()

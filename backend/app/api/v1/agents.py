@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.api.sse_utils import safe_json_dumps
 from app.container import get_container
+from app.schemas import agents as responses
 
 router = APIRouter(prefix="/agents", tags=["Phase4 多智能体投研与 Copilot"])
 
@@ -72,7 +73,7 @@ async def stream_multi_agent_debate(req: DebateStreamRequest) -> StreamingRespon
     )
 
 
-@router.get("/reports")
+@router.get("/reports", response_model=responses.ListArchivedReportsResponse, response_model_exclude_unset=True)
 async def list_archived_reports(
     symbol: str = Query("", description="按证券代码过滤（可选）"),
     limit: int = Query(20, ge=1, le=60),
@@ -84,16 +85,18 @@ async def list_archived_reports(
     return {"items": items, "calibration": calibration}
 
 
-@router.post("/reports/backfill")
-async def trigger_reports_backfill() -> dict[str, Any]:
-    """手动触发历史 AI 辩论研报 T+3/T+5/T+10 真实收益回填并返回最新校准统计。"""
+@router.post("/reports/backfill", response_model=responses.TriggerReportsBackfillResponse, response_model_exclude_unset=True)
+async def trigger_reports_backfill(
+    force: bool = Query(default=True, description="是否按统一复权口径重算校验全部历史归档研报"),
+) -> dict[str, Any]:
+    """手动触发历史 AI 辩论研报 T+3/T+5/T+10 真实收益回填与复权口径校准重算，返回最新统计。"""
     svc = get_container().agent_service
-    res = await svc.backfill_research_report_returns(limit=300)
+    res = await svc.backfill_research_report_returns(limit=300, force_recalculate=force)
     calibration = await svc.get_research_calibration_stats(limit=200)
     return {"ok": True, **res, "calibration": calibration}
 
 
-@router.post("/nl-screen")
+@router.post("/nl-screen", response_model=responses.ParseNlScreenResponse, response_model_exclude_unset=True)
 async def parse_nl_screen(req: NaturalLanguageScreenRequest) -> dict[str, Any]:
     """将中文自然语言选股需求编译为透明、可编辑的 ScreenerEngine JSON DSL。"""
     try:

@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any, ClassVar
 
 import httpx
+from loguru import logger
 
 from app.core.calendar import CN_TZ
 from app.core.http import shared_http_pool
@@ -185,16 +186,7 @@ def classify_etf_macro_alignment(
 
     # 跨境美股（513100 纳指 / 513500 标普）
     if asset_class == "跨境全球":
-        is_nasdaq = symbol == "513100.SH"
-        if quadrant_code == "goldilocks":
-            return "tailwind", "金发姑娘首选", "增长韧性叠加温和通胀最利好美股核心资产"
-        if is_nasdaq and (quadrant_code == "stagflation" or is_high_tips):
-            return "headwind", "高TIPS承压", "美债实际利率高企或滞胀环境直接压制长久期科技估值"
-        if dollar_smile_zone == "right_exceptionalism" and not is_nasdaq:
-            return "tailwind", "强美元虹吸", "美国例外论强美元期资金相对偏好美股大盘权重"
-        if quadrant_code == "deflation":
-            return "headwind", "衰退盈利逆风", "衰退周期警惕权益盈利下修风险"
-        return "neutral", "结构分化", "结合跨境溢价与趋势动量动态跟踪"
+        return _global_equity_alignment(symbol, quadrant_code, is_high_tips, dollar_smile_zone)
 
     # 跨境港股（513330 恒生互联）
     if asset_class == "跨境港股":
@@ -232,6 +224,19 @@ def classify_etf_macro_alignment(
     return "neutral", "中性均衡", "以本土政策与趋势动量主导"
 
 
+def _global_equity_alignment(symbol: str, quadrant_code: str, is_high_tips, dollar_smile_zone: str):
+    is_nasdaq = symbol == "513100.SH"
+    if quadrant_code == "goldilocks":
+        return "tailwind", "金发姑娘首选", "增长韧性叠加温和通胀最利好美股核心资产"
+    if is_nasdaq and (quadrant_code == "stagflation" or is_high_tips):
+        return "headwind", "高TIPS承压", "美债实际利率高企或滞胀环境直接压制长久期科技估值"
+    if dollar_smile_zone == "right_exceptionalism" and not is_nasdaq:
+        return "tailwind", "强美元虹吸", "美国例外论强美元期资金相对偏好美股大盘权重"
+    if quadrant_code == "deflation":
+        return "headwind", "衰退盈利逆风", "衰退周期警惕权益盈利下修风险"
+    return "neutral", "结构分化", "结合跨境溢价与趋势动量动态跟踪"
+
+
 def classify_etf_premium_risk(premium_pct: float | None) -> str:
     """根据真实场内溢价率判定跨境 ETF 溢价风险等级。"""
     if premium_pct is None:
@@ -245,7 +250,7 @@ def classify_etf_premium_risk(premium_pct: float | None) -> str:
     return "溢价合理"
 
 
-_NAV_TREND_RE = re.compile(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", re.S)
+_NAV_TREND_RE = re.compile(r"Data_netWorthTrend\s*=\s*(\[.*?\]);", re.DOTALL)
 
 
 async def _fetch_public_fund_nav(code6: str) -> tuple[float | None, str]:
@@ -275,8 +280,8 @@ async def _fetch_public_fund_nav(code6: str) -> tuple[float | None, str]:
                                 else ""
                             )
                             return round(v, 4), dt_str
-    except Exception:  # noqa: BLE001
-        pass
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, OverflowError, OSError) as exc:
+        logger.debug(f"ETF {code6} 历史净值不可用，尝试盘中估值 ({type(exc).__name__})")
 
     # 2. 回退天天基金盘中实时估值接口
     try:
@@ -295,8 +300,8 @@ async def _fetch_public_fund_nav(code6: str) -> tuple[float | None, str]:
                     v = float(val_raw)
                     if math.isfinite(v) and v > 0:
                         return round(v, 4), nav_date
-    except Exception:  # noqa: BLE001
-        pass
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, OverflowError, OSError) as exc:
+        logger.debug(f"ETF {code6} 盘中估值不可用 ({type(exc).__name__})")
     return None, ""
 
 
@@ -395,8 +400,8 @@ class EtfMomentumRotationTool(BaseDataTool):
                                 [float(b.low) for b in ordered],
                                 ordered[-1].trade_date.isoformat(),
                             )
-                    except Exception:  # noqa: BLE001
-                        pass
+                    except Exception as exc:  # noqa: BLE001 - 单源异常不应中断其余 ETF 计算
+                        logger.debug(f"ETF {sym} 日线补拉失败 ({type(exc).__name__})")
 
             await asyncio.gather(*(_fetch_missing(s) for s in missing_syms))
 
@@ -407,33 +412,11 @@ class EtfMomentumRotationTool(BaseDataTool):
                 quotes, _ = await asyncio.wait_for(router.fetch_spot_quotes(symbols), timeout=4.0)
                 for q in quotes or []:
                     spot_map[q.symbol] = q
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001 - 单源异常不应中断其余 ETF 计算
+                logger.debug(f"ETF 实时行情不可用 ({type(exc).__name__})")
 
         # 跨境 ETF 优先尝试官方实时 IOPV，再并发拉取东财官方最新单位净值补齐
-        cross_border_codes = [(sym, sym.split(".")[0]) for sym, _, _, is_cb in ALL_WEATHER_ETFS if is_cb]
-        nav_map: dict[str, tuple[float | None, str]] = {}
-        em_prov = router.get_provider("eastmoney") if (router is not None and hasattr(router, "get_provider")) else None
-        if em_prov is not None and hasattr(em_prov, "fetch_etf_iopv_batch"):
-            try:
-                iopv_batch = await asyncio.wait_for(
-                    em_prov.fetch_etf_iopv_batch([sym for sym, _ in cross_border_codes]),
-                    timeout=3.0,
-                )
-                for sym, info in (iopv_batch or {}).items():
-                    iv = info.get("iopv")
-                    prem_raw = info.get("premium_pct")
-                    # 仅当东财实时返回有效差异 IOPV 时采用，否则落到官方最新单位净值
-                    if iv and float(iv) > 0 and prem_raw is not None and abs(float(prem_raw)) > 1e-6:
-                        nav_map[sym] = (round(float(iv), 4), "实时IOPV")
-            except Exception:  # noqa: BLE001
-                pass
-
-        missing_nav = [(sym, code6) for sym, code6 in cross_border_codes if sym not in nav_map]
-        if missing_nav:
-            nav_results = await asyncio.gather(*(_fetch_public_fund_nav(code6) for _, code6 in missing_nav))
-            for (sym, _), res in zip(missing_nav, nav_results, strict=False):
-                nav_map[sym] = res
+        nav_map = await _cross_border_nav(router)
 
         # Phase 3: 读取全球宏观象限与 TIPS 实际利率，实现 Top-Down 宏观共振标注（严格亚秒级本地湖读取）
         macro_overlay: dict[str, Any] = {"available": False}
@@ -618,6 +601,41 @@ class EtfMomentumRotationTool(BaseDataTool):
 
     def summarize(self, result: dict[str, Any]) -> str:
         return f"全天候 ETF 动量轮动（{result.get('regime', '')}）：{result.get('allocation_hint', '')}"
+
+
+async def _cross_border_nav(router):
+    cross_border_codes = [
+        (sym, sym.split(".")[0]) for sym, _, _, is_cb in ALL_WEATHER_ETFS if is_cb
+    ]
+    nav_map: dict[str, tuple[float | None, str]] = {}
+    em_prov = (
+        router.get_provider("eastmoney")
+        if (router is not None and hasattr(router, "get_provider"))
+        else None
+    )
+    if em_prov is not None and hasattr(em_prov, "fetch_etf_iopv_batch"):
+        try:
+            iopv_batch = await asyncio.wait_for(
+                em_prov.fetch_etf_iopv_batch([sym for sym, _ in cross_border_codes]),
+                timeout=3.0,
+            )
+            for sym, info in (iopv_batch or {}).items():
+                iv = info.get("iopv")
+                prem_raw = info.get("premium_pct")
+                # 仅当东财实时返回有效差异 IOPV 时采用，否则落到官方最新单位净值
+                if iv and float(iv) > 0 and prem_raw is not None and abs(float(prem_raw)) > 1e-6:
+                    nav_map[sym] = (round(float(iv), 4), "实时IOPV")
+        except Exception as exc:  # noqa: BLE001 - 单源异常不应中断其余 ETF 计算
+            logger.debug(f"ETF 实时 IOPV 不可用，尝试公开净值 ({type(exc).__name__})")
+
+    missing_nav = [(sym, code6) for sym, code6 in cross_border_codes if sym not in nav_map]
+    if missing_nav:
+        nav_results = await asyncio.gather(
+            *(_fetch_public_fund_nav(code6) for _, code6 in missing_nav)
+        )
+        for (sym, _), res in zip(missing_nav, nav_results, strict=False):
+            nav_map[sym] = res
+    return nav_map
 
 
 def register(manager: PluginManager) -> None:

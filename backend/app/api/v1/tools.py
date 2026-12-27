@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from app.container import get_container
 from app.core.net_guard import check_external_api_key
+from app.schemas import tools as responses
 
 router = APIRouter(prefix="/tools", tags=["统一数据工具开放网关"])
 
@@ -56,7 +57,7 @@ class ToolBatchInvokeRequest(BaseModel):
     max_concurrency: int = Field(default=6, ge=1, le=12)
 
 
-@router.get("")
+@router.get("", response_model=responses.ListDataToolsResponse, response_model_exclude_unset=True)
 async def list_data_tools(
     category: str | None = Query(None, description="按分类过滤，如 market/stock/short_term/intraday/research/news/screener/portfolio/review/system/external"),
     page: str | None = Query(None, description="按页面 ID 或中文名称过滤，如 sentiment / 连板与情绪 / technical / 个股分析"),
@@ -73,15 +74,25 @@ async def list_data_tools(
     for it in all_items:
         cat = str(it["category"])
         cat_counts[cat] = cat_counts.get(cat, 0) + 1
+    runtime_stats = (
+        c.tool_registry.get_runtime_stats()
+        if hasattr(c.tool_registry, "get_runtime_stats")
+        else {}
+    )
     return {
         "count": len(items),
         "total_registered": len(all_items),
         "categories": cat_counts,
+        "gateway_runtime": {
+            "total_calls": runtime_stats.get("total_calls", 0),
+            "coalesced_calls": runtime_stats.get("coalesced_calls", 0),
+            "avg_duration_ms": runtime_stats.get("avg_duration_ms", 0.0),
+        },
         "items": items,
     }
 
 
-@router.get("/openai-schema")
+@router.get("/openai-schema", response_model=responses.ExportOpenaiToolsSchemaResponse, response_model_exclude_unset=True)
 async def export_openai_tools_schema(
     category: str | None = Query(None, description="可选按分类过滤"),
     page: str | None = Query(None, description="可选按页面过滤"),
@@ -101,7 +112,7 @@ async def export_openai_tools_schema(
     }
 
 
-@router.get("/pages")
+@router.get("/pages", response_model=responses.ListPageToolMappingsResponse, response_model_exclude_unset=True)
 async def list_page_tool_mappings(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
@@ -112,7 +123,7 @@ async def list_page_tool_mappings(
     return {"items": c.tool_registry.list_page_mappings()}
 
 
-@router.post("/batch")
+@router.post("/batch", response_model=responses.InvokeToolsBatchResponse, response_model_exclude_unset=True)
 async def invoke_tools_batch(
     req: ToolBatchInvokeRequest,
     authorization: str | None = Header(default=None),
@@ -121,6 +132,13 @@ async def invoke_tools_batch(
     """单次 HTTP 请求并发执行多个 AlphaPulse 数据工具（适用于外部系统聚合拉数与多维分析）。"""
     verify_external_api_key(authorization, x_api_key)
     c = get_container()
+    for item in req.calls:
+        defn = c.tool_registry.get_definition(item.tool)
+        if defn is not None and defn.access_level == "propose_mutation":
+            raise HTTPException(
+                status_code=403,
+                detail=f"安全边界拦截：开放 REST 网关不允许直接批量执行变更提案工具 [{item.tool}]，请在本地终端操作",
+            )
     results = await c.tool_registry.execute_batch(
         [item.model_dump() for item in req.calls],
         max_concurrency=req.max_concurrency,
@@ -134,7 +152,7 @@ async def invoke_tools_batch(
     }
 
 
-@router.post("/{tool_name}/invoke")
+@router.post("/{tool_name}/invoke", response_model=responses.InvokeSingleToolResponse, response_model_exclude_unset=True)
 async def invoke_single_tool(
     tool_name: str,
     req: ToolInvokeRequest,
@@ -144,8 +162,14 @@ async def invoke_single_tool(
     """通过开放 REST 接口直接调用任意单个 AlphaPulse 数据工具。"""
     verify_external_api_key(authorization, x_api_key)
     c = get_container()
-    if c.tool_registry.get_definition(tool_name) is None:
+    defn = c.tool_registry.get_definition(tool_name)
+    if defn is None:
         raise HTTPException(status_code=404, detail=f"未找到数据工具: {tool_name}")
+    if defn.access_level == "propose_mutation":
+        raise HTTPException(
+            status_code=403,
+            detail=f"安全边界拦截：开放 REST 网关不允许直接执行变更提案工具 [{tool_name}]，请在本地终端操作",
+        )
     res = await c.tool_registry.execute(
         tool_name,
         req.arguments,

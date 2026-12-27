@@ -43,8 +43,8 @@ def compute_market_breadth_from_lake(
     min_stocks_per_day: int = 2500,
 ) -> dict[str, Any]:
     """用 DuckDB 单条 SQL 窗口函数直接基于全市场日 K 线极速重算近 N 日市场宽度并落库（~0.3s 零外网依赖）。"""
-    with container.lake._lock:
-        valid_dates_rows = container.lake.conn.execute(
+    with container.lake.read_cursor() as conn:
+        valid_dates_rows = conn.execute(
             """
             SELECT trade_date
             FROM daily_bars
@@ -64,7 +64,7 @@ def compute_market_breadth_from_lake(
         # 往前预留约 400 个自然日用于准确计算 MA250
         preload_start = min_target - timedelta(days=430)
 
-        rows = container.lake.conn.execute(
+        rows = conn.execute(
             """
             WITH base AS (
                 SELECT
@@ -287,28 +287,46 @@ class AutoLakeSyncService:
             any_updated = False
 
             try:
-                # 1. 核心宽基指数日线追平
+                # 0. 若已配置同花顺扶摇，静默校准近一年官方休市节假日（不覆写跨年外推逻辑）
+                await self._refresh_holiday_calendar(now_cn)
+
+                # 1. 核心宽基指数日线追平（优先原生批量接口 1 次请求拉完，缺口回落单票并发）
                 if need_indices:
                     self._current_step = "同步核心指数日线"
-                    sem = asyncio.Semaphore(5)
+                    all_idx_syms = list(CORE_INDICES.keys())
+                    batch_synced: set[str] = set()
+                    try:
+                        batch_synced, _ = await self._c.market_sync.ensure_daily_bars_batch(
+                            all_idx_syms,
+                            lookback_days=120,
+                            is_index=True,
+                            adjust="none",
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(f"[自动入库] 批量指数日线跳过，回落单票拉取: {exc}")
 
-                    async def _sync_idx(sym: str) -> bool:
-                        async with sem:
-                            try:
-                                await self._c.market_sync.ensure_daily_bars(
-                                    sym,
-                                    lookback_days=120,
-                                    limit=90,
-                                    adjust="none",
-                                    force_refresh=True,
-                                )
-                                return True
-                            except Exception as exc:  # noqa: BLE001
-                                logger.debug(f"[自动入库] 指数日线同步跳过 [{sym}]: {exc}")
-                                return False
+                    rem_idx = [s for s in all_idx_syms if s not in batch_synced]
+                    ok_idx = len(batch_synced)
+                    if rem_idx:
+                        sem = asyncio.Semaphore(5)
 
-                    idx_res = await asyncio.gather(*(_sync_idx(s) for s in CORE_INDICES))
-                    ok_idx = sum(1 for x in idx_res if x)
+                        async def _sync_idx(sym: str) -> bool:
+                            async with sem:
+                                try:
+                                    await self._c.market_sync.ensure_daily_bars(
+                                        sym,
+                                        lookback_days=120,
+                                        limit=90,
+                                        adjust="none",
+                                        force_refresh=True,
+                                    )
+                                    return True
+                                except Exception as exc:  # noqa: BLE001
+                                    logger.debug(f"[自动入库] 指数日线同步跳过 [{sym}]: {exc}")
+                                    return False
+
+                        idx_res = await asyncio.gather(*(_sync_idx(s) for s in rem_idx))
+                        ok_idx += sum(1 for x in idx_res if x)
                     if ok_idx > 0:
                         actions.append(f"指数日线({ok_idx}只)")
                         any_updated = True
@@ -401,10 +419,19 @@ class AutoLakeSyncService:
                         logger.debug(f"[自动入库] 宏观 ERP 同步跳过: {exc}")
 
                 if any_updated:
-                    await self._c.cache.invalidate_prefix("market:deep_insight:")
-                    await self._c.cache.invalidate_prefix("trend:")
-                    await self._c.cache.invalidate_prefix("short_term:")
-                    await self._c.cache.invalidate_prefix("universe:")
+                    from app.core.cache_keys import CacheKeys
+                    from app.core.events import DomainTopics, make_domain_event
+
+                    await CacheKeys.invalidate_eod_domains(self._c.cache)
+                    ev_bus = getattr(self._c, "event_bus", None)
+                    if ev_bus is not None:
+                        await ev_bus.publish(
+                            make_domain_event(
+                                DomainTopics.LAKE_EOD_SYNCED,
+                                {"reason": reason, "actions": list(actions)},
+                                source="auto_sync",
+                            )
+                        )
 
                 self._last_sync_at = datetime.now(CN_TZ).strftime("%H:%M:%S")
                 self._last_actions = actions
@@ -416,3 +443,25 @@ class AutoLakeSyncService:
                 self._current_step = ""
 
         return await self.get_status()
+
+    async def _refresh_holiday_calendar(self, now_cn) -> None:
+        fuyao_prov = self._c.data_router.get_provider("fuyao")
+        if fuyao_prov is not None and hasattr(fuyao_prov, "fetch_trading_days"):
+            cal_flag_key = f"auto_sync:fuyao_calendar:{now_cn.date().isoformat()}"
+            if (await self._c.cache.get(cal_flag_key)) is None:
+                try:
+                    td_list = await asyncio.wait_for(fuyao_prov.fetch_trading_days(), timeout=4.0)
+                    if len(td_list) >= 100:
+                        td_set = set(td_list)
+                        min_d, max_d = td_list[0], td_list[-1]
+                        inferred_holidays: set[date] = set()
+                        cur_d = min_d
+                        while cur_d <= max_d:
+                            if cur_d.weekday() < 5 and cur_d not in td_set:
+                                inferred_holidays.add(cur_d)
+                            cur_d += timedelta(days=1)
+                        if inferred_holidays:
+                            trading_calendar.update_holidays(inferred_holidays)
+                        await self._c.cache.set(cal_flag_key, True, ttl_seconds=43200.0)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"[自动入库] 扶摇官方交易日历校准跳过: {exc}")

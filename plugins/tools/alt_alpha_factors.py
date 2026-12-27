@@ -39,7 +39,7 @@ def parse_holder_count_trend(rows: list[dict[str, Any]]) -> dict[str, Any]:
         cleaned.append(
             {
                 "end_date": str(r.get("END_DATE") or "")[:10],
-                "holder_num": int(round(n_val)),
+                "holder_num": round(n_val),
                 "change_pct": round(float(chg), 2) if chg is not None else None,
             }
         )

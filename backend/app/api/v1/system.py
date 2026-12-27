@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
@@ -15,8 +16,10 @@ from app.api.ws import get_ws_hub_stats
 from app.container import get_container
 from app.core.backup import export_encrypted_backup, restore_encrypted_backup
 from app.core.calendar import trading_calendar
+from app.core.config_center import RuntimeConfigBundle
 from app.core.net_guard import validate_outbound_url
 from app.core.plugin_manager import PluginCategory
+from app.schemas import system as responses
 from app.storage.models import ProviderConfig
 
 router = APIRouter(prefix="/system", tags=["系统与插件治理"])
@@ -51,11 +54,34 @@ class EncryptedBackupRestoreRequest(BaseModel):
     mode: str = Field(default="merge", pattern="^(merge|replace)$", description="merge=幂等合并 / replace=清空后全量还原")
 
 
-@router.get("/health")
+class SystemHealthResponse(BaseModel):
+    status: str
+    app: str
+    version: str
+    session: str
+    is_trading_day: bool
+    is_market_live: bool
+    lake_stats: dict[str, int]
+    llm_mode: str
+    llm_default_model: str | None
+    providers: list[dict[str, Any]]
+
+
+class RuntimeConfigResponse(BaseModel):
+    effective: RuntimeConfigBundle
+    overrides: dict[str, Any]
+    override_keys: list[str]
+
+
+class RuntimeConfigUpdateResponse(RuntimeConfigResponse):
+    ok: bool
+
+
+@router.get("/health", response_model=SystemHealthResponse)
 async def system_health() -> dict[str, Any]:
     """系统综合健康探针（O(1) 非阻塞缓存统计，供 Docker、前端状态栏与 Tauri 探测）。"""
     c = get_container()
-    lake_stats = await c.lake.run_async(c.lake.get_stats_cached)
+    lake_stats = await c.cache.singleflight("lake:stats", lambda: c.lake.run_read_async(c.lake.get_stats_cached))
     return {
         "status": "ok",
         "app": c.settings.app_name,
@@ -70,19 +96,26 @@ async def system_health() -> dict[str, Any]:
     }
 
 
-@router.get("/diagnostics")
+@router.get("/diagnostics", response_model=responses.SystemDiagnosticsResponse, response_model_exclude_unset=True)
 async def system_diagnostics() -> dict[str, Any]:
     """系统深度运行诊断：缓存命中率、WS 枢纽指标、定时任务状态、AI 日耗预算与插件异常。"""
     c = get_container()
-    lake_stats = await c.lake.run_async(c.lake.get_stats_cached)
+    lake_stats = await c.cache.singleflight("lake:stats", lambda: c.lake.run_read_async(c.lake.get_stats_cached))
     jobs = []
     if c.scheduler.running:
+        stats_map = getattr(c, "scheduler_job_stats", {}) or {}
         for job in c.scheduler.get_jobs():
+            st = stats_map.get(job.id) or {}
             jobs.append(
                 {
                     "id": job.id,
                     "next_run_time": job.next_run_time.isoformat() if job.next_run_time else None,
                     "trigger": str(job.trigger),
+                    "last_run_at": st.get("last_run_at"),
+                    "last_status": st.get("last_status"),
+                    "last_duration_ms": st.get("last_duration_ms"),
+                    "last_error": st.get("last_error"),
+                    "run_count": int(st.get("run_count") or 0),
                 }
             )
     return {
@@ -94,6 +127,7 @@ async def system_diagnostics() -> dict[str, Any]:
         "cache": c.cache.stats(),
         "websocket_hub": get_ws_hub_stats(),
         "llm_usage": c.llm_gateway.get_usage_stats(),
+        "agent_traces": [asdict(span) for span in list(c.agent_runtime.traces)[-40:]],
         "lake_stats": lake_stats,
         "scheduler_running": c.scheduler.running,
         "scheduler_jobs": jobs,
@@ -101,32 +135,22 @@ async def system_diagnostics() -> dict[str, Any]:
     }
 
 
-@router.post("/shutdown-prepare")
+@router.post("/shutdown-prepare", response_model=responses.PrepareGracefulShutdownResponse, response_model_exclude_unset=True)
 async def prepare_graceful_shutdown() -> dict[str, Any]:
     """供桌面客户端退出前触发的轻量刷盘接口，确保 DuckDB CHECKPOINT 落盘无锁残留。"""
     c = get_container()
-
-    def _checkpoint() -> bool:
-        try:
-            with c.lake._lock:
-                if c.lake._conn is not None:
-                    c.lake._conn.execute("CHECKPOINT")
-            return True
-        except Exception:  # noqa: BLE001
-            return False
-
-    flushed = await c.lake.run_async(_checkpoint)
+    flushed = await c.lake.run_async(c.lake.checkpoint)
     return {"ready": True, "duckdb_checkpoint": flushed}
 
 
-@router.get("/providers")
+@router.get("/providers", response_model=responses.ListProvidersResponse, response_model_exclude_unset=True)
 async def list_providers() -> dict[str, Any]:
     """获取全部零付费数据源适配器健康状态与能力矩阵。"""
     c = get_container()
     return {"items": c.data_router.get_health_snapshot()}
 
 
-@router.put("/providers/{provider_id}")
+@router.put("/providers/{provider_id}", response_model=responses.UpdateProviderConfigResponse, response_model_exclude_unset=True)
 async def update_provider_config(
     provider_id: str, req: ProviderConfigUpdateRequest
 ) -> dict[str, Any]:
@@ -187,7 +211,7 @@ async def update_provider_config(
     return {"saved": True, "providers": c.data_router.get_health_snapshot()}
 
 
-@router.post("/providers/{provider_id}/reset-breaker")
+@router.post("/providers/{provider_id}/reset-breaker", response_model=responses.ResetProviderBreakerResponse, response_model_exclude_unset=True)
 async def reset_provider_breaker(provider_id: str) -> dict[str, Any]:
     """手动重置指定数据源熔断器。"""
     c = get_container()
@@ -195,7 +219,7 @@ async def reset_provider_breaker(provider_id: str) -> dict[str, Any]:
     return {"reset": True, "provider_id": provider_id}
 
 
-@router.get("/plugins")
+@router.get("/plugins", response_model=responses.ListPluginsResponse, response_model_exclude_unset=True)
 async def list_plugins() -> dict[str, Any]:
     """返回六大扩展点已注册的全部内置与外部插件清单及加载告警。"""
     c = get_container()
@@ -206,7 +230,7 @@ async def list_plugins() -> dict[str, Any]:
     }
 
 
-@router.post("/plugins/reload")
+@router.post("/plugins/reload", response_model=responses.ReloadPluginsResponse, response_model_exclude_unset=True)
 async def reload_plugins() -> dict[str, Any]:
     """热重载外部插件目录（释放旧连接、恢复持久化配置与启停态，并暴露加载异常）。"""
     c = get_container()
@@ -239,7 +263,7 @@ async def reload_plugins() -> dict[str, Any]:
     }
 
 
-@router.patch("/plugins/{category}/{plugin_id}")
+@router.patch("/plugins/{category}/{plugin_id}", response_model=responses.TogglePluginResponse, response_model_exclude_unset=True)
 async def toggle_plugin(
     category: PluginCategory, plugin_id: str, req: PluginToggleRequest
 ) -> dict[str, Any]:
@@ -252,7 +276,7 @@ async def toggle_plugin(
     return {"updated": True, "category": category.value, "plugin_id": plugin_id, "enabled": req.enabled}
 
 
-@router.post("/sync/securities")
+@router.post("/sync/securities", response_model=responses.TriggerSecuritySyncResponse, response_model_exclude_unset=True)
 async def trigger_security_sync() -> dict[str, Any]:
     """手动触发全市场 A 股证券代码目录同步。"""
     c = get_container()
@@ -262,14 +286,52 @@ async def trigger_security_sync() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=f"证券目录同步失败: {exc}") from exc
 
 
-@router.get("/lake-health")
+@router.get("/lake-health", response_model=responses.GetDataLakeHealthResponse, response_model_exclude_unset=True)
 async def get_data_lake_health() -> dict[str, Any]:
-    """获取 DuckDB 本地数据湖 12 张核心表的行数、覆盖周期、成熟度比例与断档体检报告。"""
+    """获取 DuckDB 本地数据湖全部 30 张核心表的行数、覆盖周期、成熟度比例与断档体检报告。"""
     c = get_container()
-    return await c.lake.run_async(c.lake.get_health_dashboard)
+    return await c.lake.run_read_async(c.lake.get_health_dashboard)
 
 
-@router.post("/lake-hydrate")
+async def _apply_runtime_config(*, reschedule: bool) -> None:
+    c = get_container()
+    profiles = c.runtime_config.current.runtime_profiles
+    c.cache.configure_limits(profiles.cache_max_items, profiles.cache_max_memory_mb)
+    c.lake.configure_read_workers(profiles.duckdb_read_workers)
+    c.data_router.configure_network_limit(profiles.max_concurrent_network_io)
+    if reschedule and c.scheduler.running:
+        c.scheduler_registry.configure_and_start(await c.automation_engine.get_config())
+
+
+@router.get("/runtime-config", response_model=RuntimeConfigResponse)
+async def get_runtime_config() -> dict[str, Any]:
+    """查询 L1 统一运行时配置中心（单源资产目录、交易摩擦成本、黑天鹅阈值、调度表与并发档位）。"""
+    c = get_container()
+    return c.runtime_config.export_view()
+
+
+@router.put("/runtime-config", response_model=RuntimeConfigUpdateResponse)
+async def update_runtime_config(patch: dict[str, Any]) -> dict[str, Any]:
+    """热更新并持久化 L1 运行时配置补丁（强类型 Pydantic 校验，并按需实时热重排调度器）。"""
+    c = get_container()
+    try:
+        await c.runtime_config.update_overrides(patch)
+        await _apply_runtime_config(reschedule="scheduler_jobs" in patch)
+        return {"ok": True, **c.runtime_config.export_view()}
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"配置校验失败: {exc}") from exc
+
+
+@router.delete("/runtime-config", response_model=RuntimeConfigUpdateResponse)
+async def reset_runtime_config() -> dict[str, Any]:
+    """将 L1 运行时配置重置为出厂默认基线。"""
+    c = get_container()
+    await c.runtime_config.reset_to_defaults()
+    await _apply_runtime_config(reschedule=True)
+    return {"ok": True, **c.runtime_config.export_view()}
+
+
+@router.post("/lake-hydrate", response_model=responses.TriggerLakeHydrateResponse, response_model_exclude_unset=True)
 async def trigger_lake_hydrate(batch_size: int = 80) -> dict[str, Any]:
     """手动一键触发一批活跃股日线历史水合补齐。"""
     c = get_container()
@@ -279,7 +341,7 @@ async def trigger_lake_hydrate(batch_size: int = 80) -> dict[str, Any]:
     return {"ok": True, "result": res, "health": health}
 
 
-@router.post("/lake-sync-eod")
+@router.post("/lake-sync-eod", response_model=responses.TriggerLakeSyncEodResponse, response_model_exclude_unset=True)
 async def trigger_lake_sync_eod() -> dict[str, Any]:
     """手动一键执行当日全市场 EOD 快照与主力资金批量落湖。"""
     c = get_container()
@@ -288,7 +350,7 @@ async def trigger_lake_sync_eod() -> dict[str, Any]:
     return {"ok": True, "result": res, "health": health}
 
 
-@router.post("/backup/export")
+@router.post("/backup/export", response_model=responses.ExportLocalEncryptedBackupResponse, response_model_exclude_unset=True)
 async def export_local_encrypted_backup(req: EncryptedBackupExportRequest) -> dict[str, Any]:
     """将自选股、持仓、买卖流水、错题本、复盘手记、自定义策略与预警规则加密导出为 .apbak 包。"""
     c = get_container()
@@ -298,7 +360,7 @@ async def export_local_encrypted_backup(req: EncryptedBackupExportRequest) -> di
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/backup/restore")
+@router.post("/backup/restore", response_model=responses.RestoreLocalEncryptedBackupResponse, response_model_exclude_unset=True)
 async def restore_local_encrypted_backup(req: EncryptedBackupRestoreRequest) -> dict[str, Any]:
     """校验口令并还原 .apbak 本地加密备份文件（支持幂等合并或覆盖还原）。"""
     c = get_container()

@@ -128,13 +128,18 @@ class MarketSyncService:
         if not merged_items:
             return {"synced": 0, "source": source}
 
+        # 先在工作线程预计算全部拼音首字母，避免在 SQLite 写事务内阻塞事件循环与长占写锁
+        items_with_abbr = await asyncio.to_thread(
+            lambda: [(item, to_pinyin_abbr(item.name)) for item in merged_items]
+        )
+
         now = datetime.now(UTC)
         async with self._db.session() as sess:
             existing_rows = (await sess.execute(select(Security))).scalars().all()
             existing_map = {row.symbol: row for row in existing_rows}
 
-            for item in merged_items:
-                abbr = to_pinyin_abbr(item.name)
+            new_records: list[Security] = []
+            for item, abbr in items_with_abbr:
                 if item.symbol in existing_map:
                     rec = existing_map[item.symbol]
                     rec.name = item.name
@@ -145,7 +150,7 @@ class MarketSyncService:
                     rec.is_st = item.is_st
                     rec.updated_at = now
                 else:
-                    sess.add(
+                    new_records.append(
                         Security(
                             symbol=item.symbol,
                             code=item.code,
@@ -159,6 +164,8 @@ class MarketSyncService:
                             updated_at=now,
                         )
                     )
+            if new_records:
+                sess.add_all(new_records)
         logger.info(f"全市场证券与场内 ETF 目录同步完成: {len(merged_items)} 条 [source={source}]")
         return {"synced": len(merged_items), "source": source}
 
@@ -451,8 +458,61 @@ class MarketSyncService:
         today_df = pl.DataFrame([typed_row], schema=schema_map)
         return pl.concat([existing, today_df], how="vertical").sort("trade_date")
 
+    async def ensure_daily_bars_batch(
+        self,
+        symbols: list[str],
+        *,
+        lookback_days: int = 120,
+        is_index: bool = False,
+        adjust: str = "qfq",
+    ) -> tuple[set[str], str]:
+        """优先利用原生批量历史 K 线通道（如扶摇 10 标/次）一次性补齐多只标的日线并写入数据湖。"""
+        if not symbols or self._router is None or not hasattr(self._router, "fetch_daily_bars_batch"):
+            return set(), "none"
+        today_cn = trading_calendar.today_cn()
+        target_end = trading_calendar.latest_completed_trading_day()
+        start_dt = today_cn - timedelta(days=lookback_days)
+        batch_map, batch_src = await self._router.fetch_daily_bars_batch(
+            symbols,
+            start_date=start_dt,
+            end_date=target_end,
+            is_index=is_index,
+            adjust=adjust,
+        )
+        if not batch_map:
+            return set(), "none"
+
+        all_rows: list[dict[str, Any]] = []
+        verified_syms: list[str] = []
+        synced_syms: set[str] = set()
+        for sym, bars in batch_map.items():
+            bar_dicts = [
+                b.model_dump()
+                for b in bars
+                if b.symbol == sym and start_dt <= b.trade_date <= target_end
+            ]
+            valid_dates = {
+                row["trade_date"] for row in bar_dicts if self._lake.valid_daily_bar(row)
+            }
+            if not valid_dates:
+                continue
+            all_rows.extend(bar_dicts)
+            if target_end in valid_dates:
+                synced_syms.add(sym)
+                if not is_index:
+                    verified_syms.append(sym)
+
+        if all_rows:
+            def _write_batch() -> None:
+                self._lake.upsert_daily_bars(all_rows, is_index=is_index)
+                for vs in verified_syms:
+                    self._lake.mark_qfq_verified_through(vs, target_end)
+
+            await self._lake.run_async(_write_batch)
+        return synced_syms, batch_src
+
     async def hydrate_lake_batch(self, batch_size: int = 60) -> int:
-        """分页轮询有缺口的证券，失败退避，仅统计实际补齐的标的。"""
+        """分页轮询有缺口的证券，优先走原生批量日线通道（5-10x 提速），缺口回退单票并发补齐。"""
         now_t = datetime.now(CN_TZ).time()
         if time(9, 15) <= now_t <= time(9, 35) or self._hydrate_lock.locked():
             return 0
@@ -468,13 +528,75 @@ class MarketSyncService:
             )
             self._hydrate_cursor = page[-1] if len(page) == batch_size else ""
             candidates = [sym for sym in page if sym not in self._hydrate_next_attempt]
+            if not candidates:
+                return 0
+
+            # 过滤已知次新股，避免重复无效拉取
+            active_candidates: list[str] = []
+            for sym in candidates:
+                if (await self._cache.get(f"kline:young_ipo:{sym}")) is True:
+                    continue
+                active_candidates.append(sym)
+            if not active_candidates:
+                return 0
+
+            hydrated_syms: set[str] = set()
+            # 1. 优先尝试原生批量历史日线（扶摇 `historical-batch` 10 只/次，60 股仅需 6 次 HTTP + 1 次 DuckDB 写入）
+            today_cn = trading_calendar.today_cn()
+            start_dt = today_cn - timedelta(days=360)
+            batch_map: dict[str, list[Any]] = {}
+            batch_src = "none"
+            if self._router is not None and hasattr(self._router, "fetch_daily_bars_batch"):
+                batch_map, batch_src = await self._router.fetch_daily_bars_batch(
+                    active_candidates,
+                    start_date=start_dt,
+                    end_date=target_dt,
+                    is_index=False,
+                    adjust="qfq",
+                )
+            if batch_map:
+                bulk_rows: list[dict[str, Any]] = []
+                verified_batch: list[str] = []
+                for sym, bars in batch_map.items():
+                    filtered = [
+                        b.model_dump()
+                        for b in bars
+                        if b.symbol == sym and start_dt <= b.trade_date <= target_dt
+                    ]
+                    valid_dates = {
+                        row["trade_date"] for row in filtered if self._lake.valid_daily_bar(row)
+                    }
+                    if not valid_dates:
+                        continue
+                    bulk_rows.extend(filtered)
+                    if target_dt in valid_dates:
+                        verified_batch.append(sym)
+                        if len(valid_dates) >= 60:
+                            hydrated_syms.add(sym)
+                        else:
+                            await self._cache.set(f"kline:young_ipo:{sym}", True, ttl_seconds=21600.0)
+                if bulk_rows:
+                    def _persist_bulk() -> None:
+                        self._lake.upsert_daily_bars(bulk_rows, is_index=False)
+                        for vs in verified_batch:
+                            self._lake.mark_qfq_verified_through(vs, target_dt)
+
+                    await self._lake.run_async(_persist_bulk)
+                    logger.debug(
+                        f"[批量水合加速] {batch_src} 一次性写入 {len(bulk_rows)} 行日线，达标 {len(hydrated_syms)}/{len(active_candidates)} 只"
+                    )
+
+            # 2. 对批量未命中或数据不完整的剩余标的，平滑回落原有单票并发通道
+            remaining = [
+                sym
+                for sym in active_candidates
+                if sym not in hydrated_syms and (await self._cache.get(f"kline:young_ipo:{sym}")) is not True
+            ]
             sem = asyncio.Semaphore(6)
 
             async def _sync_one(sym: str) -> bool:
                 async with sem:
                     try:
-                        if (await self._cache.get(f"kline:young_ipo:{sym}")) is True:
-                            return False
                         df, source = await self.ensure_daily_bars(
                             sym, lookback_days=360, limit=180, adjust="qfq", force_refresh=True
                         )
@@ -486,11 +608,15 @@ class MarketSyncService:
                         logger.debug(f"历史日线补齐失败 [{sym}]: {exc}")
                         return False
 
-            results = await asyncio.gather(*[_sync_one(sym) for sym in candidates])
-            for sym, ok in zip(candidates, results, strict=True):
-                if not ok:
-                    self._hydrate_next_attempt[sym] = now_s + 900.0
-            hydrated = sum(results)
+            if remaining:
+                results = await asyncio.gather(*[_sync_one(sym) for sym in remaining])
+                for sym, ok in zip(remaining, results, strict=True):
+                    if ok:
+                        hydrated_syms.add(sym)
+                    else:
+                        self._hydrate_next_attempt[sym] = now_s + 900.0
+
+            hydrated = len(hydrated_syms)
             if hydrated:
                 logger.info(f"[后台自动水合] 本批次补齐 {hydrated}/{len(candidates)} 只股票日线")
             return hydrated

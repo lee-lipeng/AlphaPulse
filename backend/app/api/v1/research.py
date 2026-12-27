@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.container import get_container
 from app.engines.workbench_hub import adopt_trade_plan, get_review_calendar
+from app.schemas import research as responses
 from app.tools.facade import enrich_portfolio_payload, query_enriched_portfolio
 
 router = APIRouter(prefix="/research", tags=["Phase3 深度投研与选股"])
@@ -18,26 +19,26 @@ router = APIRouter(prefix="/research", tags=["Phase3 深度投研与选股"])
 # =========================================================================
 # FR-06 & FR-09: 趋势周期、市场宽度、风格轮动与左侧/右侧双视角交易分析
 # =========================================================================
-@router.get("/trend")
+@router.get("/trend", response_model=responses.GetTrendOverviewResponse, response_model_exclude_unset=True)
 async def get_trend_overview() -> dict[str, Any]:
     """获取多指数趋势周期、市场宽度曲线、宏观择时与风格轮动矩阵（FR-06 / OPT-07~10）。"""
     return await get_container().trend_sides_engine.get_trend_overview()
 
 
-@router.get("/macro")
+@router.get("/macro", response_model=responses.GetMacroTimingOverviewResponse, response_model_exclude_unset=True)
 async def get_macro_timing_overview() -> dict[str, Any]:
     """获取隔夜全球跨市场映射、沪深300股债性价比(ERP)、IF/IH/IC/IM期指基差与股债跷跷板全景（OPT-07 & OPT-08）。"""
     return await get_container().macro_engine.get_macro_overview()
 
 
-@router.get("/cycle-resonance")
+@router.get("/cycle-resonance", response_model=responses.GetMarketCycleResonanceResponse, response_model_exclude_unset=True)
 async def get_market_cycle_resonance() -> dict[str, Any]:
     """获取跨市场五维周期顶底共振温度计（情绪宽度/ETF期权PCR/中金所机构净单/国家队ETF/宏观ERP）。"""
     c = get_container()
     return await c.macro_engine.get_five_dim_cycle_resonance(options_engine=c.options_engine)
 
 
-@router.get("/left-right/{symbol}")
+@router.get("/left-right/{symbol}", response_model=responses.GetLeftRightAnalysisResponse, response_model_exclude_unset=True)
 async def get_left_right_analysis(symbol: str) -> dict[str, Any]:
     """获取单只 A 股或场内 ETF 的左侧安全边际 vs 右侧趋势动量双视角深度分析（FR-09）。"""
     try:
@@ -49,7 +50,7 @@ async def get_left_right_analysis(symbol: str) -> dict[str, Any]:
 # =========================================================================
 # FR-10 & FR-11: 国家队持仓穿透、三因子疑似护盘监测与各大宽基 ETF 资金流
 # =========================================================================
-@router.get("/national-etf")
+@router.get("/national-etf", response_model=responses.GetNationalEtfOverviewResponse, response_model_exclude_unset=True)
 async def get_national_etf_overview(
     focus_symbol: str = Query("510300.SH", description="查看份额-指数双轴曲线的焦点宽基 ETF 代码"),
     holder_category: str = Query("ALL", description="国家队机构类别筛选"),
@@ -70,7 +71,7 @@ async def get_national_etf_overview(
 # =========================================================================
 # FR-08: 消息面与舆情催化剂聚合引擎
 # =========================================================================
-@router.get("/news")
+@router.get("/news", response_model=responses.GetNewsFeedResponse, response_model_exclude_unset=True)
 async def get_news_feed(
     importance: str = Query("ALL", description="重要度过滤: ALL/S/A/B/C"),
     sentiment: str = Query("ALL", description="情绪倾向过滤: ALL/bullish/neutral/bearish"),
@@ -82,8 +83,9 @@ async def get_news_feed(
     limit: int = Query(50, ge=5, le=120),
     refresh: bool = Query(False, description="是否强制拉取最新四源快讯与正式公告"),
 ) -> dict[str, Any]:
-    """获取财联社 + 金十数据 + 上市公司正式公告 + 扶摇热度四源去重消息面流（计数一致、精准评级与情绪）。"""
-    return await get_container().news_engine.get_news_feed(
+    """获取财联社 + 金十数据 + 上市公司正式公告 + 扶摇热度四源去重消息面流（实时挂载关联股涨跌幅与热点题材异动前排映射）。"""
+    c = get_container()
+    feed = await c.news_engine.get_news_feed(
         importance=importance,
         sentiment=sentiment,
         source_filter=source,
@@ -94,6 +96,65 @@ async def get_news_feed(
         limit=limit,
         force_refresh=refresh,
     )
+    # 零额外外网请求：直接利用 MarketUniverseEngine 实时截面为每条资讯的关联股与题材挂载最新涨跌幅和异动前排股
+    try:
+        q_map = c.universe_engine.get_latest_quotes_map()
+        micro_map = c.universe_engine.get_microstructure_map()
+        _, ind_map = await c.universe_engine.get_name_and_industry_maps()
+        if q_map:
+            theme_hot_cache: dict[str, list[dict[str, Any]]] = {}
+            for it in feed.get("items") or []:
+                live_syms: list[dict[str, Any]] = []
+                for sym_s in (it.get("symbols") or [])[:6]:
+                    q = q_map.get(sym_s)
+                    if q and q.price > 0:
+                        m = micro_map.get(sym_s)
+                        live_syms.append(
+                            {
+                                "symbol": sym_s,
+                                "name": q.name,
+                                "price": round(float(q.price), 2),
+                                "pct_chg": round(float(q.pct_chg), 2),
+                                "ret_3m": round(float(m.ret_3m), 2) if m else 0.0,
+                                "is_limit_up": bool(m.is_at_limit_up) if m else False,
+                            }
+                        )
+                it["live_symbols"] = live_syms
+                # 针对 S/A 级催化，自动交叉映射该题材当前 3m 涨速最快/已涨停的 3 只前排股 + 1 只 20cm 弹性股
+                hot_mapped: list[dict[str, Any]] = []
+                if str(it.get("importance") or "") in ("S", "A"):
+                    for th in (it.get("themes") or [])[:2]:
+                        if th not in theme_hot_cache:
+                            cands = []
+                            for s_k, q_k in q_map.items():
+                                if q_k.price <= 0 or "ST" in q_k.name.upper():
+                                    continue
+                                ind_k = ind_map.get(s_k, "")
+                                if th in ind_k or (len(th) >= 2 and ind_k and ind_k in th):
+                                    m_k = micro_map.get(s_k)
+                                    cands.append(
+                                        {
+                                            "symbol": s_k,
+                                            "name": q_k.name,
+                                            "theme": th,
+                                            "price": round(float(q_k.price), 2),
+                                            "pct_chg": round(float(q_k.pct_chg), 2),
+                                            "ret_3m": round(float(m_k.ret_3m), 2) if m_k else 0.0,
+                                            "is_limit_up": bool(m_k.is_at_limit_up) if m_k else False,
+                                            "is_20cm": s_k.startswith(("300", "301", "688")),
+                                        }
+                                    )
+                            cands.sort(key=lambda x: (x["is_limit_up"], x["ret_3m"], x["pct_chg"]), reverse=True)
+                            top3 = cands[:3]
+                            p20 = next((x for x in cands if x["is_20cm"] and x not in top3), None)
+                            theme_hot_cache[th] = [*top3, *([p20] if p20 else [])]
+                        for hm in theme_hot_cache.get(th, []):
+                            if all(x["symbol"] != hm["symbol"] for x in hot_mapped):
+                                hot_mapped.append(hm)
+                it["hot_mapped_stocks"] = hot_mapped[:4]
+    except Exception:  # noqa: BLE001
+        pass
+    return feed
 
 
 # =========================================================================
@@ -169,6 +230,19 @@ class PortfolioPositionRequest(BaseModel):
     thesis: str = Field(default="", max_length=255)
 
 
+class PortfolioPositionPatchRequest(BaseModel):
+    """局部修改本地模拟持仓（行内秒改止损/止盈/股数/备注，绝不误清其他字段）。"""
+
+    shares: int | None = Field(default=None, gt=0)
+    avg_cost: float | None = Field(default=None, gt=0)
+    stop_loss: float | None = Field(default=None)
+    clear_stop_loss: bool = False
+    target_price: float | None = Field(default=None)
+    clear_target_price: bool = False
+    theme: str | None = Field(default=None, max_length=64)
+    thesis: str | None = Field(default=None, max_length=255)
+
+
 class PortfolioCapitalRequest(BaseModel):
     """更新本地模拟账户总本金请求体。"""
 
@@ -190,13 +264,13 @@ class TradePlanAdoptRequest(BaseModel):
     record_journal: bool = Field(default=True)
 
 
-@router.get("/screener/strategies")
+@router.get("/screener/strategies", response_model=responses.ListScreenerStrategiesResponse, response_model_exclude_unset=True)
 async def list_screener_strategies() -> dict[str, Any]:
     """获取内置经典策略库、外部 Python 策略插件、用户自定义策略与可用因子字段字典。"""
     return await get_container().screener_engine.list_strategies()
 
 
-@router.post("/screener/run")
+@router.post("/screener/run", response_model=responses.RunScreenerResponse, response_model_exclude_unset=True)
 async def run_screener(req: ScreenRunRequest) -> dict[str, Any]:
     """执行多策略扫描与 A 股 T+1 次日开盘真实摩擦历史胜率验证（OPT-16 & OPT-17）。"""
     try:
@@ -212,13 +286,13 @@ async def run_screener(req: ScreenRunRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/screener/macro-adaptive-profile")
+@router.get("/screener/macro-adaptive-profile", response_model=responses.GetMacroAdaptiveScreenerProfileResponse, response_model_exclude_unset=True)
 async def get_macro_adaptive_screener_profile() -> dict[str, Any]:
     """获取基于当前全球宏观四象限、10Y TIPS、国内 5 维周期与行业 RRG 的自适应多因子推荐方案（P3）。"""
     return await get_container().fusion_engine.build_macro_adaptive_screener_profile()
 
 
-@router.post("/screener/multifactor")
+@router.post("/screener/multifactor", response_model=responses.RunMultifactorScreenerResponse, response_model_exclude_unset=True)
 async def run_multifactor_screener(req: MultiFactorScoreRequest) -> dict[str, Any]:
     """执行横截面多因子复合打分选股（支持 Rank/Z-Score、行业中性化与 P3 排雷/RRG/宏观顺风跨模块过滤）。"""
     try:
@@ -240,7 +314,7 @@ async def run_multifactor_screener(req: MultiFactorScoreRequest) -> dict[str, An
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/screener/strategies")
+@router.post("/screener/strategies", response_model=responses.SaveCustomStrategyResponse, response_model_exclude_unset=True)
 async def save_custom_strategy(req: CustomStrategyRequest) -> dict[str, Any]:
     """保存用户自定义可视化 DSL 选股策略。"""
     try:
@@ -249,7 +323,7 @@ async def save_custom_strategy(req: CustomStrategyRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.delete("/screener/strategies/{strategy_id}")
+@router.delete("/screener/strategies/{strategy_id}", response_model=responses.DeleteCustomStrategyResponse, response_model_exclude_unset=True)
 async def delete_custom_strategy(strategy_id: str) -> dict[str, Any]:
     """删除指定用户自定义策略。"""
     deleted = await get_container().screener_engine.delete_custom_strategy(strategy_id)
@@ -261,7 +335,7 @@ async def delete_custom_strategy(strategy_id: str) -> dict[str, Any]:
 # =========================================================================
 # OPT-18 & OPT-19: 「以损定仓」测算器与本地隐私优先模拟组合风控账本
 # =========================================================================
-@router.post("/position-sizer")
+@router.post("/position-sizer", response_model=responses.CalculatePositionSizeResponse, response_model_exclude_unset=True)
 async def calculate_position_size(req: PositionSizerRequest) -> dict[str, Any]:
     """执行「以损定仓」头寸规模与扣费后净盈亏比测算（适配科创板 200 股起购与主板百股整手）。"""
     try:
@@ -283,13 +357,13 @@ async def _enrich_portfolio_payload(c: Any, pf: dict[str, Any]) -> dict[str, Any
     return await enrich_portfolio_payload(c, pf)
 
 
-@router.get("/portfolio")
+@router.get("/portfolio", response_model=responses.GetSimulatedPortfolioResponse, response_model_exclude_unset=True)
 async def get_simulated_portfolio() -> dict[str, Any]:
     """获取本地模拟持仓账本、实时浮动盈亏、方向集中度与情绪周期仓位纪律体检（OPT-18）。"""
     return await query_enriched_portfolio(get_container())
 
 
-@router.get("/portfolio/exit-coach")
+@router.get("/portfolio/exit-coach", response_model=responses.GetPortfolioExitCoachResponse, response_model_exclude_unset=True)
 async def get_portfolio_exit_coach() -> dict[str, Any]:
     """获取模拟持仓四维卖点与移动保本/ATR追踪止盈教练诊断（ADVICE-02）。"""
     c = get_container()
@@ -306,7 +380,7 @@ async def get_portfolio_exit_coach() -> dict[str, Any]:
     return {"items": items, "count": len(items)}
 
 
-@router.post("/portfolio")
+@router.post("/portfolio", response_model=responses.UpsertSimulatedPositionResponse, response_model_exclude_unset=True)
 async def upsert_simulated_position(req: PortfolioPositionRequest) -> dict[str, Any]:
     """新增或更新一笔本地模拟持仓（同步返回最新止盈教练与集中度诊断）。"""
     c = get_container()
@@ -325,7 +399,28 @@ async def upsert_simulated_position(req: PortfolioPositionRequest) -> dict[str, 
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.delete("/portfolio/{symbol}")
+@router.patch("/portfolio/{symbol}", response_model=responses.PatchSimulatedPositionResponse, response_model_exclude_unset=True)
+async def patch_simulated_position(symbol: str, req: PortfolioPositionPatchRequest) -> dict[str, Any]:
+    """盘中行内局部更新持仓止损价/止盈目标位/股数/备注（绝不静默清空未传入字段）。"""
+    c = get_container()
+    try:
+        pf = await c.risk_engine.patch_position(
+            symbol,
+            shares=req.shares,
+            avg_cost=req.avg_cost,
+            stop_loss=req.stop_loss,
+            clear_stop_loss=req.clear_stop_loss,
+            target_price=req.target_price,
+            clear_target_price=req.clear_target_price,
+            theme=req.theme,
+            thesis=req.thesis,
+        )
+        return await _enrich_portfolio_payload(c, pf)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/portfolio/{symbol}", response_model=responses.DeleteSimulatedPositionResponse, response_model_exclude_unset=True)
 async def delete_simulated_position(symbol: str) -> dict[str, Any]:
     """删除指定本地模拟持仓记录。"""
     c = get_container()
@@ -336,7 +431,7 @@ async def delete_simulated_position(symbol: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.put("/portfolio/capital")
+@router.put("/portfolio/capital", response_model=responses.UpdatePortfolioCapitalResponse, response_model_exclude_unset=True)
 async def update_portfolio_capital(req: PortfolioCapitalRequest) -> dict[str, Any]:
     """修改本地模拟账户总本金规模。"""
     c = get_container()
@@ -348,7 +443,7 @@ async def update_portfolio_capital(req: PortfolioCapitalRequest) -> dict[str, An
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/trade-plan/adopt")
+@router.post("/trade-plan/adopt", response_model=responses.AdoptStockTradePlanResponse, response_model_exclude_unset=True)
 async def adopt_stock_trade_plan(req: TradePlanAdoptRequest) -> dict[str, Any]:
     """个股 3 秒交易闭环：一键写入自选预警价、登记模拟持仓并沉淀买前计划日志。"""
     try:
@@ -369,7 +464,7 @@ async def adopt_stock_trade_plan(req: TradePlanAdoptRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/review/calendar")
+@router.get("/review/calendar", response_model=responses.GetMonthlyReviewCalendarResponse, response_model_exclude_unset=True)
 async def get_monthly_review_calendar(
     year: int | None = Query(default=None, ge=2020, le=2035),
     month: int | None = Query(default=None, ge=1, le=12),
@@ -473,7 +568,7 @@ class BacktestWalkForwardRequest(BaseModel):
     slippage_bps: float = Field(default=10.0, ge=0.0, le=100.0)
 
 
-@router.get("/portfolio/executions")
+@router.get("/portfolio/executions", response_model=responses.ListTradeExecutionsResponse, response_model_exclude_unset=True)
 async def list_trade_executions(
     limit: int = Query(120, ge=1, le=500),
     symbol: str | None = Query(default=None),
@@ -483,7 +578,7 @@ async def list_trade_executions(
     return {"items": items, "count": len(items)}
 
 
-@router.post("/portfolio/executions")
+@router.post("/portfolio/executions", response_model=responses.RecordTradeExecutionResponse, response_model_exclude_unset=True)
 async def record_trade_execution(req: TradeExecutionCreateRequest) -> dict[str, Any]:
     """录入一笔分批买入/卖出/做T流水，自动估算印花税与佣金并同步持仓表。"""
     c = get_container()
@@ -494,7 +589,7 @@ async def record_trade_execution(req: TradeExecutionCreateRequest) -> dict[str, 
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/portfolio/executions/import")
+@router.post("/portfolio/executions/import", response_model=responses.ImportTradeExecutionsCsvResponse, response_model_exclude_unset=True)
 async def import_trade_executions_csv(req: TradeExecutionImportRequest) -> dict[str, Any]:
     """批量解析券商（同花顺/东方财富/华泰/雪球/通用）成交明细 CSV/TSV 并幂等导入账本。"""
     if not (req.raw_text and req.raw_text.strip()) and not req.content_base64:
@@ -519,7 +614,39 @@ async def export_trade_executions_csv() -> PlainTextResponse:
     )
 
 
-@router.delete("/portfolio/executions/{exec_id}")
+class TradeExecutionPatchRequest(BaseModel):
+    """修订模拟交易成交流水请求体。"""
+
+    price: float | None = Field(default=None, gt=0)
+    shares: int | None = Field(default=None, gt=0)
+    strategy_tag: str | None = Field(default=None, max_length=64)
+    market_stage: str | None = Field(default=None, max_length=32)
+    thesis: str | None = Field(default=None, max_length=255)
+
+
+@router.patch("/portfolio/executions/{exec_id}", response_model=responses.PatchTradeExecutionResponse, response_model_exclude_unset=True)
+async def patch_trade_execution(exec_id: int, req: TradeExecutionPatchRequest) -> dict[str, Any]:
+    """修订指定模拟交割单流水（策略标签、情绪阶段、价格/股数与交易逻辑）。"""
+    from app.storage.models import TradeExecution
+    c = get_container()
+    async with c.db.session() as sess:
+        row = await sess.get(TradeExecution, exec_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="流水记录不存在")
+        if req.price is not None:
+            row.price = round(float(req.price), 4)
+        if req.shares is not None:
+            row.shares = int(req.shares)
+        if req.strategy_tag is not None:
+            row.strategy_tag = req.strategy_tag.strip()[:64] or "常规交易"
+        if req.market_stage is not None:
+            row.market_stage = req.market_stage.strip()[:32]
+        if req.thesis is not None:
+            row.thesis = req.thesis.strip()[:255]
+        return {"updated": True, "id": row.id, "symbol": row.symbol}
+
+
+@router.delete("/portfolio/executions/{exec_id}", response_model=responses.DeleteTradeExecutionResponse, response_model_exclude_unset=True)
 async def delete_trade_execution(exec_id: int) -> dict[str, Any]:
     """删除指定模拟交易流水记录。"""
     ok = await get_container().portfolio_analytics.delete_execution(exec_id)
@@ -528,7 +655,7 @@ async def delete_trade_execution(exec_id: int) -> dict[str, Any]:
     return {"deleted": True, "id": exec_id}
 
 
-@router.get("/portfolio/analytics")
+@router.get("/portfolio/analytics", response_model=responses.GetPortfolioPerformanceAnalyticsResponse, response_model_exclude_unset=True)
 async def get_portfolio_performance_analytics(
     window_days: int = Query(180, ge=20, le=750, description="净值曲线回溯交易日窗口"),
 ) -> dict[str, Any]:
@@ -538,7 +665,7 @@ async def get_portfolio_performance_analytics(
     )
 
 
-@router.post("/backtest/run")
+@router.post("/backtest/run", response_model=responses.RunStrategyPortfolioBacktestResponse, response_model_exclude_unset=True)
 async def run_strategy_portfolio_backtest(req: StrategyBacktestRequest) -> dict[str, Any]:
     """运行组合级事件驱动 A 股历史回测（严格 T+1、一字涨跌停过滤、硬止损、移动止盈、指标离场与大盘 MA20 闸门）。"""
     try:
@@ -547,7 +674,7 @@ async def run_strategy_portfolio_backtest(req: StrategyBacktestRequest) -> dict[
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/backtest/heatmap")
+@router.post("/backtest/heatmap", response_model=responses.RunStrategyParameterHeatmapResponse, response_model_exclude_unset=True)
 async def run_strategy_parameter_heatmap(req: BacktestHeatmapRequest) -> dict[str, Any]:
     """运行二维参数敏感性热力图（硬止损 × 最长持有天数），鉴别参数高原与过拟合孤岛。"""
     try:
@@ -556,7 +683,7 @@ async def run_strategy_parameter_heatmap(req: BacktestHeatmapRequest) -> dict[st
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/backtest/walk-forward")
+@router.post("/backtest/walk-forward", response_model=responses.RunStrategyWalkForwardResponse, response_model_exclude_unset=True)
 async def run_strategy_walk_forward(req: BacktestWalkForwardRequest) -> dict[str, Any]:
     """运行多折滚动 Walk-Forward 样本内寻优与样本外盲测，量化评估策略过拟合衰减。"""
     try:

@@ -6,11 +6,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from decimal import Decimal
 from typing import Any
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
 
 
 def sanitize_json_value(obj: Any) -> Any:
@@ -49,3 +53,51 @@ def safe_json_dumps(payload: Any) -> str:
     """将任意事件载荷清洗后序列化为严格符合 RFC 8259 的单行 JSON 字符串。"""
     cleaned = sanitize_json_value(payload)
     return json.dumps(cleaned, ensure_ascii=False, allow_nan=False, default=str)
+
+
+class SanitizedJSONResponse(JSONResponse):
+    """全局 RFC 8259 安全 JSON 响应类，根除 NaN/Inf 及 NumPy 标量引发的 500 序列化异常。"""
+
+    def render(self, content: Any) -> bytes:
+        return safe_json_dumps(content).encode("utf-8")
+
+
+async def sse_stream_with_heartbeat(
+    source: AsyncIterator[str],
+    *,
+    request: Request | None = None,
+    heartbeat_interval: float = 15.0,
+) -> AsyncIterator[str]:
+    """为任意 SSE 生成器注入周期 `: ping` 保活帧与客户端断连自动取消保护。"""
+    iterator = source.__aiter__()
+    pending: asyncio.Task[str] | None = None
+    try:
+        while True:
+            if request is not None and await request.is_disconnected():
+                break
+            if pending is None:
+                pending = asyncio.create_task(iterator.__anext__())
+            done, _ = await asyncio.wait({pending}, timeout=max(3.0, float(heartbeat_interval)))
+            if not done:
+                yield ": ping\n\n"
+                continue
+            try:
+                chunk = pending.result()
+            except StopAsyncIteration:
+                pending = None
+                break
+            pending = None
+            yield chunk
+    finally:
+        if pending is not None and not pending.done():
+            pending.cancel()
+            try:
+                await pending
+            except (asyncio.CancelledError, StopAsyncIteration):
+                pass
+        aclose = getattr(iterator, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001
+                pass

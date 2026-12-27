@@ -88,13 +88,23 @@ def compute_sentiment_score_and_stage(
     prev_zt_premium: float,
     up_ratio: float | None,
     big_drawdown_cnt: int = 0,
+    promotion_rate: float | None = None,
+    nuclear_drop_cnt: int = 0,
 ) -> tuple[float, str]:
-    """按统一规则核算 0–100 情绪得分与阶段；当 `up_ratio` 真实缺测时仅按四项已核验维度重归一化，绝不伪造红盘率。"""
+    """按统一规则核算 0–100 情绪得分与阶段（全站单一事实源）；融合连板晋级率与核按钮亏钱效应，缺测 up_ratio 时重归一化绝不造假。"""
     zt_norm = min(100.0, zt_cnt * 1.1)
     board_norm = min(100.0, max_board * 14.0)
     prem_norm = max(0.0, min(100.0, 50.0 + prev_zt_premium * 10.0))
     seal_norm = max(0.0, 100.0 - broken_rate)
-    loss_penalty = min(35.0, dt_cnt * 1.1 + max(0, big_drawdown_cnt) * 0.35)
+    # 核按钮（跌幅<=-7%含一字跌停）补强亏钱效应刻画
+    extra_nuclear = max(0, nuclear_drop_cnt - dt_cnt) * 0.12
+    loss_penalty = min(38.0, dt_cnt * 1.1 + max(0, big_drawdown_cnt) * 0.35 + extra_nuclear)
+    promo_adj = 0.0
+    if promotion_rate is not None:
+        if promotion_rate >= 35.0:
+            promo_adj = min(5.0, (promotion_rate - 30.0) * 0.15)
+        elif promotion_rate <= 12.0:
+            promo_adj = -min(5.0, (15.0 - promotion_rate) * 0.25)
 
     if up_ratio is not None and up_ratio >= 0.0:
         raw_score = (
@@ -103,17 +113,17 @@ def compute_sentiment_score_and_stage(
             + board_norm * 0.16
             + prem_norm * 0.16
             + seal_norm * 0.12
+            + promo_adj
             - loss_penalty
         )
     else:
-        # 无全市场红盘率时，严格以已核验的 4 个官方池维度重归一化（总权重 0.72 -> 1.0），不虚构 up_ratio
         base_4 = (
             zt_norm * 0.28
             + board_norm * 0.16
             + prem_norm * 0.16
             + seal_norm * 0.12
         ) / 0.72
-        raw_score = base_4 - loss_penalty
+        raw_score = base_4 + promo_adj - loss_penalty
 
     score = round(max(3.0, min(98.0, raw_score)), 1)
     stage, _, _ = classify_sentiment_stage(score, broken_rate, prev_zt_premium, max_board)
@@ -164,8 +174,8 @@ def _reconstruct_from_lake_ohlcv(
     start_dt = trading_dates[0] - timedelta(days=20)
     end_dt = trading_dates[-1]
 
-    with container.lake._lock:
-        valid_date_rows = container.lake.conn.execute(
+    with container.lake.read_cursor() as conn:
+        valid_date_rows = conn.execute(
             """
             SELECT trade_date, COUNT(DISTINCT symbol) AS cnt
             FROM daily_bars
@@ -182,7 +192,7 @@ def _reconstruct_from_lake_ohlcv(
 
         min_full_dt = full_dates[0]
         max_full_dt = full_dates[-1]
-        bar_rows = container.lake.conn.execute(
+        bar_rows = conn.execute(
             """
             SELECT symbol, trade_date, high, close, amount
             FROM daily_bars
@@ -470,8 +480,8 @@ async def reconcile_sentiment_history(
 
         target_dates = all_dates[-lookback_days:]
         amt_map: dict[date, float] = {}
-        with container.lake._lock:
-            cur = container.lake.conn.execute(
+        with container.lake.read_cursor() as conn:
+            cur = conn.execute(
                 """
                 SELECT trade_date, SUM(amount) / 1e8 AS total_yi
                 FROM index_daily_bars
