@@ -66,6 +66,11 @@ class QuoteSnapshot(BaseModel):
     outer_vol: float | None = None    # 外盘主动买（手）
     inner_vol: float | None = None    # 内盘主动卖（手）
     committee_ratio: float | None = None  # 五档委比 (%)
+    up_limit: float | None = None     # 上游原生涨停价（可选）
+    down_limit: float | None = None   # 上游原生跌停价（可选）
+    auction_unmatched_bid_lots: float | None = None  # 集合竞价未匹配买量（手）
+    auction_unmatched_ask_lots: float | None = None  # 集合竞价未匹配卖量（手）
+    has_orderbook: bool = False       # 是否真实包含五档盘口挂单量（区分无盘口源，防跨源假炸板警报）
     bids: list[OrderBookLevel] = Field(default_factory=list)
     asks: list[OrderBookLevel] = Field(default_factory=list)
     source: str = ""
@@ -124,9 +129,16 @@ class BaseDataProvider:
 
     provider_id: str = "base"
     display_name: str = "Base Provider"
+    short_name: str = ""
     description: str = ""
     # 优先级数值越小优先级越高（例如：扶摇=10，腾讯直连=20，AKShare=30，Baostock=40）
     priority: int = 50
+    # 整板扫描与普通快照能力分开声明，供 MCP 与设置页读取。
+    scan_markets: tuple[str, ...] = ()
+    # 旧插件未声明时保留试探调用。0 表示只参与普通快照，禁止整板路由。
+    scan_limit: int | None = None
+    # 未声明的插件仍按实际返回的时间戳验证归档资格。
+    has_exchange_time: bool | None = None
     capabilities: set[DataCapability] = set()
     requires_api_key: bool = False
 
@@ -150,6 +162,17 @@ class BaseDataProvider:
         adjust: str = "qfq",
     ) -> list[DailyBar]:
         """获取指定标的的历史日 K 线（支持 qfq 前复权 / hfq 后复权 / none 不复权）。"""
+        raise NotImplementedError
+
+    async def fetch_daily_bars_batch(
+        self,
+        symbols: list[str],
+        start_date: date,
+        end_date: date,
+        is_index: bool = False,
+        adjust: str = "qfq",
+    ) -> dict[str, list[DailyBar]]:
+        """批量获取多只标的在同一时间窗口的历史日 K 线（可选能力，原生支持批量接口的数据源覆写）。"""
         raise NotImplementedError
 
     async def fetch_period_bars(

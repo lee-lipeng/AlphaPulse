@@ -33,6 +33,7 @@ from app.providers.base import (
     OrderBookLevel,
     QuoteSnapshot,
 )
+from app.providers.builtin.market_batches import scan_batches
 from app.providers.circuit_breaker import AsyncTokenBucket
 
 
@@ -40,6 +41,9 @@ class TencentQuoteProvider(BaseDataProvider):
     """腾讯财经免费直连适配器。"""
 
     provider_id = "tencent"
+    short_name = "腾讯"
+    has_exchange_time = True
+    scan_markets = ("SH", "SZ", "BJ")
     display_name = "腾讯财经高速直连 (qt.gtimg.cn)"
     description = "完全免密的全市场高并发快照、五档盘口、分时VWAP与多周期K线底座"
     priority = 15
@@ -114,12 +118,8 @@ class TencentQuoteProvider(BaseDataProvider):
                 continue
 
             name = parts[1].strip()
-            price = _to_float(parts[3])
+            raw_price = _to_float(parts[3])
             prev_close = _to_float(parts[4])
-            if price <= 0 and prev_close > 0:
-                price = prev_close
-            if price <= 0:
-                continue
 
             open_p = _to_float(parts[5])
             vol_raw = _to_float(parts[6])
@@ -133,23 +133,49 @@ class TencentQuoteProvider(BaseDataProvider):
                 outer_vol = outer_vol / 100.0 if outer_vol is not None else None
                 inner_vol = inner_vol / 100.0 if inner_vol is not None else None
 
-            # 解析完整买一至买五 (parts[9..18]) 与卖一至卖五 (parts[19..28])
+            # 解析完整买一至买五 (parts[9..18]) 与卖一至卖五 (parts[19..28])，并提取集合竞价二档未匹配量
             bids: list[OrderBookLevel] = []
             asks: list[OrderBookLevel] = []
             bid_sum = 0.0
             ask_sum = 0.0
+            unmatched_bid_lots: float | None = None
+            unmatched_ask_lots: float | None = None
             if len(parts) > 28 and not norm.is_index:
                 for i in range(5):
                     bp = _to_float(parts[9 + i * 2])
-                    bv = _to_float(parts[10 + i * 2])
+                    bv_raw = _to_float(parts[10 + i * 2])
+                    bv = round(bv_raw / 100.0, 2) if (is_star and bv_raw > 0) else bv_raw
                     if bp > 0:
                         bids.append(OrderBookLevel(price=bp, volume_lots=bv))
                         bid_sum += bv
+                    elif i == 1 and bv > 0 and raw_price <= 0:
+                        unmatched_bid_lots = bv
                     ap = _to_float(parts[19 + i * 2])
-                    av = _to_float(parts[20 + i * 2])
+                    av_raw = _to_float(parts[20 + i * 2])
+                    av = round(av_raw / 100.0, 2) if (is_star and av_raw > 0) else av_raw
                     if ap > 0:
                         asks.append(OrderBookLevel(price=ap, volume_lots=av))
                         ask_sum += av
+                    elif i == 1 and av > 0 and raw_price <= 0:
+                        unmatched_ask_lots = av
+
+            # 09:15-09:25 集合竞价未撮合期 raw_price 为 0，优先回退买一/卖一虚拟撮合价，绝不直接覆写为昨收导致涨跌幅归零
+            price = raw_price
+            substituted_auction_px = False
+            if price <= 0:
+                if bids and bids[0].price > 0:
+                    price = bids[0].price
+                    substituted_auction_px = True
+                elif asks and asks[0].price > 0:
+                    price = asks[0].price
+                    substituted_auction_px = True
+                elif open_p > 0:
+                    price = open_p
+                    substituted_auction_px = True
+                elif prev_close > 0:
+                    price = prev_close
+            if price <= 0:
+                continue
 
             committee_ratio: float | None = None
             if bid_sum + ask_sum > 0:
@@ -165,12 +191,16 @@ class TencentQuoteProvider(BaseDataProvider):
 
             high_p = _to_float(parts[33]) if len(parts) > 33 else 0.0
             low_p = _to_float(parts[34]) if len(parts) > 34 else 0.0
-            change = _to_float(parts[31]) if len(parts) > 31 else round(price - prev_close, 4)
-            pct_chg = (
-                _to_float(parts[32])
-                if len(parts) > 32
-                else (round((price - prev_close) / prev_close * 100.0, 2) if prev_close > 0 else 0.0)
-            )
+            if substituted_auction_px and prev_close > 0:
+                change = round(price - prev_close, 4)
+                pct_chg = round(change / prev_close * 100.0, 2)
+            else:
+                change = _to_float(parts[31]) if len(parts) > 31 else round(price - prev_close, 4)
+                pct_chg = (
+                    _to_float(parts[32])
+                    if len(parts) > 32
+                    else (round((price - prev_close) / prev_close * 100.0, 2) if prev_close > 0 else 0.0)
+                )
 
             quote_dt = trading_calendar.effective_quote_datetime(now_dt)
             exchange_timestamp = None
@@ -226,6 +256,11 @@ class TencentQuoteProvider(BaseDataProvider):
                     outer_vol=outer_vol,
                     inner_vol=inner_vol,
                     committee_ratio=committee_ratio,
+                    up_limit=_to_opt_float(parts[47]) if len(parts) > 47 else None,
+                    down_limit=_to_opt_float(parts[48]) if len(parts) > 48 else None,
+                    auction_unmatched_bid_lots=unmatched_bid_lots,
+                    auction_unmatched_ask_lots=unmatched_ask_lots,
+                    has_orderbook=bool(bids or asks),
                     bids=bids,
                     asks=asks,
                     source=self.provider_id,
@@ -236,7 +271,7 @@ class TencentQuoteProvider(BaseDataProvider):
         return snapshots
 
     async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
-        """批量拉取实时行情快照（支持 5300+ 全市场高并发分块拉取，每批 80 只）。"""
+        """小批量保留原盘口路径，大批量走受控并发扫描。"""
         norm_map: dict[str, NormalizedSymbol] = {}
         for s in symbols:
             try:
@@ -250,33 +285,20 @@ class TencentQuoteProvider(BaseDataProvider):
         if not t_codes:
             return []
 
-        chunks = [t_codes[i : i + 80] for i in range(0, len(t_codes), 80)]
-
-        # 小批量走多节点健康容灾；大批量（如全市场 5300+ 股票）走受控并发信号量 + 双镜像自动故障转移
-        if len(chunks) <= 3:
+        if len(t_codes) <= 240:
             results: list[QuoteSnapshot] = []
-            for ch in chunks:
+            for i in range(0, len(t_codes), 80):
+                ch = t_codes[i:i+80]
                 await self._bucket.acquire()
                 text = await self._fetch_spot_chunk_text(ch, timeout_sec=3.5)
                 results.extend(self._parse_quote_chunk(text, norm_map))
             return results
 
-        sem = asyncio.Semaphore(10)
+        async def fetch(ch: list[str]) -> str:
+            await self._bucket.acquire()
+            return await self._fetch_spot_chunk_text(ch, timeout_sec=3.0)
 
-        async def _pull_one(ch: list[str]) -> list[QuoteSnapshot]:
-            async with sem:
-                try:
-                    text = await self._fetch_spot_chunk_text(ch, timeout_sec=3.0)
-                    return self._parse_quote_chunk(text, norm_map)
-                except Exception:  # noqa: BLE001
-                    return []
-
-        batch_lists = await asyncio.gather(*[_pull_one(c) for c in chunks], return_exceptions=True)
-        merged: list[QuoteSnapshot] = []
-        for item in batch_lists:
-            if isinstance(item, list):
-                merged.extend(item)
-        return merged
+        return await scan_batches(t_codes, fetch, lambda body: self._parse_quote_chunk(body, norm_map))
 
     async def fetch_daily_bars(
         self,
@@ -421,6 +443,7 @@ class TencentQuoteProvider(BaseDataProvider):
                         "datalen": str(min(count, 320)),
                     },
                     headers={"Referer": "https://finance.sina.com.cn"},
+                    timeout=httpx.Timeout(2.2, connect=1.2),
                 )
                 resp_s.raise_for_status()
                 s_rows = resp_s.json()

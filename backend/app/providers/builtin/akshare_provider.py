@@ -12,12 +12,13 @@ import asyncio
 from datetime import date, datetime
 from typing import Any
 
-from app.core.calendar import CN_TZ
+from app.core.http import Push2CooldownGuard, push2_cooldown_guard
 from app.core.symbol import CORE_INDICES, normalize_symbol
 from app.providers.base import (
     BaseDataProvider,
     DailyBar,
     DataCapability,
+    ProviderUnsupportedError,
     QuoteSnapshot,
     SecurityInfo,
 )
@@ -25,18 +26,20 @@ from app.providers.circuit_breaker import AsyncTokenBucket
 
 
 class AkShareProvider(BaseDataProvider):
-    """AKShare 综合免费开源数据适配器。"""
+    """AKShare 开源数据终极兜底适配器（已移除触发东财 push2 限流的 55 页全市场快照能力）。"""
 
     provider_id = "akshare"
-    display_name = "AKShare 免费开源库"
-    description = "覆盖全市场代码表、历史K线、涨停池、ETF份额与财经资讯的核心开源数据源"
-    priority = 35
+    short_name = "AKShare"
+    has_exchange_time = False
+    scan_limit = 0
+    display_name = "AKShare 开源兜底源（非 push2）"
+    description = "仅作为交易所代码目录与新浪系历史K线的末位低频兜底，彻底禁用易封IP的东财55页快照"
+    priority = 55
     requires_api_key = False
     capabilities = {
         DataCapability.SECURITY_LIST,
         DataCapability.DAILY_BAR,
         DataCapability.INDEX_DAILY_BAR,
-        DataCapability.SPOT_QUOTE,
     }
 
     def __init__(self) -> None:
@@ -87,7 +90,7 @@ class AkShareProvider(BaseDataProvider):
         is_index: bool = False,
         adjust: str = "qfq",
     ) -> list[DailyBar]:
-        """获取个股/ETF 或指数日 K 线（支持 qfq / hfq / none）。"""
+        """获取个股/ETF 或指数日 K 线（优先走新浪系非 push2 接口，规避东财 IP 封禁）。"""
         await self._bucket.acquire()
         norm = normalize_symbol(symbol, is_index=is_index)
         start_str = start_date.strftime("%Y%m%d")
@@ -98,106 +101,63 @@ class AkShareProvider(BaseDataProvider):
             def _sync_index() -> Any:
                 import akshare as ak
 
+                # 若东财 push2 处于冷却期，直接走新浪指数日线免撞墙
+                if push2_cooldown_guard.is_cooling():
+                    sina_fn = getattr(ak, "stock_zh_index_daily", None)
+                    if callable(sina_fn):
+                        return sina_fn(symbol=norm.tencent_code)
                 fn = getattr(ak, "index_zh_daily_em", None)
                 if callable(fn):
-                    return fn(
-                        symbol=norm.tencent_code,
-                        start_date=start_str,
-                        end_date=end_str,
-                    )
-                return ak.stock_zh_index_daily_em(
-                    symbol=norm.tencent_code,
-                    start_date=start_str,
-                    end_date=end_str,
-                )
+                    try:
+                        return fn(
+                            symbol=norm.tencent_code,
+                            start_date=start_str,
+                            end_date=end_str,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        if Push2CooldownGuard.is_disconnect_error(exc):
+                            push2_cooldown_guard.mark_disconnected(f"akshare:{exc}")
+                        sina_fn = getattr(ak, "stock_zh_index_daily", None)
+                        if callable(sina_fn):
+                            return sina_fn(symbol=norm.tencent_code)
+                        raise
+                return ak.stock_zh_index_daily(symbol=norm.tencent_code)
 
             df = await asyncio.to_thread(_sync_index)
-            return self._parse_index_df(norm.standard, df)
+            bars = self._parse_index_df(norm.standard, df)
+            return [b for b in bars if start_date <= b.trade_date <= end_date]
 
         if norm.board.value == "etf":
-            def _sync_etf() -> Any:
+            if adjust != "none":
+                raise ProviderUnsupportedError("AKShare 非 push2 ETF 仅支持不复权，复权交由扶摇/腾讯/通达信")
+
+            def _sync_etf_sina() -> Any:
                 import akshare as ak
 
-                return ak.fund_etf_hist_em(
-                    symbol=norm.code,
-                    period="daily",
-                    start_date=start_str,
-                    end_date=end_str,
-                    adjust=ak_adjust,
-                )
+                return ak.fund_etf_hist_sina(symbol=norm.tencent_code)
 
-            df = await asyncio.to_thread(_sync_etf)
-        else:
-            def _sync_equity() -> Any:
-                import akshare as ak
+            df = await asyncio.to_thread(_sync_etf_sina)
+            bars = self._parse_index_df(norm.standard, df)
+            return [b for b in bars if start_date <= b.trade_date <= end_date]
 
-                return ak.stock_zh_a_hist(
-                    symbol=norm.code,
-                    period="daily",
-                    start_date=start_str,
-                    end_date=end_str,
-                    adjust=ak_adjust,
-                )
-
-            df = await asyncio.to_thread(_sync_equity)
-        return self._parse_equity_df(norm.standard, df)
-
-    async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
-        """作为腾讯/扶摇之外的实时快照兜底（东财全市场快照过滤目标代码）。"""
-        await self._bucket.acquire()
-        # stock_zh_a_spot_em 仅返回 A 股个股，显式过滤指数标的防止 000001.SH(上证指数) 与 000001.SZ(平安银行) 撞码
-        target_codes: dict[str, Any] = {}
-        for s in symbols:
-            n = normalize_symbol(s)
-            if n.is_index or n.board.value == "index":
-                continue
-            target_codes[n.code] = n
-        if not target_codes:
-            return []
-
-        def _sync_spot() -> Any:
+        # A 股日线改走新浪源 `stock_zh_a_daily`（不碰东财 push2his）
+        def _sync_equity_sina() -> Any:
             import akshare as ak
 
-            return ak.stock_zh_a_spot_em()
-
-        df = await asyncio.to_thread(_sync_spot)
-        if df is None or df.empty:
-            return []
-
-        subset = df[df["代码"].isin(target_codes.keys())]
-        results: list[QuoteSnapshot] = []
-        for row in subset.to_dict(orient="records"):
-            code = str(row.get("代码", ""))
-            norm = target_codes.get(code)
-            if norm is None:
-                continue
-            price = _safe_float(row.get("最新价"))
-            if price <= 0:
-                continue
-            results.append(
-                QuoteSnapshot(
-                    symbol=norm.standard,
-                    name=str(row.get("名称") or norm.standard),
-                    price=price,
-                    prev_close=_safe_float(row.get("昨收"), default=price),
-                    open=_safe_float(row.get("今开")),
-                    high=_safe_float(row.get("最高")),
-                    low=_safe_float(row.get("最低")),
-                    change=_safe_float(row.get("涨跌额")),
-                    pct_chg=_safe_float(row.get("涨跌幅")),
-                    volume=_safe_float(row.get("成交量")) * 100.0,
-                    amount=_safe_float(row.get("成交额")),
-                    turnover_rate=_safe_opt_float(row.get("换手率")),
-                    volume_ratio=_safe_opt_float(row.get("量比")),
-                    pe_ttm=_safe_opt_float(row.get("市盈率-动态")),
-                    pb=_safe_opt_float(row.get("市净率")),
-                    total_mv=_safe_opt_float(row.get("总市值"), scale=1e-8),
-                    circ_mv=_safe_opt_float(row.get("流通市值"), scale=1e-8),
-                    source=self.provider_id,
-                    updated_at=datetime.now(CN_TZ),
-                )
+            return ak.stock_zh_a_daily(
+                symbol=norm.tencent_code,
+                start_date=start_str,
+                end_date=end_str,
+                adjust=ak_adjust,
             )
-        return results
+
+        df = await asyncio.to_thread(_sync_equity_sina)
+        bars = self._parse_index_df(norm.standard, df)
+        return [b for b in bars if start_date <= b.trade_date <= end_date]
+
+    async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
+        """已禁用易触发 40 分钟 IP 封禁的东财 55 页快照爬虫，直接移交稳定直连源。"""
+        raise ProviderUnsupportedError("AKShare 实时快照已禁用以防止东财 push2 限流封禁")
 
     @staticmethod
     def _parse_equity_df(symbol: str, df: Any) -> list[DailyBar]:

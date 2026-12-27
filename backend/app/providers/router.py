@@ -17,13 +17,15 @@ import math
 import time
 from collections.abc import Awaitable, Callable
 from datetime import date
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, TypeVar
 
 from loguru import logger
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.core.http import push2_cooldown_guard
 from app.core.plugin_manager import PluginCategory, PluginManager
-from app.core.symbol import normalize_symbol
+from app.core.symbol import CORE_INDICES, normalize_symbol
 from app.providers.base import (
     BaseDataProvider,
     DailyBar,
@@ -33,6 +35,7 @@ from app.providers.base import (
     SecurityInfo,
 )
 from app.providers.circuit_breaker import CircuitBreaker, CircuitState
+from app.providers.market_scan import MarketScan
 
 T = TypeVar("T")
 
@@ -41,16 +44,32 @@ class AllProvidersFailedError(RuntimeError):
     """当某能力对应的全部候选免费数据源均调用失败时抛出。"""
 
 
+class _EmptyResultError(ValueError):
+    """上游正常返回（无网络/协议故障），但针对当前请求标的返回空结果（如停牌/退市/无效代码）。"""
+
+
 class DataRouter:
-    """具备对冲竞速、细粒度熔断与跨源字段富化的多源数据路由器。"""
+    """具备对冲竞速、细粒度熔断、并发单飞与跨源字段富化的多源数据路由器。"""
+
+    def configure_network_limit(self, limit: int) -> None:
+        # 已提交任务在原队列结束，新的并发上限只作用于后续请求。
+        if limit != self._network_limit:
+            self._network_slots = asyncio.Semaphore(limit)
+            self._network_limit = limit
 
     def __init__(self, plugin_mgr: PluginManager) -> None:
         self._plugin_mgr = plugin_mgr
+        self._network_slots = asyncio.Semaphore(12)
+        self._network_limit = 12
         self._breakers: dict[str, CircuitBreaker] = {}
         self._cap_breakers: dict[tuple[str, DataCapability], CircuitBreaker] = {}
         # symbol -> (monotonic_ts, QuoteSnapshot) 用于跨源估值字段富化与瞬断兜底
         self._last_quotes: dict[str, tuple[float, QuoteSnapshot]] = {}
         self._spot_inflight: dict[str, asyncio.Task[tuple[list[QuoteSnapshot], str]]] = {}
+        self._period_inflight: dict[str, asyncio.Task[tuple[list[dict[str, Any]], str]]] = {}
+        self._daily_inflight: dict[str, asyncio.Task[tuple[list[DailyBar], str]]] = {}
+        # 多周期 K 线热点短缓存: key -> (expires_at_mono, rows, source)
+        self._period_cache: dict[str, tuple[float, list[dict[str, Any]], str]] = {}
 
     def _get_breaker(self, provider_id: str) -> CircuitBreaker:
         if provider_id not in self._breakers:
@@ -105,6 +124,8 @@ class DataRouter:
         for (pid, _cap), cb in self._cap_breakers.items():
             if pid == provider_id:
                 cb.reset()
+        if provider_id == "eastmoney":
+            push2_cooldown_guard.reset()
 
     def _record_provider_success(
         self, provider_id: str, capability: DataCapability, latency_ms: float
@@ -125,6 +146,8 @@ class DataRouter:
         call: Callable[[BaseDataProvider], Awaitable[T]],
         validator: Callable[[T], bool] | None,
         timeout_sec: float,
+        *,
+        penalize_empty: bool = True,
     ) -> tuple[T, str]:
         cb = self._get_cap_breaker(provider.provider_id, capability)
         was_half_open = cb.state == CircuitState.HALF_OPEN
@@ -132,8 +155,13 @@ class DataRouter:
             raise ProviderUnsupportedError(f"{provider.provider_id} 半开探测进行中，暂让渡次选源")
         start = time.perf_counter()
         try:
-            result = await asyncio.wait_for(call(provider), timeout=timeout_sec)
+            async with self._network_slots:
+                result = await asyncio.wait_for(call(provider), timeout=timeout_sec)
             if validator is not None and not validator(result):
+                if isinstance(result, list) and len(result) == 0 and not penalize_empty:
+                    if was_half_open:
+                        cb.release_half_open_probe()
+                    raise _EmptyResultError("上游正常响应但返回空结果（标的可能停牌/退市或暂无数据）")
                 raise ValueError("上游返回结果为空或未通过完整性校验")
             latency_ms = (time.perf_counter() - start) * 1000.0
             self._record_provider_success(provider.provider_id, capability, latency_ms)
@@ -141,6 +169,11 @@ class DataRouter:
         except ProviderUnsupportedError:
             if was_half_open:
                 cb.release_half_open_probe()
+            raise
+        except _EmptyResultError as exc:
+            logger.debug(
+                f"数据源空结果移交 [{capability.value}] {provider.provider_id}: {exc}"
+            )
             raise
         except asyncio.CancelledError:
             if was_half_open:
@@ -162,12 +195,17 @@ class DataRouter:
         timeout_sec: float = 6.0,
         hedge_after_sec: float | None = None,
         exclude_ids: set[str] | None = None,
+        *,
+        penalize_empty: bool = True,
+        empty_consensus_limit: int = 0,
+        eligible: Callable[[BaseDataProvider], bool] | None = None,
     ) -> tuple[T, str]:
         """沿优先级链路执行故障转移；当启用对冲阈值且首选源慢响应时自动并发唤醒次选异构源竞速。"""
         candidates = [
             p
             for p in self.get_candidates(capability)
-            if not exclude_ids or p.provider_id not in exclude_ids
+            if (not exclude_ids or p.provider_id not in exclude_ids)
+            and (eligible is None or eligible(p))
         ]
         if not candidates:
             raise AllProvidersFailedError(f"没有可用于能力 [{capability.value}] 的数据源")
@@ -181,15 +219,27 @@ class DataRouter:
             active_chain = candidates
 
         errors: list[str] = []
+        empty_hits = 0
         idx = 0
         n = len(active_chain)
 
         while idx < n:
+            if empty_consensus_limit > 0 and empty_hits >= empty_consensus_limit:
+                raise _EmptyResultError(
+                    f"连续 {empty_hits} 个独立数据源均正常返回空结果，判定当前标的暂无活跃行情"
+                )
             primary = active_chain[idx]
             # 若存在次选健康源且配置了对冲延迟阈值，采用 Hedged Speculative Execution（含取消清理防孤儿任务）
             if hedge_after_sec is not None and hedge_after_sec > 0 and (idx + 1) < n:
                 t_primary = asyncio.create_task(
-                    self._invoke_single(primary, capability, call, validator, timeout_sec)
+                    self._invoke_single(
+                        primary,
+                        capability,
+                        call,
+                        validator,
+                        timeout_sec,
+                        penalize_empty=penalize_empty,
+                    )
                 )
                 race_pending: set[asyncio.Task[tuple[T, str]]] = {t_primary}
                 try:
@@ -201,6 +251,11 @@ class DataRouter:
                         except ProviderUnsupportedError:
                             idx += 1
                             continue
+                        except _EmptyResultError:
+                            empty_hits += 1
+                            errors.append(f"{primary.provider_id}(empty)")
+                            idx += 1
+                            continue
                         except Exception as exc:  # noqa: BLE001
                             errors.append(f"{primary.provider_id}({type(exc).__name__}: {exc})")
                             idx += 1
@@ -209,7 +264,14 @@ class DataRouter:
                     # 首选源超过 hedge_after_sec 仍未返回，立即并发唤醒下一顺位异构备源竞速
                     secondary = active_chain[idx + 1]
                     t_secondary = asyncio.create_task(
-                        self._invoke_single(secondary, capability, call, validator, timeout_sec)
+                        self._invoke_single(
+                            secondary,
+                            capability,
+                            call,
+                            validator,
+                            timeout_sec,
+                            penalize_empty=penalize_empty,
+                        )
                     )
                     race_pending.add(t_secondary)
                     winner_res: tuple[T, str] | None = None
@@ -225,6 +287,14 @@ class DataRouter:
                                     winner_res = res_item
                             except ProviderUnsupportedError:
                                 pass
+                            except _EmptyResultError:
+                                empty_hits += 1
+                                pid = (
+                                    primary.provider_id
+                                    if fut is t_primary
+                                    else secondary.provider_id
+                                )
+                                errors.append(f"{pid}(empty)")
                             except Exception as exc:  # noqa: BLE001
                                 pid = (
                                     primary.provider_id
@@ -247,13 +317,28 @@ class DataRouter:
 
             # 单源常规尝试
             try:
-                return await self._invoke_single(primary, capability, call, validator, timeout_sec)
+                return await self._invoke_single(
+                    primary,
+                    capability,
+                    call,
+                    validator,
+                    timeout_sec,
+                    penalize_empty=penalize_empty,
+                )
             except ProviderUnsupportedError:
+                idx += 1
+            except _EmptyResultError:
+                empty_hits += 1
+                errors.append(f"{primary.provider_id}(empty)")
                 idx += 1
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{primary.provider_id}({type(exc).__name__}: {exc})")
                 idx += 1
 
+        if empty_consensus_limit > 0 and empty_hits >= empty_consensus_limit:
+            raise _EmptyResultError(
+                f"连续 {empty_hits} 个独立数据源均正常返回空结果，判定当前标的暂无活跃行情"
+            )
         raise AllProvidersFailedError(
             f"能力 [{capability.value}] 全部免费数据源均失败: {'; '.join(errors)}"
         )
@@ -265,7 +350,21 @@ class DataRouter:
         tdx_prov = self.get_provider("tdx", enabled_only=False)
         new_names: dict[str, str] = {}
 
+        effective = trading_calendar.effective_quote_datetime()
         for q in quotes:
+            # 核心指数按展示精度统一昨收、现价与涨跌口径。保留股票、基金等原始报价精度。
+            if (q.symbol in CORE_INDICES and q.price > 0 and q.prev_close > 0
+                    and math.isfinite(q.price) and math.isfinite(q.prev_close)):
+                tick = Decimal("0.01")
+                price = Decimal(str(q.price)).quantize(tick, rounding=ROUND_HALF_UP)
+                previous = Decimal(str(q.prev_close)).quantize(tick, rounding=ROUND_HALF_UP)
+                if previous > 0 and price > 0:
+                    q.price, q.prev_close = float(price), float(previous)
+                    q.change = float(price - previous)
+                    q.pct_chg = float(((price - previous) * 100 / previous).quantize(tick, rounding=ROUND_HALF_UP))
+            if q.symbol in CORE_INDICES and q.updated_at.tzinfo is not None:
+                # 保留供应商原始成交凭据，接收时间不可覆盖休市时段的最后有效报价。
+                q.updated_at = min(q.updated_at, effective)
             if q.name and q.name != q.symbol and not q.name.isdigit():
                 new_names[q.symbol] = q.name
 
@@ -275,7 +374,8 @@ class DataRouter:
                 prev_dt = prev_q.updated_at
                 prev_date = prev_dt.astimezone(CN_TZ).date() if prev_dt.tzinfo else prev_dt.date()
                 # W1-20：跨源字段补全严格限定同交易日，杜绝将昨日换手率/量比嫁接到今日开盘快照
-                if prev_date == today_cn:
+                quote_date = q.updated_at.astimezone(CN_TZ).date() if q.updated_at.tzinfo else q.updated_at.date()
+                if prev_date == quote_date == today_cn:
                     if (not q.name or q.name == q.symbol) and prev_q.name and prev_q.name != q.symbol:
                         q.name = prev_q.name
                     if q.pe_ttm is None and prev_q.pe_ttm is not None:
@@ -290,6 +390,18 @@ class DataRouter:
                         q.turnover_rate = prev_q.turnover_rate
                     if q.volume_ratio is None and prev_q.volume_ratio is not None:
                         q.volume_ratio = prev_q.volume_ratio
+                    if (
+                        not q.has_orderbook
+                        and prev_q.has_orderbook
+                        and (now - prev_entry[0]) < 30.0
+                    ):
+                        q.bids = prev_q.bids
+                        q.asks = prev_q.asks
+                        q.bid1_price = prev_q.bid1_price
+                        q.committee_ratio = prev_q.committee_ratio
+                        q.outer_vol = prev_q.outer_vol
+                        q.inner_vol = prev_q.inner_vol
+                        q.has_orderbook = True
 
             self._last_quotes[q.symbol] = (now, q)
 
@@ -305,37 +417,93 @@ class DataRouter:
 
         return quotes
 
-    async def fetch_spot_quotes(self, symbols: list[str]) -> tuple[list[QuoteSnapshot], str]:
-        """批量获取实时行情快照（含并发单飞合并、1.1s 对冲竞速与瞬断最近有效快照兜底）。"""
+    async def _mixed_exchange_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
+        """仅在跨市场主链全部失败时分市场补取，避免单个交易所抢先截断混合报价。"""
+        if len(symbols) > 23:
+            return []
+        requested = [normalize_symbol(s) for s in symbols]
+        if len({s.exchange for s in requested}) < 2:
+            return []
+
+        async def load(provider_id: str, market: str) -> list[QuoteSnapshot]:
+            subset = [s.standard for s in requested if s.exchange.value == market]
+            provider = self.get_provider(provider_id)
+            cap = DataCapability.SPOT_QUOTE
+            if not subset or not provider or not self._get_cap_breaker(provider_id, cap).can_attempt():
+                return []
+            try:
+                quotes, _ = await self._invoke_single(
+                    provider, cap, lambda p: p.fetch_spot_quotes(subset), bool, 3.0,
+                )
+                return quotes
+            except Exception as exc:
+                logger.debug(f"交易所分市场补取跳过 {provider_id}: {exc}")
+                return []
+
+        sh, sz = await asyncio.gather(load("sse", "SH"), load("szse", "SZ"))
+        by_symbol = {q.symbol: q for q in sh + sz}
+        return [by_symbol[s.standard] for s in requested if s.standard in by_symbol]
+
+    async def fetch_spot_quotes(
+        self, symbols: list[str], *, require_orderbook: bool = False
+    ) -> tuple[list[QuoteSnapshot], str]:
+        """批量获取实时行情快照（含并发单飞合并、1.1s 对冲竞速与瞬断最近有效快照兜底；可选强制要求五档盘口源）。"""
         if not symbols:
             return [], "none"
-        if len(symbols) > 200:
-            return await self.fetch_full_market_snapshot(symbols)
-
-        # 规范化排序去重键，确保不同调用方传入乱序/重复代码列表时真正合并单飞请求
+        # 重复代码不应触发大批量扫描或使五档请求走错路由。
         canonical_syms = list(dict.fromkeys(symbols))
-        dedup_key = ",".join(sorted(canonical_syms))
+        if len(canonical_syms) > 200:
+            return await self.fetch_full_market_snapshot(canonical_syms)
+        dedup_key = f"{','.join(sorted(canonical_syms))}{':ob' if require_orderbook else ''}"
         inflight = self._spot_inflight.get(dedup_key)
         if inflight is not None and not inflight.done():
             return await asyncio.shield(inflight)
 
         async def _do_fetch() -> tuple[list[QuoteSnapshot], str]:
             try:
+                if require_orderbook:
+                    try:
+                        quotes, src = await self._execute_with_failover(
+                            DataCapability.SPOT_QUOTE,
+                            lambda p: p.fetch_spot_quotes(canonical_syms),
+                            validator=lambda res: len(res) > 0,
+                            timeout_sec=4.5,
+                            hedge_after_sec=1.2,
+                            exclude_ids={"fuyao", "akshare", "sse", "bse"},
+                            penalize_empty=False,
+                            empty_consensus_limit=2,
+                        )
+                        return self._enrich_and_cache_quotes(quotes), src
+                    except _EmptyResultError:
+                        return [], "empty_verified"
+                    except AllProvidersFailedError:
+                        # 全部五档源瞬时不可用时回退全源链路，确保至少拿到现价
+                        pass
                 quotes, src = await self._execute_with_failover(
                     DataCapability.SPOT_QUOTE,
                     lambda p: p.fetch_spot_quotes(canonical_syms),
                     validator=lambda res: len(res) > 0,
                     timeout_sec=4.5,
-                    hedge_after_sec=1.1,
+                    hedge_after_sec=1.2,
+                    penalize_empty=False,
+                    empty_consensus_limit=2,
                 )
                 return self._enrich_and_cache_quotes(quotes), src
+            except _EmptyResultError:
+                # 连续双源均正常响应为空（标的停牌/退市/无效代码），直接返回空不误杀熔断器
+                return [], "empty_verified"
             except AllProvidersFailedError:
+                exchange_quotes = await self._mixed_exchange_quotes(canonical_syms)
                 now = time.monotonic()
                 cached_hits = [
                     self._last_quotes[s][1]
                     for s in symbols
                     if s in self._last_quotes and (now - self._last_quotes[s][0]) < 900.0
                 ]
+                if exchange_quotes:
+                    fresh = self._enrich_and_cache_quotes(exchange_quotes)
+                    seen = {q.symbol for q in fresh}
+                    return fresh + [q for q in cached_hits if q.symbol not in seen], "exchange_fallback"
                 if cached_hits:
                     logger.warning("全部外部实时源瞬时受限，回退内存最近有效盘口快照")
                     return cached_hits, "memory_last_good"
@@ -370,42 +538,66 @@ class DataRouter:
             load,
             timeout_sec=4.5,
             hedge_after_sec=1.1,
-            exclude_ids={"fuyao", "tdx", "akshare"},  # 这些现价接口没有可靠交易所时刻
+            eligible=lambda p: p.has_exchange_time is not False,
         )
 
     async def fetch_full_market_snapshot(
         self, symbols: list[str], *, required_session: date | None = None
     ) -> tuple[list[QuoteSnapshot], str]:
         """只有满足所请求证券的最低覆盖要求才采用，收盘落库另要求可核实日期与时刻。"""
-        if not symbols:
+        scan = MarketScan(symbols, required_session)
+        if not scan.requested:
             return [], "none"
-        requested: set[str] = set()
-        for symbol in symbols:
-            try:
-                requested.add(normalize_symbol(symbol).standard)
-            except ValueError:
-                continue
-        if not requested:
-            return [], "none"
-        min_coverage = math.ceil(len(requested) * 0.90)
-
-        async def _load(provider: BaseDataProvider) -> list[QuoteSnapshot]:
-            result = await provider.fetch_spot_quotes(symbols)
-            return list({
-                q.symbol: q for q in result
-                if q.symbol in requested
-                and (required_session is None or q.is_final_for(required_session))
-            }.values())
-
-        quotes, src = await self._execute_with_failover(
-            DataCapability.SPOT_QUOTE,
-            _load,
-            validator=lambda res: len(res) >= min_coverage,
-            timeout_sec=12.0,
-            hedge_after_sec=3.2,
-            exclude_ids={"fuyao", "akshare", "tdx"} if required_session else {"fuyao", "akshare"},
-        )
+        codes = list(scan.requested)
+        try:
+            quotes, src = await self._execute_with_failover(
+                DataCapability.SPOT_QUOTE,
+                lambda provider: scan.load(provider, codes),
+                validator=scan.covered,
+                timeout_sec=12.0 if required_session else 6.0,
+                hedge_after_sec=1.5,
+                eligible=scan.supports_request,
+            )
+        except AllProvidersFailedError:
+            if required_session or len(scan.groups) < 2:
+                raise
+            await self._recover_markets(scan)
+            quotes = [q for rows in scan.complete.values() for q in rows]
+            src = "+".join(sorted({q.source for q in quotes}))
         return self._enrich_and_cache_quotes(quotes), src
+
+    async def _recover_markets(self, scan: MarketScan) -> None:
+        """只向覆盖缺失市场的局部源补取，跳过已经尝试过的全市场源。"""
+        cap = DataCapability.SPOT_QUOTE
+        providers = [p for p in self.get_candidates(cap) if not scan.supports_request(p)]
+        missing = {
+            market: [
+                p for p in providers
+                if market in p.scan_markets
+                and (p.scan_limit is None or len(codes) <= p.scan_limit)
+                and self._get_cap_breaker(p.provider_id, cap).can_attempt()
+            ]
+            for market, codes in scan.groups.items() if market not in scan.complete
+        }
+        for market, candidates in missing.items():
+            if not candidates:
+                raise AllProvidersFailedError(f"{market} 市场缺少可用补偿源")
+        for market, candidates in missing.items():
+            for provider in candidates:
+                try:
+                    rows, _ = await self._invoke_single(
+                        provider, cap,
+                        lambda p, batch=scan.groups[market]: scan.load(p, batch),
+                        lambda result, n=scan.minimum[market]: len(result) >= n,
+                        timeout_sec=10.0,
+                    )
+                except Exception as exc:
+                    logger.debug(f"{market} 补偿源 {provider.provider_id} 未通过: {exc}")
+                    continue
+                scan.complete[market] = rows
+                break
+            else:
+                raise AllProvidersFailedError(f"{market} 市场补偿未达到覆盖要求")
 
     async def fetch_daily_bars(
         self,
@@ -415,30 +607,94 @@ class DataRouter:
         is_index: bool = False,
         adjust: str = "qfq",
     ) -> tuple[list[DailyBar], str]:
-        """获取个股/ETF 或指数的历史日 K 线（1.8s 对冲竞速 + 自动降级；指数优先选择含真实成交额数据源）。"""
+        """获取个股/ETF 或指数的历史日 K 线（并发单飞去重 + 1.8s 对冲竞速 + 自动降级；指数优先含真实成交额源）。"""
+        dedup_key = f"{symbol}:{start_date.isoformat()}:{end_date.isoformat()}:{int(is_index)}:{adjust}"
+        inflight = self._daily_inflight.get(dedup_key)
+        if inflight is not None and not inflight.done():
+            return await asyncio.shield(inflight)
+
         cap = DataCapability.INDEX_DAILY_BAR if is_index else DataCapability.DAILY_BAR
-        if is_index:
+
+        async def _do_daily() -> tuple[list[DailyBar], str]:
             try:
+                if is_index:
+                    try:
+                        return await self._execute_with_failover(
+                            cap,
+                            lambda p: p.fetch_daily_bars(
+                                symbol, start_date, end_date, is_index=is_index, adjust=adjust
+                            ),
+                            validator=lambda res: len(res) > 0
+                            and any(b.amount is not None and b.amount > 0 for b in res[-5:]),
+                            timeout_sec=6.5,
+                            hedge_after_sec=1.8,
+                        )
+                    except AllProvidersFailedError:
+                        pass
                 return await self._execute_with_failover(
                     cap,
                     lambda p: p.fetch_daily_bars(
                         symbol, start_date, end_date, is_index=is_index, adjust=adjust
                     ),
-                    validator=lambda res: len(res) > 0 and any(b.amount is not None and b.amount > 0 for b in res[-5:]),
+                    validator=lambda res: len(res) > 0,
                     timeout_sec=6.5,
                     hedge_after_sec=1.8,
                 )
-            except AllProvidersFailedError:
-                pass
-        return await self._execute_with_failover(
-            cap,
-            lambda p: p.fetch_daily_bars(
-                symbol, start_date, end_date, is_index=is_index, adjust=adjust
-            ),
-            validator=lambda res: len(res) > 0,
-            timeout_sec=6.5,
-            hedge_after_sec=1.8,
-        )
+            finally:
+                self._daily_inflight.pop(dedup_key, None)
+
+        task = asyncio.create_task(_do_daily())
+        self._daily_inflight[dedup_key] = task
+        return await asyncio.shield(task)
+
+    async def fetch_daily_bars_batch(
+        self,
+        symbols: list[str],
+        start_date: date,
+        end_date: date,
+        *,
+        is_index: bool = False,
+        adjust: str = "qfq",
+    ) -> tuple[dict[str, list[DailyBar]], str]:
+        """优先通过原生支持批量历史 K 线的数据源（如扶摇 `historical-batch`）一次拉取多只标的日线。"""
+        if not symbols:
+            return {}, "none"
+        cap = DataCapability.INDEX_DAILY_BAR if is_index else DataCapability.DAILY_BAR
+        candidates = [
+            p
+            for p in self.get_candidates(cap)
+            if type(p).fetch_daily_bars_batch is not BaseDataProvider.fetch_daily_bars_batch
+            and self._get_cap_breaker(p.provider_id, cap).can_attempt()
+        ]
+        if not candidates:
+            return {}, "none"
+
+        for provider in candidates:
+            start = time.perf_counter()
+            try:
+                batch_map = await asyncio.wait_for(
+                    provider.fetch_daily_bars_batch(
+                        symbols,
+                        start_date,
+                        end_date,
+                        is_index=is_index,
+                        adjust=adjust,
+                    ),
+                    timeout=max(8.0, min(20.0, 2.5 + len(symbols) * 0.25)),
+                )
+                if batch_map:
+                    latency_ms = (time.perf_counter() - start) * 1000.0
+                    self._record_provider_success(provider.provider_id, cap, latency_ms)
+                    return batch_map, provider.provider_id
+            except ProviderUnsupportedError:
+                continue
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"{type(exc).__name__}: {exc}"
+                self._record_provider_failure(provider.provider_id, cap, err_msg)
+                logger.debug(
+                    f"批量历史日线 [{cap.value}] {provider.provider_id} 降级至单票通道: {err_msg}"
+                )
+        return {}, "none"
 
     async def fetch_period_bars(
         self,
@@ -448,40 +704,93 @@ class DataRouter:
         is_index: bool = False,
         adjust: str = "qfq",
     ) -> tuple[list[dict[str, Any]], str]:
-        """获取分时(1m含VWAP)或分钟/周/月多周期 K 线（DATA-FIX-06：分时单点残缺自动降级完整241帧源）。"""
-        if period == "1m":
-            from datetime import datetime
-            from datetime import time as dt_time
+        """获取分时(1m含VWAP)或分钟/周/月多周期 K 线（并发单飞合并 + 热点短缓存 + 分时单点残缺自动降级）。"""
+        eff_day = trading_calendar.effective_data_trading_day().isoformat()
+        cache_key = f"{eff_day}:{symbol}:{period}:{count}:{int(is_index)}:{adjust}"
+        now_mono = time.monotonic()
+        cached = self._period_cache.get(cache_key)
+        if cached is not None:
+            exp_ts, c_rows, c_src = cached
+            if now_mono < exp_ts:
+                return list(c_rows), c_src
+            self._period_cache.pop(cache_key, None)
 
-            now_t = datetime.now(CN_TZ).time()
-            # W1-20：仅交易日开盘前 15 分钟内允许 <15 根分时，其余时段（含盘后与非交易日）要求至少 15 根防止残缺孤点异常
-            min_len = (
-                1
-                if (trading_calendar.is_trading_day() and dt_time(9, 25) <= now_t <= dt_time(9, 46))
-                else 15
-            )
+        inflight = self._period_inflight.get(cache_key)
+        if inflight is not None and not inflight.done():
+            rows_sf, src_sf = await asyncio.shield(inflight)
+            return list(rows_sf), src_sf
+
+        async def _do_period() -> tuple[list[dict[str, Any]], str]:
             try:
-                return await self._execute_with_failover(
-                    DataCapability.PERIOD_BAR,
-                    lambda p: p.fetch_period_bars(
-                        symbol, period=period, count=count, is_index=is_index, adjust=adjust
-                    ),
-                    validator=lambda res: len(res) >= min_len,
-                    timeout_sec=6.0,
-                    hedge_after_sec=1.5,
-                )
-            except AllProvidersFailedError:
-                pass
+                res_rows: list[dict[str, Any]]
+                res_src: str
+                if period == "1m":
+                    from datetime import datetime
+                    from datetime import time as dt_time
 
-        return await self._execute_with_failover(
-            DataCapability.PERIOD_BAR,
-            lambda p: p.fetch_period_bars(
-                symbol, period=period, count=count, is_index=is_index, adjust=adjust
-            ),
-            validator=lambda res: len(res) > 0,
-            timeout_sec=6.0,
-            hedge_after_sec=1.5,
-        )
+                    now_t = datetime.now(CN_TZ).time()
+                    # W1-20：仅交易日开盘前 15 分钟内允许 <15 根分时，其余时段（含盘后与非交易日）要求至少 15 根防止残缺孤点异常
+                    min_len = (
+                        1
+                        if (trading_calendar.is_trading_day() and dt_time(9, 25) <= now_t <= dt_time(9, 46))
+                        else 15
+                    )
+                    try:
+                        res_rows, res_src = await self._execute_with_failover(
+                            DataCapability.PERIOD_BAR,
+                            lambda p: p.fetch_period_bars(
+                                symbol, period=period, count=count, is_index=is_index, adjust=adjust
+                            ),
+                            validator=lambda res: len(res) >= min_len,
+                            timeout_sec=6.0,
+                            hedge_after_sec=2.0,
+                        )
+                    except AllProvidersFailedError:
+                        res_rows, res_src = await self._execute_with_failover(
+                            DataCapability.PERIOD_BAR,
+                            lambda p: p.fetch_period_bars(
+                                symbol, period=period, count=count, is_index=is_index, adjust=adjust
+                            ),
+                            validator=lambda res: len(res) > 0,
+                            timeout_sec=6.0,
+                            hedge_after_sec=2.0,
+                        )
+                else:
+                    res_rows, res_src = await self._execute_with_failover(
+                        DataCapability.PERIOD_BAR,
+                        lambda p: p.fetch_period_bars(
+                            symbol, period=period, count=count, is_index=is_index, adjust=adjust
+                        ),
+                        validator=lambda res: len(res) > 0,
+                        timeout_sec=6.0,
+                        hedge_after_sec=2.0,
+                    )
+
+                if res_rows:
+                    is_live = trading_calendar.is_market_live()
+                    if period == "1m":
+                        ttl = 8.0 if is_live else 180.0
+                    elif period in ("5m", "15m", "30m", "60m"):
+                        ttl = 25.0 if is_live else 180.0
+                    else:
+                        ttl = 300.0
+                    ts_now = time.monotonic()
+                    self._period_cache[cache_key] = (ts_now + ttl, list(res_rows), res_src)
+                    if len(self._period_cache) > 1200:
+                        expired = [k for k, (e, _, _) in self._period_cache.items() if e <= ts_now]
+                        for k in expired:
+                            self._period_cache.pop(k, None)
+                        if len(self._period_cache) > 1200:
+                            for k in list(self._period_cache.keys())[:200]:
+                                self._period_cache.pop(k, None)
+                return res_rows, res_src
+            finally:
+                self._period_inflight.pop(cache_key, None)
+
+        task = asyncio.create_task(_do_period())
+        self._period_inflight[cache_key] = task
+        rows_out, src_out = await asyncio.shield(task)
+        return list(rows_out), src_out
 
     async def fetch_security_list(self) -> tuple[list[SecurityInfo], str]:
         """获取全市场 A 股证券列表（优先东财 1 秒含真实行业通道，备源 TDX / AKShare）。"""
@@ -525,7 +834,9 @@ class DataRouter:
                 {
                     "provider_id": inst.provider_id,
                     "name": inst.display_name,
+                    "short_name": inst.short_name or inst.display_name,
                     "description": inst.description,
+                    "scan_markets": list(inst.scan_markets),
                     "priority": inst.priority,
                     "enabled": desc.enabled,
                     "available": inst.is_available(),

@@ -22,7 +22,7 @@ import httpx
 from loguru import logger
 
 from app.core.calendar import CN_TZ
-from app.core.http import shared_http_pool
+from app.core.http import Push2CooldownGuard, push2_cooldown_guard, shared_http_pool
 from app.providers.macro.base import make_series_row
 
 _EM_DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -461,175 +461,8 @@ class DomesticMacroMirrorProvider:
                 logger.debug(f"拉取腾讯全球跨资产快照跳过: {exc}")
             return out
 
-        async def _pull_sina() -> list[dict[str, Any]]:
-            # DINIW=美元指数, fx_s*=国际外汇, hf_*=外盘主力期货
-            specs = [
-                ("DINIW", "美元指数 DXY", "美元核心", "US", "fx"),
-                ("fx_susdcnh", "离岸人民币 USD/CNH", "汇率锚", "CN", "fx"),
-                ("fx_susdjpy", "美元/日元 USD/JPY", "套息汇率", "JP", "fx"),
-                ("fx_seurusd", "欧元/美元 EUR/USD", "欧系汇率", "EU", "fx"),
-                ("fx_saudusd", "澳元/美元 AUD/USD", "商品汇率", "AU", "fx"),
-                ("hf_CHA50CFD", "富时中国A50", "中国期指", "CN", "hf"),
-                ("hf_GC", "COMEX黄金", "避险贵金属", "GLOBAL", "hf"),
-                ("hf_CAD", "LME伦铜", "经济晴雨表", "GLOBAL", "hf"),
-                ("hf_CL", "WTI原油", "能源通胀", "GLOBAL", "hf"),
-                ("hf_OIL", "布伦特原油", "能源通胀", "GLOBAL", "hf"),
-            ]
-            codes = ",".join(c for c, _, _, _, _ in specs)
-            meta = {c: (name, cat, reg, kind) for c, name, cat, reg, kind in specs}
-            out: list[dict[str, Any]] = []
-            try:
-                resp = await client.get(
-                    f"https://hq.sinajs.cn/list={codes}",
-                    headers={"Referer": "https://finance.sina.com.cn"},
-                    timeout=httpx.Timeout(3.8, connect=1.8),
-                )
-                resp.raise_for_status()
-                text = resp.content.decode("gbk", errors="ignore")
-                for line in text.strip().splitlines():
-                    if "=" not in line or '"' not in line:
-                        continue
-                    lhs, rhs = line.split("=", 1)
-                    raw_code = lhs.split("hq_str_")[-1].strip()
-                    if raw_code not in meta:
-                        continue
-                    seg = rhs.strip().strip(";").strip('"').split(",")
-                    name, cat, reg, kind = meta[raw_code]
-                    if kind == "hf" and len(seg) >= 8:
-                        px = _to_float(seg[0])
-                        prev = _to_float(seg[7])
-                        if not px or px <= 0:
-                            continue
-                        pct = ((px - prev) / prev * 100.0) if (prev and prev > 0) else (_to_float(seg[1]) or 0.0)
-                        out.append(
-                            {
-                                "code": raw_code,
-                                "name": name,
-                                "category": cat,
-                                "region": reg,
-                                "price": round(px, 2),
-                                "pct_chg": round(pct, 2),
-                                "source": "sina",
-                            }
-                        )
-                    elif kind == "fx" and len(seg) >= 9:
-                        # 新浪外汇串：seg[1]=现价, seg[3]=昨收 (或 seg[8]=现价/seg[3]=昨收，DINIW 与 fx_s* 兼容)
-                        px = _to_float(seg[1]) or _to_float(seg[8])
-                        prev = _to_float(seg[3]) or _to_float(seg[5])
-                        if not px or px <= 0:
-                            continue
-                        pct = ((px - prev) / prev * 100.0) if (prev and prev > 0) else 0.0
-                        digits = 2 if raw_code in ("DINIW", "fx_susdjpy") else 4
-                        out_code = "whUSDCNH" if raw_code == "fx_susdcnh" else raw_code
-                        out.append(
-                            {
-                                "code": out_code,
-                                "name": name,
-                                "category": cat,
-                                "region": reg,
-                                "price": round(px, digits),
-                                "pct_chg": round(pct, 2),
-                                "source": "sina",
-                            }
-                        )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"拉取新浪全球汇率/大宗快照跳过: {exc}")
-            return out
-
-        async def _pull_em_global_indices() -> list[dict[str, Any]]:
-            found: dict[str, dict[str, Any]] = {}
-            # 1. 优先拉取新浪美股指数通道（费城半导体 gb_$sox、纳斯达克金龙 gb_$hxc，响应快且稳定性高）
-            try:
-                resp_s = await client.get(
-                    "https://hq.sinajs.cn/list=gb_$sox,gb_$hxc",
-                    headers={"Referer": "https://finance.sina.com.cn"},
-                    timeout=httpx.Timeout(3.0, connect=1.6),
-                )
-                if resp_s.status_code == 200:
-                    sina_map = {
-                        "gb_$sox": ("100.SOX", "费城半导体", "全球半导体", "US"),
-                        "gb_$hxc": ("100.HXC", "纳斯达克金龙", "海外中概", "CN"),
-                    }
-                    for line in resp_s.content.decode("gbk", errors="ignore").strip().splitlines():
-                        if "=" not in line or '"' not in line:
-                            continue
-                        lhs, rhs = line.split("=", 1)
-                        k = lhs.split("hq_str_")[-1].strip().lower()
-                        if k not in sina_map:
-                            continue
-                        seg = rhs.strip().strip(";").strip('"').split(",")
-                        if len(seg) >= 3:
-                            px = _to_float(seg[1])
-                            pct = _to_float(seg[2]) or 0.0
-                            if px and px > 500:
-                                out_code, name, cat, reg = sina_map[k]
-                                found[out_code] = {
-                                    "code": out_code,
-                                    "name": name,
-                                    "category": cat,
-                                    "region": reg,
-                                    "price": round(px, 2),
-                                    "pct_chg": round(pct, 2),
-                                    "source": "sina",
-                                }
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"拉取新浪费半/金龙快照跳过: {exc}")
-
-            # 2. 东财全球指数通道补齐德国 DAX、日经 225 及未命中的费半/金龙
-            secids = "100.GDAXI,100.N225,100.SOX,124.SOX,251.HXC,100.HXC"
-            meta = {
-                "GDAXI": ("100.GDAXI", "德国DAX30", "欧股核心", "EU"),
-                "N225": ("100.N225", "日经225", "日股核心", "JP"),
-                "SOX": ("100.SOX", "费城半导体", "全球半导体", "US"),
-                "HXC": ("100.HXC", "纳斯达克金龙", "海外中概", "CN"),
-            }
-            for host in ("http://82.push2.eastmoney.com", "https://push2delay.eastmoney.com"):
-                try:
-                    resp = await client.get(
-                        f"{host}/api/qt/ulist.np/get",
-                        params={
-                            "fltt": "2",
-                            "invt": "2",
-                            "np": "1",
-                            "ut": "bd1d9ddb04089700cf9c27f6f7426281",
-                            "secids": secids,
-                            "fields": "f12,f14,f2,f3,f18",
-                        },
-                        headers={"Referer": "https://quote.eastmoney.com/", "Connection": "close"},
-                        timeout=httpx.Timeout(3.2, connect=1.6),
-                    )
-                    if resp.status_code != 200:
-                        continue
-                    diff = ((resp.json() or {}).get("data") or {}).get("diff") or []
-                    for row in diff:
-                        if not isinstance(row, dict):
-                            continue
-                        code_em = str(row.get("f12") or "").upper()
-                        if code_em not in meta:
-                            continue
-                        out_code, name, cat, reg = meta[code_em]
-                        if out_code in found:
-                            continue
-                        px = _to_float(row.get("f2")) or _to_float(row.get("f18"))
-                        pct = _to_float(row.get("f3")) or 0.0
-                        if px and px > 500:
-                            found[out_code] = {
-                                "code": out_code,
-                                "name": name,
-                                "category": cat,
-                                "region": reg,
-                                "price": round(px, 2),
-                                "pct_chg": round(pct, 2),
-                                "source": "eastmoney",
-                            }
-                    if len(found) >= 4:
-                        break
-                except Exception:  # noqa: BLE001
-                    continue
-            return list(found.values())
-
         t_res, s_res, e_res = await asyncio.gather(
-            _pull_tencent(), _pull_sina(), _pull_em_global_indices()
+            _pull_tencent(), _pull_sina_anchors(client), _pull_global_indices(client)
         )
         # 按 code 去重（腾讯优先于新浪同 code 如 whUSDCNH，保证不重复展示）
         seen_codes: set[str] = set()
@@ -676,3 +509,181 @@ class DomesticMacroMirrorProvider:
                 }
             )
         return merged
+
+
+async def _pull_sina_anchors(client) -> list[dict[str, Any]]:
+    # DINIW=美元指数, fx_s*=国际外汇, hf_*=外盘主力期货
+    specs = [
+        ("DINIW", "美元指数 DXY", "美元核心", "US", "fx"),
+        ("fx_susdcnh", "离岸人民币 USD/CNH", "汇率锚", "CN", "fx"),
+        ("fx_susdjpy", "美元/日元 USD/JPY", "套息汇率", "JP", "fx"),
+        ("fx_seurusd", "欧元/美元 EUR/USD", "欧系汇率", "EU", "fx"),
+        ("fx_saudusd", "澳元/美元 AUD/USD", "商品汇率", "AU", "fx"),
+        ("hf_CHA50CFD", "富时中国A50", "中国期指", "CN", "hf"),
+        ("hf_GC", "COMEX黄金", "避险贵金属", "GLOBAL", "hf"),
+        ("hf_CAD", "LME伦铜", "经济晴雨表", "GLOBAL", "hf"),
+        ("hf_CL", "WTI原油", "能源通胀", "GLOBAL", "hf"),
+        ("hf_OIL", "布伦特原油", "能源通胀", "GLOBAL", "hf"),
+    ]
+    codes = ",".join(c for c, _, _, _, _ in specs)
+    meta = {c: (name, cat, reg, kind) for c, name, cat, reg, kind in specs}
+    out: list[dict[str, Any]] = []
+    try:
+        resp = await client.get(
+            f"https://hq.sinajs.cn/list={codes}",
+            headers={"Referer": "https://finance.sina.com.cn"},
+            timeout=httpx.Timeout(3.8, connect=1.8),
+        )
+        resp.raise_for_status()
+        text = resp.content.decode("gbk", errors="ignore")
+        for line in text.strip().splitlines():
+            if "=" not in line or '"' not in line:
+                continue
+            lhs, rhs = line.split("=", 1)
+            raw_code = lhs.split("hq_str_")[-1].strip()
+            if raw_code not in meta:
+                continue
+            seg = rhs.strip().strip(";").strip('"').split(",")
+            name, cat, reg, kind = meta[raw_code]
+            if kind == "hf" and len(seg) >= 8:
+                px = _to_float(seg[0])
+                prev = _to_float(seg[7])
+                if not px or px <= 0:
+                    continue
+                pct = (
+                    ((px - prev) / prev * 100.0)
+                    if (prev and prev > 0)
+                    else (_to_float(seg[1]) or 0.0)
+                )
+                out.append(
+                    {
+                        "code": raw_code,
+                        "name": name,
+                        "category": cat,
+                        "region": reg,
+                        "price": round(px, 2),
+                        "pct_chg": round(pct, 2),
+                        "source": "sina",
+                    }
+                )
+            elif kind == "fx" and len(seg) >= 9:
+                # 新浪外汇串：seg[1]=现价, seg[3]=昨收 (或 seg[8]=现价/seg[3]=昨收，DINIW 与 fx_s* 兼容)
+                px = _to_float(seg[1]) or _to_float(seg[8])
+                prev = _to_float(seg[3]) or _to_float(seg[5])
+                if not px or px <= 0:
+                    continue
+                pct = ((px - prev) / prev * 100.0) if (prev and prev > 0) else 0.0
+                digits = 2 if raw_code in ("DINIW", "fx_susdjpy") else 4
+                out_code = "whUSDCNH" if raw_code == "fx_susdcnh" else raw_code
+                out.append(
+                    {
+                        "code": out_code,
+                        "name": name,
+                        "category": cat,
+                        "region": reg,
+                        "price": round(px, digits),
+                        "pct_chg": round(pct, 2),
+                        "source": "sina",
+                    }
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"拉取新浪全球汇率/大宗快照跳过: {exc}")
+    return out
+
+
+async def _pull_global_indices(client) -> list[dict[str, Any]]:
+    found: dict[str, dict[str, Any]] = {}
+    # 1. 优先拉取新浪美股指数通道（费城半导体 gb_$sox、纳斯达克金龙 gb_$hxc，响应快且稳定性高）
+    try:
+        resp_s = await client.get(
+            "https://hq.sinajs.cn/list=gb_$sox,gb_$hxc",
+            headers={"Referer": "https://finance.sina.com.cn"},
+            timeout=httpx.Timeout(3.0, connect=1.6),
+        )
+        if resp_s.status_code == 200:
+            sina_map = {
+                "gb_$sox": ("100.SOX", "费城半导体", "全球半导体", "US"),
+                "gb_$hxc": ("100.HXC", "纳斯达克金龙", "海外中概", "CN"),
+            }
+            for line in resp_s.content.decode("gbk", errors="ignore").strip().splitlines():
+                if "=" not in line or '"' not in line:
+                    continue
+                lhs, rhs = line.split("=", 1)
+                k = lhs.split("hq_str_")[-1].strip().lower()
+                if k not in sina_map:
+                    continue
+                seg = rhs.strip().strip(";").strip('"').split(",")
+                if len(seg) >= 3:
+                    px = _to_float(seg[1])
+                    pct = _to_float(seg[2]) or 0.0
+                    if px and px > 500:
+                        out_code, name, cat, reg = sina_map[k]
+                        found[out_code] = {
+                            "code": out_code,
+                            "name": name,
+                            "category": cat,
+                            "region": reg,
+                            "price": round(px, 2),
+                            "pct_chg": round(pct, 2),
+                            "source": "sina",
+                        }
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"拉取新浪费半/金龙快照跳过: {exc}")
+
+    # 2. 东财全球指数通道补齐德国 DAX、日经 225 及未命中的费半/金龙（受 push2 冷却哨兵保护）
+    if push2_cooldown_guard.is_cooling():
+        return list(found.values())
+    secids = "100.GDAXI,100.N225,100.SOX,124.SOX,251.HXC,100.HXC"
+    meta = {
+        "GDAXI": ("100.GDAXI", "德国DAX30", "欧股核心", "EU"),
+        "N225": ("100.N225", "日经225", "日股核心", "JP"),
+        "SOX": ("100.SOX", "费城半导体", "全球半导体", "US"),
+        "HXC": ("100.HXC", "纳斯达克金龙", "海外中概", "CN"),
+    }
+    for host in ("http://82.push2.eastmoney.com", "https://push2delay.eastmoney.com"):
+        try:
+            resp = await client.get(
+                f"{host}/api/qt/ulist.np/get",
+                params={
+                    "fltt": "2",
+                    "invt": "2",
+                    "np": "1",
+                    "ut": "bd1d9ddb04089700cf9c27f6f7426281",
+                    "secids": secids,
+                    "fields": "f12,f14,f2,f3,f18",
+                },
+                headers={"Referer": "https://quote.eastmoney.com/", "Connection": "close"},
+                timeout=httpx.Timeout(2.8, connect=1.5),
+            )
+            if resp.status_code != 200:
+                continue
+            diff = ((resp.json() or {}).get("data") or {}).get("diff") or []
+            for row in diff:
+                if not isinstance(row, dict):
+                    continue
+                code_em = str(row.get("f12") or "").upper()
+                if code_em not in meta:
+                    continue
+                out_code, name, cat, reg = meta[code_em]
+                if out_code in found:
+                    continue
+                px = _to_float(row.get("f2")) or _to_float(row.get("f18"))
+                pct = _to_float(row.get("f3")) or 0.0
+                if px and px > 500:
+                    found[out_code] = {
+                        "code": out_code,
+                        "name": name,
+                        "category": cat,
+                        "region": reg,
+                        "price": round(px, 2),
+                        "pct_chg": round(pct, 2),
+                        "source": "eastmoney",
+                    }
+            if len(found) >= 4:
+                break
+        except Exception as exc:  # noqa: BLE001
+            if Push2CooldownGuard.is_disconnect_error(exc):
+                push2_cooldown_guard.mark_disconnected(f"global_em:{exc}")
+                break
+            continue
+    return list(found.values())

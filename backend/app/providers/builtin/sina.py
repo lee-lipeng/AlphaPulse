@@ -31,6 +31,7 @@ from app.providers.base import (
     ProviderUnsupportedError,
     QuoteSnapshot,
 )
+from app.providers.builtin.market_batches import scan_batches
 from app.providers.circuit_breaker import AsyncTokenBucket
 
 
@@ -38,6 +39,9 @@ class SinaQuoteProvider(BaseDataProvider):
     """新浪财经 + 天天基金高速免密直连适配器。"""
 
     provider_id = "sina"
+    short_name = "新浪"
+    has_exchange_time = True
+    scan_markets = ("SH", "SZ", "BJ")
     display_name = "新浪财经极速直连 (hq.sinajs.cn)"
     description = "爱盯盘同款高速五档盘口、多周期K线与天天基金实时估值冗余底座"
     priority = 20
@@ -83,7 +87,8 @@ class SinaQuoteProvider(BaseDataProvider):
             name = fields[0].strip() or norm.standard
             open_p = _to_f(fields[1])
             prev_close = _to_f(fields[2])
-            price = _to_f(fields[3])
+            raw_price_val = _to_f(fields[3])
+            price = raw_price_val
             high_p = _to_f(fields[4])
             low_p = _to_f(fields[5])
             bid1_ref = _to_f(fields[6]) if len(fields) > 6 else 0.0
@@ -104,6 +109,8 @@ class SinaQuoteProvider(BaseDataProvider):
             asks: list[OrderBookLevel] = []
             bid_sum = 0.0
             ask_sum = 0.0
+            unmatched_bid_lots: float | None = None
+            unmatched_ask_lots: float | None = None
             if not norm.is_index and len(fields) >= 30:
                 for i in range(5):
                     bv_shares = _to_f(fields[10 + i * 2])
@@ -112,12 +119,16 @@ class SinaQuoteProvider(BaseDataProvider):
                         lots = round(bv_shares / 100.0, 2)
                         bids.append(OrderBookLevel(price=bp, volume_lots=lots))
                         bid_sum += lots
+                    elif i == 1 and bv_shares > 0 and raw_price_val <= 0:
+                        unmatched_bid_lots = round(bv_shares / 100.0, 2)
                     av_shares = _to_f(fields[20 + i * 2])
                     ap = _to_f(fields[21 + i * 2])
                     if ap > 0 and av_shares > 0:
                         lots_a = round(av_shares / 100.0, 2)
                         asks.append(OrderBookLevel(price=ap, volume_lots=lots_a))
                         ask_sum += lots_a
+                    elif i == 1 and av_shares > 0 and raw_price_val <= 0:
+                        unmatched_ask_lots = round(av_shares / 100.0, 2)
 
             committee = (
                 round((bid_sum - ask_sum) / (bid_sum + ask_sum) * 100.0, 2)
@@ -156,6 +167,9 @@ class SinaQuoteProvider(BaseDataProvider):
                     bid1_price=bids[0].price if bids else (bid1_ref if bid1_ref > 0 else None),
                     ask1_price=asks[0].price if asks else (_to_f(fields[7]) or None),
                     committee_ratio=committee,
+                    auction_unmatched_bid_lots=unmatched_bid_lots,
+                    auction_unmatched_ask_lots=unmatched_ask_lots,
+                    has_orderbook=bool(bids or asks),
                     bids=bids,
                     asks=asks,
                     source=self.provider_id,
@@ -166,7 +180,7 @@ class SinaQuoteProvider(BaseDataProvider):
         return out
 
     async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
-        """批量拉取新浪实时五档快照（单批 90 只，支持全市场并发拉取）。"""
+        """小批量保留原盘口路径，大批量走受控并发扫描。"""
         norm_map: dict[str, NormalizedSymbol] = {}
         for s in symbols:
             try:
@@ -180,30 +194,23 @@ class SinaQuoteProvider(BaseDataProvider):
         if not codes:
             return []
 
-        chunks = [codes[i : i + 90] for i in range(0, len(codes), 90)]
-        if len(chunks) <= 3:
+        if len(codes) <= 270:
             res: list[QuoteSnapshot] = []
-            for ch in chunks:
+            for i in range(0, len(codes), 90):
+                ch = codes[i:i+90]
                 await self._bucket.acquire()
                 resp = await self._client.get(f"https://hq.sinajs.cn/list={','.join(ch)}")
                 resp.raise_for_status()
                 res.extend(self._parse_hq_lines(resp.content.decode("gbk", errors="ignore"), norm_map))
             return res
 
-        sem = asyncio.Semaphore(10)
+        async def fetch(ch: list[str]) -> str:
+            await self._bucket.acquire()
+            resp = await self._client.get(f"https://hq.sinajs.cn/list={','.join(ch)}", timeout=3.0)
+            resp.raise_for_status()
+            return resp.content.decode("gbk", errors="ignore")
 
-        async def _pull(ch: list[str]) -> list[QuoteSnapshot]:
-            async with sem:
-                resp = await self._client.get(f"https://hq.sinajs.cn/list={','.join(ch)}")
-                resp.raise_for_status()
-                return self._parse_hq_lines(resp.content.decode("gbk", errors="ignore"), norm_map)
-
-        batches = await asyncio.gather(*[_pull(c) for c in chunks], return_exceptions=True)
-        merged: list[QuoteSnapshot] = []
-        for b in batches:
-            if isinstance(b, list):
-                merged.extend(b)
-        return merged
+        return await scan_batches(codes, fetch, lambda body: self._parse_hq_lines(body, norm_map))
 
     async def fetch_daily_bars(
         self,

@@ -24,9 +24,10 @@ class BaostockProvider(BaseDataProvider):
     """Baostock 免费历史 K 线适配器。"""
 
     provider_id = "baostock"
+    short_name = "Baostock"
     display_name = "Baostock 证券宝 (免注册)"
     description = "极稳定的免费历史复权日K线备源，适合作为盘后批量补数兜底"
-    priority = 45
+    priority = 35
     requires_api_key = False
     capabilities = {
         DataCapability.DAILY_BAR,
