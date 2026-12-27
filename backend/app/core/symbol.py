@@ -11,6 +11,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, time
 from enum import StrEnum
+from functools import lru_cache
 from typing import Any
 
 from app.core.calendar import trading_calendar
@@ -195,12 +196,9 @@ def is_index_symbol(raw: str) -> bool:
     return False
 
 
-def normalize_symbol(raw: str, is_index: bool = False) -> NormalizedSymbol:
-    """将任意常见格式的 A 股代码统一转换为 NormalizedSymbol。"""
-    cleaned = raw.strip()
-    if not cleaned:
-        raise ValueError("证券代码不能为空")
-
+@lru_cache(maxsize=16384)
+def _normalize_symbol_cached(cleaned: str, is_index: bool) -> NormalizedSymbol:
+    """内部 LRU 缓存版代码标准化，加速 5,300+ 全市场横截面每帧标准化。"""
     if m := _STD_RE.match(cleaned):
         code, exch = m.group(1), Exchange(m.group(2).upper())
         detected_index = (
@@ -227,7 +225,15 @@ def normalize_symbol(raw: str, is_index: bool = False) -> NormalizedSymbol:
         exch = infer_exchange(code, is_index=detected_index)
         return NormalizedSymbol(code=code, exchange=exch, is_index=detected_index)
 
-    raise ValueError(f"不支持的证券代码格式: {raw!r}")
+    raise ValueError(f"不支持的证券代码格式: {cleaned!r}")
+
+
+def normalize_symbol(raw: str, is_index: bool = False) -> NormalizedSymbol:
+    """将任意常见格式的 A 股代码统一转换为 NormalizedSymbol（内置 16k LRU 缓存）。"""
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError("证券代码不能为空")
+    return _normalize_symbol_cached(cleaned, bool(is_index))
 
 
 # 科创/创业板及双创主题 20% 涨跌幅 ETF 常见代码集合
@@ -274,12 +280,17 @@ def calc_limit_prices(
     if norm.board == MarketBoard.INDEX:
         return 0.0, 0.0
     clean_name = name.strip().upper()
-    # 仅针对个股（排除 ETF 如 CS人工智/CS新能车）识别首日 Nxxx / 前五日 Cxxx 无涨跌幅新股
+    # 仅针对个股（排除 ETF 如 CS人工智/CS新能车）识别首日 Nxxx / 前五日 Cxxx 无涨跌幅新股（含英文/数字简称）
     if (
         norm.board != MarketBoard.ETF
         and len(clean_name) >= 2
-        and clean_name[0] in ("N", "C")
-        and not clean_name[1].isascii()
+        and (
+            (
+                clean_name[0] in ("N", "C")
+                and (not clean_name[1].isascii() or clean_name[1] == " " or clean_name[1].isdigit())
+            )
+            or clean_name.startswith("退市")
+        )
     ):
         return 0.0, 0.0
     digits = 3 if norm.board == MarketBoard.ETF else 2
@@ -327,14 +338,29 @@ def normalize_theme_name(raw: str) -> str:
 
 
 def get_regulatory_benchmark(symbol: str) -> str:
-    """返回交易所严重异常波动偏离值计算所对标的基准指数代码（OPT-11）。"""
+    """返回沪深北交易所严重异常波动官方对标的基准指数代码：
+    - 科创板：科创50 (000688.SH)
+    - 创业板：创业板综指 (399102.SZ，非创业板指 399006.SZ)
+    - 深市主板：深证A指 (399107.SZ，非深证成指 399001.SZ)
+    - 沪市主板：上证A指 (000002.SH)
+    - 北交所：北证50 (899050.BJ)
+    """
     norm = normalize_symbol(symbol)
     if norm.board == MarketBoard.STAR:
         return "000688.SH"
     if norm.board == MarketBoard.CHINEXT:
-        return "399006.SZ"
+        return "399102.SZ"
     if norm.board == MarketBoard.BSE:
         return "899050.BJ"
     if norm.exchange == Exchange.SZ:
-        return "399001.SZ"
-    return "000001.SH"
+        return "399107.SZ"
+    return "000002.SH"
+
+
+def get_regulatory_benchmark_fallback(benchmark_symbol: str) -> str:
+    """当本地数据湖暂无 399102/399107/000002 历史指数 K 线时的近似代理兜底指数。"""
+    return {
+        "399102.SZ": "399006.SZ",
+        "399107.SZ": "399001.SZ",
+        "000002.SH": "000001.SH",
+    }.get(benchmark_symbol, benchmark_symbol)

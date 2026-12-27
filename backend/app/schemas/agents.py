@@ -1,0 +1,24 @@
+"""agents 业务域响应契约。"""
+
+from typing import Any
+
+from app.schemas.response import ResponsePayload
+
+
+class ListArchivedReportsResponse(ResponsePayload):
+    items: list[dict[str, Any]]
+    calibration: None | dict[str, Any] = None
+
+
+class TriggerReportsBackfillResponse(ResponsePayload):
+    ok: bool | None = None
+    checked: int | float | None = None
+    updated: int | float | None = None
+    calibration: None | dict[str, Any] = None
+
+
+class ParseNlScreenResponse(ResponsePayload):
+    name: str | None = None
+    explanation: str | None = None
+    dsl: dict[str, Any] | None = None
+    parser_mode: str | None = None

@@ -148,6 +148,78 @@ class MultiHostRotator:
         self._penalty_until[host] = time.monotonic() + delay
 
 
+class Push2RateLimitedError(RuntimeError):
+    """东方财富 push2 / push2his 集群处于 IP 限流冷却期时快速短路抛出，避免反复撞墙延长封禁。"""
+
+
+class Push2CooldownGuard:
+    """全进程共享的东财 push2 / push2his 限流快速冷却哨兵。
+
+    背景：2025-2026 年东财 push2/push2his 对单 IP 并发实施强风控，一旦断开连接（RemoteProtocolError /
+    Push2RateLimitError），继续轮询多子域名或降级 akshare 重试不仅白白阻塞数秒，还会将封禁时间从 5 分钟
+    延长至 40 分钟。命中明确断连后立刻全局冷却，冷却期内 0ms 快速跳过至稳定源（腾讯/通达信/新浪/扶摇）。
+    """
+
+    def __init__(self, base_cooldown_sec: float = 600.0, max_cooldown_sec: float = 1800.0) -> None:
+        self._base_cooldown = base_cooldown_sec
+        self._max_cooldown = max_cooldown_sec
+        self._cooling_until: float = 0.0
+        self._consecutive_trips: int = 0
+        self._last_reason: str = ""
+
+    @staticmethod
+    def is_disconnect_error(exc: BaseException) -> bool:
+        name = type(exc).__name__.lower()
+        msg = str(exc).lower()
+        return (
+            isinstance(exc, (httpx.RemoteProtocolError, ConnectionResetError, BrokenPipeError))
+            or "push2ratelimit" in name
+            or "remotedisconnected" in name
+            or "server disconnected" in msg
+            or "connection reset" in msg
+            or "429" in msg
+            or "403" in msg
+        )
+
+    def is_cooling(self) -> bool:
+        return time.monotonic() < self._cooling_until
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, self._cooling_until - time.monotonic())
+
+    def ensure_ready(self) -> None:
+        if self.is_cooling():
+            rem = int(self.remaining_seconds())
+            raise Push2RateLimitedError(
+                f"东财 push2 处于 IP 限流保护冷却期（剩余 {rem}s），已自动跳过至稳定直连源"
+            )
+
+    def mark_disconnected(self, reason: str = "") -> None:
+        self._consecutive_trips += 1
+        delay = min(self._max_cooldown, self._base_cooldown * (2 ** min(2, self._consecutive_trips - 1)))
+        self._cooling_until = time.monotonic() + delay
+        self._last_reason = reason[:200]
+
+    def mark_success(self) -> None:
+        self._cooling_until = 0.0
+        self._consecutive_trips = 0
+        self._last_reason = ""
+
+    def reset(self) -> None:
+        self.mark_success()
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "cooling": self.is_cooling(),
+            "remaining_sec": round(self.remaining_seconds(), 1),
+            "consecutive_trips": self._consecutive_trips,
+            "last_reason": self._last_reason,
+        }
+
+
+push2_cooldown_guard = Push2CooldownGuard()
+
+
 async def get_json_with_host_failover(
     client: httpx.AsyncClient,
     rotator: MultiHostRotator,
@@ -157,6 +229,7 @@ async def get_json_with_host_failover(
     headers: dict[str, str] | None = None,
     per_try_timeout: float = 3.2,
     max_attempts: int = 3,
+    fail_fast_on_disconnect: bool = False,
 ) -> dict[str, Any]:
     """在多个候选 CDN 域名上自动故障转移请求 JSON 数据（含偶发连接重置微退避自愈）。"""
     clean_path = "/" + path.lstrip("/")
@@ -181,6 +254,8 @@ async def get_json_with_host_failover(
         except Exception as exc:  # noqa: BLE001
             rotator.mark_failure(host)
             last_exc = exc
+            if fail_fast_on_disconnect and Push2CooldownGuard.is_disconnect_error(exc):
+                raise
             if idx + 1 < len(candidates):
                 await asyncio.sleep(0.04)
 

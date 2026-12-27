@@ -27,6 +27,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - name: Python source checks
+        working-directory: backend
+        run: uv run --locked --python 3.12 ruff check --no-respect-gitignore app tests ../plugins ../scripts ../frontend/tests
       - name: Backend tests
         working-directory: backend
         run: uv run --locked --python 3.12 pytest -q

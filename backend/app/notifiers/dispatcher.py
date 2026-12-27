@@ -188,6 +188,23 @@ class NotifierDispatcher:
             pass
 
         if not matched:
+            # 即使未配置外部社交通道，依然为站内实时提醒落库审计日志，确保告警中心有账可查
+            try:
+                async with self._db.session() as sess:
+                    sess.add(
+                        NotifyLog(
+                            channel_id=None,
+                            channel_name="站内实时提醒",
+                            channel_type="in_app",
+                            topic=payload.topic,
+                            priority=payload.priority.value,
+                            title=payload.title[:200],
+                            status="success",
+                            error_message="",
+                        )
+                    )
+            except Exception:  # noqa: BLE001
+                pass
             return []
 
         return list(

@@ -62,30 +62,53 @@ class DatabaseManager:
 
     def __init__(self, database_url: str) -> None:
         self._database_url = database_url
+        self.memory_indexed = False
         self._engine: AsyncEngine | None = None
         self._session_factory: async_sessionmaker[AsyncSession] | None = None
 
     async def initialize(self) -> None:
         """创建引擎、建表并注入初始种子数据。"""
-        connect_args = {"timeout": 15} if self._database_url.startswith("sqlite") else {}
-        self._engine = create_async_engine(
-            self._database_url,
-            echo=False,
-            future=True,
-            connect_args=connect_args,
+        is_sqlite = self._database_url.startswith("sqlite")
+        is_sqlite_memory = is_sqlite and (
+            ":memory:" in self._database_url or "mode=memory" in self._database_url
         )
+        connect_args: dict[str, Any] = {"timeout": 15} if is_sqlite else {}
+        engine_kwargs: dict[str, Any] = {
+            "echo": False,
+            "future": True,
+            "connect_args": connect_args,
+        }
+        # SQLite 单写者收紧连接池（6+6）减少 WAL 写锁争用；PostgreSQL 保持高并发连接池（20+30）
+        if not is_sqlite_memory:
+            if is_sqlite:
+                engine_kwargs.update(
+                    pool_size=6,
+                    max_overflow=6,
+                    pool_timeout=30,
+                    pool_recycle=1800,
+                )
+            else:
+                engine_kwargs.update(
+                    pool_size=20,
+                    max_overflow=30,
+                    pool_timeout=30,
+                    pool_recycle=1800,
+                    pool_pre_ping=True,
+                )
 
-        # SQLite 启用 WAL 模式与外键约束，显著提升读写并发能力
-        if self._database_url.startswith("sqlite"):
+        self._engine = create_async_engine(self._database_url, **engine_kwargs)
+
+        # SQLite 每连接 PRAGMA：先设 busy_timeout 再设其余参数，避免新连接握手期触发写锁竞争；
+        # journal_mode=WAL 持久化于文件头，在 initialize() 中单次开启即可，避免每次建连重复加锁检查。
+        if is_sqlite:
 
             @event.listens_for(self._engine.sync_engine, "connect")
             def _set_sqlite_pragma(dbapi_conn, _conn_record) -> None:  # type: ignore[no-untyped-def]
                 cursor = dbapi_conn.cursor()
-                cursor.execute("PRAGMA journal_mode=WAL;")
+                cursor.execute("PRAGMA busy_timeout=15000;")
                 cursor.execute("PRAGMA synchronous=NORMAL;")
                 cursor.execute("PRAGMA foreign_keys=ON;")
-                cursor.execute("PRAGMA busy_timeout=15000;")
-                cursor.execute("PRAGMA cache_size=-32000;")
+                cursor.execute("PRAGMA cache_size=-8000;")
                 cursor.execute("PRAGMA temp_store=MEMORY;")
                 cursor.close()
 
@@ -94,14 +117,16 @@ class DatabaseManager:
         )
 
         async with self._engine.begin() as conn:
+            if is_sqlite and not is_sqlite_memory:
+                await conn.execute(text("PRAGMA journal_mode=WAL;"))
             await conn.run_sync(Base.metadata.create_all)
-            if self._database_url.startswith("sqlite"):
+            if is_sqlite:
+                from app.storage.memory_index import ensure_memory_indexes
+
                 await self._ensure_sqlite_columns(conn)
+                self.memory_indexed = await ensure_memory_indexes(conn)
             elif conn.dialect.name == "postgresql":
-                await conn.execute(text(
-                    "ALTER TABLE intraday_signal_logs ADD COLUMN IF NOT EXISTS "
-                    "t1_calculation_version INTEGER NOT NULL DEFAULT 0"
-                ))
+                await self._ensure_postgres_columns(conn)
 
         await self._seed_defaults()
         logger.info("SQLite/SQLAlchemy 业务数据库初始化完成")
@@ -112,6 +137,13 @@ class DatabaseManager:
         migrations: list[tuple[str, str, str]] = [
             ("trade_executions", "initial_stop_loss", "REAL"),
             ("intraday_signal_logs", "t1_calculation_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("limit_up_daily_records", "last_seal_time", "TEXT NOT NULL DEFAULT ''"),
+            ("limit_up_daily_records", "broken_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("limit_up_daily_records", "board_type", "TEXT NOT NULL DEFAULT ''"),
+            ("limit_up_daily_records", "limit_up_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("limit_up_daily_records", "circ_mv", "REAL NOT NULL DEFAULT 0.0"),
+            ("trade_journal_entries", "entry_pattern", "TEXT NOT NULL DEFAULT ''"),
+            ("trade_journal_entries", "market_stage", "TEXT NOT NULL DEFAULT ''"),
         ]
         for table, col, col_type in migrations:
             res = await conn.execute(text(f"PRAGMA table_info({table})"))
@@ -120,7 +152,7 @@ class DatabaseManager:
                 await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}"))
                 logger.info(f"SQLite 轻量迁移：已为 {table} 补齐列 {col} ({col_type})")
 
-        # 为高频复合过滤路径幂等建立复合索引，加速排雷、信号追踪、研报归档与交易流水查询
+        # 为高频复合过滤路径幂等建立复合索引，加速排雷、信号追踪、研报归档、自进化、快讯与推送日志查询
         composite_indexes = (
             "CREATE INDEX IF NOT EXISTS idx_corp_ann_sym_pub ON corporate_announcements (symbol, publish_date)",
             "CREATE INDEX IF NOT EXISTS idx_corp_ann_risk_pub ON corporate_announcements (risk_level, publish_date)",
@@ -129,8 +161,37 @@ class DatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_ai_report_sym_created ON ai_research_reports (symbol, created_at)",
             "CREATE INDEX IF NOT EXISTS idx_trade_exec_sym_date ON trade_executions (symbol, trade_date)",
             "CREATE INDEX IF NOT EXISTS idx_sec_index_sym ON securities (is_index, symbol)",
+            "CREATE INDEX IF NOT EXISTS idx_decision_rec_date_src ON decision_signal_records (trade_date, source_engine)",
+            "CREATE INDEX IF NOT EXISTS idx_decision_rec_status_date ON decision_signal_records (outcome_status, trade_date)",
+            "CREATE INDEX IF NOT EXISTS idx_evo_prop_status_dom ON evolution_proposals (status, domain)",
+            "CREATE INDEX IF NOT EXISTS idx_policy_ver_dom_reg_st ON policy_versions (domain, regime, status)",
+            "CREATE INDEX IF NOT EXISTS idx_news_imp_pub ON news_articles (importance, published_at)",
+            "CREATE INDEX IF NOT EXISTS idx_notify_log_ch_created ON notify_logs (channel_id, created_at)",
         )
         for ddl in composite_indexes:
+            await conn.execute(text(ddl))
+
+    @staticmethod
+    async def _ensure_postgres_columns(conn: Any) -> None:
+        """保持 PostgreSQL 与 SQLite 的列迁移和复合索引完全一致。"""
+        pg_migrations = (
+            "ALTER TABLE trade_executions ADD COLUMN IF NOT EXISTS initial_stop_loss DOUBLE PRECISION",
+            "ALTER TABLE intraday_signal_logs ADD COLUMN IF NOT EXISTS t1_calculation_version INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS last_seal_time TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS broken_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS board_type TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS limit_up_reason TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS circ_mv DOUBLE PRECISION NOT NULL DEFAULT 0.0",
+            "ALTER TABLE trade_journal_entries ADD COLUMN IF NOT EXISTS entry_pattern TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE trade_journal_entries ADD COLUMN IF NOT EXISTS market_stage TEXT NOT NULL DEFAULT ''",
+            "CREATE INDEX IF NOT EXISTS idx_decision_rec_date_src ON decision_signal_records (trade_date, source_engine)",
+            "CREATE INDEX IF NOT EXISTS idx_decision_rec_status_date ON decision_signal_records (outcome_status, trade_date)",
+            "CREATE INDEX IF NOT EXISTS idx_evo_prop_status_dom ON evolution_proposals (status, domain)",
+            "CREATE INDEX IF NOT EXISTS idx_policy_ver_dom_reg_st ON policy_versions (domain, regime, status)",
+            "CREATE INDEX IF NOT EXISTS idx_news_imp_pub ON news_articles (importance, published_at)",
+            "CREATE INDEX IF NOT EXISTS idx_notify_log_ch_created ON notify_logs (channel_id, created_at)",
+        )
+        for ddl in pg_migrations:
             await conn.execute(text(ddl))
 
     async def close(self) -> None:
@@ -138,6 +199,28 @@ class DatabaseManager:
         if self._engine is not None:
             await self._engine.dispose()
             self._engine = None
+
+    def pool_stats(self) -> dict[str, Any]:
+        """返回连接池实时诊断指标，便于排查连接占用与容量水位。"""
+        if self._engine is None:
+            return {"initialized": False}
+        pool = self._engine.pool
+        info: dict[str, Any] = {
+            "initialized": True,
+            "pool_class": type(pool).__name__,
+            "status": pool.status(),
+        }
+        for attr in ("size", "checkedin", "checkedout", "overflow"):
+            fn = getattr(pool, attr, None)
+            if callable(fn):
+                try:
+                    info[attr] = fn()
+                except Exception:  # noqa: BLE001
+                    pass
+        max_ov = getattr(pool, "_max_overflow", None)
+        if isinstance(max_ov, int):
+            info["max_overflow"] = max_ov
+        return info
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:

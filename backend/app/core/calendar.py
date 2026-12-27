@@ -197,6 +197,19 @@ class TradingCalendar:
             return 120 + max(1, min(120, (t.hour * 60 + t.minute) - 780))
         return 240
 
+    def add_trading_days(self, base: date, offset: int) -> date:
+        """基于 A 股交易日历向前或向后偏移指定交易日数（跳过周末与法定节假日）。"""
+        step = 1 if offset >= 0 else -1
+        remaining = abs(int(offset))
+        cur = base
+        guard = 0
+        while remaining > 0 and guard < 400:
+            cur = cur + timedelta(days=step)
+            if self.is_trading_day(cur):
+                remaining -= 1
+            guard += 1
+        return cur
+
     def effective_quote_datetime(self, now: datetime | None = None) -> datetime:
         """返回行情快照的有效交易时刻：盘中返回当前时间，午休返回当日 11:30，休市/盘后返回有效交易日 15:00 收盘时刻。"""
         dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)

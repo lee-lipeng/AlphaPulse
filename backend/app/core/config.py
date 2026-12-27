@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "AlphaPulse"
-    app_version: str = "1.2.0"
+    app_version: str = "2.0.0"
     env: str = "development"
     debug: bool = False
     enable_docs: bool = True
@@ -104,6 +104,22 @@ class Settings(BaseSettings):
     # 可选：对外开放 MCP (/api/v1/mcp/rpc) 与 Open Tool Gateway (/api/v1/tools/*) 的访问密钥
     # 留空时默认允许本机无感直连；配置后外部调用需携带 Authorization: Bearer <key> 或 X-API-Key: <key>
     external_api_key: str | None = None
+
+    @property
+    def local_api_url(self) -> str:
+        """将服务监听地址转换为本机客户端可访问的地址。"""
+        host = self.host.strip("[]")
+        if host in {"", "0.0.0.0"}:
+            host = "127.0.0.1"
+        elif host == "::":
+            host = "::1"
+        if ":" in host:
+            host = f"[{host}]"
+        return f"http://{host}:{self.port}"
+
+    @property
+    def mcp_rpc_url(self) -> str:
+        return f"{self.local_api_url}/api/v1/mcp/rpc"
 
     @property
     def sqlite_url(self) -> str:

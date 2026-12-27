@@ -75,4 +75,4 @@ def check_external_api_key(
         token = x_api_key.strip()
     elif authorization and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
-    return bool(token) and hmac.compare_digest(token, expected)
+    return bool(token) and hmac.compare_digest(token.encode(), expected.encode())

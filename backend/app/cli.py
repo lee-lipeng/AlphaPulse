@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 
 import uvicorn
@@ -18,7 +19,7 @@ from app.core.config import get_settings
 
 def _run_mcp_stdio_cli(argv: list[str]) -> None:
     settings = get_settings()
-    default_url = f"http://{settings.host}:{settings.port}/api/v1/mcp/rpc"
+    default_url = settings.mcp_rpc_url
     parser = argparse.ArgumentParser(
         prog="alphapulse mcp-stdio",
         description="以标准 MCP stdio 协议对外暴露 AlphaPulse 全量投研数据工具",
@@ -69,6 +70,12 @@ def main() -> None:
         help="Uvicorn 日志级别",
     )
     args = parser.parse_args()
+
+    # 重载子进程会重新读取设置，保持 MCP 客户端示例与实际监听地址一致。
+    if (args.host, args.port) != (settings.host, settings.port):
+        os.environ["ALPHAPULSE_HOST"] = args.host
+        os.environ["ALPHAPULSE_PORT"] = str(args.port)
+        get_settings.cache_clear()
 
     uvicorn.run(
         "app.main:app",

@@ -41,8 +41,10 @@ backend/data/
 .master.key
 llm.json
 
-# IDE / OS
+# IDE / OS / Agent Temp
 .vscode/
 .idea/
+.serena/
+.playwright-cli/
 .DS_Store
 Thumbs.db

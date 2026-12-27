@@ -119,6 +119,8 @@ class TradeJournalEntry(Base):
     symbol: Mapped[str] = mapped_column(String(16), index=True, default="")
     name: Mapped[str] = mapped_column(String(64), default="")
     direction: Mapped[str] = mapped_column(String(16), default="observe")
+    entry_pattern: Mapped[str] = mapped_column(String(48), default="")
+    market_stage: Mapped[str] = mapped_column(String(32), default="")
     mistake_tag: Mapped[str] = mapped_column(String(64), default="")
     pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     reflection: Mapped[str] = mapped_column(Text, default="")
@@ -189,6 +191,11 @@ class LimitUpDailyRecord(Base):
     pool_type: Mapped[str] = mapped_column(String(16), index=True)  # limit_up / broken / limit_down
     continuous_boards: Mapped[int] = mapped_column(Integer, default=1)
     first_seal_time: Mapped[str] = mapped_column(String(16), default="09:30:00")
+    last_seal_time: Mapped[str] = mapped_column(String(16), default="")
+    broken_count: Mapped[int] = mapped_column(Integer, default=0)
+    board_type: Mapped[str] = mapped_column(String(24), default="")
+    limit_up_reason: Mapped[str] = mapped_column(String(200), default="")
+    circ_mv: Mapped[float] = mapped_column(Float, default=0.0)
     seal_amount: Mapped[float] = mapped_column(Float, default=0.0)
     price: Mapped[float] = mapped_column(Float, default=0.0)
     pct_chg: Mapped[float] = mapped_column(Float, default=0.0)
@@ -433,5 +440,225 @@ class LhbBranchLabel(Base):
     seat_category: Mapped[str] = mapped_column(String(32), default="locked_hot_money", index=True)
     seat_label: Mapped[str] = mapped_column(String(64), default="")
     note: Mapped[str] = mapped_column(String(200), default="")
-    source: Mapped[str] = mapped_column(String(16), default="user")  # seed / user
+    source: Mapped[str] = mapped_column(String(16), default="user")  # seed / user / agent
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class PolicyVersion(Base):
+    """可演化策略参数/规则/Text-Policy 的不可变版本树（Git-like 策略版本管理）。"""
+
+    __tablename__ = "policy_versions"
+
+    version_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    domain: Mapped[str] = mapped_column(String(64), index=True)
+    regime: Mapped[str] = mapped_column(String(32), default="ALL", index=True)
+    parent_version_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(
+        String(24), default="archived", index=True
+    )  # active / canary / shadow / archived / rolled_back
+    payload_json: Mapped[str] = mapped_column(Text, default="{}")
+    diff_json: Mapped[str] = mapped_column(Text, default="{}")
+    metrics_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_by: Mapped[str] = mapped_column(String(32), default="system")  # system / agent / user / watchdog
+    reason: Mapped[str] = mapped_column(String(300), default="")
+    proposal_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    canary_until_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+
+
+class EvolutionProposal(Base):
+    """AI 自治进化与策略调优提案全生命周期治理表（四关验证门禁状态机）。"""
+
+    __tablename__ = "evolution_proposals"
+
+    proposal_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    trigger_source: Mapped[str] = mapped_column(
+        String(32), default="manual", index=True
+    )  # fast_drift / slow_schedule / lhb_ecology / copilot / manual
+    domain: Mapped[str] = mapped_column(String(64), index=True)
+    regime: Mapped[str] = mapped_column(String(32), default="ALL", index=True)
+    tier: Mapped[str] = mapped_column(String(8), default="L1", index=True)  # L1 / L2 / L3
+    risk_level: Mapped[str] = mapped_column(String(16), default="medium")  # low / medium / high
+    title: Mapped[str] = mapped_column(String(200), default="")
+    diagnosis_md: Mapped[str] = mapped_column(Text, default="")
+    candidate_patch_json: Mapped[str] = mapped_column(Text, default="{}")
+    guardrail_report_json: Mapped[str] = mapped_column(Text, default="{}")
+    backtest_evidence_json: Mapped[str] = mapped_column(Text, default="{}")
+    shadow_metrics_json: Mapped[str] = mapped_column(Text, default="{}")
+    status: Mapped[str] = mapped_column(
+        String(24), default="draft", index=True
+    )  # draft / backtesting / shadow_running / awaiting_approval / canary_active / stable_active / rejected / rolled_back
+    shadow_start_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    shadow_target_days: Mapped[int] = mapped_column(Integer, default=5)
+    activated_version_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    user_feedback: Mapped[str] = mapped_column(String(400), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class ShadowEvaluationLog(Base):
+    """Shadow Mode 影子双轨赛马逐信号评估账本（Champion vs Shadow）。"""
+
+    __tablename__ = "shadow_evaluation_logs"
+    __table_args__ = (
+        UniqueConstraint(
+            "proposal_id",
+            "trade_date",
+            "track",
+            "strategy_id",
+            "symbol",
+            name="uq_shadow_eval_prop_date_track_strat_sym",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    proposal_id: Mapped[str] = mapped_column(String(64), index=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    track: Mapped[str] = mapped_column(String(16), index=True)  # champion / shadow
+    strategy_id: Mapped[str] = mapped_column(String(48), index=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    trigger_price: Mapped[float] = mapped_column(Float, default=0.0)
+    confidence_score: Mapped[float] = mapped_column(Float, default=0.0)
+    t1_open_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    t1_high_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    t1_close_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class EvolutionAuditEvent(Base):
+    """自进化系统全链路不可篡改审计事件流。"""
+
+    __tablename__ = "evolution_audit_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    actor: Mapped[str] = mapped_column(String(32), default="system", index=True)
+    action_type: Mapped[str] = mapped_column(String(48), index=True)
+    domain: Mapped[str] = mapped_column(String(64), default="", index=True)
+    regime: Mapped[str] = mapped_column(String(32), default="ALL")
+    from_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    to_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    proposal_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    summary: Mapped[str] = mapped_column(String(360), default="")
+    metadata_json: Mapped[str] = mapped_column(Text, default="{}")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+
+
+class DailyBattlePlanItem(Base):
+    """盘前/盘中可交互作战计划单（支持竞价条件、买卖锚点、失效规则与盘中状态自动流转）。"""
+
+    __tablename__ = "daily_battle_plan_items"
+    __table_args__ = (
+        UniqueConstraint("trade_date", "symbol", name="uq_battle_plan_date_symbol"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    theme: Mapped[str] = mapped_column(String(64), default="")
+    role: Mapped[str] = mapped_column(String(32), default="核心前排")
+    auction_open_min_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    auction_open_max_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    auction_min_amount_wan: Mapped[float | None] = mapped_column(Float, nullable=True)
+    entry_trigger: Mapped[str] = mapped_column(String(160), default="")
+    entry_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
+    target_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    position_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    invalidation_rule: Mapped[str] = mapped_column(String(200), default="")
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class SymbolBlacklistItem(Base):
+    """超短线全局屏蔽/拉黑池（屏蔽老庄杀猪盘、突发减持雷或当日噪音标的）。"""
+
+    __tablename__ = "symbol_blacklist_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    symbol: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    reason: Mapped[str] = mapped_column(String(200), default="")
+    expires_date: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class IntradaySignalAction(Base):
+    """盘中策略信号人工处置状态表（忽略 / 已上车 / 追踪观察）。"""
+
+    __tablename__ = "intraday_signal_actions"
+    __table_args__ = (
+        UniqueConstraint("trade_date", "signal_id", name="uq_intraday_sig_act_date_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    signal_id: Mapped[str] = mapped_column(String(80), index=True)
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    action: Mapped[str] = mapped_column(String(24), default="watching")  # ignored / entered / watching
+    note: Mapped[str] = mapped_column(String(200), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class DecisionSignalRecord(Base):
+    """全系统推荐买卖点统一决策台账与深度复盘错因归因表（v4.1）。
+
+    汇聚盘中策略、交易作战卡、四维卖点教练、左右侧买卖点、盘前作战计划与 AI 辩论决策，
+    记录「当时为何提示买卖点」的完整上下文，盘后自动回填 T+1/T+3/T+5 走势、MFE/MAE、
+    同期大盘超额 Alpha 与 7 类深度错因归因，供复盘工作台与反滞后进化时机门控消费。
+    """
+
+    __tablename__ = "decision_signal_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    decision_id: Mapped[str] = mapped_column(String(96), unique=True, index=True)
+    trade_date: Mapped[str] = mapped_column(String(16), index=True)
+    triggered_at: Mapped[str] = mapped_column(String(24), default="")
+    source_engine: Mapped[str] = mapped_column(String(32), index=True)
+    strategy_code: Mapped[str] = mapped_column(String(48), index=True)
+    strategy_name: Mapped[str] = mapped_column(String(80), default="")
+    symbol: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    theme: Mapped[str] = mapped_column(String(64), default="")
+    direction: Mapped[str] = mapped_column(String(16), default="buy", index=True)  # buy / sell / t0
+    verdict_label: Mapped[str] = mapped_column(String(120), default="")
+    confidence_score: Mapped[float] = mapped_column(Float, default=60.0)
+    ref_price: Mapped[float] = mapped_column(Float, default=0.0)
+    entry_low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    entry_high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_loss_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    target_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    regime_at_trigger: Mapped[str] = mapped_column(String(24), default="ALL", index=True)
+    policy_version_id: Mapped[str] = mapped_column(String(64), default="")
+    reasons_json: Mapped[str] = mapped_column(Text, default="[]")
+    context_snapshot_json: Mapped[str] = mapped_column(Text, default="{}")
+    # 真实行情走势回填（全量源自 DuckDB 真实日线，绝不伪造）
+    ret_t1_open: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ret_t1_high: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ret_t1_low: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ret_t1_close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ret_t3_close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ret_t5_close: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mfe_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    mae_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hit_stop_loss: Mapped[bool] = mapped_column(Boolean, default=False)
+    hit_target: Mapped[bool] = mapped_column(Boolean, default=False)
+    stop_then_rebound: Mapped[bool] = mapped_column(Boolean, default=False)
+    index_ret_t1: Mapped[float | None] = mapped_column(Float, nullable=True)
+    index_ret_t3: Mapped[float | None] = mapped_column(Float, nullable=True)
+    excess_alpha_t1: Mapped[float | None] = mapped_column(Float, nullable=True)
+    excess_alpha_t3: Mapped[float | None] = mapped_column(Float, nullable=True)
+    outcome_status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    # 深度错因复盘归因
+    root_cause_code: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    root_cause_label: Mapped[str] = mapped_column(String(80), default="")
+    is_structural_flaw: Mapped[bool] = mapped_column(Boolean, default=False)
+    postmortem_md: Mapped[str] = mapped_column(Text, default="")
+    eval_horizon_days: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)

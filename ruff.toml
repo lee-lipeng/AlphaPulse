@@ -1,0 +1,3 @@
+# 插件、打包脚本与前端回归脚本共享后端的 Python 规则和模块搜索路径。
+extend = "backend/pyproject.toml"
+src = ["backend"]
