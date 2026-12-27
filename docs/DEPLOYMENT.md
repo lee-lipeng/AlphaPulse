@@ -1,6 +1,6 @@
 # 生产环境部署与运维指南
 
-> [返回项目首页](../README.md) · [Windows 桌面端指南](../desktop/README.md) · [环境变量模板](../.env.example)
+> [返回项目首页](../README.md) · [版本更新日志](../CHANGELOG.md) · [Windows 桌面端指南](../desktop/README.md) · [环境变量模板](../.env.example)
 
 本文档面向准备在**本地工作站、私有 Linux 云服务器或家庭 NAS** 上长期稳定运行 **AlphaPulse** 的用户。
 
@@ -12,7 +12,7 @@
 
 > [!IMPORTANT]
 > **后端必须保持单进程运行（`workers = 1`）**
-> AlphaPulse 内置交易日历感知的定时调度（08:35 证券目录刷新、09:19/09:20/09:25 集合竞价定格、09:26 竞价简报、盘中每 15 秒检测自选股价格、每 60 秒检测结构性风险、14:45 尾盘归档、15:20 AI 研报回填、15:35 全市场落湖及每日复盘推送）与盘中 24 帧内存微结构队列。多进程会导致定时推送重复与内存队列分裂，保持默认单进程即可。
+> AlphaPulse 内置交易日历与跨市场感知的全时段定时调度（`07:20/16:20` 全球宏观同步与每 `2h` 黑天鹅巡检、`08:35` 巨潮证券目录刷新、`08:45` 盘前个人战术简报、`09:15–09:25` 每 10 秒竞价微结构曲线、`09:19/09:20/09:25` 集合竞价三时点定格、`09:26` 竞价简报、盘中每 10 秒高频微观防炸/止损预警、每 15 秒自选股价格检测、每 30 秒四源快讯 S 级催化推送、每 60 秒综合结构风控与板块情绪分时采样、`14:45` 尾盘归档、`15:08` 核心梯队 1m 分时与股性基因归档、`15:20` AI 研报回填、`15:25` 概念同步、`15:35` 全市场落湖与每日复盘推送、`15:42` 快环自进化、`16:05` 期权与中金所落湖、`18:30` 龙虎榜全量落湖与五态席位动力学重算、`19:00` 慢环深度进化）与盘中内存微结构队列。多进程会导致定时推送重复、内存队列分裂及自进化状态不一致，保持默认单进程即可。
 
 > [!WARNING]
 > **公网访问保护与安全边界**
@@ -21,7 +21,7 @@
 > 2. 在云安全组限制仅放行个人来源 IP，或在外部 Nginx / Caddy / Tailscale / Cloudflare Tunnel 前置层开启访问控制（如 Basic Auth 或 VPN）。
 
 - **硬件与 Swap 规划**：运行态后端容器约占 `300–500 MiB` 内存、前端容器 `< 10 MiB`；全市场 DuckDB/Parquet 历史数据湖会随交易日逐步增长。建议预留 **`>= 5 GB` 可用磁盘**；在 **`2 GB` 等低配轻量云服务器**上，强烈建议配置至少 **`2 GB` Swap** 防 OOM，并采用下方 **3.1 节离线导出导入镜像** 方式部署。
-- **国内行情直连策略**：默认 `ALPHAPULSE_HTTP_TRUST_ENV=false`，主动绕开系统代理直连国内财经/交易所节点，避免代理引发超时或 403；若位于必须经代理出网的企业内网，请在 `.env` 显式设为 `true`。
+- **国内直连与全球宏观双通道策略**：默认 `ALPHAPULSE_HTTP_TRUST_ENV=false`，主动绕开系统代理直连国内财经/交易所节点，避免代理引发超时或 403；若位于必须经代理出网的企业内网，请在 `.env` 显式设为 `true`。全球宏观海外官方源（FRED / NY Fed / US Treasury / BIS / CFTC / IMF）严格优先无代理直连，如需在受限网络下为海外宏观源单独配置代理或免费 FRED Key，可通过 `ALPHAPULSE_GLOBAL_MACRO_PROXY` / `ALPHAPULSE_FRED_API_KEY`（或在前端「全球宏观 → 网络配置」中加密设置），绝不影响国内行情通道。
 
 ---
 
@@ -133,8 +133,10 @@ uv run alphapulse --host 127.0.0.1 --port 18000
 | `ALPHAPULSE_WEB_BASE_URL` | `http://127.0.0.1:15173` | 飞书/钉钉/企微推送卡片中的「查看详情」外链基址 |
 | `ALPHAPULSE_DATABASE_URL` | 空（默认本地 SQLite） | 可选切换外部 PostgreSQL 异步连接串 |
 | `ALPHAPULSE_STATIC_DIR` | 空 | 可选指向 `frontend/dist` 启用单进程一体化静态托管 |
-| `ALPHAPULSE_AUTO_SYNC_ENABLED` | `true` | 是否启用启动自检与盘后静默全市场数据湖自动追赶同步 |
-| `ALPHAPULSE_EXTERNAL_API_KEY` | 空 | 可选为管理、组合、自选、复盘、MCP 与工具网关开启 Bearer / `X-API-Key` 鉴权；不是完整的远程用户认证；远程通过 Web 端访问时可在「系统配置 → 远程外部访问密钥」填入以自动随 REST/SSE 注入 |
+| `ALPHAPULSE_AUTO_SYNC_ENABLED` | `true` | 是否启用启动自检、盘后静默全市场数据湖自动追赶同步及后台日线/龙虎榜/全球宏观水合 |
+| `ALPHAPULSE_GLOBAL_MACRO_PROXY` | 空（默认无代理直连） | 可选独立海外宏观 HTTP/SOCKS 代理地址，仅作用于海外官方宏观源失败回退（也可在「全球宏观」页加密保存） |
+| `ALPHAPULSE_FRED_API_KEY` | 空（默认 `fredgraph.csv` 免密直连） | 可选圣路易斯联储免费 FRED API Key（也可在「全球宏观」页加密保存） |
+| `ALPHAPULSE_EXTERNAL_API_KEY` | 空 | 可选为工具网关、MCP、插件、备份、数据源、AI 配置、通知自动化、持仓/作战计划/自选/复盘、全球宏观写操作及自进化路由开启 Bearer / `X-API-Key` 鉴权；不是完整的远程用户认证；远程通过 Web 端访问时可在「系统设置 → 远程外部访问密钥（X-API-Key）」填入以自动随 REST/SSE 注入 |
 | `ALPHAPULSE_WEB_BIND_HOST` | `127.0.0.1` | Docker Compose 宿主机 Web 绑定地址，默认不对外开放 |
 | `ALPHAPULSE_WEB_PORT` | `15173` | Docker Compose 宿主机 Web 访问端口映射 |
 | `ALPHAPULSE_BACKEND_BIND_PORT` | `18000` | Docker Compose 宿主机本机环回后端调试/MCP 端口映射 |
@@ -145,7 +147,7 @@ uv run alphapulse --host 127.0.0.1 --port 18000
 ## 6. 数据备份与凭据安全
 
 1. **界面一键端到端加密备份（推荐跨机迁移）**：
-   - 进入 **「系统配置 → 本地隐私数据加密备份与还原」**，设置口令即可通过 `PBKDF2-HMAC-SHA256` + `AES-256-GCM` 导出 `.apbak` 加密包（包含自选股、模拟持仓、交割流水、错题本、复盘手记、自定义策略与告警规则，刻意排除外部 API Key，支持幂等合并或覆盖还原）。
+   - 进入 **「系统设置 → 数据源与本地数据 → 本地隐私数据加密备份与还原」**，设置口令即可通过 `PBKDF2-HMAC-SHA256` + `AES-256-GCM` 导出 `.apbak` 加密包（包含自选股、模拟持仓、交割流水、错题本、复盘手记、自定义策略与告警规则，刻意排除外部 API Key，支持幂等合并或覆盖还原）。
 2. **目录级全量定期归档**（以下两处**严禁提交至 Git**）：
    - **业务与行情数据湖（`./data` 或 `ALPHAPULSE_DATA_VOLUME`）**：`alphapulse.db` 与 `lake/` DuckDB/Parquet 量化数据湖；
    - **用户凭据与 AI 配置（`~/.alphapulse` 或 Docker 卷 `alphapulse_home`）**：`.master.key`（权限 `0600`，损坏时系统主动阻断报错，绝不静默覆盖旧密文）与 `llm.json`。

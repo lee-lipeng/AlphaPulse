@@ -19,4 +19,4 @@ AlphaPulse 官方 **Magpie (`yetone/magpie`)** 生态 Agent 插件。
 将本目录 `integrations/magpie-plugin-alphapulse` 添加到 Magpie 插件目录，重启或刷新 Magpie 插件列表，在 Agents 页面启用 **AlphaPulse** 并选择目标模型或路由组即可。
 
 ### 方式二：在 AlphaPulse Web 看板一键探测接入
-即使尚未加载本插件，您也可以直接在 AlphaPulse Web 看板的「系统设置 → AI 网关」页面点击 **“一键探测本地 Magpie 网关”**，系统将自动探测 `http://127.0.0.1:3425/v1/models` 并切换至 Magpie 网关模式。
+即使尚未加载本插件，您也可以直接在 AlphaPulse Web 看板的「系统设置 → AI 模型设置」页面切换到「Magpie 本地网关」并点击 **“探测并切入 Magpie”**，系统将自动探测 `http://127.0.0.1:3425/v1/models` 并切换至 Magpie 网关模式。

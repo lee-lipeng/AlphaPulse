@@ -1,8 +1,8 @@
 # AlphaPulse 桌面客户端指南
 
-> [返回项目首页](../README.md) · [下载安装包 (Releases)](https://github.com/lee-lipeng/AlphaPulse/releases) · [生产部署指南](../docs/DEPLOYMENT.md)
+> [返回项目首页](../README.md) · [版本更新日志](../CHANGELOG.md) · [下载 v2.0.0 安装包 (Releases)](https://github.com/lee-lipeng/AlphaPulse/releases) · [生产部署指南](../docs/DEPLOYMENT.md)
 
-AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端，开箱即享深色交易终端体验、**系统托盘盘中常驻守护**与**本地后端静默拉起/优雅回收**。
+AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端，默认搭载 **Fey Atelier 暗夜画廊**界面（无边框自定义标题栏、`#08080c` 零闪烁首屏底色、6 套深浅金融主题）、**系统托盘盘中常驻守护**与**本地后端静默拉起/优雅回收**。
 
 <p align="center">
   <img src="../docs/assets/preview-overview.png" alt="AlphaPulse 桌面终端主界面预览" width="100%" />
@@ -23,8 +23,8 @@ AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端�
    - 启动时自动探测 `127.0.0.1:18000`；未运行时静默拉起本地后端（Windows 自动隐藏控制台黑框），待健康探针就绪后呈现工作台。
    - 彻底退出前自动调用 `/api/v1/system/shutdown-prepare` 完成 DuckDB `CHECKPOINT` 刷盘，再回收由桌面端托管的子进程，避免端口或数据库锁残留。
 2. **系统托盘常驻守护**：
-   - 点击主窗口关闭按钮（`×`）默认**隐藏至系统托盘**继续执行盘中定时竞价切片、60 秒持仓/封单风控预警与社交推送。
-   - 左键单击托盘图标唤起主窗口；右键菜单支持快速直达「显示主窗口」「盘中机会」「行情首页」「集合竞价」「每日复盘」「重启本地后端服务」与「彻底退出 AlphaPulse」。
+   - 点击主窗口关闭按钮（`×`）默认**隐藏至系统托盘**继续执行盘中定时竞价微结构采集、10 秒高频微观与 60 秒综合风控预警、全球宏观黑天鹅巡检、盘后龙虎榜与双环自进化任务及社交推送。
+   - 左键单击托盘图标唤起主窗口；右键菜单支持快速直达「显示主窗口」「盘中实战」「市场总览」「集合竞价」「复盘进化」「重启本地后端服务」与「彻底退出 AlphaPulse」。
 3. **打包态零配置通信**：
    - 内置前端页面自动识别 Tauri WebView 宿主环境，直连本地 `http://127.0.0.1:18000` 与 `ws://127.0.0.1:18000/ws/market`。
 

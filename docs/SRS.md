@@ -1,10 +1,10 @@
 # AlphaPulse —— 全维度 A 股市场智能投研与交易决策工作台
 # 软件开发需求说明书 (Software Requirements Specification, SRS)
 
-> **文档版本**：v1.1.0（基线锁定版）  
-> **编写日期**：2026-11-22  
-> **项目代号**：AlphaPulse（从零全新设计，不依赖任何历史遗留项目）  
-> **文档状态**：需求基线已锁定（5 项核心架构决策已确认，进入 HLD 架构设计与 Phase 1 研发）  
+> **文档版本**：v2.0.0（正式发布全栈对齐版）<br>
+> **更新日期**：2026-12-27（初版基线日期：2026-11-22）<br>
+> **项目代号**：AlphaPulse（Local-First 零付费 A 股智能投研与交易决策工作台）<br>
+> **文档状态**：已发布基线（与当前 v2.0.0 代码实现及 [HLD.md](HLD.md) 完全对齐）<br>
 > **参考标准**：ISO/IEC/IEEE 29148 / IEEE 830 软件需求规格说明标准
 
 ---
@@ -15,10 +15,10 @@
 2. [GitHub 开源生态深度调研与借鉴](#2-github-开源生态深度调研与借鉴)
 3. [零付费数据源策略与多源接入架构](#3-零付费数据源策略与多源接入架构)
 4. [总体架构与高扩展性插件体系](#4-总体架构与高扩展性插件体系)
-5. [功能性需求详细规格 (FR-01 ~ FR-16)](#5-功能性需求详细规格-fr-01--fr-16)
+5. [功能性需求详细规格 (FR-01 ~ FR-21)](#5-功能性需求详细规格-fr-01--fr-21)
 6. [非功能性需求 (NFR)](#6-非功能性需求-nfr)
 7. [核心数据模型与交易日调度时序](#7-核心数据模型与交易日调度时序)
-8. [分阶段实施路线图与 MVP 里程碑](#8-分阶段实施路线图与-mvp-里程碑)
+8. [分阶段实施路线图与里程碑达成总览](#8-分阶段实施路线图与里程碑达成总览)
 9. [风险评估与工程缓解矩阵](#9-风险评估与工程缓解矩阵)
 10. [已锁定架构决策记录 (ADR-001 ~ ADR-005)](#10-已锁定架构决策记录-adr-001--adr-005)
 
@@ -100,8 +100,8 @@
 经过调研，`https://fuyao.aicubes.cn/` 是 **同花顺（HiThink）官方推出的数据 API 与 AI Agent MCP 服务平台**（开源仓库：`HiThink-Tech-Org/Financial-API`），专为量化研究者与 AI 应用提供低延迟结构化中国金融数据，其技术特征高度契合本项目：
 
 1. **三种原生接入能力**：
-   - **RESTful API**：基础路径 `https://fuyao.aicubes.cn/api/`，通过 HTTP Header `X-api-key: <API_KEY>` 鉴权，统一采用 `{"code": 0, "message": "success", "request_id": "...", "data": ...}` 响应信封，使用标准同花顺代码 `thscode`（如 `600519.SH`、`000001.SZ`）。
-   - **托管 HTTP MCP 端点**：天然提供面向大模型的 MCP 服务，包括 `a-share`（行情/竞价/财务/特色数据）、`a-share-index`（指数板块）、`meta`（标的搜索与代码消歧）、`fund`（基金持仓/净值/场内行情）、`news`（快讯/公告解读/分时新闻）等。
+   - **RESTful API**：基础路径 `https://fuyao.aicubes.cn/api/`，通过 HTTP Header `X-api-key: <API_KEY>` 鉴权，统一采用 `{"code": 0, "message": "success", "request_id": "...", "data": ...}` 响应信封，使用标准同花顺代码 `thscode`（如 `600519.SH`、`000001.SZ`）；当前 `FuyaoProvider` v2 已支持 A 股/指数/ETF 全资产行情分流、10 标的原生批量历史 K 线、估值快照并发富化及 `4001 daily_limited` 当日自动短融免重试等待。
+   - **托管六域 HTTP MCP 端点**：天然提供面向大模型的六大 MCP 服务（`FuyaoMcpClient` 原生消费）：`a-share`（行情/竞价/财务/涨跌停/龙虎榜/热股/异动）、`a-share-index`（指数与板块）、`fund`（基金/ETF 持仓、净值与场内行情）、`meta`（标的搜索与代码消歧）、`futures`（期货合约/持仓/基差）与 `options`（期权合约与行情）。
    - **机器可读接口契约**：官方提供 `https://fuyao.aicubes.cn/llms.txt` 与 `https://fuyao.aicubes.cn/llms-full.txt`，以及 Python/TS SDK 与 CLI，极易实现自动化适配维护。
 2. **对本项目高价值的核心端点**：
    - 集合竞价：`/api/a-share/auction/snapshot`、`/api/a-share/auction/short-term-benchmark`、`/api/a-share/special-data/auction-stock-opportunities`
@@ -115,21 +115,23 @@
      - 当用户在设置页填入免费申请的 `FUYAO_API_KEY` 时，竞价特色数据、异动归因、涨停池、龙虎榜与 MCP 能力优先走扶摇接口，获得更规范的数据结构与低延迟体验；
      - 当用户**未配置 API Key**、**免费额度耗尽**或**某端点返回权限/限流错误**时，路由器在毫秒级自动无缝降级至下方纯免密开源通道，保证系统 **100% 零成本、免配置即可完整运行**。
 
-### 3.2 全免费开源数据通道矩阵（多源路由与降级表）
+### 3.2 全免费开源数据通道矩阵（国内多源 + 全球宏观双通道）
 
 | 数据业务域 | 主选免费通道（P1） | 备选/降级免费通道（P2 / P3） | 更新频率 | 数据口径与注意事项 |
 | :--- | :--- | :--- | :--- | :--- |
-| **实时盘口 & 五档快照** | `mootdx` / `pytdx`（通达信券商免费行情直连） | P2：腾讯直连 (`qt.gtimg.cn`) / 新浪 (`hq.sinajs.cn`)<br>P3：扶摇 `prices/snapshot` / 东财 `push2` | 盘中 3–5 秒（重点池）<br>15–30 秒（全市场） | `mootdx` 与腾讯接口极快且不限频，作为盘中核心防封底座。 |
-| **集合竞价快照与机会** | 扶摇 `auction/*`（已配 Key） / 腾讯+`mootdx` 09:15–09:25 定时快照 | 东财 `push2` 实时竞价列表（via `AKShare` / `efinance`） | 09:15–09:25 每 3–5 秒快照留存 | 本地必须持久化 09:19:50 与 09:25:00 两个关键切片，用于计算撤单虚挂差值与真实竞价强弱。 |
-| **历史 K 线与复权因子** | `mootdx`（日/分钟线） + `Baostock`（复权日线极稳） | `AKShare` (`stock_zh_a_hist`) / `adata` / 扶摇历史 K 线 | 盘后 15:10 增量同步，全量落本地 DuckDB | 统一存储不复权原始 OHLCV + 复权因子表，查询时动态计算前复权/后复权，避免复权错乱。 |
-| **盘中异动与大单提醒** | 东财 `push2ex` 盘口异动（`ak.stock_changes_em`）+ 扶摇 `anomaly-analysis-stock` | 本地基于实时快照滑动窗口自算（1/3 分钟涨速 ≥ 2%、量比突增、涨跌停状态跃迁） | 每 5–15 秒轮询 + 本地秒级计算 | 本地自算引擎确保即使外部异动接口触发风控，核心急拉/急跌/封板/炸板监测永不中断。 |
-| **涨停/炸板/跌停/连板池** | 扶摇 `limit-up-pool` / 东财涨停四池（`ak.stock_zt_pool_em` / `zbgc` / `dtgc` / `previous`） | 本地基于全市场实时价格与涨跌幅限制（10%/20%/30%/5% ST）独立核算 | 盘中每 30 秒 + 盘后 15:15 定版 | 本地兜底核验机制可防止第三方接口延迟或统计口径缺失。 |
-| **主力资金流向（个股/板块）** | `efinance` / `AKShare`（`stock_individual_fund_flow`、`stock_sector_fund_flow_rank`） | 扶摇 `capital-flow` / 基于分钟成交额与主动买卖盘（`mootdx` 逐笔/分时）近似估算 | 盘中每 30–60 秒 + 盘后定版 | 清晰标注东财超大单/大单口径定义，不混淆净流入与真实成交性质。 |
-| **两融、外资替代与宏观资金** | 沪深北交易所官网两融接口（via `AKShare`）、陆股通盘后总成交与季度持股、腾讯/新浪离岸人民币 `USD/CNH` 与富时 A50 | 东财数据中心公开接口 | 汇率/A50 盘中实时；两融/陆股通每日盘后及次日 08:30 | 严格适配 2024 年 8 月北向新规，不展示已停更的虚假日度北向净流入字段。 |
-| **龙虎榜与游资/机构席位** | 扶摇 `dragon-tiger-*` / 东财龙虎榜（`ak.stock_lhb_detail_em`） | 交易所每日公开交易信息 + 内置开源可维护游资营业部标签字典 | 每日 17:30–18:30 轮询补全 | 游资营业部映射字典支持用户 JSON 热更新与社区共享。 |
-| **宽基 ETF 份额与净申购** | 上交所/深交所官方每日基金份额接口（via `AKShare` `fund_etf_scale_sse` 等）+ 场内实时行情 | 集思录/东财公开基金规模与净值接口 / 扶摇 `/api/fund` | 盘中行情 5 秒；份额数据 T+1 交易日 08:30–09:00 同步 | 每日资金净流入严格按份额差分 × 当日净值核算。 |
-| **国家队定期持仓（十大股东）** | 东财前十大流通股东（`ak.stock_gdfx_free_top_10_em`）+ 巨潮资讯（CNINFO）公开季报/ETF 持有人 | 扶摇财务/基金重仓端点 / `adata` 股东接口 | 财报季（1/4/8/10 月）每日增量扫描，平时按周校验 | 需清晰标示报告期（如 `2026Q3`）与公告披露日期，提示季报滞后性。 |
-| **财讯快讯与公司公告** | 财联社 7×24 电报（`ak.stock_news_global_cls`）+ 巨潮资讯（CNINFO）公开公告接口 | 东财/同花顺快讯 / 扶摇 `/api/news` | 交易时段 15–30 秒；非交易时段 5 分钟 | 增量去重入库，支持按正文哈希与标题相似度去重。 |
+| **全市场证券目录** | `CninfoOfficialProvider`（巨潮资讯官方法定目录单请求直连） | P2：通达信原生 TCP (`TdxNativeProvider`)<br>P3：AKShare / 东财 | 每日 08:35 刷新 | 单次请求 400ms 覆盖沪深京 6,200+ A 股，彻底替代高危翻页爬虫。 |
+| **实时盘口与五档快照** | 扶摇（可选）、腾讯 | 通达信、新浪、沪深交易所小批量接口 | 按订阅与刷新策略 | 仅具备真实挂单数据时显示盘口。 |
+| **沪深北全市场快照** | 腾讯分片批量查询 | 新浪分片批量查询，沪北交易所可整板补取 | 盘中按需共享 5 秒缓存 | 每批最多 750 个代码，并发上限 5。按市场检查覆盖率，缺失深市时不返回不完整的全市场概况。归档须核验逐证券时间。 |
+| **集合竞价快照与微结构** | 扶摇 `auction/*`（已配 Key） / 全市场快照三时点定格 + 10s 竞价微结构曲线 | 东财 / 腾讯 / 新浪实时竞价截面 | 09:15–09:25 每 10 秒曲线 + 09:19:50 / 09:20:08 / 09:25:05 三切片 | 本地 DuckDB 持久化 `auction_ticks` 与 `auction_curve_ticks`，严禁开盘后伪算竞价额。 |
+| **历史 K 线与复权校验** | `TdxNativeProvider`（含 `0x000F` 桌面级仿射复权）+ 扶摇 v2 批量 K 线（已配 Key） | `Baostock` / `AKShare` / 腾讯 / 新浪 / 东财 | 盘后 15:35 增量落湖 + 非盘中每 2m 渐进水合 | 重叠窗口连续性自检（偏差 `>0.15%` 触发全量重拉），科创板 `688` 自动股/手校准。 |
+| **盘中异动与板块联动** | 本地全市场快照环形微结构队列 + 东财/新浪双源行业概念资金流 + 扶摇异动 | 东财 `push2ex` 异动（`ak.stock_changes_em`） | 10s 微观防炸/止损 + 60s 板块/情绪分时采样 | 零新增全市场逐票请求，本地自算引擎保障核心急拉/急跌/封板/炸板/防诱多永不中断。 |
+| **涨停/炸板/跌停/连板池** | 扶摇 `limit-up-pool` / 东财官方四池 | 本地全市场实时价格与分板块涨跌停规则（10%/20%/30%/5% ST）独立核算对账 | 盘中每 30 秒 + 盘后 15:08 核心 1m 归档 | 严格剔除 ST 计算真实晋级率，支持 3/10/30 日分板块严重异动红线测算。 |
+| **主力资金与后北向全景** | 东财/新浪/同花顺免费资金流通道 + 沪深北两融 + 陆股通盘后成交/季度持股 + 离岸人民币/A50 | 扶摇 `capital-flow` / 分时主动买卖盘估算 | 盘中 30–60 秒；两融/陆股通盘后同步 | 严格适配 2024 年 8 月北向新规，不展示已停更的虚假日度北向净流入字段。 |
+| **龙虎榜与动态席位库** | 东财龙虎榜全量买卖前五 + 活跃营业部月/季胜率统计 + 扶摇龙虎榜 | 交易所公开信息 + SQLite 可编辑 `lhb_branch_labels` + 三层行为指纹 | 每日 18:30 全量落湖 + 非盘中每 20m 水合近 90 交易日 | 跨日轨迹 + Censoring 双轨处理 + 五态贝叶斯收缩概率，彻底消除写死过时席位名称。 |
+| **宽基 ETF 份额与国家队** | 上交所/深交所官方每日基金份额（18 大宽基）+ 场内实时 IOPV + 巨潮/东财十大股东 | 扶摇 `/api/fund` / 集思录/东财公开净值 | 盘中 5 秒行情；份额 T+1 自动同步 | 严格按份额差分 × 当日净值核算净申赎，不与盘中估算混写历史序列。 |
+| **股票期权与中金所期指** | 沪深 9 大 ETF 期权链（T 型报价 / Greeks / IV / Max Pain / Net GEX / QVIX）+ 中金所 7 大期指/期权机构多空持仓 | 扶摇 `futures`/`options` MCP 与交易所公开统计 | 盘中实时 + 每日 16:05 落湖 | 覆盖 IF/IH/IC/IM/IO/MO/HO 每日机构净多空变动与 ETF 期权龙虎榜。 |
+| **财讯快讯与公司公告** | 财联社 7×24 电报 + 金十数据 + 巨潮/东财正式公告 + 扶摇 7×24 快讯六大栏目 | 本地规则与金融反转语义去重聚合 | 盘中每 30 秒主动抓取并推送突发 S 级催化 | 四源增量去重入库，支持按题材一键下钻板块联动抽屉。 |
+| **全球宏观与跨市场官方源** | **国内免代理直连底座**（东财数据中心/商务部社融/华尔街见闻日历/跨资产实时锚点）+ **海外官方源**（FRED / NY Fed / US Treasury / BIS / CFTC COT / OECD CLI / IMF WEO） | 海外源优先无代理直连，失败自动切可选独立代理 (`ALPHAPULSE_GLOBAL_MACRO_PROXY`) 与可选免费 FRED Key | 每日 07:20 & 16:20 双时点同步 + 每 2h 黑天鹅巡检 | 独立 `global_macro_http_pool` 隔离网络策略，严防前视倒填，绝不干扰国内行情通道。 |
 
 ### 3.3 多源治理、防反爬与本地数据湖策略
 1. **统一代码标准化器（Symbol Normalizer）**：系统内部统一使用标准码 `XXXXXX.SH` / `XXXXXX.SZ` / `XXXXXX.BJ`，由适配器层自动转换为各数据源所需格式（如 `sh600519`、`000001`、`1.600519`）。
@@ -137,9 +139,9 @@
 3. **礼貌抓取与限流保护**：针对东财 `push2` 等 Web 公开源，强制施加令牌桶速率控制、随机抖动间隔（Jitter）、连接池复用及请求合并（Batching）；支持可选用户自备 HTTP 代理配置，绝不恶意暴力高频并发抓取。
 4. **交易日历感知调度**：内置中国 A 股交易日历（含法定节假日调休），休市、午休（11:30–13:00）与周末自动切换为静态缓存读取模式，杜绝无效外部请求。
 5. **三层混合存储策略**：
-   - **L1 内存/Redis 热缓存**：实时盘口、竞价切片、异动流、看板聚合视图（毫秒级响应，TTL 自动过期）。
-   - **L2 DuckDB + Parquet 本地分析型数据湖**：全市场 5000+ 股票多年历史日/分钟 K 线、复权因子、情绪/宽度时序、ETF 份额历史、全市场因子快照（极低磁盘占用，全市场策略选股扫描 ≤ 3 秒）。
-   - **L3 SQLite / PostgreSQL 关系型业务库**：自选股、交易日志、策略配置、复盘报告、AI 分析记录、消息公告索引、国家队股东关系表、推送渠道与告警历史。
+   - **L1 内存热缓存（`MemoryTTLCache`）**：支持 SWR 软过期与单飞锁，缓存实时盘口、竞价切片、异动流、板块联动与看板聚合视图（毫秒级响应）。
+   - **L2 DuckDB + Parquet 本地分析型数据湖（30 张分析表）**：全市场 5,300+ 股票历史日线与复权校验、核心指数、情绪/宽度/估值/资金流/宏观择时序列、ETF 份额历史、竞价切片与 10s 曲线、期权与中金所机构持仓、全球宏观/CFTC COT/FedWatch/财经日历、盘中板块与情绪分时轨、核心梯队 1m 归档、人气榜、涨停股性基因、全量龙虎榜历史/轨迹/动态画像/协同图谱、反事实候选特征与顺指数周期历史。
+   - **L3 SQLite WAL / PostgreSQL 关系型业务库（31 张 ORM 表）**：证券目录与细分概念、自选股、模拟持仓、交割流水、每日作战计划清单与黑名单、交易日志、复盘快照、策略与盘中信号归档及实操动作、决策信号归因记录、AI 个股与全球宏观投委会研报、资讯公告、国家队持仓、动态龙虎榜标签/统计、自进化策略版本/提案/影子评估/审计日志及加密推送凭据与告警历史。
 
 ---
 
@@ -148,61 +150,57 @@
 ### 4.1 架构风格与技术选型建议
 AlphaPulse 采用 **微内核 + 插件化 + 事件驱动（Microkernel + Plugin + Event-Driven）** 架构，前后端彻底分离，兼顾单机零门槛启动与高阶扩展能力。
 
-| 架构层次 | 已锁定默认技术栈 | 选型依据与扩展规划 |
+| 架构层次 | 当前实际技术栈 | 选型依据与落地说明 |
 | :--- | :--- | :--- |
-| **后端应用与调度内核** | **Python 3.12+**、`FastAPI`、`AsyncIO`、`WebSocket`、`APScheduler` | 与 `AKShare`/`efinance`/`mootdx`/`Baostock`/`Polars`/`TA-Lib`/`LiteLLM` 生态 100% 原生融合，支持现代类型注解与高性能异步 I/O。 |
-| **量化计算与本地数据湖** | `DuckDB` + `Parquet` + `Polars / Pandas` + `TA-Lib / pandas-ta` | 零外部运维依赖、列式向量化引擎，全市场指标计算与选股性能远超传统关系数据库。 |
-| **业务存储与缓存** | 默认：`SQLite` + 内存缓存（开箱即用）<br>进阶：`PostgreSQL` + `Redis`（配置切换） | 通过 SQLAlchemy / 抽象 Cache 接口隔离，单机个人版零依赖启动，服务器多终端场景无缝升级。 |
-| **AI 网关与编排层** | **`LiteLLM`** 统一多模型层 + **Magpie (`yetone/magpie`) 本地网关与生态插件** + 自研轻量 DAG 多智能体引擎 + **双向 MCP 协议** | 原生覆盖市面上 100+ 大模型供应商；并内置 `magpie-plugin-alphapulse` 插件与配置文件热重载，支持通过 Magpie 统一接管、池化、故障转移与一键切换模型。 |
-| **前端 Web 看板与桌面端** | **`React 19` + `TypeScript` + `Vite` + `TailwindCSS` + `TradingView Lightweight Charts` + `Apache ECharts`** + `react-grid-layout` | 以现代化 Web 看板为核心主形态；前后端通过标准 HTTP/WebSocket 解耦，后续平滑通过 **Tauri 2.x** 封装为轻量化 Windows/macOS 原生桌面端。 |
+| **后端应用与调度内核** | **Python 3.12**（`uv` 管理）、`FastAPI`、`AsyncIO`、`WebSocket`、`APScheduler`、`watchfiles` | 与自研 `TdxNativeProvider`/`CninfoOfficialProvider`/`AKShare`/`Baostock`/`Polars`/`LiteLLM` 生态 100% 原生融合，单进程高性能异步 I/O。 |
+| **量化计算与本地数据湖** | `DuckDB` + `Parquet` + `Polars` + `NumPy` + `Pandas` | 零外部运维依赖与零 C 扩展编译门槛，自研向量化指标/筹码/回测/贝叶斯席位动力学引擎，全市场扫描亚秒级响应。 |
+| **业务存储与缓存** | 默认：`SQLite WAL` + 实例级 `MemoryTTLCache`（SWR + 单飞锁）<br>进阶：支持通过 `ALPHAPULSE_DATABASE_URL` 平滑切换 `PostgreSQL` | 通过 SQLAlchemy 2.0 Async 隔离，单机个人版零依赖启动，服务器场景无缝切换外部关系库。 |
+| **AI 网关与编排层** | **`LiteLLM`** 统一多模型层 + **Magpie (`yetone/magpie`) 本地网关与生态插件** + 自研 7+N / 7 节点 DAG 多智能体引擎 + **双环自进化中枢** + **66 项工具双向 MCP / Open REST Gateway** | 原生覆盖 100+ 大模型供应商及本地 Ollama；内置 `magpie-plugin-alphapulse` 与 `~/.alphapulse/llm.json` 毫秒级热重载，所有 AI 引擎在无 Key 时均具备确定性量化规则降级。 |
+| **前端 Web 看板与桌面端** | **`React 19` + `TypeScript` + `Vite 6` + `TailwindCSS v4` + `React Query 5` + `Zustand 5` + `TradingView Lightweight Charts 4` + `Apache ECharts 5`** + **Tauri 2.x (Rust)** | 10 个按交易动线组织的核心工作台 + 6 套金融级深浅主题与自定义涨跌/强调色；已完成 **Windows x64 全量一体自包含 Tauri 2 桌面客户端**（内置独立 Python 3.12 运行时与 14 个官方插件）正式交付。 |
 
 ### 4.2 系统全景架构图
 
 ```mermaid
 flowchart TD
-    subgraph UI["展示与交互层 (Web看板主形态 / 后续Tauri桌面端)"]
-        W1["盘前竞价与盘中盯盘工作台"]
-        W2["短线连板与情绪周期看板"]
-        W3["趋势周期/技术K线/左右侧诊断"]
-        W4["国家队持仓与宽基ETF追踪"]
-        W5["策略选股/每日复盘/AI副驾驶"]
+    subgraph UI["展示与交互层 (React 19 Web 终端 10 工作台 / Tauri 2 Windows 原生桌面端)"]
+        W1["行情首页 / 多股盯盘墙 / 集合竞价 / 盘中机会"]
+        W2["资金异动 / 短线联动 / 涨停连板 / 每日复盘"]
+        W3["个股分析 / 趋势与板块 / 全球宏观 / ETF与国家队 / 期权与期指 / 资讯公告"]
+        W4["条件选股 / AI 深度研报 / AI 进化中心 / 预警推送与系统设置"]
     end
 
-    subgraph PUSH["第三方社交推送层 (飞书优先 / Notifier Plugins)"]
-        N1["飞书交互卡片 (首选) / 企业微信 / 微信推送"]
-        N2["钉钉加签机器人 / 邮箱 SMTP HTML研报"]
-        N3["Telegram / Discord / Bark / 自定义Webhook"]
+    subgraph PUSH["第三方社交推送与外部生态 (7 大推送渠道 + 双向 MCP / Open REST)"]
+        N1["飞书 Card 2.0 / 企微与微信 / 钉钉加签 / SMTP 邮箱"]
+        N2["官方插件通道: Telegram / Discord / Bark iOS"]
+        N3["外部 AI 与工作流: Claude Desktop / Cursor / Magpie / Dify / n8n"]
     end
 
-    subgraph API["API网关与实时推送层 (FastAPI + WebSocket + MCP Server)"]
-        G1["REST API / 鉴权 / 插件管理"]
-        G2["WebSocket 实时行情与异动通道"]
-        G3["AlphaPulse MCP Server 对外暴露"]
+    subgraph API["API 网关与实时推送层 (FastAPI 14 个 v1 路由 + WS + MCP Server)"]
+        G1["REST API / 鉴权边界 / 插件热重载 / .apbak 加密备份"]
+        G2["WebSocket 全局共享实时行情通道"]
+        G3["AlphaPulse MCP Server (HTTP & Stdio) & Open Tool Gateway (66 工具)"]
     end
 
-    subgraph CORE["核心领域引擎与事件总线 (Microkernel + Event Bus)"]
-        E1["竞价与盘中异动引擎"]
-        E2["资金流与短线连板引擎"]
-        E3["情绪周期与趋势周期引擎"]
-        E4["技术分析与左右侧交易引擎"]
-        E5["国家队与宽基ETF追踪引擎"]
-        E6["消息面舆情与催化剂引擎"]
-        E7["策略选股与轻量化验证引擎"]
-        E8["每日复盘与交易闭环引擎"]
-        E9["AI 多智能体分析编排引擎"]
+    subgraph CORE["核心领域引擎、策略治理与事件总线 (Microkernel + EventBus + PolicyRegistry)"]
+        E1["竞价 / 盘中七大策略 / 异动资金 / 短线板块联动与防诱多"]
+        E2["连板情绪 / 盘后梯队回放 / 动态龙虎榜五态席位动力学"]
+        E3["全球宏观五层分析 / 跨市场六层融合与四层风控总闸门"]
+        E4["技术分析 / 左右侧 / 国家队宽基ETF / 期权期指 / 四源催化"]
+        E5["多策略选股 / 严格 T+1 组合回测 / 交割复盘与作战计划"]
+        E6["双环受控 AI 自进化 (8 策略域 / Shadow 赛马 / Canary 回滚)"]
+        E7["全工具 AI 副驾驶 / 7+N 个股多空辩论 / 7 节点全球宏观投委会"]
     end
 
-    subgraph DATA["零付费多源数据接入层 (Data Router & Circuit Breaker)"]
-        D1["扶摇免费适配器 (REST + MCP)"]
-        D2["mootdx / 腾讯 / 新浪实时源"]
-        D3["AKShare / efinance / Baostock"]
-        D4["交易所ETF / 巨潮公告 / 财联社"]
+    subgraph DATA["零付费多源数据接入层 (DataRouter & CircuitBreaker & push2 守卫)"]
+        D1["国内多源: 沪深北交易所 / 扶摇v2 / 巨潮目录 / TDX TCP / 腾讯 / 新浪 / 东财 / AkShare / BaoStock"]
+        D2["全球宏观双通道: 东财/商务部/华尔街见闻 + FRED/NY Fed/Treasury/BIS/CFTC/OECD/IMF"]
+        D3["衍生品与交易所官方源: 沪深 ETF 份额 / 9 大股票期权 / 中金所 7 大期指期权"]
     end
 
     subgraph STORE["分层存储层 (Local-First)"]
-        S1["L1 内存 / Redis 热缓存"]
-        S2["L2 DuckDB + Parquet 量化数据湖"]
-        S3["L3 SQLite / PostgreSQL 业务库"]
+        S1["L1 MemoryTTLCache (SWR + 单飞锁)"]
+        S2["L2 DuckDB + Parquet 量化数据湖 (30 表)"]
+        S3["L3 SQLite WAL / PostgreSQL 业务库 (31 表)"]
     end
 
     UI <--> API
@@ -213,27 +211,19 @@ flowchart TD
     DATA --> CORE
 ```
 
-### 4.3 五大核心高扩展插件机制（Extension Points）
-为满足“**扩展性比较强**”的核心要求，系统所有易变业务逻辑均通过标准化接口契约实现插件化注册与热插拔：
+### 4.3 六大热插拔插件机制（Extension Points · 内置 14 个官方插件）
+为满足高可扩展性要求，系统将全部易变投研与接入逻辑通过标准化 Python 基类与 `PluginManager` 抽象为 **六大热插拔扩展点**（存放于 `plugins/<category>/`，支持界面一键热重载与动态启停持久化）：
 
-1. **数据源插件 (`BaseDataProvider`)**：
-   - 声明 `capabilities`（如 `realtime_quote`、`auction`、`limit_up`、`etf_share`、`news`）与 `priority`；
-   - 开发者仅需新增一个插件目录并实现指定异步方法，即可无缝纳入多源路由与自动熔断体系。
-2. **指标与选股策略插件 (`BaseIndicator` / `BaseStrategy`)**：
-   - 支持三种形态扩展：① Python 代码插件（继承基类实现向量化 `evaluate(ctx)`）；② JSON 声明式 DSL 规则（由可视化选股器自动生成与导入导出）；③ 社区策略包导入。
-   - 每个策略自带元信息（适用周期：左侧/右侧/短线/基本面、参数 Schema、默认阈值、风险等级），前端自动根据参数 Schema 渲染调参表单。
-3. **AI 智能体与工具插件 (`BaseAgent` / `MCPTool`)**：
-   - 支持自定义角色 Prompt、绑定工具集（Function Calling / MCP Tools）、编排自定义分析流（如用户可自行添加“财报排雷专家 Agent”或“可转债联动分析师 Agent”）。
-   - 外部工具可通过配置 `mcp_servers.json` 即插即用（例如直连同花顺扶摇 MCP 或本地知识库 MCP）。
-4. **社交推送渠道插件 (`BaseNotifier`)**：
-   - 统一消息抽象模型 `NotificationPayload`（标题、级别、标签、Markdown 正文、结构化键值卡片、可选图表图片流、跳转链接）；
-   - 新增推送平台只需实现 `send(payload)` 与配置校验方法即可自动出现在推送中心。
-5. **前端看板组件插件 (`WidgetRegistry`)**：
-   - 所有图表与面板封装为标准化 Widget（声明默认宽高、刷新频率、可配置参数与订阅的 WebSocket Topic），支持用户拖拉拽拼装个性化看盘界面，并支持工作区模板导入导出。
+1. **数据源插件 (`plugins/providers/` · `BaseDataProvider`)**：声明 `capabilities` 与 `priority`，自动纳入 `DataRouter` 多源路由与半开熔断降级体系。
+2. **技术指标插件 (`plugins/indicators/` · `BaseIndicator`)**：支持主图叠加或副图序列渲染，内置 3 个官方插件（`kama_indicator`、`rsrs_timing`、`chan_structure` 缠论笔与中枢）。
+3. **选股与回测策略插件 (`plugins/strategies/` · `BaseStrategy`)**：同时兼容条件选股扫描与严格 T+1 组合级回测，内置官方插件 `shrink_pullback_low_risk`。
+4. **社交推送渠道插件 (`plugins/notifiers/` · `BaseNotifier`)**：通过声明式 `config_schema` 与 `secret_fields` 自动生成前端配置表单并加密落库，内置 3 个官方插件（`telegram_notifier`、`discord_notifier`、`bark_notifier`）。
+5. **AI 辩论专家插件 (`plugins/agents/` · `BaseAnalystAgent`)**：第一阶段并发注入个股 7+N 多空对抗辩论，内置 2 个官方插件（`fundamental_auditor` 财报质量与排雷审计官、`global_macro_strategist` 华尔街全球宏观与跨境资金策略师）。
+6. **统一数据工具插件 (`plugins/tools/` · `BaseDataTool`)**：一次注册同步暴露给右侧 AI 副驾驶 Function Calling、HTTP/Stdio MCP Server 与 Open REST Tool Gateway，内置 5 个官方插件（`alt_alpha_factors`、`reflective_memory_tool`、`etf_rotation_plugin`、`convertible_bond_radar`、`factor_ic_lab`）。
 
 ---
 
-## 5. 功能性需求详细规格 (FR-01 ~ FR-16)
+## 5. 功能性需求详细规格 (FR-01 ~ FR-21)
 
 ### FR-01 集合竞价分析引擎（Call Auction Radar）
 - **业务目标**：精准捕捉 09:15–09:25 集合竞价阶段的资金态度、主力试盘痕迹、昨日强势股溢价与早盘主线方向。
@@ -554,18 +544,72 @@ flowchart TD
 ---
 
 ### FR-16 Web 看板、桌面端形态与用户体验（Dashboard UI/UX）
-- **业务目标**：打造专业金融终端级别的高信息密度、低视觉疲劳、高可定制化交互工作台，同时兼顾 Web 与桌面软件使用体验。
+- **业务目标**：打造专业金融终端级别的高信息密度、低视觉疲劳、高可定制化交互工作台，同时兼顾 Web 与原生桌面软件使用体验。
 - **详细功能**：
-  1. **视觉与交互规范**：
-     - 默认**深色专业金融终端主题（Dark Theme）**，一键切换浅色主题；
-     - 默认符合 A 股习惯的**红涨绿跌**配色，提供国际配色/色盲友好模式切换；
-     - 全局命令面板（`Ctrl+K` / `Cmd+K`）：支持拼音首字母、代码、名称、概念板块快速搜索跳转与指令唤起（如输入 `gm` 跳贵州茅台，输入 `fupan` 跳每日复盘）。
-  2. **九大预设工作区 + 自由拖拽画布**：
-     - 预设工作区：① 全景总览与盘中盯盘、② 集合竞价雷达、③ 短线连板与情绪周期、④ 趋势周期与风格轮动、⑤ 技术分析与左右侧诊断、⑥ 国家队与宽基 ETF、⑦ 消息面与舆情中心、⑧ 多策略选股与每日复盘、⑨ 系统与插件管理中心；
-     - 用户可在自定义工作区中自由增删、缩放、拖拽任意 Widget 面板，并支持多屏副屏独立弹窗展示。
+  1. **视觉主题与交互规范**：
+     - 内置 **6 套金融级深浅主题皮肤**（黑曜精工默认深色 / 深海极光 / 彭博黑金 / 朱砂玄黑 / 宣纸晴空浅色 / 雾凇灰蓝），支持顶栏悬停实时预览与图表零闪烁热切换；
+     - 支持 **4 种涨跌语义色模式**（A 股红涨绿跌 / 国际绿涨红跌 / 色弱红涨蓝跌 / 自由取色自定义与界面强调色）及标准/紧凑双密度模式；
+     - 全局命令面板（`Ctrl+K`）：支持代码、名称、拼音首字母检索证券与跨页命令秒跳；全站 `G` 组合秒跳键覆盖 10 个工作台；`]` 一键展开/收起右侧快捷盯盘窄栏；`Space` 触发标的极速预览浮窗。
+  2. **10 个工作台与 19 个兼容业务入口**。主路由为 `/`、`/battle`、`/short-term`、`/stock`、`/markets`、`/macro`、`/screener`、`/review`、`/research-ai`、`/settings`。原入口按以下分组保留。
+     - **实时看盘**：行情首页（`/`）、多股盯盘墙（`/monitor`）、盘中机会（`/intraday`）、集合竞价（`/auction`）、资金异动（`/anomaly`）、短线联动（`/linkage`）、涨停连板（`/sentiment`）；
+     - **个股与板块**：个股分析（`/technical`）、趋势与板块（`/trend`）、全球宏观（`/global-macro`）、ETF与国家队（`/national-etf`）、期权与期指（`/options`）、资讯与公告（`/news`）；
+     - **选股与复盘**：条件选股（`/screener`）、AI 深度研报（`/agents`）、AI 进化中心（`/evolution`）、每日复盘（`/review`）；
+     - **系统设置**：预警与推送（`/notifications`）、系统设置（`/settings`）。
   3. **双部署展示形态**：
-     - **Web 看板形态（核心主形态）**：现代浏览器访问，支持响应式布局（优先桌面宽屏，核心看板与复盘报告适配移动端浏览器查看）及 **PWA** 离线外壳安装；所有后端通信严格通过环境变量化的 REST/WebSocket Base URL 隔离，杜绝硬编码域名或浏览器专属不可迁移 API；
-     - **Tauri 桌面软件形态（后续演进封装）**：基于 **Tauri 2.x** 将前端打包为低内存占用的 Windows/macOS 原生桌面端，提供系统托盘常驻、操作系统级原生弹窗告警及内置/外部 Python Sidecar 后端一键启停。
+     - **Web 看板形态（跨平台主形态）**：React 19 现代 Web 终端，支持 Docker Compose 双容器、离线镜像导入与 FastAPI 单进程一体托管；
+     - **Tauri 2.x 原生桌面软件形态（Windows x64 正式交付）**：全量一体自包含安装程序（NSIS `.exe` / WiX `.msi`），内置独立 CPython 3.12 运行时与 14 个官方插件，安装期自动预解压、无边框自定义标题栏、系统托盘盘中常驻守护、退出前 DuckDB `CHECKPOINT` 优雅刷盘。
+
+---
+
+### FR-17 盘中红绿灯总闸门与七大 A 股 T+1 实战策略矩阵（`/intraday`）
+- **业务目标**：在零新增全市场逐票轮询压力下，面向 A 股 `T+1` 制度提供盘中环境定调、七大高胜率实时买点/防炸/做 T 策略与严格单交易日隔离追踪。
+- **详细功能**：
+  1. **盘中大盘红绿灯总闸门（`GATE-01`）与四层级联风控**：综合短线情绪、实时炸板率、涨跌广度、期指基差与量能比动态判定进攻局 / 分歧局 / 退潮防守局，并叠加全球宏观尾部风险与 72h 事件风险护栏透明修正建议仓位上限。
+  2. **七大实战策略矩阵（`STRAT-01 ~ STRAT-07`）**：主线龙头联动套利、真·竞价弱转强、分时 VWAP 首次缩量回踩低吸、强势首阴反包、14:30 尾盘 T+1 先手、打板封单质量与防炸衰减雷达、持仓正/倒 T 降本辅助；实时接入快环 MWU 策略可靠度倍率、自动逆风冷却与龙虎榜次日砸盘/锁仓博弈修正。
+  3. **单交易日隔离与实操闭环**：严格隔离当前有效交易日信号与历史归档，支持用户标记信号实操动作、记录标的黑名单并自动回填历史 `T+1` 收益。
+
+---
+
+### FR-18 多股同屏盯盘墙、短线板块联动与盘后分时复盘（`/monitor` · `/linkage` · `/review`）
+- **业务目标**：补齐职业短线与多主线交易员的盘中同屏盯盘、板块带动性/防诱多识别及盘后分时级精细复盘链路。
+- **详细功能**：
+  1. **多股盯盘墙（`/monitor`）**：支持 `2×2 / 3×2 / 3×3` 持久化宫格，共享单一 WebSocket 报价与批量 1m 分时（VWAP / 量柱 / 买卖一档 / 封单 / 持仓止损距 / 行内快捷告警），支持一键导入自选、持仓、连板前排或核心指数。
+  2. **盘中短线联动雷达（`/linkage`）**：每 60s 采样板块强度与盘中情绪微观分时轨；提供全天板块强度分时赛跑、资金进攻 vs 退潮双翼、电风扇轮动与跷跷板检测、同主线五类角色（情绪龙/容量中军/20cm 弹性/低位补涨/负反馈锚）同步分时对比、5 大拉高诱多红灯诊断、自定义跨板块联盯组、负反馈监控墙与全网人气飙升榜。
+  3. **盘后分时复盘与知行合一闭环（`/review`）**：`15:08` 自动归档核心梯队 1m 分时与涨停股性基因；支持四时段板块演进、卡位/共振/恐慌反核识别、3/10/30 日精准压异动红线测算沙箱、交互式每日作战计划表（`BattlePlanSheet`）与计划执行度对照卡（`PlanComplianceCard`）、决策信号归因回放及一票一策三情景核心观察池。
+
+---
+
+### FR-19 股票期权与中金所股指期货衍生品情绪引擎（`/options`）
+- **业务目标**：引入机构与衍生品定价视角，弥补纯现货盘面对波动率溢价、Gamma 挤压与机构套保头寸的盲区。
+- **详细功能**：
+  1. **沪深 9 大 ETF 股票期权分析**：覆盖 T 型报价链、Greeks 敏感度、隐含波动率（IV）、PCR 情绪水位、Max Pain 最大痛点、持仓墙、Net GEX 净 Gamma 敞口、QVIX 波动率指数与 ETF 期权龙虎榜。
+  2. **中金所 7 大期指与股指期权机构持仓**：每日同步 IF / IH / IC / IM / IO / MO / HO 席位多空持仓与净变动，追踪头部机构（如中信、国泰君安等）多空增减趋势并与现货/个股页面联动。
+
+---
+
+### FR-20 全球宏观、跨市场六层融合与全球宏观 AI 投委会（`/global-macro`）
+- **业务目标**：建立华尔街 Top-Down 宏观坐标系，将海外流动性、利率周期与聪明钱持仓系统化传导至 A 股大盘择时、风格轮动与个股多空决策。
+- **详细功能**：
+  1. **华尔街五层全球宏观驾驶舱**：
+     - L1 美元净流动性管道（`WALCL - TGA - RRP`）、银行准备金/SRF/贴现窗口压力、G4 央行扩表脉冲与中国社融/M1-M2 剪刀差；
+     - L2 全球 11 大央行利率矩阵、美债 10Y 三因子拆解（TIPS 实际利率 / 盈亏平衡通胀 / 期限溢价）、美中曲线四象限形态与自研免密 FedWatch 隐含利率路径；
+     - L3 桥水增长-通胀四象限动态周期时钟与 12 月轨迹、萨姆规则、SLOOS 银行信贷、HY/IG/CCC 利差、NFCI/STLFSI 与美国财政付息压力；
+     - L4 CFTC COT 11 品种聪明钱净头寸与 52W 百分位/Z-Score、OECD CLI、IMF WEO、BIS 跨境流动性与美元微笑曲线；
+     - L5 两级全球股市传导剧本（全球 10 大资产客观打分 + A 股风格/全天候 ETF/国内五维晴雨表共振）、历史宏观相似时期类比与 9 项黑天鹅预警推送。
+  2. **跨市场六层融合（`CrossMarketFusionEngine`）**：贯通全球宏观、国家队 ETF、期权期指、国内周期宽度、行业 RRG 与短线情绪六层资金风偏，结合 72h 全球高危日历、中金所交割日与持仓公告生成事件风险护栏，联动修正盘中总闸门与首页共振卡。
+  3. **独立 7 节点全球宏观 AI 投委会（`GlobalMacroICService`）**：基于确定性全球宏观数据湖并发执行 4 位专职宏观策略师 → 多空交锋 → CIO 终审配置策略书（支持流式输出、归档与无 Key 确定性降级），并同步通过 `global_macro_strategist` 插件反哺个股 7+N 辩论。
+
+---
+
+### FR-21 双环受控 AI 自进化中枢与龙虎榜五态席位动力学（`/evolution`）
+- **业务目标**：构建“数据反馈 → 客观归因 → 安全沙箱验证 → 灰度赛马 → 自动回滚”的受控策略自进化系统，并用数据驱动的动态席位动力学取代静态过时游资名单。
+- **详细功能**：
+  1. **统一策略治理平面（`PolicyRegistry`）**：抽象 8 大强类型策略域（`market.cycle_regime`、`intraday.regime_gate`、`intraday.strategy_matrix`、`lhb.seat_dynamics`、`fusion.cross_market`、`trend.left_right`、`advisor.trade_plan`、`ai.debate_policy`），按四大顺指数大周期（`HOT_SPECULATION` / `TREND_BULL` / `ROTATION_FAN` / `BEAR_DEFENSIVE`）独立维护参数槽，内嵌 L0 不可变安全红线与 Git-like 秒级回滚。
+  2. **快慢双环自进化与四关门禁（`EvolutionEngine`）**：
+     - 15:42 快环在线自适应（T+1 回填、周期同步、MWU 策略可靠度倍率更新与逆风保护性冷却、Shadow 影子赛马计分、Canary 观察期劣化自动回滚）；
+     - 19:00 慢环深度进化（反事实重放沙箱内 Trust-Region 局部寻优且需样本外 + 参数高原双通过、席位漂移巡检、消费研报 T+5 误判与错题演化 AI 辩论 `Text-Policy` 准则）；
+     - 提供 `lv1_advisory / lv2_guarded_semi / lv3_bounded_auto` 三档自治模式、进化时机反滞后门控（`DecisionPostMortemEngine`）与全链路审计日志。
+  3. **龙虎榜五态席位动力学与协同图谱（`LhbDynamicsEngine`）**：每日 18:30 全量落湖买卖前五并静默水合近 90 交易日；构建跨日轨迹并做未上榜 Censoring 双轨隔离；以时间衰减 + Dirichlet-Multinomial 经验贝叶斯收缩计算五态次日行为概率（早盘核砸 / 冲高兑现 / 锁仓格局 / 分歧加仓 / 高频做 T）；自动识别风格漂移（JS 散度）、新晋黑马席位、疑似协同马甲军团（PMI）与毒药同车组合，直接参与单股次日博弈推演、盘中策略置信度与买前风控体检。
 
 ---
 
@@ -592,7 +636,7 @@ flowchart TD
 ### 6.3 安全性与隐私保护
 1. **敏感凭据加密存储**：所有 API Key（同花顺扶摇 Key、LLM API Key、各社交平台 Webhook Token/Secret、邮箱授权码）在本地持久化时采用强对称加密（如 AES-256-GCM / 系统 Keyring），前端仅展示脱敏掩码，日志输出强制脱敏。
 2. **个人数据隐私**：用户的交易日志、持仓记录、自选股、自定义策略全部存储于本地数据库，绝不向任何第三方遥测或上传（调用云端 LLM API 时仅发送用户显式触发分析所需的脱敏上下文，并允许用户勾选“隐私模式：禁止向云端模型发送个人持仓金额”）。
-3. **访问控制与插件安全**：本机 `127.0.0.1` 访问默认免密便捷使用；若开启局域网/公网自部署监听（`0.0.0.0`），强制启用登录鉴权（JWT + 密码）与 CORS 白名单；自定义 Python 策略插件在受限命名空间/只读数据上下文中执行，并明确标注第三方插件导入安全提示。
+3. **访问控制、安全边界与插件治理**：本机 `127.0.0.1` 默认免密便捷运行；系统默认无内置多租户登录鉴权，支持通过 `ALPHAPULSE_EXTERNAL_API_KEY` 为管理工具、MCP、备份、自选持仓、全球宏观写操作及自进化路由开启 Bearer / `X-API-Key` 常量时间比对鉴权，同时外部 MCP 自动拦截 `propose_mutation` 变更提案类工具；所有出站 Webhook 与反代地址均经过 SSRF 校验（`net_guard.py`）；远程访问须通过受信网络或外部带认证 HTTPS 反向代理加固（详见 [DEPLOYMENT.md](DEPLOYMENT.md)）。
 
 ### 6.4 可观测性与运维便捷性
 1. **系统健康监控中心**：内置专属管理页面，实时展示各数据源连通性、成功率、平均耗时、熔断状态与当日请求次数；展示定时任务执行日志与失败重试按钮；展示 AI Token 消耗统计估算。
@@ -633,35 +677,39 @@ erDiagram
     NOTIFY_RULE ||--o{ NOTIFY_LOG : "records"
 ```
 
-**关键存储分工说明**：
-- **DuckDB + Parquet 列存表（高频与海量历史计算）**：`DAILY_BAR`（日线与复权因子）、`MINUTE_BAR`（核心池与指数分钟线）、`AUCTION_SNAPSHOT`（09:15–09:25 关键切片）、`CAPITAL_FLOW_DAILY`、`ETF_SHARE_FLOW`、`MARKET_SENTIMENT_DAILY`、`MARKET_TREND_BREADTH`、`TECHNICAL_FACTOR_SNAPSHOT`。
-- **SQLite / PostgreSQL 关系业务表（事务与灵活查询）**：`SECURITY_META`、`CONCEPT_SECTOR_MAP`、`ANOMALY_EVENT`、`LIMIT_UP_RECORD`、`DRAGON_TIGER_DETAIL`、`HOT_MONEY_SEAT_DICT`、`NATIONAL_TEAM_HOLDING`、`NEWS_ARTICLE`、`STRATEGY_DEF`、`STRATEGY_SIGNAL`、`DAILY_REVIEW_DOC`、`TRADE_JOURNAL`、`AI_ANALYSIS_REPORT`、`NOTIFY_CHANNEL`、`NOTIFY_RULE`、`NOTIFY_LOG`、`SYSTEM_CONFIG`。
+**当前存储分工实装明细**：
+- **DuckDB + Parquet 列存数据湖（30 张核心分析表）**：`daily_bars`、`daily_qfq_verified`、`index_daily_bars`、`sentiment_daily`、`etf_share_daily`、`market_breadth_daily`、`daily_valuation_snapshot`、`capital_flow_daily`、`macro_market_daily`、`auction_ticks`、`auction_curve_ticks`、`option_daily_stats`、`cffex_inst_positions`、`option_lhb_daily`、`lake_meta`、`global_macro_series`、`cftc_cot_weekly`、`global_rate_path_snapshots`、`global_economic_calendar`、`intraday_sector_timeline`、`intraday_sentiment_timeline`、`intraday_focus_bars_1m`、`hot_rank_daily`、`stock_gene_snapshot`、`lhb_seat_history`、`lhb_seat_trajectories`、`lhb_seat_profiles_dynamic`、`lhb_seat_cooccurrence`、`intraday_candidate_features`、`regime_history_daily`。
+- **SQLite WAL / PostgreSQL 关系业务库（31 张 ORM 模型表）**：`securities`、`watchlist_items`、`provider_configs`、`notify_channels`、`notify_logs`、`system_settings`、`trade_journal_entries`、`daily_review_snapshots`、`news_articles`、`custom_strategies`、`limit_up_daily_records`、`national_team_holdings`、`corporate_announcements`、`portfolio_positions`、`ai_research_reports`、`global_macro_ic_reports`、`intraday_signal_logs`、`security_concepts`、`alert_rules`、`trade_executions`、`lhb_seat_details`、`lhb_branch_stats`、`lhb_branch_labels`、`policy_versions`、`evolution_proposals`、`shadow_evaluation_logs`、`evolution_audit_events`、`daily_battle_plan_items`、`symbol_blacklist_items`、`intraday_signal_actions`、`decision_signal_records`。
 
 ### 7.2 A 股交易日全生命周期自动化调度时序
 
 ```mermaid
 flowchart TD
-    T1["08:30 盘前准备：同步交易日历、ETF份额、两融、外盘与隔夜重磅快讯"] --> T2["08:45 盘前推送：早盘情绪前瞻与昨日观察池锚定"]
-    T2 --> T3["09:15-09:25 竞价捕获：9:19:50试盘切片 vs 9:25定盘，核算爆量、抢筹、弱转强"]
-    T3 --> T4["09:26 竞价播报：推送集合竞价雷达与早盘主线方向"]
-    T4 --> T5["09:30-15:00 盘中实时：异动雷达、主力资金、连板四池、宽基ETF护盘、策略预警"]
-    T5 --> T6["15:05-15:30 收盘核算：日K落湖、情绪周期、市场宽度、策略选股与复盘初报"]
-    T6 --> T7["17:30-18:30 盘后补全：龙虎榜游资机构、盘后公告、AI多智能体深度复盘推送"]
-    T7 --> T8["非交易时段与周末：财报季国家队股东穿透、历史策略验证与数据压缩备份"]
+    T0["07:20 / 每 2h：全球宏观数据湖增量同步与 9 项黑天鹅红线巡检"] --> T1["08:35 / 08:45：巨潮证券目录刷新 & 盘前个人战术简报推送"]
+    T1 --> T2["09:15-09:25：每 10s 采集竞价微结构曲线；09:19:50 / 09:20:08 / 09:25:05 三时点定格"]
+    T2 --> T3["09:26：早盘集合竞价雷达简报推送"]
+    T3 --> T4["09:30-15:00 盘中分级守护：10s 微观防炸止损 / 15s 自选价格 / 30s 快讯 S 级催化 / 60s 综合风控与板块情绪分时采样"]
+    T4 --> T5["14:45 - 15:35：尾盘信号归档 -> 15:08 核心 1m 与股性基因 -> 15:20 研报回填 -> 15:25 概念同步 -> 15:35 全市场落湖与复盘推送"]
+    T5 --> T6["15:42 - 16:20：快环在线自进化 (MWU/Shadow/Watchdog) -> 16:05 期权中金所落湖 -> 16:20 全球宏观亚欧同步"]
+    T6 --> T7["18:30 - 19:00：18:30 龙虎榜全量落湖、五态席位动力学与完整复盘 -> 19:00 慢环深度进化 (Trust-Region/Text-Policy)"]
+    T7 --> T8["非盘中静默水合：每 2m 补齐历史日线 / 每 20m 水合近 90 日龙虎榜 / 每 30m 数据湖追赶巡检"]
 ```
 
 ---
 
-## 8. 分阶段实施路线图与 MVP 里程碑
+## 8. 分阶段实施路线图与里程碑达成总览
 
-由于系统涵盖 16 大业务模块与完整插件体系，建议采用**渐进式迭代交付（4 个核心阶段）**，确保每一个阶段都可独立运行、直接服务实战交易。
+AlphaPulse 已按渐进式交付模式完成原始 Phase 1–4 全部里程碑，并持续演进落地了盘中策略、期权衍生品、全球宏观与跨市场融合、短线联动与双环 AI 自进化体系：
 
-| 阶段 | 里程碑目标 | 核心交付模块 | 阶段验收标准 |
-| :--- | :--- | :--- | :--- |
-| **Phase 1：地基与 MVP 核心看板**（约 3–4 周） | 跑通零付费多源数据底座、本地数据湖、基础 Web 终端、LiteLLM/Magpie 网关骨架与飞书优先推送闭环 | • Python 3.12 微内核框架 + 插件注册机制<br>• 零付费数据路由（扶摇优先适配器 + `mootdx`/腾讯/`AKShare`/`Baostock` 自动降级）<br>• 本地 DuckDB + SQLite 自动化同步<br>• FR-07 基础 K 线（TradingView Lightweight Charts）与核心指标工作台<br>• FR-16 暗黑看板框架与自选管理<br>• FR-14 底座：LiteLLM 统一客户端 + `~/.alphapulse/llm.json` 热重载 + `magpie-plugin-alphapulse` 生态插件<br>• FR-15 推送中心（**飞书交互卡片首发** + 企业微信/微信 + 钉钉 + 邮箱） | 本地一键启动无报错；扶摇 Key 生效且断网/无 Key 自动降级；全市场日 K 同步完成；K 线图表流畅交互；Magpie 网关可接管并热切换模型；飞书/钉钉/微信/邮件测试卡片成功送达。 |
-| **Phase 2：短线盘中与情绪复盘实战**（约 3–4 周） | 打造高频刚需的“竞价 → 盯盘 → 连板 → 情绪 → 复盘”完整短线闭环 | • FR-01 集合竞价两阶段分析雷达<br>• FR-02 盘中异动与板块共振监控<br>• FR-03 盘中主力资金与后北向资金全景<br>• FR-04 短线连板四池、天梯图与龙虎榜<br>• FR-05 市场情绪周期 0–100 量化模型<br>• FR-12 每日自动化复盘工作台（基础版） | 交易日完整跑通 09:15 竞价到 18:30 复盘推送；连板天梯与情绪曲线准确可回溯；焦点池异动延迟 ≤ 15 秒。 |
-| **Phase 3：趋势周期、左右侧、国家队与策略工厂**（约 3–4 周） | 补齐中线趋势视角、机构/宽基大资金视角与多策略选股验证体系 | • FR-06 趋势周期、市场宽度与风格轮动<br>• FR-09 左侧交易 vs 右侧交易双视角引擎<br>• FR-10 国家队季报持仓穿透 + 三因子护盘监测<br>• FR-11 宽基 ETF 净申购与份额/指数双轴图<br>• FR-08 财联社电报 + 巨潮公告与 K 线打点<br>• FR-13 多策略选股管道（内置/可视化/Python 插件 + 胜率验证） | 全市场策略扫描 ≤ 3 秒；宽基 ETF 份额净申购与双轴图准确呈现；任意标的自动输出左右侧对比评估。 |
-| **Phase 4：AI 多智能体深度赋能与 Tauri 桌面端完善**（约 3–4 周） | 完成 AI 全面赋能、双向 MCP 互通、自然语言选股及 Tauri 桌面端封装 | • FR-14 多智能体投研与多空辩论引擎（诊股/复盘/异动归因/产业链传导）<br>• AI 自然语言选股（转透明 DSL）与 Copilot 副驾驶<br>• AlphaPulse 对外 MCP Server + 扶摇 MCP Client 互通<br>• 自由拖拽自定义工作区 + **Tauri 2.x Windows/macOS 原生桌面端封装** | LiteLLM 全模型与 Magpie 网关均流畅运行；AI 研报 100% 附带数据溯源与多空辩论；Tauri 桌面安装包构建通过；完整插件开发 SDK 文档发布。 |
+| 阶段 | 里程碑目标 | 核心交付模块 | 落地状态 |
+| :--- | :--- | :--- | :---: |
+| **Phase 1：地基与 MVP 核心看板** | 跑通零付费多源数据底座、本地数据湖、Web 终端、LiteLLM/Magpie 网关与飞书优先推送闭环 | Python 3.12 微内核、零付费多源路由、DuckDB + SQLite、专业 K 线与自选、LiteLLM + Magpie 热重载及生态插件、飞书/企微/钉钉/邮箱推送 | 已落地 |
+| **Phase 2：短线盘中与情绪复盘实战** | 跑通「竞价 → 盯盘 → 连板 → 情绪 → 复盘」完整短线闭环 | 集合竞价三阶段切片、盘中异动与主力资金、连板天梯与四池、0–100 情绪周期、每日复盘与交割单归因 | 已落地 |
+| **Phase 3：趋势、左右侧、国家队与策略工厂** | 补齐中线趋势视角、国家队与宽基 ETF 及多策略回测验证 | 趋势周期/宽度/RRG、左右侧双视角、18 大宽基 ETF 份额与国家队穿透、四源快讯公告、多策略选股与严格 T+1 组合回测 | 已落地 |
+| **Phase 4：AI 多智能体、双向 MCP 与桌面端** | 完成 AI 全面赋能、双向 MCP 互通、多主题 UI 与原生桌面端 | 全工具感知副驾驶、7+N 多空辩论、NL→DSL、HTTP/Stdio MCP Server、Open REST Tool Gateway、6 套金融主题、Tauri 2 Windows x64 全量一体安装包 | 已落地 |
+| **Phase 5：盘中策略台、期权、全球宏观与跨市场融合** | 补齐 T+1 盘中策略、衍生品定价与华尔街全球宏观 Top-Down 融合 | `FR-17` 盘中红绿灯总闸门与七大策略、`FR-19` 股票期权与中金所机构持仓、`FR-20` 五层全球宏观、六层跨市场融合与 7 节点全球宏观 AI 投委会 | 已落地 |
+| **Phase 6：多股盯盘、短线联动与双环 AI 自进化** | 打造高频实战联盯体验与受控策略自进化、动态席位动力学中枢 | `FR-18` 多股盯盘墙/短线联动/盘后梯队回放与作战计划执行闭环、`FR-21` `PolicyRegistry` 9 策略域/跨模块协同双环自进化/Shadow 赛马/Canary 回滚与龙虎榜五态席位动力学 | 已落地 |
+| **Phase 7 (v2.0.0)：多源稳定重构、Fey Atelier 终端与微交互升级** | 全面治理数据源稳定性、架构模块化、双向 MCP 开放中心与专业高频交易交互 | 沪深北交易所与巨潮目录直连、首页解耦双聚合 BFF、DuckDB 并行只读池、66 项工具交互调试台、Fey Atelier 10 大工作台悬浮导航岛、全局右键菜单、`G` 序列 HUD、`Ctrl+K` 直问 AI 及个股盘口/计划一键回填 | 已落地 |
 
 ---
 
@@ -682,14 +730,14 @@ flowchart TD
 
 以下 5 项核心架构决策已由项目负责人确认锁定，作为后续概要设计（HLD）、详细设计与研发实现的强制约束：
 
-| 决策编号 | 决策主题 | 已确认方案 | 架构落地影响 |
+| 决策编号 | 决策主题 | 已确认与落地校准方案 | 架构落地影响 |
 | :---: | :--- | :--- | :--- |
-| **ADR-001** | **展示形态与桌面端路线** | 以 **现代化 Web 看板** 为核心主形态，后续采用 **Tauri 2.x** 封装为 Windows/macOS 桌面端 | 前端严禁耦合浏览器不可移植特性，API/WS 端点配置化抽象，为后续接入 Tauri 原生通知与 Sidecar 预留接口。 |
-| **ADR-002** | **前后端技术栈** | 后端 **Python 3.12+** (`FastAPI` + `DuckDB` + `Polars` + `SQLite/PostgreSQL`)；前端 **React + TypeScript + TradingView Lightweight Charts + ECharts** | 后端统一使用 `uv` 管理 Python 3.12 依赖；前端采用 `pnpm` + Vite + TailwindCSS 工程化构建。 |
-| **ADR-003** | **同花顺“扶摇”接入策略** | 计划使用 `fuyao.aicubes.cn` 免费开发者 API Key，保持双轨零付费容错 | Phase 1 即交付完整的 `FuyaoProvider`（REST + MCP）作为一等优先源，同时内置 `mootdx`/腾讯/`AKShare`/`Baostock` 无感熔断降级链。 |
-| **ADR-004** | **AI 模型网关与生态插件** | 采用 **`LiteLLM`** 支持市面上全种类大模型，并原生支持 **Magpie (`yetone/magpie`) 生态插件** 作为本地 LLM 网关 | 后端基于 `LiteLLM` 统一封装；LLM 配置落盘 `~/.alphapulse/llm.json` 并热监听；仓库内置 `integrations/magpie-plugin-alphapulse` 官方插件包，实现 Magpie 一键接管、多账号轮换与模型热切。 |
-| **ADR-005** | **社交推送渠道优先级** | **飞书优先**，首批覆盖 **飞书、微信（企微/PushPlus/Server酱）、钉钉、邮箱（SMTP）**，其余渠道插件化扩展 | Phase 1 重点打磨飞书 Card 2.0 富交互卡片与图文排版，同步实现微信/钉钉/邮箱标准适配器，后续可扩展 Telegram/Bark 等。 |
+| **ADR-001** | **展示形态与桌面端路线** | 以 **现代化 Web 看板** 为跨平台主形态，采用 **Tauri 2.x** 封装原生桌面端（当前已正式验证发布 **Windows x64** 全量一体安装包，macOS/Linux 为实验性源码构建） | 前端严格解耦浏览器与 Tauri WebView2 宿主，统一环境变量化 API/WS 通信并集成系统托盘与优雅刷盘退出。 |
+| **ADR-002** | **前后端技术栈** | 后端 **Python 3.12** (`uv` + `FastAPI` + `DuckDB` + `Polars` + `SQLite/PostgreSQL`)；前端 **React 19 + TypeScript + Vite 6 + Tailwind v4 + React Query 5 + Zustand 5 + Lightweight Charts + ECharts**（`npm` 管理） | 零重型数据库/C 扩展编译依赖，支持单机、Docker Compose 双容器与 Windows 一体安装包统一交付。 |
+| **ADR-003** | **零付费多源与「扶摇」策略** | 保留 `fuyao.aicubes.cn` 免费开发者 Key 为可选源（v2 REST + 六域 MCP），同时内置 **巨潮目录 / 自研通达信异步 TCP / 腾讯 / 新浪 / 上交所 / 深交所 / 北交所 / 东财 / AkShare / BaoStock** 及 **全球宏观双通道官方源** | 按能力和可用性降级。MCP 数据源资源中的 `scan_markets` 标明整板扫描范围，深交所官方快照仅支持小批量。 |
+| **ADR-004** | **AI 模型网关与生态插件** | 采用 **`LiteLLM`** 覆盖全种类大模型及本地 Ollama，并原生支持 **Magpie (`yetone/magpie`) 本地网关与 `magpie-plugin-alphapulse` 插件** | LLM 配置落盘 `~/.alphapulse/llm.json` 实时热监听；配合 66 项统一工具注册表驱动副驾驶、7+N 个股辩论、7 节点全球宏观投委会与双向 MCP。 |
+| **ADR-005** | **社交推送渠道优先级** | **飞书优先**，内置 **飞书 Card 2.0、企微/微信（PushPlus/Server酱）、钉钉加签、SMTP 邮箱**，并通过官方插件开箱扩展 **Telegram、Discord、Bark iOS** | 全面支持 10s/15s/30s/60s 全时段风控推送、防刷屏冷却去重与出站 SSRF 防护。 |
 
 ---
 
-*本文档为 AlphaPulse v1.1.0 基线锁定版软件开发需求说明书。后续将严格依据本基线推进系统概要架构设计（HLD）与 Phase 1 MVP 开发。*
+*本文档为 AlphaPulse v2.0.0 全栈实现对齐版软件开发需求说明书，与当前代码库及 [HLD.md](HLD.md) 保持一致。*

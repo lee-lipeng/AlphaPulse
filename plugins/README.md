@@ -1,12 +1,19 @@
 # AlphaPulse 第三方插件开发指南
 
+### 盘中策略扩展边界
+
+盘中引擎的七个内置实现位于 `backend/app/strategies/strat_*.py`。扩展时继承 `BaseIntradayStrategy`，通过 `evaluate(ctx)` 返回信号列表或对应协程。在引擎装配阶段使用 `engine.strategies.register(instance, replace=True)` 显式替换同编号实现，重复注册默认报错。尾盘策略通过 `ctx.outputs["window_active"]` 返回时段状态，封单策略通过 `ctx.outputs["seal_decay_alerts"]` 返回告警。新增独立编号还需要登记闸门规则、元信息和总览展示，单独放置文件不会自动进入交易时段调度。
+
+
 > [返回项目首页](../README.md) · [系统架构设计](../docs/HLD.md)
 
-AlphaPulse 采用**零侵入热插拔插件架构**：无需修改任何核心源码，只需在 `plugins/` 对应子目录下放置 `.py` 模块并导出 `register(manager)` 函数，即可在界面 **「系统配置 → 插件中心」** 点击 **「热重载插件」** 即时生效并动态启停。
+插件若通过 REST 读取普通 JSON，默认仍可使用原响应结构。主动传入 `X-Api-Envelope: v2` 后读取 `data`，并用 `meta.request_id` 对照服务日志。MCP JSON-RPC、SSE 和文件下载保留原协议。调用受保护的导出接口时通过请求头传入密钥，避免附加到下载链接。
+
+AlphaPulse 采用**零侵入热插拔插件架构**：无需修改任何核心源码，只需在 `plugins/` 对应子目录下放置 `.py` 模块并导出 `register(manager)` 函数，即可在界面 **「系统设置 → 插件与运行状态」** 点击 **「热重载插件」** 即时生效并动态启停。
 
 > [!NOTE]
-> - 文件名以 `_` 开头的脚本（如 `_example_indicator.py`、`_example_strategy.py`）作为参考模板默认跳过加载；复制一份并去掉前缀 `_` 后点击「热重载插件」即可启用。
-> - 通过 `uv tool install ./backend` 等方式独立安装后端 wheel 时，仓库内置的 13 个官方插件已随包自动加载；用户新增或同名覆写的自定义插件默认放置于 `~/.alphapulse/plugins/<category>/`（Windows 为 `%USERPROFILE%\.alphapulse\plugins\<category>\`）。
+> - 文件名以 `_` 开头的脚本（如 `_example_indicator.py`、`_example_strategy.py`、`_example_agent.py`、`_example_tool.py`）作为参考模板默认跳过加载；复制一份并去掉前缀 `_` 后点击「热重载插件」即可启用。
+> - 通过 `uv tool install ./backend` 或 Windows 全量一体桌面安装包部署时，仓库内置的 **14 个官方插件**已随包自动加载；用户新增或同名覆写的自定义插件默认放置于 `~/.alphapulse/plugins/<category>/`（Windows 为 `%USERPROFILE%\.alphapulse\plugins\<category>\`）。
 
 ---
 
@@ -23,9 +30,9 @@ AlphaPulse 采用**零侵入热插拔插件架构**：无需修改任何核心�
 
 ---
 
-## 内置开箱官方插件清单（13 个）
+## 内置开箱官方插件清单（14 个）
 
-以下官方插件已随仓库默认启用，可在 **「系统配置 → 插件中心」** 随时热重载或切换启停：
+以下官方插件已随仓库默认启用，可在 **「系统设置 → 插件与运行状态」** 随时热重载或切换启停：
 
 | 扩展类别 | 插件文件 | 核心能力 |
 | :--- | :--- | :--- |
@@ -33,7 +40,8 @@ AlphaPulse 采用**零侵入热插拔插件架构**：无需修改任何核心�
 | **技术指标** | [rsrs_timing.py](indicators/rsrs_timing.py) | RSRS 阻力支撑相对强度择时指标（副图） |
 | **技术指标** | [chan_structure.py](indicators/chan_structure.py) | 缠论笔与中枢上下轨 ZG / ZD（主图叠加） |
 | **选股与回测** | [shrink_pullback_low_risk.py](strategies/shrink_pullback_low_risk.py) | 强势回踩低阻波段策略（同时支持选股与组合回测） |
-| **AI 辩论专家** | [fundamental_auditor.py](agents/fundamental_auditor.py) | 财报质量与排雷审计官（并发接入多空对抗辩论） |
+| **AI 辩论专家** | [fundamental_auditor.py](agents/fundamental_auditor.py) | 财报质量与排雷审计官（并发接入个股 7+N 多空对抗辩论） |
+| **AI 辩论专家** | [global_macro_strategist.py](agents/global_macro_strategist.py) | 全球宏观与跨境资金策略师（将美元净流动性、TIPS 实际利率、桥水四象限、美元微笑与黑天鹅红线注入个股 7+N 多空对抗辩论） |
 | **推送渠道** | [telegram_notifier.py](notifiers/telegram_notifier.py) | Telegram Bot API 推送渠道（支持自定义反代） |
 | **推送渠道** | [discord_notifier.py](notifiers/discord_notifier.py) | Discord Webhook 富卡片 Embed 推送渠道 |
 | **推送渠道** | [bark_notifier.py](notifiers/bark_notifier.py) | iOS Bark 极速弹窗推送（P0 信号支持时效提醒） |
@@ -49,7 +57,7 @@ AlphaPulse 采用**零侵入热插拔插件架构**：无需修改任何核心�
 
 1. 在 `plugins/<category>/` 下新建非 `_` 开头的 `.py` 文件，继承对应基类并实现核心方法；
 2. 在模块顶层导出 `register(manager: PluginManager) -> None`，通过 `manager.register(PluginDescriptor(...))` 注册插件元数据与实例；
-3. 进入 Web 端 **「系统配置 → 插件中心」** 点击 **「热重载插件」**（或调用 `POST /api/v1/system/plugins/reload`），在页面实时查看加载状态与异常诊断（无需重启后端）。
+3. 进入 Web 端 **「系统设置 → 插件与运行状态」** 点击 **「热重载插件」**（或调用 `POST /api/v1/system/plugins/reload`），在页面实时查看加载状态与异常诊断（无需重启后端）。
 
 > [!WARNING]
 > 若插件涉及用户可配置的外部 URL（如自定义推送 Webhook、反代地址），必须在 `validate_config()` 中调用 `app.core.net_guard.validate_outbound_url()` 执行出站 SSRF 防护校验，并将敏感字段名声明在 `secret_fields` 中以确保加密落库与接口脱敏。
@@ -199,7 +207,7 @@ def register(manager: PluginManager) -> None:
 <summary><strong>4. 自定义数据源、AI 分析师与统一数据工具说明</strong></summary>
 
 - **数据源插件（`plugins/providers/`）**：继承 `app.providers.base.BaseDataProvider`，声明 `provider_id`、`display_name`、`priority`（越小越优先）与 `capabilities`，按需覆写 `fetch_spot_quotes` / `fetch_daily_bars` / `fetch_period_bars`，系统多源路由与熔断降级器会自动纳管。
-- **AI 分析师插件（`plugins/agents/`）**：参考 [plugins/agents/_example_agent.py](agents/_example_agent.py) 与内置 [fundamental_auditor.py](agents/fundamental_auditor.py)。
+- **AI 分析师插件（`plugins/agents/`）**：参考 [plugins/agents/_example_agent.py](agents/_example_agent.py) 以及内置的 [fundamental_auditor.py](agents/fundamental_auditor.py) 与 [global_macro_strategist.py](agents/global_macro_strategist.py)。
 - **统一数据工具插件（`plugins/tools/`）**：参考 [plugins/tools/_example_tool.py](tools/_example_tool.py)；注册后自动同步暴露给右侧 AI 副驾驶 Function Calling、HTTP/Stdio MCP Server 与 Open REST Tool Gateway。
 
 </details>
