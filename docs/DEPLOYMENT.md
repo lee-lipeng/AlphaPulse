@@ -1,6 +1,6 @@
 # 生产环境部署与运维指南
 
-> [返回项目首页](../README.md) · [版本更新日志](../CHANGELOG.md) · [Windows 桌面端指南](../desktop/README.md) · [环境变量模板](../.env.example)
+> [返回项目首页](../README.md) · [Windows 桌面端指南](../desktop/README.md) · [环境变量模板](../.env.example)
 
 本文档面向准备在**本地工作站、私有 Linux 云服务器或家庭 NAS** 上长期稳定运行 **AlphaPulse** 的用户。
 

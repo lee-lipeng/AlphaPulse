@@ -1,6 +1,6 @@
 # AlphaPulse 系统概要架构设计 (HLD v2.0)
 
-> **对应需求基线**：[SRS.md](SRS.md) · **版本更新日志**：[CHANGELOG.md](../CHANGELOG.md)  
+> **对应需求基线**：[SRS.md](SRS.md) · **发布记录**：[GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases)  
 > **目标范围**：全周期智能投研与交易决策工作台的全局架构、L1 统一运行时配置与调度治理、分层存储与并行读池、零付费多源路由（A 股多源 + 全球宏观双通道）、数据真实性防线、跨市场六层融合、全站跨模块协同双环自进化、统一 Agent 运行时、龙虎榜五态席位动力学、双向 MCP/Open REST 生态与 **Fey Atelier 10 工作台前端终端**
 
 ---
