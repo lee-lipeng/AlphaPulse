@@ -40,6 +40,19 @@ export function formatAmount(yuan: number | null | undefined): string {
   return snapZero(yuan, 0).toFixed(0);
 }
 
+/** 成交量（股/份）格式化：自动换算 亿份 / 万份 / 份 */
+export function formatVolumeShares(
+  shares: number | null | undefined,
+  unit = "份"
+): string {
+  if (isMissing(shares) || Math.abs(shares) < 0.5) return EMPTY;
+  const abs = Math.abs(shares);
+  if (abs >= 1e8) return `${snapZero(shares / 1e8, 2).toFixed(2)}亿${unit}`;
+  if (abs >= 1e7) return `${snapZero(shares / 1e4, 0).toFixed(0)}万${unit}`;
+  if (abs >= 1e4) return `${snapZero(shares / 1e4, 1).toFixed(1)}万${unit}`;
+  return `${snapZero(shares, 0).toFixed(0)}${unit}`;
+}
+
 /** 带符号金额格式化：缺失返回 "—"，零值返回 "0.00"，避免出现 "+—" 或 "-0.0亿" */
 export function formatSignedAmount(yuan: number | null | undefined): string {
   if (isMissing(yuan)) return EMPTY;

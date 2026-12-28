@@ -543,7 +543,9 @@ async def test_w2_05_ws_half_open_writer_exit_cleans_up_connection(
     await container.startup()
     _bind_test_container(container, monkeypatch)
 
-    async def _stub_spot_quotes(symbols: list[str]) -> tuple[list[QuoteSnapshot], str]:
+    async def _stub_spot_quotes(
+        symbols: list[str], **_kwargs: Any
+    ) -> tuple[list[QuoteSnapshot], str]:
         return [
             QuoteSnapshot(
                 symbol=symbols[0],

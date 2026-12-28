@@ -8,6 +8,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
+from app.core.calendar import trading_calendar
 from app.core.plugin_manager import PluginManager
 from app.engines.etf_national import BROAD_ETF_CATALOG, NationalEtfEngine
 from app.engines.news_catalyst import NewsCatalystEngine
@@ -179,13 +180,14 @@ async def test_national_etf_strict_flow_and_intervention(
     lake = MarketDataLake(tmp_path / "lake.duckdb", tmp_path / "parquet")
     lake.initialize()
     try:
-        # 预先写入 12 日真实交易所披露份额测试样本（v2.1 严禁模拟假份额）
-        base_dt = date.today() - timedelta(days=15)
+        # 预先写入 12 日真实交易所披露份额测试样本（锚定最新已收盘交易日，避免周一盘中或长假后落入 T-1 截断窗口外）
+        end_dt = trading_calendar.latest_completed_trading_day()
+        sample_days = [trading_calendar.add_trading_days(end_dt, -d) for d in range(11, -1, -1)]
         lake.upsert_etf_shares(
             [
                 {
                     "symbol": "510300.SH",
-                    "trade_date": base_dt + timedelta(days=i),
+                    "trade_date": dt,
                     "shares": (80_000_000_000.0 + i * 200_000_000.0),
                     "nav": 4.0 + i * 0.01,
                     "net_flow_yuan": 800_000_000.0,
@@ -193,7 +195,7 @@ async def test_national_etf_strict_flow_and_intervention(
                     "amount": 5_000_000_000.0,
                     "pct_chg": 0.5,
                 }
-                for i in range(12)
+                for i, dt in enumerate(sample_days)
             ]
         )
         router = _StubRouter(mode="uptrend")
@@ -321,7 +323,8 @@ async def test_national_etf_legacy_purge_official_nav_and_deep_analysis(
     lake.initialize()
     try:
         # 1. 预先写入旧版模拟脏份额 (890亿份, source='legacy')
-        base_dt = date.today() - timedelta(days=40)
+        end_dt = trading_calendar.latest_completed_trading_day()
+        base_dt = end_dt - timedelta(days=45)
         lake.upsert_etf_shares(
             [
                 {
@@ -339,8 +342,8 @@ async def test_national_etf_legacy_purge_official_nav_and_deep_analysis(
             ]
         )
 
-        # 2. 注入官方交易所真实份额（从谷底 250亿份 连续回补至 350亿份）与精确官方单位净值
-        official_days = [date.today() - timedelta(days=d) for d in range(12, 1, -1)]
+        # 2. 注入官方交易所真实份额（锚定最新已收盘交易日，避免周一盘中或长假后落入 T-1 截断窗口外）
+        official_days = [trading_calendar.add_trading_days(end_dt, -d) for d in range(10, -1, -1)]
         official_shares = {
             "510300.SH": [
                 (dt, (250.0 + idx * 10.0) * 1e8) for idx, dt in enumerate(official_days)

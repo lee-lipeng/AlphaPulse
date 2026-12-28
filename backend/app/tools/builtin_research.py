@@ -114,6 +114,7 @@ def register_research_tools(registry: AlphaPulseToolRegistry) -> None:
             "window_days": data.get("window_days"),
             "active_report_period": data.get("active_report_period"),
             "summary": data.get("summary"),
+            "volume_analysis": data.get("volume_analysis"),
             "index_aggregates": data.get("index_aggregates") or [],
             "intervention_monitor": data.get("intervention_monitor"),
             "deep_analysis": data.get("deep_analysis"),
@@ -128,8 +129,9 @@ def register_research_tools(registry: AlphaPulseToolRegistry) -> None:
             label="国家队与宽基 ETF 资金流",
             category="research",
             description=(
-                "获取「国家队与宽基」页面全部真实数据：18 大宽基 ETF 严格份额净申购资金流（1D/5D/20D/60D）、"
-                "大小盘/成长资金分流、国家队三因子疑似护盘监测评分与核心 ETF 拆解，以及中央汇金/中国证金/社保/养老金/国新诚通多季度持仓穿透。"
+                "获取「国家队与宽基」页面全部真实数据：18 大宽基 ETF 当日成交量与过去 20 日均量爆量实时排行、"
+                "交易所官方份额净申购资金流（1D/5D/20D/60D）、大小盘/成长资金分流、"
+                "国家队三因子疑似护盘监测评分与核心 ETF 拆解，以及中央汇金/中国证金/社保/养老金/国新诚通多季度持仓穿透。"
             ),
             input_schema={
                 "type": "object",

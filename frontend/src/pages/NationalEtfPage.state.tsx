@@ -10,7 +10,10 @@ import { buildChartTooltip, getDynamicChartPalette } from "../lib/chartTheme";
 import { trendClass } from "../lib/format";
 import { toast } from "../stores/toast";
 import type {
+  BroadEtfIndexVolumeItem,
   BroadEtfItem,
+  BroadEtfVolumeAnalysis,
+  BroadEtfVolumeSurgeItem,
   EtfShareSeriesPoint,
   NationalHoldingItem,
   NationalHoldingsTimelinePoint,
@@ -23,9 +26,57 @@ type EtfSortField =
   | "flow_1d"
   | "flow_5d"
   | "flow_20d";
+type VolumeSortField =
+  | "pct_chg"
+  | "volume"
+  | "avg_volume"
+  | "surge_ratio"
+  | "amount";
 type HoldSortField = "ratio" | "mv" | "shares";
 type ChartPerspective = "single" | "index" | "all";
 type WindowOption = "60" | "120" | "250" | "500";
+type VolumeViewMode = "items" | "by_index";
+type VolumeMetricMode = "projected" | "actual";
+type VolumeChartMode = "ratio" | "compare";
+
+export function classifyVolumeSurge(
+  surgeRatio: number,
+  pctChg: number,
+  hasVolume: boolean
+): { surgeLevel: string; volumePriceSignal: string } {
+  if (!hasVolume || surgeRatio <= 0) {
+    return { surgeLevel: "暂无成交", volumePriceSignal: "暂无成交" };
+  }
+  const surgeLevel =
+    surgeRatio >= 2.5
+      ? "极端爆量"
+      : surgeRatio >= 1.8
+        ? "显著爆量"
+        : surgeRatio >= 1.3
+          ? "温和放量"
+          : surgeRatio >= 0.75
+            ? "常态量能"
+            : "明显缩量";
+  let volumePriceSignal = "量价平稳";
+  if (surgeRatio >= 1.3) {
+    volumePriceSignal =
+      pctChg >= 0.3 ? "放量上涨" : pctChg <= -0.3 ? "放量下跌" : "放量平盘";
+  } else if (surgeRatio < 0.75) {
+    volumePriceSignal =
+      pctChg >= 0.3 ? "缩量上涨" : pctChg <= -0.3 ? "缩量回调" : "缩量横盘";
+  }
+  return { surgeLevel, volumePriceSignal };
+}
+
+function getBeijingElapsedTradingMinutes(nowMs = Date.now()): number {
+  const bj = new Date(nowMs + 8 * 3600_000);
+  const mins = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+  if (mins < 570) return 0; // < 09:30
+  if (mins <= 690) return Math.max(1, Math.min(120, mins - 570)); // 09:30-11:30
+  if (mins < 780) return 120; // 11:30-13:00 午休
+  if (mins < 900) return 120 + Math.max(1, Math.min(120, mins - 780)); // 13:00-15:00
+  return 240;
+}
 
 // 页面跳转期间保留分析筛选，避免变更路由参数导致页面滚动复位。
 let lastEtfView = {
@@ -33,6 +84,9 @@ let lastEtfView = {
   windowDays: "250" as WindowOption,
   chartMode: "single" as ChartPerspective,
   viewMode: "items" as "items" | "index_agg",
+  volumeViewMode: "items" as VolumeViewMode,
+  volumeMetricMode: "projected" as VolumeMetricMode,
+  volumeChartMode: "ratio" as VolumeChartMode,
   rightSubTab: "events" as "events" | "factors",
   category: "ALL",
   reportPeriod: "LATEST",
@@ -131,7 +185,7 @@ function EtfLongTimelineChart({
             return [
               `<div style="font-weight:600;margin-bottom:4px;color:${t.fgStrong}">${pt.trade_date}</div>`,
               `<div style="color:${t.fg}">官方份额：<b>${pt.shares_yi.toFixed(2)} 亿份</b> (${shChgSign}${shChg.toFixed(2)} 亿份)</div>`,
-              `<div style="color:${pt.net_flow_yi >= 0 ? t.up : t.down}">当日净申赎：<b>${nfSign}${pt.net_flow_yi.toFixed(2)} 亿元</b></div>`,
+              `<div style="color:${pt.net_flow_yi >= 0 ? t.up : t.down}">单日净申赎：<b>${nfSign}${pt.net_flow_yi.toFixed(2)} 亿元</b></div>`,
               `<div style="color:${cumVal >= 0 ? t.up : t.down}">窗口累计净流：<b>${cumSign}${cumVal.toFixed(1)} 亿元</b></div>`,
               pt.nav && pt.nav > 0
                 ? `<div style="color:${t.muted}">官方单位净值：${pt.nav.toFixed(4)} · 收盘价：${pt.close > 0 ? pt.close.toFixed(3) : "—"}</div>`
@@ -187,7 +241,7 @@ function EtfLongTimelineChart({
         ],
         series: [
           {
-            name: "当日净申赎(亿)",
+            name: "单日净申赎(亿)",
             type: "bar",
             yAxisIndex: isAllMode ? 1 : 2,
             barMaxWidth: 6,
@@ -390,7 +444,20 @@ function HoldingsTimelineChart({
   return <div ref={domRef} className="h-[150px] w-full" />;
 }
 
-export { type EtfSortField, type HoldSortField, type ChartPerspective, type WindowOption, lastEtfView, tooltipBounds, EtfLongTimelineChart, HoldingsTimelineChart };
+export {
+  type EtfSortField,
+  type VolumeSortField,
+  type HoldSortField,
+  type ChartPerspective,
+  type WindowOption,
+  type VolumeViewMode,
+  type VolumeMetricMode,
+  type VolumeChartMode,
+  lastEtfView,
+  tooltipBounds,
+  EtfLongTimelineChart,
+  HoldingsTimelineChart,
+};
 
 export function useNationalEtfPageState() {
   const navigate = useNavigate();
@@ -399,12 +466,41 @@ export function useNationalEtfPageState() {
   const [windowDays, setWindowDays] = useState(lastEtfView.windowDays);
   const [chartMode, setChartMode] = useState(lastEtfView.chartMode);
   const [viewMode, setViewMode] = useState(lastEtfView.viewMode);
+  const [volumeViewMode, setVolumeViewMode] = useState<VolumeViewMode>(lastEtfView.volumeViewMode);
+  const [volumeMetricMode, setVolumeMetricMode] = useState<VolumeMetricMode>(
+    lastEtfView.volumeMetricMode
+  );
+  const [volumeChartMode, setVolumeChartMode] = useState<VolumeChartMode>(
+    lastEtfView.volumeChartMode
+  );
   const [rightSubTab, setRightSubTab] = useState(lastEtfView.rightSubTab);
   const [category, setCategory] = useState(lastEtfView.category);
   const [reportPeriod, setReportPeriod] = useState(lastEtfView.reportPeriod);
   useEffect(() => {
-    lastEtfView = { focusSymbol, windowDays, chartMode, viewMode, rightSubTab, category, reportPeriod };
-  }, [focusSymbol, windowDays, chartMode, viewMode, rightSubTab, category, reportPeriod]);
+    lastEtfView = {
+      focusSymbol,
+      windowDays,
+      chartMode,
+      viewMode,
+      volumeViewMode,
+      volumeMetricMode,
+      volumeChartMode,
+      rightSubTab,
+      category,
+      reportPeriod,
+    };
+  }, [
+    focusSymbol,
+    windowDays,
+    chartMode,
+    viewMode,
+    volumeViewMode,
+    volumeMetricMode,
+    volumeChartMode,
+    rightSubTab,
+    category,
+    reportPeriod,
+  ]);
   const queryClient = useQueryClient();
   const queryKey = ["national-etf", focusSymbol, windowDays] as const;
   const policy = useRefreshPolicy("national");
@@ -444,16 +540,320 @@ export function useNationalEtfPageState() {
   const deep = data?.deep_analysis;
   const cov = data?.history_coverage;
   const focusEtf = data?.etf_matrix.find((e) => e.symbol === focusSymbol);
-  const coreAnchorSyms = useMemo(
-    () => (deep?.cost_anchors || []).map((a) => a.symbol),
-    [deep?.cost_anchors]
-  );
-  const anchorWs = useMarketSocket(coreAnchorSyms);
+  const allEtfSyms = useMemo(() => {
+    const set = new Set<string>();
+    for (const row of data?.etf_matrix || []) set.add(row.symbol);
+    for (const a of deep?.cost_anchors || []) set.add(a.symbol);
+    return Array.from(set);
+  }, [data?.etf_matrix, deep?.cost_anchors]);
+  const anchorWs = useMarketSocket(allEtfSyms);
   const etfMatrixMap = useMemo(() => {
     const m = new Map<string, BroadEtfItem>();
     for (const row of data?.etf_matrix || []) m.set(row.symbol, row);
     return m;
   }, [data?.etf_matrix]);
+
+  const sharesDateFull = data?.shares_as_of || "";
+  const sharesDateShort = sharesDateFull.length >= 10 ? sharesDateFull.slice(5) : sharesDateFull;
+
+  // 融合 WebSocket 实时逐笔行情，动态重算 18 只宽基 ETF 实时成交量、爆量倍数与指数级汇总
+  const liveVolumeAnalysis = useMemo<BroadEtfVolumeAnalysis | undefined>(() => {
+    const base = data?.volume_analysis;
+    if (!base) return undefined;
+    const allowLiveMerge = anchorWs.isLive || base.is_intraday_projected;
+    if (!allowLiveMerge) return base;
+
+    let hasAnyLiveUpdate = false;
+    for (const item of base.items) {
+      const q = anchorWs.quotes[item.symbol];
+      if (q && q.volume > 0 && (anchorWs.isLive || q.volume > item.volume)) {
+        hasAnyLiveUpdate = true;
+        break;
+      }
+    }
+    if (!hasAnyLiveUpdate) return base;
+
+    const liveElapsed = anchorWs.isLive
+      ? Math.max(base.elapsed_minutes, getBeijingElapsedTradingMinutes())
+      : base.elapsed_minutes;
+    const isIntradayProjected = liveElapsed > 0 && liveElapsed < 240;
+    const projectionFactor = isIntradayProjected ? 240 / Math.max(5, liveElapsed) : 1;
+
+    let totalVol = 0;
+    let totalProjVol = 0;
+    let totalAvgVol20d = 0;
+    let totalAmt = 0;
+    let totalProjAmt = 0;
+    let totalProjAmtWithBase = 0;
+    let totalAvgAmt20d = 0;
+    let extremeCnt = 0;
+    let significantCnt = 0;
+    let expandCnt = 0;
+    let shrinkCnt = 0;
+
+    const updatedItems: BroadEtfVolumeSurgeItem[] = base.items.map((item) => {
+      const q = anchorWs.quotes[item.symbol];
+      const useLive = Boolean(q && q.volume > 0 && (anchorWs.isLive || q.volume > item.volume));
+      const vol = useLive && q ? q.volume : item.volume;
+      const amt = useLive && q && q.amount > 0 ? q.amount : item.amount;
+      const price = useLive && q && q.price > 0 ? q.price : item.price;
+      const pctChg = useLive && q ? q.pct_chg : item.pct_chg;
+      const avgVol = item.avg_volume_20d;
+      const avgAmt = item.avg_amount_20d != null && item.avg_amount_20d > 0 ? item.avg_amount_20d : null;
+      const projVol = vol * projectionFactor;
+      const projAmt = amt * projectionFactor;
+      const actualRatio = avgVol > 0 && vol > 0 ? Number((vol / avgVol).toFixed(2)) : 0;
+      const surgeRatio = avgVol > 0 && vol > 0 ? Number((projVol / avgVol).toFixed(2)) : 0;
+      const surgePct = avgVol > 0 && vol > 0 ? Number(((surgeRatio - 1) * 100).toFixed(1)) : 0;
+      const volDelta = avgVol > 0 && vol > 0 ? Number((projVol - avgVol).toFixed(2)) : 0;
+      const amtActualRatio =
+        avgAmt != null && amt > 0 ? Number((amt / avgAmt).toFixed(2)) : null;
+      const amtSurgeRatio =
+        avgAmt != null && amt > 0 ? Number((projAmt / avgAmt).toFixed(2)) : null;
+      const { surgeLevel, volumePriceSignal } = classifyVolumeSurge(
+        surgeRatio,
+        pctChg,
+        vol > 0 && avgVol > 0
+      );
+
+      totalVol += vol;
+      totalProjVol += projVol;
+      totalAvgVol20d += avgVol;
+      totalAmt += amt;
+      totalProjAmt += projAmt;
+      if (avgAmt != null) {
+        totalAvgAmt20d += avgAmt;
+        totalProjAmtWithBase += projAmt;
+      }
+      if (surgeRatio >= 2.5) extremeCnt += 1;
+      if (surgeRatio >= 1.8) significantCnt += 1;
+      if (surgeRatio >= 1.3) expandCnt += 1;
+      else if (surgeRatio > 0 && surgeRatio < 0.75) shrinkCnt += 1;
+
+      return {
+        ...item,
+        price,
+        pct_chg: pctChg,
+        volume: vol,
+        projected_volume: projVol,
+        volume_delta_20d: volDelta,
+        volume_ratio_actual_20d: actualRatio,
+        volume_surge_ratio_20d: surgeRatio,
+        volume_surge_pct_20d: surgePct,
+        amount: amt,
+        projected_amount: projAmt,
+        amount_ratio_actual_20d: amtActualRatio,
+        amount_surge_ratio_20d: amtSurgeRatio,
+        surge_level: surgeLevel,
+        volume_price_signal: volumePriceSignal,
+      };
+    });
+
+    updatedItems.sort(
+      (a, b) =>
+        b.volume_surge_ratio_20d - a.volume_surge_ratio_20d ||
+        b.volume_ratio_actual_20d - a.volume_ratio_actual_20d ||
+        b.volume - a.volume
+    );
+    updatedItems.forEach((it, idx) => {
+      it.surge_rank = idx + 1;
+    });
+
+    const idxMap = new Map<
+      string,
+      {
+        index_name: string;
+        style: string;
+        etf_count: number;
+        volume: number;
+        projected_volume: number;
+        avg_volume_20d: number;
+        amount: number;
+        projected_amount: number;
+        proj_amount_with_base: number;
+        avg_amount_20d: number;
+        lead_symbol: string;
+        lead_name: string;
+        lead_surge: number;
+        pct_num: number;
+        pct_den: number;
+      }
+    >();
+    for (const it of updatedItems) {
+      let b = idxMap.get(it.index_name);
+      if (!b) {
+        b = {
+          index_name: it.index_name,
+          style: it.style,
+          etf_count: 0,
+          volume: 0,
+          projected_volume: 0,
+          avg_volume_20d: 0,
+          amount: 0,
+          projected_amount: 0,
+          proj_amount_with_base: 0,
+          avg_amount_20d: 0,
+          lead_symbol: it.symbol,
+          lead_name: it.name,
+          lead_surge: -1,
+          pct_num: 0,
+          pct_den: 0,
+        };
+        idxMap.set(it.index_name, b);
+      }
+      b.etf_count += 1;
+      b.volume += it.volume;
+      b.projected_volume += it.projected_volume;
+      b.avg_volume_20d += it.avg_volume_20d;
+      b.amount += it.amount;
+      b.projected_amount += it.projected_amount;
+      if (it.avg_amount_20d != null && it.avg_amount_20d > 0) {
+        b.avg_amount_20d += it.avg_amount_20d;
+        b.proj_amount_with_base += it.projected_amount;
+      }
+      const w = it.amount > 0 ? it.amount : Math.max(it.volume, 1);
+      b.pct_num += it.pct_chg * w;
+      b.pct_den += w;
+      if (it.volume_surge_ratio_20d > b.lead_surge) {
+        b.lead_surge = it.volume_surge_ratio_20d;
+        b.lead_symbol = it.symbol;
+        b.lead_name = it.name;
+      }
+    }
+
+    const updatedByIndex: BroadEtfIndexVolumeItem[] = Array.from(idxMap.values()).map((b) => {
+      const actR =
+        b.avg_volume_20d > 0 && b.volume > 0 ? Number((b.volume / b.avg_volume_20d).toFixed(2)) : 0;
+      const srgR =
+        b.avg_volume_20d > 0 && b.volume > 0
+          ? Number((b.projected_volume / b.avg_volume_20d).toFixed(2))
+          : 0;
+      const srgPct =
+        b.avg_volume_20d > 0 && b.volume > 0 ? Number(((srgR - 1) * 100).toFixed(1)) : 0;
+      const amtSrg =
+        b.avg_amount_20d > 0 && b.proj_amount_with_base > 0
+          ? Number((b.proj_amount_with_base / b.avg_amount_20d).toFixed(2))
+          : null;
+      const avgPct = b.pct_den > 0 ? Number((b.pct_num / b.pct_den).toFixed(2)) : 0;
+      const { surgeLevel, volumePriceSignal } = classifyVolumeSurge(
+        srgR,
+        avgPct,
+        b.volume > 0 && b.avg_volume_20d > 0
+      );
+      return {
+        surge_rank: 0,
+        index_name: b.index_name,
+        style: b.style,
+        etf_count: b.etf_count,
+        lead_symbol: b.lead_symbol,
+        lead_name: b.lead_name,
+        avg_pct_chg: avgPct,
+        volume: b.volume,
+        projected_volume: b.projected_volume,
+        avg_volume_20d: b.avg_volume_20d,
+        volume_delta_20d:
+          b.avg_volume_20d > 0 && b.volume > 0 ? b.projected_volume - b.avg_volume_20d : 0,
+        volume_ratio_actual_20d: actR,
+        volume_surge_ratio_20d: srgR,
+        volume_surge_pct_20d: srgPct,
+        amount: b.amount,
+        projected_amount: b.projected_amount,
+        avg_amount_20d: b.avg_amount_20d > 0 ? b.avg_amount_20d : null,
+        amount_surge_ratio_20d: amtSrg,
+        surge_level: surgeLevel,
+        volume_price_signal: volumePriceSignal,
+      };
+    });
+    updatedByIndex.sort(
+      (a, b) =>
+        b.volume_surge_ratio_20d - a.volume_surge_ratio_20d ||
+        b.volume_ratio_actual_20d - a.volume_ratio_actual_20d ||
+        b.volume - a.volume
+    );
+    updatedByIndex.forEach((it, idx) => {
+      it.surge_rank = idx + 1;
+    });
+
+    const overallActual =
+      totalAvgVol20d > 0 && totalVol > 0 ? Number((totalVol / totalAvgVol20d).toFixed(2)) : 0;
+    const overallSurge =
+      totalAvgVol20d > 0 && totalVol > 0 ? Number((totalProjVol / totalAvgVol20d).toFixed(2)) : 0;
+    const overallSurgePct =
+      totalAvgVol20d > 0 && totalVol > 0 ? Number(((overallSurge - 1) * 100).toFixed(1)) : 0;
+    const overallAmtSurge =
+      totalAvgAmt20d > 0 && totalProjAmtWithBase > 0
+        ? Number((totalProjAmtWithBase / totalAvgAmt20d).toFixed(2))
+        : null;
+    const topItem = updatedItems[0];
+
+    return {
+      ...base,
+      elapsed_minutes: liveElapsed,
+      intraday_progress_pct: liveElapsed > 0 ? Number(((liveElapsed / 240) * 100).toFixed(1)) : 0,
+      is_intraday_projected: isIntradayProjected,
+      projection_factor: Number(projectionFactor.toFixed(4)),
+      summary: {
+        total_volume: totalVol,
+        total_projected_volume: totalProjVol,
+        total_avg_volume_20d: totalAvgVol20d,
+        overall_volume_ratio_actual_20d: overallActual,
+        overall_volume_surge_ratio_20d: overallSurge,
+        overall_volume_surge_pct_20d: overallSurgePct,
+        total_amount: totalAmt,
+        total_projected_amount: totalProjAmt,
+        total_avg_amount_20d: totalAvgAmt20d > 0 ? totalAvgAmt20d : null,
+        overall_amount_surge_ratio_20d: overallAmtSurge,
+        extreme_surge_count: extremeCnt,
+        significant_surge_count: significantCnt,
+        expand_count: expandCnt,
+        shrink_count: shrinkCnt,
+        top_surge_symbol: topItem?.symbol || "",
+        top_surge_name: topItem?.name || "",
+        top_surge_ratio: topItem?.volume_surge_ratio_20d || 0,
+      },
+      items: updatedItems,
+      by_index: updatedByIndex,
+    };
+  }, [data?.volume_analysis, anchorWs.quotes, anchorWs.isLive]);
+
+  const useActualMetric =
+    volumeMetricMode === "actual" && Boolean(liveVolumeAnalysis?.is_intraday_projected);
+
+  const volumeSort = useTableSort<BroadEtfVolumeSurgeItem, VolumeSortField>(
+    liveVolumeAnalysis?.items || [],
+    useMemo(
+      () => ({
+        pct_chg: (r) => r.pct_chg,
+        volume: (r) => (useActualMetric ? r.volume : r.projected_volume),
+        avg_volume: (r) => r.avg_volume_20d,
+        surge_ratio: (r) =>
+          useActualMetric ? r.volume_ratio_actual_20d : r.volume_surge_ratio_20d,
+        amount: (r) => r.amount,
+      }),
+      [useActualMetric]
+    ),
+    "surge_ratio",
+    "desc",
+    "national-etf-volume"
+  );
+
+  const indexVolumeSort = useTableSort<BroadEtfIndexVolumeItem, VolumeSortField>(
+    liveVolumeAnalysis?.by_index || [],
+    useMemo(
+      () => ({
+        pct_chg: (r) => r.avg_pct_chg,
+        volume: (r) => (useActualMetric ? r.volume : r.projected_volume),
+        avg_volume: (r) => r.avg_volume_20d,
+        surge_ratio: (r) =>
+          useActualMetric ? r.volume_ratio_actual_20d : r.volume_surge_ratio_20d,
+        amount: (r) => r.amount,
+      }),
+      [useActualMetric]
+    ),
+    "surge_ratio",
+    "desc",
+    "national-etf-volume-index"
+  );
 
   const activeSeries = useMemo(() => {
     if (!data || etfQuery.isPlaceholderData) return [];
@@ -561,11 +961,58 @@ export function useNationalEtfPageState() {
         : focusEtf
           ? `${focusEtf.name} (${focusEtf.symbol})`
           : focusSymbol;
-  return { navigate, focusSymbol, setFocusSymbol, pageSection, setPageSection, windowDays, setWindowDays,
-    chartMode, setChartMode, viewMode, setViewMode, rightSubTab, setRightSubTab, category,
-    setCategory, reportPeriod, setReportPeriod, queryKey, calibration, etfQuery, data,
-    sum, mon, deep, cov, focusEtf, anchorWs, etfMatrixMap, activeSeries, showSingleEtf,
-    isRefreshing, etfSort, maxFlow1d, maxAggFlow1d, activeReportPeriod, holdingsTimeline,
-    hasHoldingsTimeline, holdSort, regimeColor, chartTitle,
+  return {
+    navigate,
+    focusSymbol,
+    setFocusSymbol,
+    pageSection,
+    setPageSection,
+    windowDays,
+    setWindowDays,
+    chartMode,
+    setChartMode,
+    viewMode,
+    setViewMode,
+    volumeViewMode,
+    setVolumeViewMode,
+    volumeMetricMode,
+    setVolumeMetricMode,
+    volumeChartMode,
+    setVolumeChartMode,
+    useActualMetric,
+    rightSubTab,
+    setRightSubTab,
+    category,
+    setCategory,
+    reportPeriod,
+    setReportPeriod,
+    queryKey,
+    calibration,
+    etfQuery,
+    data,
+    sum,
+    mon,
+    deep,
+    cov,
+    sharesDateFull,
+    sharesDateShort,
+    liveVolumeAnalysis,
+    volumeSort,
+    indexVolumeSort,
+    focusEtf,
+    anchorWs,
+    etfMatrixMap,
+    activeSeries,
+    showSingleEtf,
+    isRefreshing,
+    etfSort,
+    maxFlow1d,
+    maxAggFlow1d,
+    activeReportPeriod,
+    holdingsTimeline,
+    hasHoldingsTimeline,
+    holdSort,
+    regimeColor,
+    chartTitle,
   } as const;
 }

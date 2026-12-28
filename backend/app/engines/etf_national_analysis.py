@@ -17,6 +17,243 @@ from .etf_national_common import (
 
 class NationalEtfEngineAnalysisMixin:
     # =========================================================================
+    # 3.5 宽基 ETF 当日成交量与过去 20 日均量实时对比及爆量排行
+    # =========================================================================
+    def _build_volume_surge_analysis(
+        self,
+        etf_rows: list[dict[str, Any]],
+        *,
+        as_of: str,
+        session: str,
+        elapsed_minutes: int,
+        is_intraday_projected: bool,
+        projection_factor: float,
+    ) -> dict[str, Any]:
+        """汇总 18 只宽基 ETF 当日实时成交量与过去 20 日日均成交量对比，并按爆量倍数降序排行。"""
+        ranked_raw = sorted(
+            etf_rows,
+            key=lambda r: (
+                float(r.get("volume_surge_ratio_20d") or 0.0),
+                float(r.get("volume_ratio_actual_20d") or 0.0),
+                float(r.get("volume") or 0.0),
+            ),
+            reverse=True,
+        )
+
+        items: list[dict[str, Any]] = []
+        idx_map: dict[str, dict[str, Any]] = {}
+        total_vol = 0.0
+        total_proj_vol = 0.0
+        total_avg_vol_20d = 0.0
+        total_amt = 0.0
+        total_proj_amt = 0.0
+        total_proj_amt_with_base = 0.0
+        total_avg_amt_20d = 0.0
+        extreme_cnt = 0
+        significant_cnt = 0
+        expand_cnt = 0
+        shrink_cnt = 0
+
+        for rank, row in enumerate(ranked_raw, start=1):
+            vol = float(row.get("volume") or 0.0)
+            proj_vol = float(row.get("projected_volume") or 0.0)
+            avg_vol_20d = float(row.get("avg_volume_20d") or 0.0)
+            amt = float(row.get("amount") or 0.0)
+            proj_amt = float(row.get("projected_amount") or 0.0)
+            raw_avg_amt = row.get("avg_amount_20d")
+            avg_amt_20d = float(raw_avg_amt) if (raw_avg_amt is not None and float(raw_avg_amt) > 0) else None
+            surge_ratio = float(row.get("volume_surge_ratio_20d") or 0.0)
+            actual_ratio = float(row.get("volume_ratio_actual_20d") or 0.0)
+
+            total_vol += vol
+            total_proj_vol += proj_vol
+            total_avg_vol_20d += avg_vol_20d
+            total_amt += amt
+            total_proj_amt += proj_amt
+            if avg_amt_20d is not None:
+                total_avg_amt_20d += avg_amt_20d
+                total_proj_amt_with_base += proj_amt
+
+            if surge_ratio >= 2.5:
+                extreme_cnt += 1
+            if surge_ratio >= 1.8:
+                significant_cnt += 1
+            if surge_ratio >= 1.3:
+                expand_cnt += 1
+            elif 0 < surge_ratio < 0.75:
+                shrink_cnt += 1
+
+            items.append(
+                {
+                    "surge_rank": rank,
+                    "symbol": row["symbol"],
+                    "name": row["name"],
+                    "index_name": row["index_name"],
+                    "style": row["style"],
+                    "national_core": bool(row.get("national_core")),
+                    "price": row["price"],
+                    "pct_chg": row["pct_chg"],
+                    "volume": round(vol, 2),
+                    "projected_volume": round(proj_vol, 2),
+                    "avg_volume_20d": round(avg_vol_20d, 2),
+                    "volume_delta_20d": float(row.get("volume_delta_20d") or 0.0),
+                    "volume_ratio_actual_20d": actual_ratio,
+                    "volume_surge_ratio_20d": surge_ratio,
+                    "volume_surge_pct_20d": float(row.get("volume_surge_pct_20d") or 0.0),
+                    "amount": round(amt, 2),
+                    "projected_amount": round(proj_amt, 2),
+                    "avg_amount_20d": round(avg_amt_20d, 2) if avg_amt_20d is not None else None,
+                    "amount_ratio_actual_20d": row.get("amount_ratio_actual_20d"),
+                    "amount_surge_ratio_20d": row.get("amount_surge_ratio_20d"),
+                    "volume_baseline_days": int(row.get("volume_baseline_days") or 0),
+                    "surge_level": str(row.get("surge_level") or "暂无成交"),
+                    "volume_price_signal": str(row.get("volume_price_signal") or "量价平稳"),
+                    "tail_surge_multiple": row.get("tail_surge_multiple"),
+                }
+            )
+
+            idx_key = str(row["index_name"])
+            bucket = idx_map.setdefault(
+                idx_key,
+                {
+                    "index_name": idx_key,
+                    "style": row["style"],
+                    "etf_count": 0,
+                    "volume": 0.0,
+                    "projected_volume": 0.0,
+                    "avg_volume_20d": 0.0,
+                    "amount": 0.0,
+                    "projected_amount": 0.0,
+                    "proj_amount_with_base": 0.0,
+                    "avg_amount_20d": 0.0,
+                    "lead_symbol": row["symbol"],
+                    "lead_name": row["name"],
+                    "_lead_surge": -1.0,
+                    "_pct_weighted_num": 0.0,
+                    "_pct_weighted_den": 0.0,
+                },
+            )
+            bucket["etf_count"] += 1
+            bucket["volume"] += vol
+            bucket["projected_volume"] += proj_vol
+            bucket["avg_volume_20d"] += avg_vol_20d
+            bucket["amount"] += amt
+            bucket["projected_amount"] += proj_amt
+            if avg_amt_20d is not None:
+                bucket["avg_amount_20d"] += avg_amt_20d
+                bucket["proj_amount_with_base"] += proj_amt
+            weight = amt if amt > 0 else max(vol, 1.0)
+            bucket["_pct_weighted_num"] += float(row.get("pct_chg") or 0.0) * weight
+            bucket["_pct_weighted_den"] += weight
+            if surge_ratio > bucket["_lead_surge"]:
+                bucket["_lead_surge"] = surge_ratio
+                bucket["lead_symbol"] = row["symbol"]
+                bucket["lead_name"] = row["name"]
+
+        by_index: list[dict[str, Any]] = []
+        for b in idx_map.values():
+            avg_v = b["avg_volume_20d"]
+            avg_a = b["avg_amount_20d"]
+            act_r = round(b["volume"] / avg_v, 2) if avg_v > 0 else 0.0
+            srg_r = round(b["projected_volume"] / avg_v, 2) if avg_v > 0 else 0.0
+            srg_pct = round((srg_r - 1.0) * 100.0, 1) if (avg_v > 0 and b["volume"] > 0) else 0.0
+            amt_srg = round(b["proj_amount_with_base"] / avg_a, 2) if avg_a > 0 else None
+            avg_pct = (
+                round(b["_pct_weighted_num"] / b["_pct_weighted_den"], 2)
+                if b["_pct_weighted_den"] > 0
+                else 0.0
+            )
+            lvl, vp_sig = _classify_volume_surge(srg_r, avg_pct, b["volume"] > 0 and avg_v > 0)
+            by_index.append(
+                {
+                    "index_name": b["index_name"],
+                    "style": b["style"],
+                    "etf_count": b["etf_count"],
+                    "lead_symbol": b["lead_symbol"],
+                    "lead_name": b["lead_name"],
+                    "avg_pct_chg": avg_pct,
+                    "volume": round(b["volume"], 2),
+                    "projected_volume": round(b["projected_volume"], 2),
+                    "avg_volume_20d": round(avg_v, 2),
+                    "volume_delta_20d": round(b["projected_volume"] - avg_v, 2)
+                    if (avg_v > 0 and b["volume"] > 0)
+                    else 0.0,
+                    "volume_ratio_actual_20d": act_r,
+                    "volume_surge_ratio_20d": srg_r,
+                    "volume_surge_pct_20d": srg_pct,
+                    "amount": round(b["amount"], 2),
+                    "projected_amount": round(b["projected_amount"], 2),
+                    "avg_amount_20d": round(avg_a, 2) if avg_a > 0 else None,
+                    "amount_surge_ratio_20d": amt_srg,
+                    "surge_level": lvl,
+                    "volume_price_signal": vp_sig,
+                }
+            )
+        by_index.sort(
+            key=lambda x: (
+                float(x["volume_surge_ratio_20d"]),
+                float(x["volume_ratio_actual_20d"]),
+                float(x["volume"]),
+            ),
+            reverse=True,
+        )
+        for rank, item in enumerate(by_index, start=1):
+            item["surge_rank"] = rank
+
+        overall_actual_ratio = (
+            round(total_vol / total_avg_vol_20d, 2) if total_avg_vol_20d > 0 else 0.0
+        )
+        overall_surge_ratio = (
+            round(total_proj_vol / total_avg_vol_20d, 2) if total_avg_vol_20d > 0 else 0.0
+        )
+        overall_surge_pct = (
+            round((overall_surge_ratio - 1.0) * 100.0, 1)
+            if (total_avg_vol_20d > 0 and total_vol > 0)
+            else 0.0
+        )
+        overall_amt_surge_ratio = (
+            round(total_proj_amt_with_base / total_avg_amt_20d, 2)
+            if total_avg_amt_20d > 0
+            else None
+        )
+        top_item = items[0] if items else None
+        progress_pct = round(elapsed_minutes / 240.0 * 100.0, 1) if elapsed_minutes > 0 else 0.0
+
+        return {
+            "as_of": as_of,
+            "updated_at": datetime.now(CN_TZ).strftime("%H:%M:%S"),
+            "session": session,
+            "elapsed_minutes": int(elapsed_minutes),
+            "total_minutes": 240,
+            "intraday_progress_pct": progress_pct,
+            "is_intraday_projected": bool(is_intraday_projected),
+            "projection_factor": round(projection_factor, 4),
+            "baseline_days": 20,
+            "sort_by": "volume_surge_ratio_20d",
+            "summary": {
+                "total_volume": round(total_vol, 2),
+                "total_projected_volume": round(total_proj_vol, 2),
+                "total_avg_volume_20d": round(total_avg_vol_20d, 2),
+                "overall_volume_ratio_actual_20d": overall_actual_ratio,
+                "overall_volume_surge_ratio_20d": overall_surge_ratio,
+                "overall_volume_surge_pct_20d": overall_surge_pct,
+                "total_amount": round(total_amt, 2),
+                "total_projected_amount": round(total_proj_amt, 2),
+                "total_avg_amount_20d": round(total_avg_amt_20d, 2) if total_avg_amt_20d > 0 else None,
+                "overall_amount_surge_ratio_20d": overall_amt_surge_ratio,
+                "extreme_surge_count": extreme_cnt,
+                "significant_surge_count": significant_cnt,
+                "expand_count": expand_cnt,
+                "shrink_count": shrink_cnt,
+                "top_surge_symbol": top_item["symbol"] if top_item else "",
+                "top_surge_name": top_item["name"] if top_item else "",
+                "top_surge_ratio": top_item["volume_surge_ratio_20d"] if top_item else 0.0,
+            },
+            "items": items,
+            "by_index": by_index,
+        }
+
+    # =========================================================================
     # 4. 国家队深度动向推演模型（阶段识别 · 波段成本锚 · 异常出手时间轴 · 风格结构）
     # =========================================================================
     def _build_national_team_deep_analysis(
@@ -533,6 +770,44 @@ class NationalEtfEngineAnalysisMixin:
             selected = [h for h in selected if h.get("holder_category") == holder_category]
 
         return selected, report_periods, active_period, holdings_timeline
+
+
+def _classify_volume_surge(
+    surge_ratio: float,
+    pct_chg: float,
+    has_volume: bool,
+) -> tuple[str, str]:
+    """根据相对过去 20 日均量的爆量倍数与涨跌幅判定量能等级及量价配合。"""
+    if not has_volume or surge_ratio <= 0:
+        return "暂无成交", "暂无成交"
+    if surge_ratio >= 2.5:
+        level = "极端爆量"
+    elif surge_ratio >= 1.8:
+        level = "显著爆量"
+    elif surge_ratio >= 1.3:
+        level = "温和放量"
+    elif surge_ratio >= 0.75:
+        level = "常态量能"
+    else:
+        level = "明显缩量"
+
+    if surge_ratio >= 1.3:
+        if pct_chg >= 0.3:
+            signal = "放量上涨"
+        elif pct_chg <= -0.3:
+            signal = "放量下跌"
+        else:
+            signal = "放量平盘"
+    elif surge_ratio < 0.75:
+        if pct_chg >= 0.3:
+            signal = "缩量上涨"
+        elif pct_chg <= -0.3:
+            signal = "缩量回调"
+        else:
+            signal = "缩量横盘"
+    else:
+        signal = "量价平稳"
+    return level, signal
 
 
 def _intervention_regime(

@@ -339,6 +339,7 @@ export function SortableTh<K extends string>({
   onToggle,
   align = "right",
   className = "",
+  title,
 }: {
   label: string;
   field: K;
@@ -347,11 +348,13 @@ export function SortableTh<K extends string>({
   onToggle: (field: K) => void;
   align?: "left" | "right";
   className?: string;
+  title?: string;
 }) {
   const isActive = activeKey === field && direction !== null;
   return (
     <th
       tabIndex={0}
+      title={title}
       data-sortable="true"
       aria-sort={isActive ? (direction === "asc" ? "ascending" : "descending") : "none"}
       onClick={() => onToggle(field)}

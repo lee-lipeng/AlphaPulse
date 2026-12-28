@@ -228,7 +228,21 @@ export interface BroadEtfItem {
   close_price?: number;
   post_trigger_pnl_pct?: number | null;
   pct_chg: number;
+  volume?: number;
+  projected_volume?: number;
+  avg_volume_20d?: number;
+  volume_delta_20d?: number;
+  volume_ratio_actual_20d?: number;
+  volume_surge_ratio_20d?: number;
+  volume_surge_pct_20d?: number;
+  volume_baseline_days?: number;
+  surge_level?: string;
+  volume_price_signal?: string;
   amount: number;
+  projected_amount?: number;
+  avg_amount_20d?: number | null;
+  amount_ratio_actual_20d?: number | null;
+  amount_surge_ratio_20d?: number | null;
   vol_multiple_20d: number;
   tail_surge_multiple?: number;
   iopv?: number | null;
@@ -247,6 +261,90 @@ export interface BroadEtfItem {
   share_source?: string;
 }
 
+export interface BroadEtfVolumeSurgeItem {
+  surge_rank: number;
+  symbol: string;
+  name: string;
+  index_name: string;
+  style: string;
+  national_core: boolean;
+  price: number;
+  pct_chg: number;
+  volume: number;
+  projected_volume: number;
+  avg_volume_20d: number;
+  volume_delta_20d: number;
+  volume_ratio_actual_20d: number;
+  volume_surge_ratio_20d: number;
+  volume_surge_pct_20d: number;
+  amount: number;
+  projected_amount: number;
+  avg_amount_20d: number | null;
+  amount_ratio_actual_20d: number | null;
+  amount_surge_ratio_20d: number | null;
+  volume_baseline_days: number;
+  surge_level: string;
+  volume_price_signal: string;
+  tail_surge_multiple?: number | null;
+}
+
+export interface BroadEtfIndexVolumeItem {
+  surge_rank: number;
+  index_name: string;
+  style: string;
+  etf_count: number;
+  lead_symbol: string;
+  lead_name: string;
+  avg_pct_chg: number;
+  volume: number;
+  projected_volume: number;
+  avg_volume_20d: number;
+  volume_delta_20d: number;
+  volume_ratio_actual_20d: number;
+  volume_surge_ratio_20d: number;
+  volume_surge_pct_20d: number;
+  amount: number;
+  projected_amount: number;
+  avg_amount_20d: number | null;
+  amount_surge_ratio_20d: number | null;
+  surge_level: string;
+  volume_price_signal: string;
+}
+
+export interface BroadEtfVolumeAnalysis {
+  as_of: string;
+  updated_at: string;
+  session: string;
+  elapsed_minutes: number;
+  total_minutes: number;
+  intraday_progress_pct: number;
+  is_intraday_projected: boolean;
+  projection_factor: number;
+  baseline_days: number;
+  sort_by: string;
+  summary: {
+    total_volume: number;
+    total_projected_volume: number;
+    total_avg_volume_20d: number;
+    overall_volume_ratio_actual_20d: number;
+    overall_volume_surge_ratio_20d: number;
+    overall_volume_surge_pct_20d: number;
+    total_amount: number;
+    total_projected_amount: number;
+    total_avg_amount_20d: number | null;
+    overall_amount_surge_ratio_20d: number | null;
+    extreme_surge_count: number;
+    significant_surge_count: number;
+    expand_count: number;
+    shrink_count: number;
+    top_surge_symbol: string;
+    top_surge_name: string;
+    top_surge_ratio: number;
+  };
+  items: BroadEtfVolumeSurgeItem[];
+  by_index: BroadEtfIndexVolumeItem[];
+}
+
 export interface EtfIndexAggregateItem {
   index_name: string;
   style: string;
@@ -255,6 +353,10 @@ export interface EtfIndexAggregateItem {
   shares_change_1d_yi?: number;
   total_aum_yi: number;
   total_amount: number;
+  total_volume?: number;
+  total_projected_volume?: number;
+  total_avg_volume_20d?: number;
+  volume_surge_ratio_20d?: number;
   net_flow_1d: number;
   net_flow_5d: number;
   net_flow_20d: number;
@@ -404,6 +506,7 @@ export interface NationalEtfOverviewResponse {
     mid_small_5d: number;
     growth_5d: number;
   };
+  volume_analysis?: BroadEtfVolumeAnalysis;
   index_aggregates?: EtfIndexAggregateItem[];
   etf_matrix: BroadEtfItem[];
   focus_series: EtfShareSeriesPoint[];

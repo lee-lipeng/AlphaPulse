@@ -7,8 +7,9 @@ import type { useNationalEtfPageState } from "./NationalEtfPage.state";
 
 export function renderFlowAnalysis(state: NonNullable<ReturnType<typeof useNationalEtfPageState>>) {
   const { navigate, setFocusSymbol, setChartMode, rightSubTab, setRightSubTab, category, setCategory,
-    reportPeriod, setReportPeriod, data, mon, deep, anchorWs, etfMatrixMap, showSingleEtf,
-    activeReportPeriod, holdingsTimeline, hasHoldingsTimeline, holdSort, regimeColor,
+    reportPeriod, setReportPeriod, data, mon, deep, sharesDateFull, sharesDateShort, anchorWs,
+    etfMatrixMap, showSingleEtf, activeReportPeriod, holdingsTimeline, hasHoldingsTimeline,
+    holdSort, regimeColor,
   } = state;
   return (<>
 
@@ -66,13 +67,22 @@ export function renderFlowAnalysis(state: NonNullable<ReturnType<typeof useNatio
                 <table className="dt">
                   <thead>
                     <tr>
-                      <th>核心护盘锚</th>
-                      <th className="text-right">盘中实时 (涨跌 / 成交额 / 量比)</th>
-                      <th className="text-right">T-1份额 [低~高]</th>
-                      <th className="text-right">仓位水位</th>
-                      <th className="text-right">本轮估算成本 / 现净值</th>
-                      <th className="text-right">估算浮盈亏</th>
-                      <th>动向判定</th>
+                      <th className="px-1.5">核心护盘锚</th>
+                      <th className="px-1 text-right">盘中实时</th>
+                      <th
+                        className="px-1 text-right"
+                        title={
+                          sharesDateFull
+                            ? `沪深交易所官方份额截至 ${sharesDateFull}`
+                            : "沪深交易所最新披露官方份额"
+                        }
+                      >
+                        {sharesDateShort ? `${sharesDateShort}份额` : "官方份额"}
+                      </th>
+                      <th className="px-1 text-right">水位</th>
+                      <th className="px-1 text-right">成本 / 现值</th>
+                      <th className="px-1 text-right">浮盈亏</th>
+                      <th className="px-1.5">动向</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -80,7 +90,7 @@ export function renderFlowAnalysis(state: NonNullable<ReturnType<typeof useNatio
                       const liveQ = preferSocketQuote(anchorWs.quotes[a.symbol], undefined);
                       const rowMeta = etfMatrixMap.get(a.symbol);
                       const livePct = liveQ?.pct_chg ?? rowMeta?.pct_chg;
-                      const liveAmt = liveQ?.amount;
+                      const liveAmt = liveQ?.amount ?? rowMeta?.amount;
                       const liveVr = liveQ?.volume_ratio;
                       const isSurging = liveVr != null && liveVr >= 1.8;
                       return (
@@ -92,42 +102,44 @@ export function renderFlowAnalysis(state: NonNullable<ReturnType<typeof useNatio
                         })}
                         className="cursor-pointer"
                       >
-                        <td className="whitespace-nowrap font-medium text-fg-strong">
-                          {a.name}{" "}
-                          <span className="num text-2xs text-faint">{a.symbol.slice(0, 6)}</span>
+                        <td className="px-1.5 whitespace-nowrap font-medium text-fg-strong">
+                          <div>{a.name.replace(/ETF$/, "")}</div>
+                          <div className="num text-2xs font-normal text-faint">
+                            {a.symbol.slice(0, 6)}
+                          </div>
                         </td>
-                        <td className="num whitespace-nowrap text-right">
+                        <td className="num px-1 whitespace-nowrap text-right">
                           <span className={trendClass(livePct)}>
                             {livePct != null ? formatPct(livePct) : "—"}
                           </span>
                           {liveAmt != null && liveAmt > 0 && (
-                            <span className="ml-1.5 text-2xs text-muted">
+                            <span className="ml-1 text-2xs text-muted">
                               {formatAmount(liveAmt)}
                             </span>
                           )}
                           {liveVr != null && liveVr > 0 && (
                             <span
-                              className={`ml-1.5 text-2xs ${
+                              className={`ml-1 text-2xs ${
                                 isSurging ? "font-semibold text-warn" : "text-faint"
                               }`}
                               title="盘中实时量比（≥1.8x 表示宽基异常放量，需留意护盘资金进场）"
                             >
-                              量比{liveVr.toFixed(1)}x
+                              {liveVr.toFixed(1)}x
                             </span>
                           )}
                         </td>
                         <td
-                          className="num whitespace-nowrap text-right text-fg"
+                          className="num px-1 whitespace-nowrap text-right text-fg"
                           title={`谷底 ${a.min_shares_yi.toFixed(1)}亿(${a.min_date}) · 峰值 ${a.max_shares_yi.toFixed(1)}亿(${a.max_date}) · 低点以来净流 ${a.wave_net_flow_yi > 0 ? "+" : ""}${a.wave_net_flow_yi.toFixed(1)}亿`}
                         >
-                          {a.current_shares_yi.toFixed(1)}亿{" "}
-                          <span className="text-2xs text-faint">
+                          <div>{a.current_shares_yi.toFixed(1)}亿</div>
+                          <div className="text-2xs text-faint">
                             [{a.min_shares_yi.toFixed(0)}~{a.max_shares_yi.toFixed(0)}]
-                          </span>
+                          </div>
                         </td>
-                        <td className="num whitespace-nowrap text-right">
-                          <div className="inline-flex items-center gap-1.5">
-                            <div className="h-1.5 w-14 overflow-hidden rounded-full bg-raised">
+                        <td className="num px-1 whitespace-nowrap text-right">
+                          <div className="inline-flex items-center gap-1">
+                            <div className="h-1.5 w-8 overflow-hidden rounded-full bg-raised">
                               <div
                                 className="h-full bg-accent"
                                 style={{ width: `${Math.min(100, Math.max(2, a.position_pct))}%` }}
@@ -136,19 +148,19 @@ export function renderFlowAnalysis(state: NonNullable<ReturnType<typeof useNatio
                             <span className="text-fg">{a.position_pct.toFixed(0)}%</span>
                           </div>
                         </td>
-                        <td className="num whitespace-nowrap text-right text-fg">
-                          {a.est_cost_nav.toFixed(4)} /{" "}
-                          <span className="text-muted">{a.current_nav.toFixed(4)}</span>
+                        <td className="num px-1 whitespace-nowrap text-right text-fg">
+                          {a.est_cost_nav.toFixed(3)}/
+                          <span className="text-muted">{a.current_nav.toFixed(3)}</span>
                         </td>
                         <td
-                          className={`num whitespace-nowrap text-right font-medium ${trendClass(
+                          className={`num px-1 whitespace-nowrap text-right font-medium ${trendClass(
                             a.floating_pnl_pct
                           )}`}
                         >
                           {a.floating_pnl_pct > 0 ? "+" : ""}
                           {a.floating_pnl_pct.toFixed(2)}%
                         </td>
-                        <td className="whitespace-nowrap">
+                        <td className="px-1.5 whitespace-nowrap">
                           <span
                             className="tag text-2xs"
                             style={{
@@ -175,24 +187,24 @@ export function renderFlowAnalysis(state: NonNullable<ReturnType<typeof useNatio
                 {deep.style_preference.map((sp) => (
                   <div
                     key={sp.group}
-                    className="rounded-sm border border-line bg-canvas px-2.5 py-2 text-xs"
+                    className="min-w-0 rounded-sm border border-line bg-canvas px-2.5 py-2 text-xs"
                   >
                     <div className="truncate font-medium text-fg-strong">{sp.group}</div>
-                    <div className="num mt-1 flex items-center justify-between text-2xs text-muted">
-                      <span>20日净流</span>
-                      <span className={`font-semibold ${trendClass(sp.flow_20d_yi)}`}>
+                    <div className="num mt-1 flex items-center justify-between gap-1 text-2xs text-muted">
+                      <span className="whitespace-nowrap">20日净流</span>
+                      <span className={`whitespace-nowrap font-semibold ${trendClass(sp.flow_20d_yi)}`}>
                         {sp.flow_20d_yi > 0 ? "+" : ""}
                         {sp.flow_20d_yi.toFixed(1)}亿
                       </span>
                     </div>
-                    <div className="num flex items-center justify-between text-2xs text-faint">
-                      <span>60日 / 规模</span>
-                      <span>
+                    <div className="num flex items-center justify-between gap-1 text-2xs text-faint">
+                      <span className="whitespace-nowrap">60日/规模</span>
+                      <span className="whitespace-nowrap">
                         <span className={trendClass(sp.flow_60d_yi)}>
                           {sp.flow_60d_yi > 0 ? "+" : ""}
                           {sp.flow_60d_yi.toFixed(0)}亿
-                        </span>{" "}
-                        / {sp.aum_yi.toFixed(0)}亿
+                        </span>
+                        /{sp.aum_yi.toFixed(0)}亿
                       </span>
                     </div>
                   </div>

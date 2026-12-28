@@ -73,6 +73,7 @@ class GetNationalEtfOverviewResponse(ResponsePayload):
     history_coverage: None | dict[str, Any] = None
     formula_note: str | None = None
     summary: dict[str, Any] | None = None
+    volume_analysis: None | dict[str, Any] = None
     index_aggregates: None | list[dict[str, Any]] = None
     etf_matrix: list[dict[str, Any]] | None = None
     focus_series: list[dict[str, Any]] | None = None

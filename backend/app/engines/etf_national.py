@@ -32,7 +32,7 @@ from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
 
-from .etf_national_analysis import NationalEtfEngineAnalysisMixin
+from .etf_national_analysis import NationalEtfEngineAnalysisMixin, _classify_volume_surge
 from .etf_national_common import _CTX_FORCE_REFRESH as _CTX_FORCE_REFRESH
 from .etf_national_common import _CTX_WINDOW_DAYS as _CTX_WINDOW_DAYS
 from .etf_national_common import _EM_DATACENTER_URL as _EM_DATACENTER_URL
@@ -162,6 +162,12 @@ class NationalEtfEngine(
         index_agg_map: dict[str, dict[str, Any]] = {}
         latest_shares_as_of = ""
 
+        eff_td_iso = trading_calendar.effective_data_trading_day().isoformat()
+        session = trading_calendar.get_session().value
+        elapsed_min = trading_calendar.elapsed_trading_minutes()
+        any_intraday_projected = False
+        global_projection_factor = 1.0
+
         for meta, df in zip(BROAD_ETF_CATALOG, bars_list, strict=False):
             sym = meta["symbol"]
             q = quote_map.get(sym)
@@ -215,30 +221,124 @@ class NationalEtfEngine(
                 )
             )
 
-            eff_td_iso = trading_calendar.effective_data_trading_day().isoformat()
-            hist_amts = (
+            hist_rows = (
                 [
-                    float(r["amount"])
-                    for r in df.tail(22).to_dicts()
-                    if str(r.get("trade_date", ""))[:10] < eff_td_iso and float(r.get("amount") or 0.0) > 0
-                ][-20:]
+                    r
+                    for r in df.tail(30).to_dicts()
+                    if str(r.get("trade_date", ""))[:10] < eff_td_iso
+                ]
                 if not df.is_empty()
                 else []
             )
-            bar_amts = [float(x) for x in df["amount"].tail(20).to_list() if x is not None and x > 0] if not df.is_empty() else []
-            base_amts = hist_amts or bar_amts
-            avg_amt_20d = sum(base_amts) / len(base_amts) if base_amts else 1.0
-            today_amt = q.amount if (q and q.amount > 0) else (float(df["amount"][-1] or 0.0) if not df.is_empty() else 0.0)
-            elapsed_min = trading_calendar.elapsed_trading_minutes()
-            proj_today_amt = (
-                today_amt * (240.0 / max(5, elapsed_min))
-                if 0 < elapsed_min < 240 and q is not None and q.amount > 0
-                else today_amt
+            hist_amts = [
+                float(r["amount"]) for r in hist_rows if float(r.get("amount") or 0.0) > 0
+            ][-20:]
+            bar_amts = (
+                [float(x) for x in df["amount"].tail(20).to_list() if x is not None and x > 0]
+                if (not df.is_empty() and "amount" in df.columns)
+                else []
             )
-            vol_multiple = round(proj_today_amt / max(1.0, avg_amt_20d), 2) if avg_amt_20d > 1.0 else 1.0
-            today_price = q.price if (q and q.price > 0) else (float(latest["close"]) if latest else 0.0)
+            base_amts = hist_amts or bar_amts
+            avg_amt_20d = sum(base_amts) / len(base_amts) if base_amts else 0.0
+
+            hist_vols = [
+                float(r["volume"]) for r in hist_rows if float(r.get("volume") or 0.0) > 0
+            ][-20:]
+            bar_vols = (
+                [float(x) for x in df["volume"].tail(20).to_list() if x is not None and x > 0]
+                if (not df.is_empty() and "volume" in df.columns)
+                else []
+            )
+            base_vols = hist_vols or bar_vols
+            vol_baseline_days = len(base_vols)
+            avg_vol_20d = sum(base_vols) / len(base_vols) if base_vols else 0.0
+
+            today_price = (
+                q.price
+                if (q and q.price > 0)
+                else (
+                    float(latest["close"])
+                    if latest
+                    else (
+                        float(df["close"][-1] or 0.0)
+                        if (not df.is_empty() and "close" in df.columns)
+                        else 0.0
+                    )
+                )
+            )
             today_pct = q.pct_chg if q else (float(latest["pct_chg"]) if latest else 0.0)
-            latest_nav = float(latest["nav"]) if (latest and float(latest.get("nav") or 0.0) > 0) else today_price
+            today_amt = (
+                q.amount
+                if (q and q.amount > 0)
+                else (
+                    float(df["amount"][-1] or 0.0)
+                    if (not df.is_empty() and "amount" in df.columns)
+                    else 0.0
+                )
+            )
+            today_vol = (
+                q.volume
+                if (q and q.volume > 0)
+                else (
+                    float(df["volume"][-1] or 0.0)
+                    if (not df.is_empty() and "volume" in df.columns)
+                    else 0.0
+                )
+            )
+            if today_vol <= 0 and today_amt > 0 and today_price > 0:
+                today_vol = today_amt / today_price
+
+            is_intraday_row = (
+                0 < elapsed_min < 240 and q is not None and (q.volume > 0 or q.amount > 0)
+            )
+            proj_factor = (240.0 / max(5, elapsed_min)) if is_intraday_row else 1.0
+            if is_intraday_row:
+                any_intraday_projected = True
+                global_projection_factor = proj_factor
+
+            proj_today_vol = today_vol * proj_factor
+            proj_today_amt = today_amt * proj_factor
+
+            vol_ratio_actual_20d = (
+                round(today_vol / avg_vol_20d, 2) if (avg_vol_20d > 0 and today_vol > 0) else 0.0
+            )
+            vol_surge_ratio_20d = (
+                round(proj_today_vol / avg_vol_20d, 2)
+                if (avg_vol_20d > 0 and today_vol > 0)
+                else 0.0
+            )
+            vol_surge_pct_20d = (
+                round((vol_surge_ratio_20d - 1.0) * 100.0, 1)
+                if (avg_vol_20d > 0 and today_vol > 0)
+                else 0.0
+            )
+            vol_delta_20d = (
+                round(proj_today_vol - avg_vol_20d, 2)
+                if (avg_vol_20d > 0 and today_vol > 0)
+                else 0.0
+            )
+            has_amt_baseline = avg_amt_20d > 0
+            amt_ratio_actual_20d = (
+                round(today_amt / avg_amt_20d, 2) if (has_amt_baseline and today_amt > 0) else None
+            )
+            amt_surge_ratio_20d = (
+                round(proj_today_amt / avg_amt_20d, 2)
+                if (has_amt_baseline and today_amt > 0)
+                else None
+            )
+            vol_multiple = (
+                amt_surge_ratio_20d
+                if (amt_surge_ratio_20d is not None and avg_amt_20d > 1.0)
+                else (vol_surge_ratio_20d if vol_surge_ratio_20d > 0 else 1.0)
+            )
+            surge_level, vp_signal = _classify_volume_surge(
+                vol_surge_ratio_20d, today_pct, today_vol > 0 and avg_vol_20d > 0
+            )
+            latest_nav = (
+                float(latest["nav"])
+                if (latest and float(latest.get("nav") or 0.0) > 0)
+                else today_price
+            )
 
             # 规模严格按官方份额 × 单位净值核算（与东方财富/同花顺/Choice 一致）
             aum_yi = round(cur_shares * latest_nav / 1e8, 1) if (cur_shares > 0 and latest_nav > 0) else 0.0
@@ -255,7 +355,21 @@ class NationalEtfEngine(
                 "price": round(today_price, 3),
                 "nav": round(latest_nav, 4),
                 "pct_chg": round(today_pct, 2),
+                "volume": round(today_vol, 2),
+                "projected_volume": round(proj_today_vol, 2),
+                "avg_volume_20d": round(avg_vol_20d, 2),
+                "volume_delta_20d": vol_delta_20d,
+                "volume_ratio_actual_20d": vol_ratio_actual_20d,
+                "volume_surge_ratio_20d": vol_surge_ratio_20d,
+                "volume_surge_pct_20d": vol_surge_pct_20d,
+                "volume_baseline_days": vol_baseline_days,
+                "surge_level": surge_level,
+                "volume_price_signal": vp_signal,
                 "amount": round(today_amt, 2),
+                "projected_amount": round(proj_today_amt, 2),
+                "avg_amount_20d": round(avg_amt_20d, 2) if has_amt_baseline else None,
+                "amount_ratio_actual_20d": amt_ratio_actual_20d,
+                "amount_surge_ratio_20d": amt_surge_ratio_20d,
                 "vol_multiple_20d": vol_multiple,
                 "tail_surge_multiple": tail_surge_map.get(sym),
                 "iopv": round(float(iopv_val), 4) if iopv_val else None,
@@ -286,6 +400,9 @@ class NationalEtfEngine(
                     "shares_change_1d_yi": 0.0,
                     "total_aum_yi": 0.0,
                     "total_amount": 0.0,
+                    "total_volume": 0.0,
+                    "total_projected_volume": 0.0,
+                    "total_avg_volume_20d": 0.0,
                     "net_flow_1d": 0.0,
                     "net_flow_5d": 0.0,
                     "net_flow_20d": 0.0,
@@ -301,6 +418,13 @@ class NationalEtfEngine(
             )
             idx_bucket["total_aum_yi"] = round(idx_bucket["total_aum_yi"] + aum_yi, 1)
             idx_bucket["total_amount"] = round(idx_bucket["total_amount"] + today_amt, 2)
+            idx_bucket["total_volume"] = round(idx_bucket["total_volume"] + today_vol, 2)
+            idx_bucket["total_projected_volume"] = round(
+                idx_bucket["total_projected_volume"] + proj_today_vol, 2
+            )
+            idx_bucket["total_avg_volume_20d"] = round(
+                idx_bucket["total_avg_volume_20d"] + avg_vol_20d, 2
+            )
             idx_bucket["net_flow_1d"] = round(idx_bucket["net_flow_1d"] + flow_1d, 2)
             idx_bucket["net_flow_5d"] = round(idx_bucket["net_flow_5d"] + flow_5d, 2)
             idx_bucket["net_flow_20d"] = round(idx_bucket["net_flow_20d"] + flow_20d, 2)
@@ -352,11 +476,25 @@ class NationalEtfEngine(
                     }
                 )
 
-        # 清理内部排序辅助键
-        index_aggregates = [
-            {k: v for k, v in bucket.items() if not k.startswith("_")}
-            for bucket in index_agg_map.values()
-        ]
+        # 清理内部排序辅助键，并补充跟踪指数级爆量倍数
+        index_aggregates = []
+        for bucket in index_agg_map.values():
+            cleaned = {k: v for k, v in bucket.items() if not k.startswith("_")}
+            avg_v = float(cleaned.get("total_avg_volume_20d") or 0.0)
+            proj_v = float(cleaned.get("total_projected_volume") or 0.0)
+            cleaned["volume_surge_ratio_20d"] = (
+                round(proj_v / avg_v, 2) if (avg_v > 0 and float(cleaned.get("total_volume") or 0.0) > 0) else 0.0
+            )
+            index_aggregates.append(cleaned)
+
+        volume_analysis = self._build_volume_surge_analysis(
+            etf_rows,
+            as_of=eff_td_iso,
+            session=session,
+            elapsed_minutes=elapsed_min,
+            is_intraday_projected=any_intraday_projected,
+            projection_factor=global_projection_factor,
+        )
 
         # 构造焦点单品、同指数合并、18宽基全口径长周期时间线
         focus_meta = next((m for m in BROAD_ETF_CATALOG if m["symbol"] == focus_symbol), BROAD_ETF_CATALOG[0])
@@ -448,7 +586,7 @@ class NationalEtfEngine(
         return {
             "data_status": "live" if any(r["shares_yi"] > 0 for r in etf_rows) else "partial",
             "holdings_status": holdings_status,
-            "as_of": trading_calendar.effective_data_trading_day().isoformat(),
+            "as_of": eff_td_iso,
             "shares_as_of": latest_shares_as_of or trading_calendar.latest_completed_trading_day().isoformat(),
             "source": source,
             "focus_symbol": focus_symbol,
@@ -475,6 +613,7 @@ class NationalEtfEngine(
                 "mid_small_5d": round(mid_small_5d, 2),
                 "growth_5d": round(growth_5d, 2),
             },
+            "volume_analysis": volume_analysis,
             "index_aggregates": index_aggregates,
             "etf_matrix": etf_rows,
             "focus_series": focus_series,

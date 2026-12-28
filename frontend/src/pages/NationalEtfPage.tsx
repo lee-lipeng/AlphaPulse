@@ -20,17 +20,19 @@ import {
   SortableTh,
   interactiveRowProps,
 } from "../components/ui/primitives";
+import { preferSocketQuote } from "../hooks/useMarketSocket";
 import { formatAmount, formatPct, trendClass } from "../lib/format";
 import { type ChartPerspective, type WindowOption, EtfLongTimelineChart } from "./NationalEtfPage.state";
 import { renderFlowAnalysis } from "./NationalEtfPage.FlowAnalysis";
+import { VolumeAnalysisSection } from "./NationalEtfPage.VolumeAnalysis";
 import { useNationalEtfPageState } from "./NationalEtfPage.state";
 
 export function NationalEtfPage() {
   const state = useNationalEtfPageState();
   const { navigate, focusSymbol, setFocusSymbol, pageSection, setPageSection, windowDays, setWindowDays,
     chartMode, setChartMode, viewMode, setViewMode, queryKey, calibration, etfQuery, data,
-    sum, mon, deep, cov, focusEtf, activeSeries, showSingleEtf, isRefreshing, etfSort,
-    maxFlow1d, maxAggFlow1d, regimeColor, chartTitle,
+    sum, mon, deep, cov, sharesDateFull, sharesDateShort, anchorWs, focusEtf, activeSeries,
+    showSingleEtf, isRefreshing, etfSort, maxFlow1d, maxAggFlow1d, regimeColor, chartTitle,
   } = state;
 
   return (
@@ -100,8 +102,17 @@ export function NationalEtfPage() {
                   {sum.total_aum_yi ? `${sum.total_aum_yi.toFixed(0)}亿` : "—"}
                 </div>
               </div>
-              <div className="min-w-0 bg-panel px-3 py-2.5">
-                <div className="truncate text-xs text-faint">当日净申赎</div>
+              <div
+                className="min-w-0 bg-panel px-3 py-2.5"
+                title={
+                  sharesDateFull
+                    ? `沪深交易所官方份额披露日 ${sharesDateFull} 的单日净申赎（交易所官方份额通常滞后一个交易日披露）`
+                    : "沪深交易所最新官方份额披露日的单日净申赎"
+                }
+              >
+                <div className="truncate text-xs text-faint">
+                  {sharesDateFull ? `${sharesDateFull} 净申赎` : "最新披露日净申赎"}
+                </div>
                 <div
                   className={`num mt-1 whitespace-nowrap text-md font-semibold ${trendClass(sum.total_net_flow_1d)}`}
                 >
@@ -109,7 +120,10 @@ export function NationalEtfPage() {
                   {formatAmount(sum.total_net_flow_1d)}
                 </div>
               </div>
-              <div className="min-w-0 bg-panel px-3 py-2.5">
+              <div
+                className="min-w-0 bg-panel px-3 py-2.5"
+                title={sharesDateFull ? `截至官方份额披露日 ${sharesDateFull} 的近5个交易日累计净流` : undefined}
+              >
                 <div className="truncate text-xs text-faint">近5日净流</div>
                 <div
                   className={`num mt-1 whitespace-nowrap text-md font-semibold ${trendClass(sum.total_net_flow_5d)}`}
@@ -118,7 +132,10 @@ export function NationalEtfPage() {
                   {formatAmount(sum.total_net_flow_5d)}
                 </div>
               </div>
-              <div className="min-w-0 bg-panel px-3 py-2.5">
+              <div
+                className="min-w-0 bg-panel px-3 py-2.5"
+                title={sharesDateFull ? `截至官方份额披露日 ${sharesDateFull} 的近20个交易日累计净流` : undefined}
+              >
                 <div className="truncate text-xs text-faint">近20日净流</div>
                 <div
                   className={`num mt-1 whitespace-nowrap text-md font-semibold ${trendClass(sum.total_net_flow_20d || 0)}`}
@@ -160,12 +177,16 @@ export function NationalEtfPage() {
           </section>
         )}
 
-        {/* 第一行：宽基真实份额矩阵 + 长周期双轴份额与净流图 */}
+        {/* 第一行：宽基 ETF 当日成交量与过去 20 日均量爆量实时统计分析 */}
+        <VolumeAnalysisSection state={state} />
+
+        {/* 第二行：宽基真实份额矩阵 + 长周期双轴份额与净流图 */}
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
           <Panel
             fill
             className="min-h-[380px] min-w-0 xl:col-span-7 xl:max-h-[455px]"
             title="宽基 ETF 交易所真实份额与资金流矩阵"
+            meta={sharesDateFull ? `官方份额截至 ${sharesDateFull}` : undefined}
             actions={
               <Segmented<"items" | "index_agg">
                 size="sm"
@@ -179,6 +200,7 @@ export function NationalEtfPage() {
               />
             }
           >
+            <div className="overflow-x-auto">
             {viewMode === "index_agg" && data?.index_aggregates ? (
               <table className="dt">
                 <thead>
@@ -187,7 +209,16 @@ export function NationalEtfPage() {
                     <th>风格</th>
                     <th className="text-right">合计份额(亿份)</th>
                     <th className="text-right">合计规模(亿)</th>
-                    <th className="text-right">当日合并净流</th>
+                    <th
+                      className="text-right"
+                      title={
+                        sharesDateFull
+                          ? `沪深交易所官方份额披露日 ${sharesDateFull} 的单日合并净申赎`
+                          : "最新交易所官方份额披露日的单日合并净申赎"
+                      }
+                    >
+                      {sharesDateShort ? `${sharesDateShort}合并净流` : "披露日合并净流"}
+                    </th>
                     <th className="text-right">5日合并净流</th>
                     <th className="text-right">20日合并净流</th>
                   </tr>
@@ -267,12 +298,17 @@ export function NationalEtfPage() {
                       className="px-1.5"
                     />
                     <SortableTh
-                      label="当日净流"
+                      label={sharesDateShort ? `${sharesDateShort}净流` : "披露日净流"}
                       field="flow_1d"
                       activeKey={etfSort.sortKey}
                       direction={etfSort.sortDir}
                       onToggle={etfSort.toggleSort}
                       className="px-1.5"
+                      title={
+                        sharesDateFull
+                          ? `沪深交易所官方份额披露日 ${sharesDateFull} 的单日净申赎`
+                          : "最新交易所官方份额披露日的单日净申赎"
+                      }
                     />
                     <SortableTh
                       label="5日净流"
@@ -297,6 +333,10 @@ export function NationalEtfPage() {
                     const selected = row.symbol === focusSymbol;
                     const prem = row.premium_rate_pct ?? row.iopv_premium_pct;
                     const shChg = row.shares_change_1d_yi;
+                    const liveQ = preferSocketQuote(anchorWs.quotes[row.symbol], undefined);
+                    const livePrice = liveQ && liveQ.price > 0 ? liveQ.price : row.price;
+                    const livePct = liveQ ? liveQ.pct_chg : row.pct_chg;
+                    const rowShareDate = row.shares_as_of || sharesDateFull;
                     return (
                       <tr
                         key={row.symbol}
@@ -324,13 +364,16 @@ export function NationalEtfPage() {
                         </td>
                         <td
                           className={`num px-1.5 whitespace-nowrap text-right ${trendClass(
-                            row.pct_chg
+                            livePct
                           )}`}
                         >
-                          <div>{row.price.toFixed(3)}</div>
-                          <div className="text-2xs">{formatPct(row.pct_chg)}</div>
+                          <div>{livePrice.toFixed(3)}</div>
+                          <div className="text-2xs">{formatPct(livePct)}</div>
                         </td>
-                        <td className="num px-1.5 whitespace-nowrap text-right text-fg">
+                        <td
+                          className="num px-1.5 whitespace-nowrap text-right text-fg"
+                          title={rowShareDate ? `官方份额截至 ${rowShareDate}` : undefined}
+                        >
                           <div>{row.shares_yi.toFixed(2)}</div>
                           {shChg != null && (
                             <div className={`text-2xs ${trendClass(shChg)}`}>
@@ -346,6 +389,7 @@ export function NationalEtfPage() {
                           className={`num px-1.5 whitespace-nowrap text-right font-medium ${trendClass(
                             row.net_flow_1d
                           )}`}
+                          title={rowShareDate ? `${rowShareDate} 官方份额单日净申赎` : undefined}
                         >
                           <MicroBar value={row.net_flow_1d} max={maxFlow1d}>
                             {row.net_flow_1d > 0 ? "+" : ""}
@@ -374,6 +418,7 @@ export function NationalEtfPage() {
                 </tbody>
               </table>
             )}
+            </div>
           </Panel>
 
           <Panel
