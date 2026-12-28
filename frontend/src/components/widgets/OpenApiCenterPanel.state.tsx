@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { api } from "../../lib/api";
 import { buildApiUrl } from "../../lib/env";
 import { toast } from "../../stores/toast";
@@ -37,6 +37,7 @@ const TOOL_CATEGORY_LABELS: Record<string, string> = {
 
 interface DebugOutput {
   channel: "REST" | "MCP_TOOL" | "MCP_RESOURCE" | "REST_BATCH";
+  toolName?: string;
   endpoint: string;
   title: string;
   ok: boolean;
@@ -46,6 +47,16 @@ interface DebugOutput {
   batch?: DataToolBatchInvokeResponse;
 }
 
+interface SchemaFieldMeta {
+  name: string;
+  type: string;
+  required: boolean;
+  description: string;
+  defaultValue?: unknown;
+  enumValues?: unknown[];
+  raw: Record<string, unknown>;
+}
+
 interface OpenApiCenterPanelProps {
   activeSymbol: string;
   mcpStatus?: McpStatusResponse;
@@ -53,11 +64,69 @@ interface OpenApiCenterPanelProps {
   onRefresh: () => void;
 }
 
+function buildFieldExampleValue(
+  field: string,
+  propSchema: Record<string, unknown> | undefined,
+  activeSymbol: string
+): unknown {
+  const sym = exampleSymbol(activeSymbol);
+  if (field === "symbols") return [sym];
+  if (field === "symbol") return sym;
+  if (propSchema?.default !== undefined) return propSchema.default;
+  if (Array.isArray(propSchema?.enum) && propSchema.enum.length > 0) return propSchema.enum[0];
+  if (field === "query" || field === "keyword") return sym.split(".")[0];
+  if (field === "page") return "sentiment";
+  if (field === "entry_price") return 100;
+  if (field === "stop_loss_price" || field === "stop_loss") return 93;
+  if (field === "strategy_id") return "trend_momentum";
+  if (propSchema?.type === "integer" || propSchema?.type === "number") return 10;
+  if (propSchema?.type === "boolean") return true;
+  if (propSchema?.type === "array") return [];
+  if (propSchema?.type === "object") return {};
+  return "";
+}
+
+function formatSchemaType(propSchema: Record<string, unknown>): string {
+  const baseType = typeof propSchema.type === "string" ? propSchema.type : "any";
+  if (baseType === "array") {
+    const items =
+      typeof propSchema.items === "object" && propSchema.items !== null
+        ? (propSchema.items as Record<string, unknown>)
+        : null;
+    if (items && typeof items.type === "string") {
+      return `array<${items.type}>`;
+    }
+  }
+  return baseType;
+}
+
+function extractSchemaFields(
+  inputSchema: Record<string, unknown> | undefined
+): SchemaFieldMeta[] {
+  const reqSet = new Set(
+    Array.isArray(inputSchema?.required) ? (inputSchema.required as string[]) : []
+  );
+  const props =
+    inputSchema && typeof inputSchema.properties === "object" && inputSchema.properties !== null
+      ? (inputSchema.properties as Record<string, Record<string, unknown>>)
+      : {};
+  const fields: SchemaFieldMeta[] = Object.entries(props).map(([name, raw]) => ({
+    name,
+    type: formatSchemaType(raw || {}),
+    required: reqSet.has(name),
+    description: typeof raw?.description === "string" ? raw.description : "",
+    defaultValue: raw?.default,
+    enumValues: Array.isArray(raw?.enum) ? raw.enum : undefined,
+    raw: raw || {},
+  }));
+  // 必填字段置顶展示，其余保持 Schema 原始顺序
+  return fields.sort((a, b) => Number(b.required) - Number(a.required));
+}
+
 function buildDefaultArgs(
   inputSchema: Record<string, unknown> | undefined,
   activeSymbol: string
 ): Record<string, unknown> {
-  const sym = exampleSymbol(activeSymbol);
   const reqFields = Array.isArray(inputSchema?.required)
     ? (inputSchema.required as string[])
     : [];
@@ -68,22 +137,19 @@ function buildDefaultArgs(
   const args: Record<string, unknown> = {};
 
   for (const field of reqFields) {
-    if (field === "symbols") args[field] = [sym];
-    else if (field === "symbol") args[field] = sym;
-    else if (props[field]?.default !== undefined) args[field] = props[field].default;
-    else if (field === "query" || field === "keyword") args[field] = sym.split(".")[0];
-    else if (field === "page") args[field] = "sentiment";
-    else if (field === "entry_price") args[field] = 100;
-    else if (field === "stop_loss_price") args[field] = 93;
-    else if (field === "strategy_id") args[field] = "trend_momentum";
-    else if (props[field]?.type === "integer" || props[field]?.type === "number") args[field] = 10;
-    else if (props[field]?.type === "boolean") args[field] = true;
-    else args[field] = "";
+    args[field] = buildFieldExampleValue(field, props[field], activeSymbol);
   }
   return args;
 }
 
-export { TOOL_CATEGORY_LABELS, type DebugOutput, type OpenApiCenterPanelProps, buildDefaultArgs };
+export {
+  TOOL_CATEGORY_LABELS,
+  type DebugOutput,
+  type OpenApiCenterPanelProps,
+  type SchemaFieldMeta,
+  buildDefaultArgs,
+  extractSchemaFields,
+};
 
 export function useOpenApiCenterPanelState({
   activeSymbol: selectedSymbol,
@@ -97,11 +163,12 @@ export function useOpenApiCenterPanelState({
   const [protocolMode, setProtocolMode] = useState<"rest" | "mcp">("rest");
   const [integrationTab, setIntegrationTab] = useState<"http" | "stdio" | "rest" | "curl">("http");
 
-  const [editingTool, setEditingTool] = useState<McpToolCatalogItem | null>(null);
+  const [editingToolRaw, setEditingTool] = useState<McpToolCatalogItem | null>(null);
   const [argsDraft, setArgsDraft] = useState("{}");
   const [argsError, setArgsError] = useState("");
 
   const [busyKey, setBusyKey] = useState("");
+  const [busyChannel, setBusyChannel] = useState<"rest" | "mcp" | "">("");
   const [debugOutput, setDebugOutput] = useState<DebugOutput | null>(null);
   const [fuyaoProbe, setFuyaoProbe] = useState<FuyaoMcpProbeResponse | null>(null);
 
@@ -109,6 +176,20 @@ export function useOpenApiCenterPanelState({
   const dsSummary = mcpStatus?.data_sources_summary;
   const runtime = mcpStatus?.tool_runtime;
   const fuyaoLocal = mcpStatus?.fuyao_mcp;
+
+  // 同步工具目录最新运行态指标（如弹窗内试调刷新后的耗时与次数）
+  const editingTool = useMemo(
+    () =>
+      editingToolRaw
+        ? tools.find((t) => t.name === editingToolRaw.name) ?? editingToolRaw
+        : null,
+    [editingToolRaw, tools]
+  );
+
+  const debugOutputJson = useMemo(
+    () => (debugOutput ? JSON.stringify(debugOutput.payload, null, 2) : ""),
+    [debugOutput]
+  );
 
   const filteredTools = useMemo(() => {
     const kw = toolKeyword.trim().toLowerCase();
@@ -170,6 +251,72 @@ export function useOpenApiCenterPanelState({
     setArgsDraft(JSON.stringify(defaults, null, 2));
   };
 
+  const closeToolEditor = useCallback(() => {
+    setEditingTool(null);
+    setArgsError("");
+  }, []);
+
+  const resetArgsDraft = () => {
+    if (!editingTool) return;
+    setArgsError("");
+    setArgsDraft(JSON.stringify(buildDefaultArgs(editingTool.inputSchema, activeSymbol), null, 2));
+  };
+
+  const formatArgsDraft = () => {
+    try {
+      const parsed = JSON.parse(argsDraft || "{}");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setArgsError(`参数必须是合法 JSON 对象（例如 {"symbol": "${activeSymbol}"}）`);
+        return;
+      }
+      setArgsDraft(JSON.stringify(parsed, null, 2));
+      setArgsError("");
+    } catch (err) {
+      setArgsError(`JSON 语法错误: ${(err as Error).message}`);
+    }
+  };
+
+  const insertSchemaField = (field: SchemaFieldMeta) => {
+    let current: Record<string, unknown>;
+    try {
+      const raw = JSON.parse(argsDraft || "{}");
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        setArgsError("当前入参不是合法 JSON 对象，请先修正后再插入字段");
+        return;
+      }
+      current = { ...(raw as Record<string, unknown>) };
+    } catch (err) {
+      setArgsError(`请先修正当前 JSON 语法后再插入字段: ${(err as Error).message}`);
+      return;
+    }
+    if (!(field.name in current)) {
+      current[field.name] = buildFieldExampleValue(field.name, field.raw, activeSymbol);
+      setArgsDraft(JSON.stringify(current, null, 2));
+    }
+    setArgsError("");
+  };
+
+  const fillAllSchemaFields = () => {
+    if (!editingTool) return;
+    const fields = extractSchemaFields(editingTool.inputSchema);
+    let current: Record<string, unknown> = {};
+    try {
+      const raw = JSON.parse(argsDraft || "{}");
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        current = { ...(raw as Record<string, unknown>) };
+      }
+    } catch {
+      current = {};
+    }
+    for (const field of fields) {
+      if (!(field.name in current)) {
+        current[field.name] = buildFieldExampleValue(field.name, field.raw, activeSymbol);
+      }
+    }
+    setArgsDraft(JSON.stringify(current, null, 2));
+    setArgsError("");
+  };
+
   const runTool = async (
     tool: McpToolCatalogItem,
     explicitArgs?: Record<string, unknown>,
@@ -178,12 +325,14 @@ export function useOpenApiCenterPanelState({
     const channel = explicitProtocol || protocolMode;
     const args = explicitArgs ?? buildDefaultArgs(tool.inputSchema, activeSymbol);
     setBusyKey(`tool:${tool.name}`);
+    setBusyChannel(channel);
     const t0 = performance.now();
     try {
       if (channel === "rest") {
         const res = await api.invokeDataTool(tool.name, args);
         setDebugOutput({
           channel: "REST",
+          toolName: tool.name,
           endpoint: `POST /api/v1/tools/${tool.name}/invoke`,
           title: `${res.label || tool.name} (${tool.name})`,
           ok: res.ok,
@@ -204,6 +353,7 @@ export function useOpenApiCenterPanelState({
         if (rpc.error) {
           setDebugOutput({
             channel: "MCP_TOOL",
+            toolName: tool.name,
             endpoint: "POST /api/v1/mcp/rpc [tools/call]",
             title: `${tool.label || tool.name} (${tool.name})`,
             ok: false,
@@ -226,6 +376,7 @@ export function useOpenApiCenterPanelState({
                 : `MCP JSON-RPC 2.0 调用成功（前端耗时 ${elapsed}ms）`;
           setDebugOutput({
             channel: "MCP_TOOL",
+            toolName: tool.name,
             endpoint: "POST /api/v1/mcp/rpc [tools/call]",
             title: `${tool.label || tool.name} (${tool.name})`,
             ok: !isError,
@@ -242,6 +393,7 @@ export function useOpenApiCenterPanelState({
       const msg = (err as Error).message || "工具试调失败";
       setDebugOutput({
         channel: channel === "rest" ? "REST" : "MCP_TOOL",
+        toolName: tool.name,
         endpoint:
           channel === "rest"
             ? `POST /api/v1/tools/${tool.name}/invoke`
@@ -255,6 +407,7 @@ export function useOpenApiCenterPanelState({
       toast.error(msg);
     } finally {
       setBusyKey("");
+      setBusyChannel("");
     }
   };
 
@@ -380,9 +533,10 @@ export function useOpenApiCenterPanelState({
   };
   return { activeSymbol, mcpStatus, loading, onRefresh, toolCatFilter, setToolCatFilter, toolKeyword,
     setToolKeyword, protocolMode, setProtocolMode, integrationTab, setIntegrationTab, editingTool,
-    setEditingTool, argsDraft, setArgsDraft, argsError, setArgsError, busyKey, debugOutput,
-    setDebugOutput, fuyaoProbe, tools, dsSummary, runtime, fuyaoLocal, filteredTools, snippetText,
-    handleCopy, openToolEditor, runTool, runEditedTool, runReadResource, runBatchRegression,
-    handleProbeFuyao,
+    setEditingTool, argsDraft, setArgsDraft, argsError, setArgsError, busyKey, busyChannel,
+    debugOutput, debugOutputJson, setDebugOutput, fuyaoProbe, tools, dsSummary, runtime, fuyaoLocal,
+    filteredTools, snippetText, handleCopy, openToolEditor, closeToolEditor, resetArgsDraft,
+    formatArgsDraft, insertSchemaField, fillAllSchemaFields, runTool, runEditedTool,
+    runReadResource, runBatchRegression, handleProbeFuyao,
   } as const;
 }

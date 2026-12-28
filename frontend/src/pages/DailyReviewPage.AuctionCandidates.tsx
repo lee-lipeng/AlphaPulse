@@ -121,11 +121,12 @@ export function renderAuctionCandidates(state: NonNullable<ReturnType<typeof use
                   <tbody>
                     {data.prev_watch_pool_realization.items.map((rw) => {
                       const rwCurve = reviewPoolCurves[rw.symbol];
+                      // 锚定核验反映竞价与承接强弱，跟随用户涨跌色配置（--color-up / --color-down）
                       const tagColor =
                         rw.rule_matched === true
-                          ? "var(--color-ok)"
+                          ? "var(--color-up)"
                           : rw.rule_matched === false
-                            ? "var(--color-danger)"
+                            ? "var(--color-down)"
                             : "var(--color-muted)";
                       return (
                         <tr

@@ -381,11 +381,13 @@ export function PreMarketBattlePlanPanel({
                         ) : (
                           watchPool.items.map((w) => {
                             const digits = priceDigitsOf(w.symbol);
+                            // 锚定核验反映竞价与承接强弱，需跟随用户涨跌色配置（--color-up / --color-down），
+                            // 避免固定使用系统状态绿/红在红涨绿跌模式下与左侧涨跌幅语义相反
                             const badgeColor =
                               w.rule_matched === true
-                                ? "var(--color-ok)"
+                                ? "var(--color-up)"
                                 : w.rule_matched === false
-                                  ? "var(--color-danger)"
+                                  ? "var(--color-down)"
                                   : "var(--color-muted)";
                             return (
                               <tr

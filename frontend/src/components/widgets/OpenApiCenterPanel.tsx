@@ -5,10 +5,10 @@
  * - 集成 MCP HTTP / Stdio / Open REST / cURL 一键接入片段与同花顺扶摇六域远端 MCP 状态探测。
  */
 
+import { useEffect, useRef } from "react";
 import {
   Activity,
   CheckCircle2,
-  Code2,
   Copy,
   Layers,
   Play,
@@ -16,22 +16,35 @@ import {
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
-  Terminal,
-  X,
 } from "lucide-react";
 import { Button, Input, Panel, Segmented } from "../ui/primitives";
-import { TOOL_CATEGORY_LABELS, buildDefaultArgs, useOpenApiCenterPanelState } from "./OpenApiCenterPanel.state";
+import { TOOL_CATEGORY_LABELS, useOpenApiCenterPanelState } from "./OpenApiCenterPanel.state";
+import { OpenApiToolDebugModal } from "./OpenApiCenterPanel.ToolDebugModal";
 import { renderToolDebugger } from "./OpenApiCenterPanel.ToolDebugger";
 
 export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPanelState>[0]) {
   const state = useOpenApiCenterPanelState(props);
   const {
-    activeSymbol, mcpStatus, loading, onRefresh, toolCatFilter, setToolCatFilter, toolKeyword,
-    setToolKeyword, protocolMode, setProtocolMode, editingTool, setEditingTool, argsDraft,
-    setArgsDraft, argsError, setArgsError, busyKey, debugOutput, setDebugOutput, tools,
-    dsSummary, runtime, filteredTools, handleCopy, openToolEditor, runTool, runEditedTool,
-    runBatchRegression, handleProbeFuyao,
+    mcpStatus, loading, onRefresh, toolCatFilter, setToolCatFilter, toolKeyword,
+    setToolKeyword, protocolMode, setProtocolMode, editingTool, busyKey,
+    debugOutput, debugOutputJson, setDebugOutput, tools, dsSummary, runtime, filteredTools,
+    handleCopy, openToolEditor, runTool, runBatchRegression, handleProbeFuyao,
   } = state;
+
+  const debugOutputRef = useRef<HTMLDivElement | null>(null);
+  const prevDebugOutputRef = useRef(debugOutput);
+  useEffect(() => {
+    // 仅在弹窗关闭态产生新的快捷试调 / 资源直读 / 批量回归输出时，将结果区平滑滚入视野
+    const isNewOutput = debugOutput !== prevDebugOutputRef.current;
+    prevDebugOutputRef.current = debugOutput;
+    if (isNewOutput && debugOutput && !editingTool) {
+      debugOutputRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }, [debugOutput, editingTool]);
+
+  const debugOutputTool = debugOutput?.toolName
+    ? tools.find((t) => t.name === debugOutput.toolName) ?? null
+    : null;
 
   return (
     <Panel
@@ -260,8 +273,8 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
                     <Button
                       size="sm"
                       variant={isEditing ? "primary" : "default"}
-                      onClick={() => (isEditing ? setEditingTool(null) : openToolEditor(t))}
-                      title="展开 JSON 入参编辑器与双协议对比调试"
+                      onClick={() => openToolEditor(t)}
+                      title="打开参数调试弹窗（含 Schema 字段说明与双协议实时响应）"
                     >
                       <SlidersHorizontal className="h-3 w-3" />
                       调参
@@ -287,88 +300,9 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
             )}
           </div>
 
-          {/* 参数编辑器（点击「调参」后展开） */}
-          {editingTool && (
-            <div className="rounded-sm border border-accent/40 bg-canvas p-3 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <Code2 className="h-3.5 w-3.5 text-accent" />
-                  <span className="font-medium text-fg-strong">
-                    参数调试 · {editingTool.label || editingTool.name}
-                  </span>
-                  <span className="num text-2xs text-accent">{editingTool.name}</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setArgsError("");
-                      setArgsDraft(
-                        JSON.stringify(
-                          buildDefaultArgs(editingTool.inputSchema, activeSymbol),
-                          null,
-                          2
-                        )
-                      );
-                    }}
-                    className="text-2xs text-muted hover:text-accent"
-                  >
-                    重置默认参数
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setEditingTool(null)}
-                    className="text-faint hover:text-fg-strong"
-                    aria-label="关闭参数编辑器"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-              <textarea
-                value={argsDraft}
-                onChange={(e) => setArgsDraft(e.target.value)}
-                rows={4}
-                spellCheck={false}
-                className="num mt-2 w-full rounded-xs border border-line bg-panel p-2 font-mono text-2xs text-fg focus:border-accent focus:outline-none"
-              />
-              {argsError && <div className="mt-1 text-2xs text-danger">{argsError}</div>}
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
-                <span className="text-2xs text-faint">
-                  必填字段：
-                  {Array.isArray(editingTool.inputSchema?.required) &&
-                  (editingTool.inputSchema.required as string[]).length > 0
-                    ? (editingTool.inputSchema.required as string[]).join(", ")
-                    : "无（可直接空对象调用）"}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={busyKey === `tool:${editingTool.name}` && protocolMode === "rest"}
-                    disabled={Boolean(busyKey)}
-                    onClick={() => void runEditedTool("rest")}
-                  >
-                    <Play className="h-3 w-3" />
-                    执行 Open REST
-                  </Button>
-                  <Button
-                    size="sm"
-                    loading={busyKey === `tool:${editingTool.name}` && protocolMode === "mcp"}
-                    disabled={Boolean(busyKey)}
-                    onClick={() => void runEditedTool("mcp")}
-                  >
-                    <Terminal className="h-3 w-3" />
-                    执行 MCP RPC
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
-
           {/* 试调 / MCP 资源 / 批量回归结果输出框 */}
           {debugOutput && (
-            <div className="rounded-sm border border-line bg-canvas p-3 text-xs">
+            <div ref={debugOutputRef} className="rounded-sm border border-line bg-canvas p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="tag border-accent/50 text-2xs text-accent">
@@ -386,11 +320,19 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
+                  {debugOutputTool && (
+                    <button
+                      type="button"
+                      onClick={() => openToolEditor(debugOutputTool)}
+                      className="inline-flex items-center gap-1 text-2xs text-accent hover:underline"
+                    >
+                      <SlidersHorizontal className="h-3 w-3" />
+                      弹窗调参
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() =>
-                      handleCopy(JSON.stringify(debugOutput.payload, null, 2), "试调响应 JSON ")
-                    }
+                    onClick={() => handleCopy(debugOutputJson, "试调响应 JSON ")}
                     className="inline-flex items-center gap-1 text-2xs text-muted hover:text-accent"
                   >
                     <Copy className="h-3 w-3" />
@@ -435,7 +377,7 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
               )}
 
               <pre className="num mt-2 max-h-56 overflow-auto rounded-xs border border-line bg-panel p-2 text-2xs text-muted">
-                {JSON.stringify(debugOutput.payload, null, 2)}
+                {debugOutputJson}
               </pre>
             </div>
           )}
@@ -444,6 +386,9 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
         {/* 右侧 5 列：多协议接入片段 + MCP 只读资源直读 + 扶摇远端六域 MCP */}
         {renderToolDebugger(state)}
       </div>
+
+      {/* 居中参数调试弹窗（Portal 挂载至 body，不受 .panel backdrop-filter 裁切） */}
+      <OpenApiToolDebugModal state={state} />
     </Panel>
   );
 }
