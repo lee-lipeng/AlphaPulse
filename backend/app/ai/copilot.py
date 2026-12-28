@@ -16,7 +16,10 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
+import uuid
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -39,7 +42,64 @@ if TYPE_CHECKING:
 DISCLAIMER = "以上分析均基于 AlphaPulse 实时与历史量化数据推演，仅供投研参考，不构成任何投资建议。"
 MAX_TOOL_ROUNDS = 6
 MAX_TOTAL_TOOL_CALLS = 16
+MAX_CALLS_PER_TOOL = 4
+MAX_TOOL_CONTEXT_CHARS = 52_000
+MAX_SYNTHESIS_JSON_CHARS = 42_000
 MAX_HISTORY_MESSAGES = 12
+MAX_STEER_EXTENSION_ROUNDS = 3
+
+
+@dataclass(slots=True)
+class _ActiveCopilotRun:
+    """运行中 Copilot 会话控制句柄（支持实时插话引导与即时服务端取消）。"""
+
+    run_id: str
+    steer_queue: asyncio.Queue[str] = field(default_factory=asyncio.Queue)
+    cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
+    created_at: float = field(default_factory=time.monotonic)
+
+
+async def _iter_cancellable(
+    iterator: AsyncIterator[dict[str, Any]],
+    cancel_event: asyncio.Event,
+) -> AsyncIterator[dict[str, Any]]:
+    """包装异步事件流：一旦收到取消信号立即中止等待并关闭底层迭代器。"""
+    ait = iterator.__aiter__()
+    cancel_task = asyncio.create_task(cancel_event.wait())
+    try:
+        while True:
+            if cancel_event.is_set():
+                return
+            next_task = asyncio.create_task(ait.__anext__())
+            done, _ = await asyncio.wait(
+                {next_task, cancel_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if cancel_task in done and next_task not in done:
+                next_task.cancel()
+                try:
+                    await next_task
+                except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                    pass
+                return
+            try:
+                item = next_task.result()
+            except StopAsyncIteration:
+                return
+            yield item
+    finally:
+        if not cancel_task.done():
+            cancel_task.cancel()
+            try:
+                await cancel_task
+            except asyncio.CancelledError:
+                pass
+        aclose = getattr(ait, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:  # noqa: BLE001
+                pass
 
 _STOCK_CODE_RE = re.compile(r"(?<!\d)(?:SH|SZ|BJ)?([03689]\d{5})(?:\.(?:SH|SZ|BJ|CSI))?(?!\d)", re.IGNORECASE)
 
@@ -130,6 +190,127 @@ class CopilotAgentService:
         self._c = container
         self._llm = llm_gateway
         self._registry = tool_registry
+        self._active_runs: dict[str, _ActiveCopilotRun] = {}
+
+    def steer_run(self, run_id: str, message: str) -> dict[str, Any]:
+        """向正在运行的 Copilot 会话注入实时补充/纠偏指令（类似 Codex 实时插话）。"""
+        rid = str(run_id or "").strip()
+        clean_msg = str(message or "").strip()[:2000]
+        run = self._active_runs.get(rid)
+        if run is None or run.cancel_event.is_set() or not clean_msg:
+            return {"accepted": False, "run_id": rid, "queued_count": 0}
+        run.steer_queue.put_nowait(clean_msg)
+        return {
+            "accepted": True,
+            "run_id": rid,
+            "queued_count": run.steer_queue.qsize(),
+        }
+
+    def stop_run(self, run_id: str) -> dict[str, Any]:
+        """主动停止指定运行中的 Copilot 会话（立即取消等待中的模型与工具调用）。"""
+        rid = str(run_id or "").strip()
+        run = self._active_runs.get(rid)
+        if run is None:
+            return {"stopped": False, "run_id": rid}
+        run.cancel_event.set()
+        return {"stopped": True, "run_id": rid}
+
+    @staticmethod
+    def _drain_steers(run: _ActiveCopilotRun) -> list[str]:
+        steers: list[str] = []
+        while True:
+            try:
+                steers.append(run.steer_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        return steers
+
+    def _build_clean_synthesis_messages(
+        self,
+        *,
+        question: str,
+        page_label: str,
+        page_id: str,
+        focus_symbol: str,
+        page_state: dict[str, Any],
+        history: list[dict[str, Any]] | None,
+        executed_results: list[ToolExecutionResult],
+        applied_steers: list[str],
+        continue_from: str = "",
+        prior_response: str = "",
+        latest_steers: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """构造无 `tool_calls`/`role: tool` 帧的干净汇总上下文，彻底规避部分模型/代理在关闭 tools 后空回或报错的问题。"""
+        sys_prompt = self._build_system_prompt(
+            page_context=page_label,
+            page_id=page_id,
+            focus_symbol=focus_symbol,
+            page_state=page_state,
+            enable_tools=False,
+        )
+        msgs: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+        msgs.extend(self._normalize_history(history))
+
+        # 按总字符预算均衡分配各工具结果，确保所有已调取数据均可见且不撑爆上下文
+        count = max(1, len(executed_results))
+        per_item_cap = max(1400, min(6000, MAX_SYNTHESIS_JSON_CHARS // count))
+        grounded_items: list[dict[str, Any]] = []
+        used_chars = 0
+        for idx, res in enumerate(executed_results, start=1):
+            remaining_items = max(1, len(executed_results) - idx + 1)
+            budget = max(800, min(per_item_cap, (MAX_SYNTHESIS_JSON_CHARS - used_chars) // remaining_items))
+            raw_json = res.to_llm_message_content(max_chars=budget)
+            used_chars += len(raw_json)
+            try:
+                parsed_payload = json.loads(raw_json)
+            except json.JSONDecodeError:
+                parsed_payload = raw_json
+            grounded_items.append(
+                {
+                    "tool": res.tool,
+                    "label": res.label,
+                    "ok": res.ok,
+                    "summary": res.summary,
+                    "data": parsed_payload,
+                }
+            )
+
+        steer_block = ""
+        if applied_steers:
+            steer_lines = "\n".join(f"- {s}" for s in applied_steers)
+            steer_block = f"\n\n【用户实时补充指令（务必优先兼顾）】\n{steer_lines}"
+
+        user_parts: list[str] = []
+        if grounded_items:
+            user_parts.append(
+                "【已调取的 AlphaPulse 真实数据汇总】\n```json\n"
+                + json.dumps(grounded_items, ensure_ascii=False, separators=(",", ":"))
+                + "\n```"
+            )
+        user_parts.append(f"【用户提问】\n{question}{steer_block}")
+        user_parts.append(
+            "请勿再尝试调用任何工具，直接基于上述已获取的真实数据输出完整、结构化、可执行的中文投研分析结论。"
+        )
+        msgs.append({"role": "user", "content": "\n\n".join(user_parts)})
+
+        if prior_response.strip() and latest_steers:
+            msgs.append({"role": "assistant", "content": prior_response.strip()[-6000:]})
+            latest_lines = "\n".join(f"- {s}" for s in latest_steers)
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": f"【用户实时补充/追问】\n{latest_lines}\n请紧接前文直接回答上述补充指令，无需重复前文已写内容。",
+                }
+            )
+        elif continue_from.strip():
+            msgs.append({"role": "assistant", "content": continue_from.strip()[-6000:]})
+            msgs.append(
+                {
+                    "role": "user",
+                    "content": "请紧接着上面中断的位置继续输出剩余分析内容，不要重复已写段落，保持结构完整。",
+                }
+            )
+        return msgs
 
     def _build_system_prompt(
         self,
@@ -185,7 +366,7 @@ class CopilotAgentService:
             "   - 先调用 `get_decision_postmortem_and_timing_gate`、`get_evolution_health_and_policies` 与 `get_market_cycle_regime_diagnosis`，深度核验买卖点触发理由、真实走势偏差根因（严格区分大盘突杀/洗盘打损/冲高未兑现/买点追高/席位陷阱/偶发噪点）与反滞后进化时机门控；\n"
             "   - 若时机门控判定为静默观察、滞后风险暂缓、大盘突杀外因或冷却期，必须向用户如实说明“为何此时不宜盲目改策略”，严禁见错就改；\n"
             "   - 仅当确属内生结构性缺陷且滞后风险可控时，再调用 `simulate_policy_evolution` 在沙箱中执行 Gate 1 红线与 Gate 2 反事实盲测，通过后调用 `propose_policy_evolution` 或 `propose_lhb_seat_label_evolution` 生成带证据的定向提案卡！\n"
-            "5. 同一轮可并行发起多个工具调用以提高分析深度与响应速度。\n"
+            "5. 同一轮可并行发起多个工具调用以提高分析深度与响应速度；但禁止对同一工具反复微调关键词重复拉取（如新闻快讯单次传 limit=20~30 即可覆盖），常规问题优先控制在 3~8 项高价值工具内高效收口。\n"
             f"6. 当用户询问“当前页面展示的数据 / 结合我当前页面分析”时，请调用 `get_page_snapshot(page='{page_id}', focus_symbol='{focus_symbol}')` 或当前页面核心工具（{page_tools}）。"
             if enable_tools
             else "请严格基于下文中注入的【已获取真实数据】作答，禁止编造任何未提供的数值。"
@@ -426,14 +607,22 @@ class CopilotAgentService:
         history: list[dict[str, Any]] | None = None,
         page_state: dict[str, Any] | None = None,
         enable_tools: bool = True,
+        run_id: str | None = None,
+        continue_from: str | None = None,
+        cached_tool_context: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """运行完整 AI Copilot 对话循环并流式产出结构化 SSE 事件。"""
+        """运行完整 AI Copilot 对话循环并流式产出结构化 SSE 事件（支持思考流、实时插话、取消与续写）。"""
         clean_q = question.strip()
+        clean_continue = (continue_from or "").strip()
         state = dict(page_state or {})
         effective_focus = focus_symbol.strip() or str(state.get("focus_symbol") or "").strip()
         raw_page = str(state.get("page_id") or page_context or "市场全景")
         page_id = resolve_page_id(raw_page)
         page_label = PAGE_TOOL_MAPPING.get(page_id, {}).get("label", page_context or "市场全景")
+
+        active_run_id = (run_id or "").strip() or f"run_{uuid.uuid4().hex[:12]}"
+        active_run = _ActiveCopilotRun(run_id=active_run_id)
+        self._active_runs[active_run_id] = active_run
 
         from app.ai.runtime import DynamicToolRouter
 
@@ -458,6 +647,7 @@ class CopilotAgentService:
 
         yield {
             "type": "meta",
+            "run_id": active_run_id,
             "model": model_label,
             "gateway_mode": gateway_mode,
             "tool_mode": "function_call" if enable_tools else "direct",
@@ -476,59 +666,334 @@ class CopilotAgentService:
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         messages.extend(self._normalize_history(history))
-        messages.append({"role": "user", "content": clean_q})
+
+        user_prompt = clean_q
+        if cached_tool_context:
+            compact_cached = [
+                {
+                    "tool": str(item.get("tool") or ""),
+                    "label": str(item.get("label") or ""),
+                    "summary": str(item.get("summary") or "")[:400],
+                }
+                for item in cached_tool_context[:20]
+                if isinstance(item, dict) and (item.get("tool") or item.get("summary"))
+            ]
+            if compact_cached:
+                user_prompt = (
+                    f"{clean_q}\n\n"
+                    "【本轮此前已拉取的真实数据摘要（可优先复用；仅在缺少关键细节时补充调用工具）】\n"
+                    f"```json\n{json.dumps(compact_cached, ensure_ascii=False)}\n```"
+                )
+        messages.append({"role": "user", "content": user_prompt})
+        if clean_continue:
+            messages.append({"role": "assistant", "content": clean_continue[-6000:]})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": "请紧接着上面中断的位置继续输出剩余分析内容：不要重复已写过的段落，保持原有结构、编号与风格，补充完整结论与风控提示。",
+                }
+            )
 
         used_tools: list[str] = []
         executed_results: list[ToolExecutionResult] = []
         dedup_cache: dict[str, ToolExecutionResult] = {}
+        per_tool_counts: dict[str, int] = {}
+        applied_steers: list[str] = []
+        pending_followup_steers: list[str] = []
+        prior_emitted_text_parts: list[str] = []
         total_calls = 0
+        max_tool_calls_allowed = MAX_TOTAL_TOOL_CALLS
+        tool_context_chars = 0
+        emitted_text_chars = 0
+        last_reasoning = ""
+        last_finish_reason = ""
         final_mode = "function_call" if enable_tools else "direct"
+        steer_extensions_used = 0
 
-        # 阶段一：尝试原生多轮并行 Function Calling 循环
+        async def _emit_done(*, mode: str, stopped: bool = False) -> dict[str, Any]:
+            return {
+                "type": "done",
+                "run_id": active_run_id,
+                "mode": mode,
+                "stopped": stopped,
+                "finish_reason": "stopped" if stopped else (last_finish_reason or "stop"),
+                "tool_calls_count": total_calls,
+                "used_tools": list(dict.fromkeys(used_tools)),
+            }
+
         try:
-            for round_idx in range(MAX_TOOL_ROUNDS):
+            # 阶段一：原生多轮并行 Function Calling 循环（含实时插话、思考流、防空回汇总）
+            round_idx = 0
+            max_rounds_allowed = MAX_TOOL_ROUNDS
+            while round_idx < max_rounds_allowed:
+                if active_run.cancel_event.is_set():
+                    yield await _emit_done(mode=final_mode, stopped=True)
+                    return
+
+                # 每轮开始前吸收用户实时插话指令
+                pending_steers = self._drain_steers(active_run)
+                for sm in pending_steers:
+                    applied_steers.append(sm)
+                    yield {"type": "steer_applied", "message": sm}
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": f"【用户实时补充/调整指令】\n{sm}\n请优先遵循此最新要求调整后续数据拉取与分析重点。",
+                        }
+                    )
+
                 allow_tools_now = (
                     enable_tools
                     and bool(openai_tools)
-                    and round_idx < MAX_TOOL_ROUNDS - 1
-                    and total_calls < MAX_TOTAL_TOOL_CALLS
+                    and round_idx < max_rounds_allowed - 1
+                    and total_calls < max_tool_calls_allowed
                 )
-                round_text = ""
-                round_tool_calls: list[dict[str, Any]] = []
 
-                async for ev in self._llm.stream_chat_round(
-                    messages=messages,
-                    tools=openai_tools if allow_tools_now else None,
-                    tier=tier,
-                    temperature=0.25,
-                ):
-                    if ev["type"] == "text" and ev.get("content"):
-                        yield {"type": "delta", "content": ev["content"]}
-                    elif ev["type"] == "round_end":
-                        round_text = str(ev.get("content") or "")
-                        round_tool_calls = list(ev.get("tool_calls") or [])
-
-                if not round_tool_calls:
+                # 当工具额度已满或进入最终汇总轮且已拉取数据时，直接切换到无 tool_calls 帧的干净汇总通道，
+                # 彻底杜绝 Kimi/DeepSeek/代理网关在 tools=None + role:tool 历史下空回或长时间卡死的问题。
+                if not allow_tools_now and total_calls > 0:
                     yield {
-                        "type": "done",
-                        "mode": final_mode,
-                        "tool_calls_count": total_calls,
-                        "used_tools": list(dict.fromkeys(used_tools)),
+                        "type": "status",
+                        "phase": "synthesizing",
+                        "round": round_idx + 1,
+                        "message": f"已调取 {total_calls} 项真实数据，正在整合最终研判…",
                     }
+                    synth_msgs = self._build_clean_synthesis_messages(
+                        question=clean_q,
+                        page_label=page_label,
+                        page_id=page_id,
+                        focus_symbol=effective_focus,
+                        page_state=state,
+                        history=history,
+                        executed_results=executed_results,
+                        applied_steers=applied_steers,
+                        continue_from=clean_continue if emitted_text_chars == 0 else "",
+                        prior_response="".join(prior_emitted_text_parts),
+                        latest_steers=pending_followup_steers or None,
+                    )
+                    pending_followup_steers = []
+                    round_text = ""
+                    round_reasoning = ""
+                    async for ev in _iter_cancellable(
+                        self._llm.stream_chat_round(
+                            messages=synth_msgs,
+                            tools=None,
+                            tier=tier,
+                            temperature=0.25,
+                        ),
+                        active_run.cancel_event,
+                    ):
+                        if ev["type"] == "reasoning" and ev.get("content"):
+                            chunk_r = str(ev["content"])
+                            round_reasoning += chunk_r
+                            yield {"type": "reasoning", "content": chunk_r}
+                        elif ev["type"] == "text" and ev.get("content"):
+                            chunk_t = str(ev["content"])
+                            emitted_text_chars += len(chunk_t)
+                            prior_emitted_text_parts.append(chunk_t)
+                            yield {"type": "delta", "content": chunk_t}
+                        elif ev["type"] == "round_end":
+                            round_text = str(ev.get("content") or "")
+                            if ev.get("reasoning"):
+                                round_reasoning = str(ev["reasoning"])
+                            if ev.get("finish_reason"):
+                                last_finish_reason = str(ev["finish_reason"])
+                    if round_reasoning:
+                        last_reasoning = round_reasoning
+                    if active_run.cancel_event.is_set():
+                        yield await _emit_done(mode=final_mode, stopped=True)
+                        return
+                    if emitted_text_chars == 0:
+                        offline_text = self._render_offline_grounded_reply(
+                            question=clean_q,
+                            page_context=page_label,
+                            tool_results=executed_results,
+                            error_reason="模型仅输出思考过程或返回空正文",
+                        )
+                        emitted_text_chars += len(offline_text)
+                        prior_emitted_text_parts.append(offline_text)
+                        yield {"type": "delta", "content": offline_text}
+                        final_mode = "quant_fallback"
+                    # 若汇总流式输出期间用户又发送了实时插话，追加工具额度并继续响应
+                    post_steers = self._drain_steers(active_run)
+                    if post_steers and steer_extensions_used < MAX_STEER_EXTENSION_ROUNDS:
+                        steer_extensions_used += 1
+                        if round_text.strip():
+                            messages.append({"role": "assistant", "content": round_text})
+                        pending_followup_steers = list(post_steers)
+                        for sm in post_steers:
+                            applied_steers.append(sm)
+                            yield {"type": "steer_applied", "message": sm}
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": f"【用户实时补充/追问】\n{sm}\n请基于已有上下文直接补充回答。",
+                                }
+                            )
+                        yield {"type": "delta", "content": "\n\n---\n\n"}
+                        max_rounds_allowed += 2
+                        max_tool_calls_allowed += 4
+                        round_idx += 1
+                        continue
+                    yield await _emit_done(mode=final_mode)
                     return
 
-                # 写入本轮 assistant tool_calls 帧
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": round_text or None,
-                        "tool_calls": round_tool_calls,
-                    }
-                )
+                yield {
+                    "type": "status",
+                    "phase": "thinking",
+                    "round": round_idx + 1,
+                    "message": (
+                        f"第 {round_idx + 1} 轮分析与规划中…"
+                        if round_idx > 0
+                        else ("正在继续生成内容…" if clean_continue else "正在分析意图与规划数据调用…")
+                    ),
+                }
 
-                # 解析并并发调度本轮全部工具调用（同参数去重复用）
+                round_text = ""
+                round_reasoning = ""
+                round_tool_calls: list[dict[str, Any]] = []
+
+                async for ev in _iter_cancellable(
+                    self._llm.stream_chat_round(
+                        messages=messages,
+                        tools=openai_tools if allow_tools_now else None,
+                        tier=tier,
+                        temperature=0.25,
+                    ),
+                    active_run.cancel_event,
+                ):
+                    if ev["type"] == "reasoning" and ev.get("content"):
+                        chunk_r = str(ev["content"])
+                        round_reasoning += chunk_r
+                        yield {"type": "reasoning", "content": chunk_r}
+                    elif ev["type"] == "text" and ev.get("content"):
+                        chunk_t = str(ev["content"])
+                        emitted_text_chars += len(chunk_t)
+                        prior_emitted_text_parts.append(chunk_t)
+                        yield {"type": "delta", "content": chunk_t}
+                    elif ev["type"] == "tool_call_progress":
+                        tool_nm = str(ev.get("tool") or "")
+                        defn = self._registry.get_definition(tool_nm) if tool_nm else None
+                        yield {
+                            "type": "status",
+                            "phase": "thinking",
+                            "round": round_idx + 1,
+                            "message": f"正在生成数据调用参数（{defn.label if defn else (tool_nm or '工具')}）…",
+                        }
+                    elif ev["type"] == "round_end":
+                        round_text = str(ev.get("content") or "")
+                        if ev.get("reasoning"):
+                            round_reasoning = str(ev["reasoning"])
+                        round_tool_calls = list(ev.get("tool_calls") or [])
+                        if ev.get("finish_reason"):
+                            last_finish_reason = str(ev["finish_reason"])
+
+                if round_reasoning:
+                    last_reasoning = round_reasoning
+
+                if active_run.cancel_event.is_set():
+                    yield await _emit_done(mode=final_mode, stopped=True)
+                    return
+
+                if not round_tool_calls:
+                    # 防止大模型仅输出思考过程或因上下文格式返回空正文导致前端永久停留在“思考中”
+                    if emitted_text_chars == 0:
+                        if executed_results:
+                            yield {
+                                "type": "status",
+                                "phase": "synthesizing",
+                                "round": round_idx + 1,
+                                "message": f"模型首轮未输出正文，正在基于 {total_calls} 项真实数据执行汇总重试…",
+                            }
+                            synth_msgs = self._build_clean_synthesis_messages(
+                                question=clean_q,
+                                page_label=page_label,
+                                page_id=page_id,
+                                focus_symbol=effective_focus,
+                                page_state=state,
+                                history=history,
+                                executed_results=executed_results,
+                                applied_steers=applied_steers,
+                                continue_from=clean_continue,
+                            )
+                            async for ev in _iter_cancellable(
+                                self._llm.stream_chat_round(
+                                    messages=synth_msgs,
+                                    tools=None,
+                                    tier=tier,
+                                    temperature=0.25,
+                                ),
+                                active_run.cancel_event,
+                            ):
+                                if ev["type"] == "reasoning" and ev.get("content"):
+                                    yield {"type": "reasoning", "content": str(ev["content"])}
+                                elif ev["type"] == "text" and ev.get("content"):
+                                    chunk_t = str(ev["content"])
+                                    emitted_text_chars += len(chunk_t)
+                                    yield {"type": "delta", "content": chunk_t}
+                                elif ev["type"] == "round_end" and ev.get("finish_reason"):
+                                    last_finish_reason = str(ev["finish_reason"])
+                            if active_run.cancel_event.is_set():
+                                yield await _emit_done(mode=final_mode, stopped=True)
+                                return
+
+                        if emitted_text_chars == 0:
+                            if executed_results:
+                                fallback_md = self._render_offline_grounded_reply(
+                                    question=clean_q,
+                                    page_context=page_label,
+                                    tool_results=executed_results,
+                                    error_reason="模型返回空正文",
+                                )
+                                final_mode = "quant_fallback"
+                            elif last_reasoning.strip():
+                                fallback_md = (
+                                    "> 模型本次仅输出了思考过程而未生成正式正文（可能触及单次输出上限），已保留思考摘要；可点击下方 **继续** 接着生成：\n\n"
+                                    + last_reasoning.strip()[-2500:]
+                                )
+                            else:
+                                fallback_md = "模型本次未返回有效正文内容，请点击下方 **继续** 或 **重新生成**，或切换模型档位重试。"
+                            emitted_text_chars += len(fallback_md)
+                            yield {"type": "delta", "content": fallback_md}
+
+                    # 若流式输出期间用户发来实时插话，立即在同一次流中承接补充回答
+                    post_steers = self._drain_steers(active_run)
+                    if post_steers and steer_extensions_used < MAX_STEER_EXTENSION_ROUNDS:
+                        steer_extensions_used += 1
+                        if round_text.strip():
+                            messages.append({"role": "assistant", "content": round_text})
+                        for sm in post_steers:
+                            applied_steers.append(sm)
+                            yield {"type": "steer_applied", "message": sm}
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": f"【用户实时补充/追问】\n{sm}\n请紧接前文重点回应此补充要求。",
+                                }
+                            )
+                        yield {"type": "delta", "content": "\n\n---\n\n"}
+                        max_rounds_allowed += 1
+                        round_idx += 1
+                        continue
+
+                    yield await _emit_done(mode=final_mode)
+                    return
+
+                # 写入本轮 assistant tool_calls 帧（对 Kimi/DeepSeek 等思考模型回传 reasoning_content）
+                assistant_frame: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": round_text or None,
+                    "tool_calls": round_tool_calls,
+                }
+                if round_reasoning:
+                    assistant_frame["reasoning_content"] = round_reasoning
+                messages.append(assistant_frame)
+
+                # 解析并并发调度本轮全部工具调用（同参数去重复用 + 单工具/总次数防刷限流 + 可立即取消）
                 pending_coros: list[tuple[int, str, str, dict[str, Any], str]] = []
                 batch_results: dict[int, ToolExecutionResult] = {}
+                skipped_positions: set[int] = set()
+                projected_total = total_calls
 
                 for pos, tc in enumerate(round_tool_calls):
                     cid = str(tc.get("id") or f"call_{round_idx}_{pos}")
@@ -539,6 +1004,35 @@ class CopilotAgentService:
                     t_label = defn.label if defn else t_name
                     cache_key = f"{t_name}:{json.dumps(t_args, sort_keys=True, ensure_ascii=False)}"
 
+                    if cache_key in dedup_cache:
+                        batch_results[pos] = dedup_cache[cache_key]
+                        skipped_positions.add(pos)
+                        continue
+
+                    if (
+                        per_tool_counts.get(t_name, 0) >= MAX_CALLS_PER_TOOL
+                        or projected_total >= max_tool_calls_allowed
+                    ):
+                        reason = (
+                            f"工具 {t_label} 本轮已调用 {MAX_CALLS_PER_TOOL} 次，请直接综合已有数据作答"
+                            if per_tool_counts.get(t_name, 0) >= MAX_CALLS_PER_TOOL
+                            else f"已达本轮真实数据调用上限（{max_tool_calls_allowed} 项），请直接综合已获取数据作答"
+                        )
+                        batch_results[pos] = ToolExecutionResult(
+                            tool=t_name,
+                            label=t_label,
+                            ok=True,
+                            duration_ms=0,
+                            data={"skipped": True, "reason": reason},
+                            summary=reason,
+                            arguments=t_args,
+                        )
+                        skipped_positions.add(pos)
+                        continue
+
+                    per_tool_counts[t_name] = per_tool_counts.get(t_name, 0) + 1
+                    projected_total += 1
+                    pending_coros.append((pos, cid, t_name, t_args, cache_key))
                     yield {
                         "type": "tool_start",
                         "call_id": cid,
@@ -547,86 +1041,132 @@ class CopilotAgentService:
                         "arguments": t_args,
                     }
 
-                    if cache_key in dedup_cache:
-                        batch_results[pos] = dedup_cache[cache_key]
-                    else:
-                        pending_coros.append((pos, cid, t_name, t_args, cache_key))
-
                 if pending_coros:
-                    ran = await asyncio.gather(
+                    yield {
+                        "type": "status",
+                        "phase": "tooling",
+                        "round": round_idx + 1,
+                        "message": f"正在并发调取 {len(pending_coros)} 项真实数据…",
+                    }
+                    gather_task = asyncio.gather(
                         *[
                             self._registry.execute(t_name, t_args)
                             for _, _, t_name, t_args, _ in pending_coros
                         ]
                     )
+                    cancel_waiter = asyncio.create_task(active_run.cancel_event.wait())
+                    try:
+                        done_set, _ = await asyncio.wait(
+                            {gather_task, cancel_waiter},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if cancel_waiter in done_set and gather_task not in done_set:
+                            gather_task.cancel()
+                            try:
+                                await gather_task
+                            except (asyncio.CancelledError, Exception):
+                                pass
+                            yield await _emit_done(mode=final_mode, stopped=True)
+                            return
+                        ran = gather_task.result()
+                    finally:
+                        if not cancel_waiter.done():
+                            cancel_waiter.cancel()
+                            try:
+                                await cancel_waiter
+                            except asyncio.CancelledError:
+                                pass
+
                     for (pos, _, _, _, cache_key), res in zip(pending_coros, ran, strict=True):
                         dedup_cache[cache_key] = res
                         batch_results[pos] = res
 
+                batch_len = len(round_tool_calls)
                 for pos, tc in enumerate(round_tool_calls):
                     cid = str(tc.get("id") or f"call_{round_idx}_{pos}")
                     fn = tc.get("function") or {}
                     t_name = str(fn.get("name") or "").strip()
                     res = batch_results[pos]
-                    total_calls += 1
-                    used_tools.append(t_name)
-                    executed_results.append(res)
+                    if pos not in skipped_positions:
+                        total_calls += 1
+                        used_tools.append(t_name)
+                        executed_results.append(res)
 
-                    yield {
-                        "type": "tool_result",
-                        "call_id": cid,
-                        "tool": res.tool,
-                        "label": res.label,
-                        "ok": res.ok,
-                        "duration_ms": res.duration_ms,
-                        "summary": res.summary,
-                        "error": res.error,
-                    }
-                    # 当 AI 副驾驶通过超短线受控写工具生成交互确认执行卡时，直接推送前端渲染一键确认卡
-                    if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("action_card"), dict):
                         yield {
-                            "type": "action_card",
-                            "card": res.data["action_card"],
+                            "type": "tool_result",
+                            "call_id": cid,
+                            "tool": res.tool,
+                            "label": res.label,
+                            "ok": res.ok,
+                            "duration_ms": res.duration_ms,
+                            "summary": res.summary,
+                            "error": res.error,
                         }
-                    # 当 AI 副驾驶通过受控进化工具成功创建了策略提案时，直接推送前端交互式提案卡片
-                    if res.ok and isinstance(res.data, dict) and res.data.get("proposal_id"):
-                        yield {
-                            "type": "proposal_card",
-                            "proposal": {
-                                "proposal_id": res.data.get("proposal_id"),
-                                "domain": res.data.get("domain"),
-                                "domain_label": res.data.get("domain_label") or res.data.get("domain"),
-                                "regime": res.data.get("regime"),
-                                "regime_label": res.data.get("regime_label") or res.data.get("regime"),
-                                "title": res.data.get("title"),
-                                "status": res.data.get("status"),
-                                "risk_level": res.data.get("risk_level") or "medium",
-                                "diff": res.data.get("diff") or {},
-                                "verdict": ((res.data.get("simulation") or {}).get("verdict")) or res.summary,
-                            },
-                        }
+                        # 当 AI 副驾驶通过超短线受控写工具生成交互确认执行卡时，直接推送前端渲染一键确认卡
+                        if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("action_card"), dict):
+                            yield {
+                                "type": "action_card",
+                                "card": res.data["action_card"],
+                            }
+                        # 当 AI 副驾驶通过受控进化工具成功创建了策略提案时，直接推送前端交互式提案卡片
+                        if res.ok and isinstance(res.data, dict) and res.data.get("proposal_id"):
+                            yield {
+                                "type": "proposal_card",
+                                "proposal": {
+                                    "proposal_id": res.data.get("proposal_id"),
+                                    "domain": res.data.get("domain"),
+                                    "domain_label": res.data.get("domain_label") or res.data.get("domain"),
+                                    "regime": res.data.get("regime"),
+                                    "regime_label": res.data.get("regime_label") or res.data.get("regime"),
+                                    "title": res.data.get("title"),
+                                    "status": res.data.get("status"),
+                                    "risk_level": res.data.get("risk_level") or "medium",
+                                    "diff": res.data.get("diff") or {},
+                                    "verdict": ((res.data.get("simulation") or {}).get("verdict")) or res.summary,
+                                },
+                            }
+
+                    remaining_slots = max(1, batch_len - pos)
+                    remaining_budget = max(0, MAX_TOOL_CONTEXT_CHARS - tool_context_chars)
+                    per_tool_cap = (
+                        max(1800, min(9000, remaining_budget // remaining_slots))
+                        if remaining_budget > 0
+                        else 1600
+                    )
+                    serialized_tool = res.to_llm_message_content(max_chars=per_tool_cap)
+                    tool_context_chars += len(serialized_tool)
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": cid,
                             "name": t_name,
-                            "content": res.to_llm_message_content(max_chars=12000),
+                            "content": serialized_tool,
                         }
                     )
 
                 if round_text.strip():
                     yield {"type": "delta", "content": "\n\n"}
+                round_idx += 1
 
-            # 达到最大轮次仍未收敛时的安全结束
-            yield {
-                "type": "done",
-                "mode": final_mode,
-                "tool_calls_count": total_calls,
-                "used_tools": list(dict.fromkeys(used_tools)),
-            }
+            # 兜底：若循环退出时仍未产出任何正文，强制执行干净汇总或本地结构化输出
+            if emitted_text_chars == 0 and executed_results and not active_run.cancel_event.is_set():
+                offline_text = self._render_offline_grounded_reply(
+                    question=clean_q,
+                    page_context=page_label,
+                    tool_results=executed_results,
+                    error_reason="达到最大工具调用轮次",
+                )
+                yield {"type": "delta", "content": offline_text}
+                final_mode = "quant_fallback"
+
+            yield await _emit_done(mode=final_mode, stopped=active_run.cancel_event.is_set())
             return
 
         except Exception as exc:  # noqa: BLE001
+            if active_run.cancel_event.is_set():
+                yield await _emit_done(mode=final_mode, stopped=True)
+                return
+
             # 阶段二：若因模型不支持 Function Calling 报错，自动切入「智能工具预取 + 纯文本流式分析」
             if enable_tools and _is_tool_unsupported_error(exc):
                 logger.info(f"当前模型不支持原生 Function Calling，自动切换至智能工具预取模式: {exc}")
@@ -646,41 +1186,40 @@ class CopilotAgentService:
                         used_tools.append(res.tool)
                         total_calls += 1
 
-                grounded_bundle = {
-                    res.tool: json.loads(res.to_llm_message_content(max_chars=9000))
-                    for res in executed_results
-                }
-                fallback_sys = self._build_system_prompt(
-                    page_context=page_label,
+                fallback_msgs = self._build_clean_synthesis_messages(
+                    question=clean_q,
+                    page_label=page_label,
                     page_id=page_id,
                     focus_symbol=effective_focus,
                     page_state=state,
-                    enable_tools=False,
-                )
-                fallback_msgs: list[dict[str, Any]] = [{"role": "system", "content": fallback_sys}]
-                fallback_msgs.extend(self._normalize_history(history))
-                fallback_msgs.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"【已自动拉取的 AlphaPulse 实时数据】\n```json\n"
-                            f"{json.dumps(grounded_bundle, ensure_ascii=False)}\n```\n\n"
-                            f"【用户提问】\n{clean_q}"
-                        ),
-                    }
+                    history=history,
+                    executed_results=executed_results,
+                    applied_steers=applied_steers,
+                    continue_from=clean_continue,
                 )
                 try:
-                    async for ev in self._llm.stream_chat_round(
-                        messages=fallback_msgs, tools=None, tier=tier, temperature=0.25
+                    async for ev in _iter_cancellable(
+                        self._llm.stream_chat_round(
+                            messages=fallback_msgs, tools=None, tier=tier, temperature=0.25
+                        ),
+                        active_run.cancel_event,
                     ):
-                        if ev["type"] == "text" and ev.get("content"):
-                            yield {"type": "delta", "content": ev["content"]}
-                    yield {
-                        "type": "done",
-                        "mode": final_mode,
-                        "tool_calls_count": total_calls,
-                        "used_tools": list(dict.fromkeys(used_tools)),
-                    }
+                        if ev["type"] == "reasoning" and ev.get("content"):
+                            yield {"type": "reasoning", "content": str(ev["content"])}
+                        elif ev["type"] == "text" and ev.get("content"):
+                            chunk_t = str(ev["content"])
+                            emitted_text_chars += len(chunk_t)
+                            yield {"type": "delta", "content": chunk_t}
+                    if emitted_text_chars == 0 and not active_run.cancel_event.is_set():
+                        offline_text = self._render_offline_grounded_reply(
+                            question=clean_q,
+                            page_context=page_label,
+                            tool_results=executed_results,
+                            error_reason="预取汇总返回空正文",
+                        )
+                        yield {"type": "delta", "content": offline_text}
+                        final_mode = "quant_fallback"
+                    yield await _emit_done(mode=final_mode, stopped=active_run.cancel_event.is_set())
                     return
                 except Exception as inner_exc:  # noqa: BLE001
                     exc = inner_exc
@@ -710,12 +1249,9 @@ class CopilotAgentService:
                 error_reason=type(exc).__name__,
             )
             yield {"type": "delta", "content": offline_text}
-            yield {
-                "type": "done",
-                "mode": "quant_fallback",
-                "tool_calls_count": total_calls,
-                "used_tools": list(dict.fromkeys(used_tools)),
-            }
+            yield await _emit_done(mode="quant_fallback")
+        finally:
+            self._active_runs.pop(active_run_id, None)
 
     async def _execute_prefetch_and_emit(
         self, planned: list[dict[str, Any]]

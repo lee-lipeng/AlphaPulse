@@ -15,16 +15,19 @@ interface CopilotContextState {
   route: string;
   extras: Record<string, unknown>;
   pendingPrompt: string | null;
+  isRunning: boolean;
   setPageExtras: (route: string, extras: Record<string, unknown>) => void;
   clearPageExtras: (route?: string) => void;
   requestAsk: (prompt: string) => void;
   consumePendingPrompt: () => string | null;
+  setIsRunning: (running: boolean) => void;
 }
 
 export const useCopilotContext = create<CopilotContextState>((set, get) => ({
   route: "",
   extras: {},
   pendingPrompt: null,
+  isRunning: false,
   setPageExtras: (route, extras) => set({ route, extras }),
   clearPageExtras: (route) =>
     set((state) => {
@@ -44,6 +47,7 @@ export const useCopilotContext = create<CopilotContextState>((set, get) => ({
     set({ pendingPrompt: null });
     return cur;
   },
+  setIsRunning: (isRunning) => set({ isRunning }),
 }));
 
 const ROUTE_TO_PAGE_ID: Array<[string, string]> = [

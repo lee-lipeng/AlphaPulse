@@ -34,7 +34,7 @@ function renderTextWithTickers(text: string, keyBase: string): ReactNode[] {
 
 function renderInline(text: string, keyBase: string): ReactNode[] {
   return text
-    .split(/(\*\*[^*]+\*\*|`[^`]+`)/g)
+    .split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^\s*](?:[^*\n]*[^\s*])?\*)/g)
     .filter(Boolean)
     .map((seg, i) => {
       const key = `${keyBase}-${i}`;
@@ -43,6 +43,13 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
           <strong key={key} className="font-semibold text-fg-strong">
             {renderTextWithTickers(seg.slice(2, -2), key)}
           </strong>
+        );
+      }
+      if (seg.length > 2 && seg.startsWith("*") && seg.endsWith("*") && !seg.startsWith("**")) {
+        return (
+          <em key={key} className="italic text-muted">
+            {renderTextWithTickers(seg.slice(1, -1), key)}
+          </em>
         );
       }
       if (seg.length > 2 && seg.startsWith("`") && seg.endsWith("`")) {

@@ -19,6 +19,35 @@ export interface SSEConsumeOptions {
   onUnexpectedClose?: () => void;
 }
 
+function formatErrorDetail(detail: unknown): string {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const rec = item as { msg?: unknown; loc?: unknown };
+          const loc = Array.isArray(rec.loc)
+            ? rec.loc.filter((seg) => seg !== "body").join(".")
+            : "";
+          const msg = typeof rec.msg === "string" ? rec.msg : JSON.stringify(item);
+          return loc ? `${loc}: ${msg}` : msg;
+        }
+        return String(item);
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join("；");
+  }
+  if (detail && typeof detail === "object") {
+    try {
+      return JSON.stringify(detail);
+    } catch {
+      return "请求参数校验失败";
+    }
+  }
+  return "";
+}
+
 export async function consumeSSEStream({
   path,
   body,
@@ -49,9 +78,11 @@ export async function consumeSSEStream({
   if (!resp.ok || !resp.body) {
     let errMsg = `HTTP ${resp.status}`;
     try {
-      const parsed = (await resp.json()) as { detail?: string; message?: string };
-      if (parsed.detail) errMsg = parsed.detail;
-      else if (parsed.message) errMsg = parsed.message;
+      const parsed = (await resp.json()) as { detail?: unknown; message?: unknown };
+      const formattedDetail = parsed.detail != null ? formatErrorDetail(parsed.detail) : "";
+      const formattedMsg = parsed.message != null ? formatErrorDetail(parsed.message) : "";
+      if (formattedDetail) errMsg = formattedDetail;
+      else if (formattedMsg) errMsg = formattedMsg;
     } catch {
       // ignore non-json error body
     }

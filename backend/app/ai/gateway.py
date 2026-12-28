@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
@@ -22,6 +23,54 @@ from loguru import logger
 
 from app import __version__
 from app.ai.llm_config import LLMConfigManager
+
+
+def _extract_reasoning_delta(delta: Any) -> str:
+    """兼容各模型/网关的思考流字段（Kimi K2.5/K3、DeepSeek-R1、Qwen3、Anthropic Thinking 等）。"""
+    if delta is None:
+        return ""
+    for attr in ("reasoning_content", "reasoning", "thinking"):
+        val = delta.get(attr) if isinstance(delta, dict) else getattr(delta, attr, None)
+        if isinstance(val, str) and val:
+            return val
+    psf = (
+        delta.get("provider_specific_fields")
+        if isinstance(delta, dict)
+        else getattr(delta, "provider_specific_fields", None)
+    )
+    if isinstance(psf, dict):
+        for attr in ("reasoning_content", "reasoning", "thinking"):
+            val = psf.get(attr)
+            if isinstance(val, str) and val:
+                return val
+    return ""
+
+
+def _extract_text_and_thinking(delta: Any) -> tuple[str, str]:
+    """同时提取增量正文与增量思考文本，兼容字符串与内容块列表两种格式。"""
+    reasoning_text = _extract_reasoning_delta(delta)
+    raw_content = (
+        delta.get("content") if isinstance(delta, dict) else getattr(delta, "content", None)
+    )
+    if isinstance(raw_content, str):
+        return raw_content, reasoning_text
+    if isinstance(raw_content, list):
+        text_parts: list[str] = []
+        extra_thinking: list[str] = []
+        for blk in raw_content:
+            if not isinstance(blk, dict):
+                continue
+            b_type = str(blk.get("type") or "")
+            if b_type in ("thinking", "reasoning"):
+                val = blk.get("thinking") or blk.get("reasoning") or blk.get("text")
+                if isinstance(val, str) and val:
+                    extra_thinking.append(val)
+            elif isinstance(blk.get("text"), str):
+                text_parts.append(blk["text"])
+        if extra_thinking and not reasoning_text:
+            reasoning_text = "".join(extra_thinking)
+        return "".join(text_parts), reasoning_text
+    return "", reasoning_text
 
 
 def _get_litellm() -> Any:
@@ -170,7 +219,7 @@ class LLMGatewayService:
         kwargs: dict[str, Any] = {
             "model": model,
             "extra_headers": {"User-Agent": self._ua},
-            "timeout": 90 if tier == "reasoning" else 50,
+            "timeout": 120 if tier == "reasoning" else 90,
         }
 
         if cfg.gateway_mode == "magpie":
@@ -302,11 +351,13 @@ class LLMGatewayService:
         model_override: str | None = None,
         temperature: float = 0.25,
     ) -> AsyncIterator[dict[str, Any]]:
-        """执行单轮流式对话补全（原生支持 OpenAI/LiteLLM Function Calling 增量工具调用流）。
+        """执行单轮流式对话补全（原生支持 OpenAI/LiteLLM Function Calling 与推理思考流）。
 
         产出事件格式：
+        - `{"type": "reasoning", "content": "..."}`：实时增量思考过程 Token（Kimi/DeepSeek-R1/Qwen3 等）；
         - `{"type": "text", "content": "..."}`：实时增量正文 Token；
-        - `{"type": "round_end", "content": "...", "tool_calls": [...], "model": "..."}`：本轮结束汇总。
+        - `{"type": "tool_call_progress", "count": int, "tool": "..."}`：工具参数生成保活进度；
+        - `{"type": "round_end", "content": "...", "reasoning": "...", "tool_calls": [...], "finish_reason": "...", "model": "..."}`：本轮结束汇总。
         """
         self._check_budget()
         litellm = _get_litellm()
@@ -324,27 +375,56 @@ class LLMGatewayService:
         stream_resp = await litellm.acompletion(**call_kwargs)
 
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tc_acc: dict[int, dict[str, Any]] = {}
+        last_finish_reason = ""
+        last_progress_ts = time.monotonic()
 
         async for chunk in stream_resp:
             choices = getattr(chunk, "choices", None) or []
             if not choices:
                 continue
-            delta = getattr(choices[0], "delta", None)
+            choice0 = choices[0]
+            fr = (
+                choice0.get("finish_reason")
+                if isinstance(choice0, dict)
+                else getattr(choice0, "finish_reason", None)
+            )
+            if fr:
+                last_finish_reason = str(fr)
+
+            delta = (
+                choice0.get("delta")
+                if isinstance(choice0, dict)
+                else getattr(choice0, "delta", None)
+            )
             if delta is None:
                 continue
 
-            text = getattr(delta, "content", None)
+            text, reasoning_text = _extract_text_and_thinking(delta)
+            if reasoning_text:
+                reasoning_parts.append(reasoning_text)
+                last_progress_ts = time.monotonic()
+                yield {"type": "reasoning", "content": reasoning_text}
+
             if text:
                 text_parts.append(text)
+                last_progress_ts = time.monotonic()
                 yield {"type": "text", "content": text}
 
-            raw_tcs = getattr(delta, "tool_calls", None) or []
+            raw_tcs = (
+                delta.get("tool_calls")
+                if isinstance(delta, dict)
+                else getattr(delta, "tool_calls", None)
+            ) or []
+            emitted_new_tool = False
+            latest_tool_name = ""
             for pos, tc in enumerate(raw_tcs):
-                idx = getattr(tc, "index", None)
+                idx = getattr(tc, "index", None) if not isinstance(tc, dict) else tc.get("index")
                 if idx is None:
-                    idx = tc.get("index", pos) if isinstance(tc, dict) else pos
+                    idx = pos
                 idx = int(idx)
+                is_new = idx not in tc_acc
                 entry = tc_acc.setdefault(
                     idx,
                     {
@@ -369,8 +449,22 @@ class LLMGatewayService:
                     )
                     if fn_name:
                         entry["function"]["name"] += str(fn_name)
+                        if is_new:
+                            emitted_new_tool = True
                     if fn_args:
                         entry["function"]["arguments"] += str(fn_args)
+                if entry["function"]["name"]:
+                    latest_tool_name = entry["function"]["name"]
+
+            if raw_tcs:
+                now_ts = time.monotonic()
+                if emitted_new_tool or (now_ts - last_progress_ts >= 2.0):
+                    last_progress_ts = now_ts
+                    yield {
+                        "type": "tool_call_progress",
+                        "count": len(tc_acc),
+                        "tool": latest_tool_name,
+                    }
 
         tool_calls_out: list[dict[str, Any]] = []
         for idx in sorted(tc_acc.keys()):
@@ -382,13 +476,18 @@ class LLMGatewayService:
             tool_calls_out.append(item)
 
         full_text = "".join(text_parts)
+        full_reasoning = "".join(reasoning_parts)
         prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
         tc_chars = sum(len(it["function"]["arguments"]) for it in tool_calls_out)
-        self._record_usage(max(1, (prompt_chars + len(full_text) + tc_chars) // 3))
+        self._record_usage(
+            max(1, (prompt_chars + len(full_text) + len(full_reasoning) + tc_chars) // 3)
+        )
 
         yield {
             "type": "round_end",
             "content": full_text,
+            "reasoning": full_reasoning,
             "tool_calls": tool_calls_out,
+            "finish_reason": last_finish_reason,
             "model": kwargs["model"],
         }

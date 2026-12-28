@@ -1,5 +1,5 @@
 /**
- * 全局右下角 Toast 视口：
+ * 全局左下角 Toast 视口（位于底栏上方，永不遮挡顶栏与右侧 AI 助手 / 自选停靠栏）：
  * - 系统状态严格使用语义色（ok / info / warn / danger）+ 语义图标，不借用行情涨跌红绿；
  * - 支持内嵌「撤销」或「重试」动作按钮。
  */
@@ -27,7 +27,7 @@ export function ToastViewport() {
     <div
       aria-live="polite"
       style={{ zIndex: "var(--z-toast)" }}
-      className="pointer-events-none fixed right-4 top-14 flex w-full max-w-[360px] flex-col gap-2"
+      className="pointer-events-none fixed bottom-10 left-4 flex w-full max-w-[340px] flex-col gap-2"
     >
       {items.map((item) => {
         const meta = TONE_META[item.tone];

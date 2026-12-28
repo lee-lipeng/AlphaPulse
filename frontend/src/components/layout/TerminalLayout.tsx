@@ -95,6 +95,11 @@ export function TerminalLayout() {
       return false;
     }
   });
+  const [copilotMounted, setCopilotMounted] = useState<boolean>(copilotOpen);
+
+  useEffect(() => {
+    if (copilotOpen) setCopilotMounted(true);
+  }, [copilotOpen]);
 
   const [miniRailOpen, setMiniRailOpen] = useState<boolean>(() => {
     try {
@@ -479,7 +484,7 @@ export function TerminalLayout() {
           }}
         />
 
-        {copilotOpen && (
+        {copilotMounted && (
           <ErrorBoundary resetKey="copilot-drawer">
             <Suspense fallback={null}>
               <CopilotDrawer

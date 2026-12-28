@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Database, Loader2 } from "lucide-react";
+import { AlertCircle, CheckCircle2, ChevronDown, ChevronRight, Database, Loader2, Square } from "lucide-react";
 import type { CopilotToolTrace } from "../../types/market";
 
 export function ToolTraceList({ traces }: { traces: CopilotToolTrace[] }) {
@@ -9,6 +9,7 @@ export function ToolTraceList({ traces }: { traces: CopilotToolTrace[] }) {
   const runningCount = traces.filter((t) => t.status === "running").length;
   const okCount = traces.filter((t) => t.status === "done").length;
   const errCount = traces.filter((t) => t.status === "error").length;
+  const stoppedCount = traces.filter((t) => t.status === "stopped").length;
 
   return (
     <div className="mb-2 rounded-sm border border-line bg-panel/70 text-xs">
@@ -28,7 +29,7 @@ export function ToolTraceList({ traces }: { traces: CopilotToolTrace[] }) {
           <span className="truncate font-medium text-fg-strong">
             {runningCount > 0
               ? `正在实时调取 ${traces.length} 项数据工具…`
-              : `已调取 ${okCount} 项真实数据${errCount > 0 ? `（${errCount} 项失败）` : ""}`}
+              : `已调取 ${okCount} 项真实数据${errCount > 0 ? `（${errCount} 项失败）` : ""}${stoppedCount > 0 ? `（${stoppedCount} 项已停止）` : ""}`}
           </span>
         </div>
         <span className="inline-flex shrink-0 items-center gap-1 text-2xs text-faint">
@@ -47,13 +48,17 @@ export function ToolTraceList({ traces }: { traces: CopilotToolTrace[] }) {
               className={`inline-flex max-w-full items-center gap-1 rounded-xs border px-1.5 py-0.5 text-2xs ${
                 tr.status === "running"
                   ? "border-accent/40 bg-accent/10 text-accent"
-                  : tr.status === "error"
-                    ? "border-danger/40 bg-danger/10 text-danger"
-                    : "border-line bg-canvas text-muted"
+                  : tr.status === "stopped"
+                    ? "border-warn/35 bg-warn/10 text-warn"
+                    : tr.status === "error"
+                      ? "border-danger/40 bg-danger/10 text-danger"
+                      : "border-line bg-canvas text-muted"
               }`}
             >
               {tr.status === "running" ? (
                 <Loader2 className="h-2.5 w-2.5 shrink-0 animate-spin" />
+              ) : tr.status === "stopped" ? (
+                <Square className="h-2.5 w-2.5 shrink-0" />
               ) : tr.status === "error" ? (
                 <AlertCircle className="h-2.5 w-2.5 shrink-0" />
               ) : (
@@ -61,7 +66,9 @@ export function ToolTraceList({ traces }: { traces: CopilotToolTrace[] }) {
               )}
               <span className="truncate">{tr.label}</span>
               {tr.duration_ms != null && tr.status !== "running" && (
-                <span className="num text-faint">{tr.duration_ms}ms</span>
+                <span className="num text-faint">
+                  {tr.duration_ms < 1 ? "<1ms" : `${tr.duration_ms}ms`}
+                </span>
               )}
             </span>
           ))}
@@ -78,6 +85,8 @@ export function ToolTraceList({ traces }: { traces: CopilotToolTrace[] }) {
                   <div className="flex min-w-0 items-center gap-1.5">
                     {tr.status === "running" ? (
                       <Loader2 className="h-3 w-3 shrink-0 animate-spin text-accent" />
+                    ) : tr.status === "stopped" ? (
+                      <Square className="h-3 w-3 shrink-0 text-warn" />
                     ) : tr.status === "error" ? (
                       <AlertCircle className="h-3 w-3 shrink-0 text-danger" />
                     ) : (
@@ -87,7 +96,9 @@ export function ToolTraceList({ traces }: { traces: CopilotToolTrace[] }) {
                     <span className="num truncate text-2xs text-faint">{tr.tool}</span>
                   </div>
                   {tr.duration_ms != null && tr.status !== "running" && (
-                    <span className="num shrink-0 text-2xs text-faint">{tr.duration_ms}ms</span>
+                    <span className="num shrink-0 text-2xs text-faint">
+                      {tr.duration_ms < 1 ? "<1ms" : `${tr.duration_ms}ms`}
+                    </span>
                   )}
                 </div>
                 {hasArgs && (
@@ -96,7 +107,11 @@ export function ToolTraceList({ traces }: { traces: CopilotToolTrace[] }) {
                   </div>
                 )}
                 {tr.summary && <div className="text-2xs text-muted">{tr.summary}</div>}
-                {tr.error && <div className="text-2xs text-danger">{tr.error}</div>}
+                {tr.error && (
+                  <div className={`text-2xs ${tr.status === "stopped" ? "text-warn" : "text-danger"}`}>
+                    {tr.error}
+                  </div>
+                )}
               </div>
             );
           })}

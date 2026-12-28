@@ -22,3 +22,14 @@ class ParseNlScreenResponse(ResponsePayload):
     explanation: str | None = None
     dsl: dict[str, Any] | None = None
     parser_mode: str | None = None
+
+
+class CopilotSteerResponse(ResponsePayload):
+    accepted: bool
+    run_id: str
+    queued_count: int = 0
+
+
+class CopilotStopResponse(ResponsePayload):
+    stopped: bool
+    run_id: str

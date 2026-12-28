@@ -130,9 +130,13 @@ export async function streamCopilotChat(
     history?: Array<{ role: "user" | "assistant"; content: string }>;
     page_state?: Record<string, unknown>;
     enable_tools?: boolean;
+    run_id?: string;
+    continue_from?: string;
+    cached_tool_context?: Array<{ tool: string; label?: string; summary?: string }>;
   },
   handlers: {
     onMeta?: (meta: {
+      run_id?: string;
       model: string;
       gateway_mode: string;
       tool_mode: string;
@@ -140,6 +144,9 @@ export async function streamCopilotChat(
       page_id: string;
       page_label: string;
     }) => void;
+    onStatus?: (ev: { phase: string; round?: number; message: string }) => void;
+    onReasoning?: (chunk: string) => void;
+    onSteerApplied?: (message: string) => void;
     onToolStart?: (ev: {
       call_id: string;
       tool: string;
@@ -158,7 +165,14 @@ export async function streamCopilotChat(
     onProposalCard?: (card: CopilotProposalCardData) => void;
     onActionCard?: (card: CopilotActionCardData) => void;
     onDelta: (chunk: string) => void;
-    onDone?: (info?: { mode?: string; tool_calls_count?: number; used_tools?: string[] }) => void;
+    onDone?: (info?: {
+      run_id?: string;
+      mode?: string;
+      stopped?: boolean;
+      finish_reason?: string;
+      tool_calls_count?: number;
+      used_tools?: string[];
+    }) => void;
     onError: (msg: string) => void;
   },
   signal?: AbortSignal
@@ -167,12 +181,14 @@ export async function streamCopilotChat(
     path: "/api/v1/agents/copilot/stream",
     body: params,
     signal,
+    idleTimeoutMs: 120_000,
     onError: handlers.onError,
     onUnexpectedClose: () => handlers.onError("Copilot 流式连接意外中断"),
     onEvent: (evt) => {
       const t = String(evt.type || "");
       if (t === "meta" && handlers.onMeta) {
         handlers.onMeta({
+          run_id: evt.run_id ? String(evt.run_id) : undefined,
           model: String(evt.model || ""),
           gateway_mode: String(evt.gateway_mode || ""),
           tool_mode: String(evt.tool_mode || "function_call"),
@@ -180,6 +196,16 @@ export async function streamCopilotChat(
           page_id: String(evt.page_id || ""),
           page_label: String(evt.page_label || ""),
         });
+      } else if (t === "status" && handlers.onStatus) {
+        handlers.onStatus({
+          phase: String(evt.phase || "thinking"),
+          round: evt.round != null ? Number(evt.round) : undefined,
+          message: String(evt.message || ""),
+        });
+      } else if (t === "reasoning" && evt.content && handlers.onReasoning) {
+        handlers.onReasoning(String(evt.content));
+      } else if (t === "steer_applied" && evt.message && handlers.onSteerApplied) {
+        handlers.onSteerApplied(String(evt.message));
       } else if (t === "tool_start" && handlers.onToolStart) {
         handlers.onToolStart({
           call_id: String(evt.call_id || ""),
@@ -207,7 +233,10 @@ export async function streamCopilotChat(
         handlers.onError(String(evt.message || "Copilot 响应中断"));
       } else if (t === "done" && handlers.onDone) {
         handlers.onDone({
+          run_id: evt.run_id ? String(evt.run_id) : undefined,
           mode: evt.mode ? String(evt.mode) : undefined,
+          stopped: Boolean(evt.stopped),
+          finish_reason: evt.finish_reason ? String(evt.finish_reason) : undefined,
           tool_calls_count:
             evt.tool_calls_count != null ? Number(evt.tool_calls_count) : undefined,
           used_tools: Array.isArray(evt.used_tools) ? (evt.used_tools as string[]) : undefined,

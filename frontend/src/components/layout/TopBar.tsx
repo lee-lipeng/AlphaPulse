@@ -27,6 +27,7 @@ import {
   isTauriRuntime,
 } from "../../lib/env";
 import { computeSessionCountdown, formatSessionLabel } from "../../lib/format";
+import { useCopilotContext } from "../../stores/copilotContext";
 import type { SystemHealth } from "../../types/market";
 import { IconButton } from "../ui/Button";
 import { Kbd } from "../ui/Tooltip";
@@ -162,6 +163,7 @@ export function TopBar({
   const location = useLocation();
   const fetchingCount = useIsFetching();
   const wsConn = useMarketConnection();
+  const copilotRunning = useCopilotContext((s) => s.isRunning);
 
   const primaryNavItems = useMemo(
     () => navGroups.flatMap((g) => g.items.filter((i) => !i.footer)),
@@ -389,11 +391,26 @@ export function TopBar({
             onClick={onToggleCopilot}
             aria-label="AI助手"
             aria-pressed={copilotOpen}
-            className={`btn btn-sm shrink-0 rounded-full ${copilotOpen ? "btn-primary" : ""}`}
-            title="停靠/收起全局 AI 助手 (Ctrl+J)"
+            className={`btn btn-sm relative shrink-0 rounded-full ${copilotOpen ? "btn-primary" : ""}`}
+            title={
+              copilotRunning
+                ? "AI 助手正在后台运行中，点击展开查看 (Ctrl+J)"
+                : "停靠/收起全局 AI 助手 (Ctrl+J)"
+            }
           >
-            <Bot className="h-3.5 w-3.5 text-accent" />
+            {copilotRunning ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+            ) : (
+              <Bot className="h-3.5 w-3.5 text-accent" />
+            )}
             <span className="hidden sm:inline">AI助手</span>
+            {copilotRunning && !copilotOpen && (
+              <span
+                aria-hidden="true"
+                className="dot absolute -top-0.5 -right-0.5 bg-accent"
+                style={{ animation: "fey-pulse 1.4s ease-in-out infinite" }}
+              />
+            )}
           </button>
 
           <WindowControls />

@@ -421,12 +421,27 @@ export interface McpJsonRpcResponse {
   error?: { code: number; message: string };
 }
 
+export type CopilotMessageStatus = "streaming" | "done" | "stopped" | "error";
+
+export interface CopilotSteerNote {
+  id: string;
+  message: string;
+  status: "pending" | "applied";
+  createdAt: number;
+}
+
+export interface CopilotQueuedMessage {
+  id: string;
+  text: string;
+  createdAt: number;
+}
+
 export interface CopilotToolTrace {
   call_id: string;
   tool: string;
   label: string;
   arguments?: Record<string, unknown>;
-  status: "running" | "done" | "error";
+  status: "running" | "done" | "error" | "stopped";
   duration_ms?: number;
   summary?: string;
   error?: string;

@@ -528,4 +528,23 @@ export const researchApi = {
       updated: number;
       calibration?: ResearchCalibrationStats;
     }>("/api/v1/agents/reports/backfill", { method: "POST" }),
+
+  steerCopilotRun: (runId: string, message: string) =>
+    requestJson<{ accepted: boolean; run_id: string; queued_count: number }>(
+      `/api/v1/agents/copilot/runs/${encodeURIComponent(runId)}/steer`,
+      {
+        method: "POST",
+        body: JSON.stringify({ message }),
+        timeoutMs: 10_000,
+      }
+    ),
+
+  stopCopilotRun: (runId: string) =>
+    requestJson<{ stopped: boolean; run_id: string }>(
+      `/api/v1/agents/copilot/runs/${encodeURIComponent(runId)}/stop`,
+      {
+        method: "POST",
+        timeoutMs: 5_000,
+      }
+    ),
 };

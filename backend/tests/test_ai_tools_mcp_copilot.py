@@ -895,3 +895,321 @@ async def test_fuyao_mcp_probe_singleflight_and_domain_latencies(
     # force_refresh=True 强制重探
     await client.probe(force_refresh=True)
     assert post_calls == 12
+
+
+@pytest.mark.asyncio
+async def test_copilot_reasoning_quota_synthesis_steer_stop_and_continue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证 Copilot 推理思考流、工具超限无空回汇总、实时插话、主动停止与断点续写全链路。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    from app.ai.gateway import _extract_text_and_thinking
+
+    # 1. 验证多网关思考流字段兼容解析（Kimi/DeepSeek/内容块列表）
+    t1, r1 = _extract_text_and_thinking(
+        SimpleNamespace(content="正文", reasoning_content="先查行情")
+    )
+    assert (t1, r1) == ("正文", "先查行情")
+    t2, r2 = _extract_text_and_thinking(
+        {
+            "content": [
+                {"type": "thinking", "thinking": "块级思考"},
+                {"type": "text", "text": "块级正文"},
+            ]
+        }
+    )
+    assert (t2, r2) == ("块级正文", "块级思考")
+
+    settings = Settings(
+        home_dir=tmp_path / "home",
+        data_dir=tmp_path / "data",
+        plugins_dir=tmp_path / "plugins",
+    )
+    container = AppContainer(settings=settings)
+    await container.startup()
+    _patch_container_offline_data(container, monkeypatch)
+    monkeypatch.setattr("app.container._container", container)
+    monkeypatch.setattr("app.api.v1.agents.get_container", lambda: container)
+
+    try:
+        # 2. 复现“反复调用同类工具 + 超过总工具上限”场景：
+        #    必须拦截单工具刷屏（MAX_CALLS_PER_TOOL=4）、回传 reasoning_content、
+        #    切换到无 tool_calls 帧的干净汇总，且绝不输出空正文。
+        seen_rounds: list[dict[str, Any]] = []
+        multi_tool_names = [
+            "get_market_overview",
+            "get_sentiment_cycle",
+            "get_anomaly_and_capital",
+            "get_intraday_strategies",
+            "get_news_catalyst",
+            "get_spot_quote",
+        ]
+
+        class _QuotaAndReasoningGateway:
+            async def stream_chat_round(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                tools: list[dict[str, Any]] | None = None,
+                tier: str = "default",
+                model_override: str | None = None,
+                temperature: float = 0.25,
+            ) -> AsyncIterator[dict[str, Any]]:
+                r_no = len(seen_rounds) + 1
+                seen_rounds.append({"tools": tools, "messages": list(messages)})
+                if r_no == 1:
+                    # 单工具连刷 8 次新闻 + 多样工具触发总上限 16
+                    tcs = [
+                        {
+                            "id": f"tc_news_{i}",
+                            "type": "function",
+                            "function": {
+                                "name": "get_news_catalyst",
+                                "arguments": json.dumps({"keyword": f"AI算力{i}"}),
+                            },
+                        }
+                        for i in range(8)
+                    ] + [
+                        {
+                            "id": f"tc_mix_{i}",
+                            "type": "function",
+                            "function": {
+                                "name": multi_tool_names[i % len(multi_tool_names)],
+                                "arguments": json.dumps(
+                                    {"symbols": [f"6005{10 + i}.SH"]}
+                                    if multi_tool_names[i % len(multi_tool_names)] == "get_spot_quote"
+                                    else {"idx": i}
+                                ),
+                            },
+                        }
+                        for i in range(14)
+                    ]
+                    yield {"type": "reasoning", "content": "先并行拉取多维度数据"}
+                    yield {
+                        "type": "round_end",
+                        "content": "",
+                        "reasoning": "先并行拉取多维度数据",
+                        "tool_calls": tcs,
+                        "finish_reason": "tool_calls",
+                        "model": "mock/kimi-k3",
+                    }
+                else:
+                    # 超过工具上限后必须进入干净汇总：tools=None 且消息中不含 role=="tool"
+                    assert tools is None
+                    assert all(m.get("role") != "tool" for m in messages)
+                    yield {"type": "reasoning", "content": "整理全部真实数据结论"}
+                    yield {"type": "text", "content": "下周一重点关注AI算力主线与5连板龙头拓维信息。"}
+                    yield {
+                        "type": "round_end",
+                        "content": "下周一重点关注AI算力主线与5连板龙头拓维信息。",
+                        "reasoning": "整理全部真实数据结论",
+                        "tool_calls": [],
+                        "finish_reason": "stop",
+                        "model": "mock/kimi-k3",
+                    }
+
+        copilot_q = CopilotAgentService(container, _QuotaAndReasoningGateway(), container.tool_registry)  # type: ignore[arg-type]
+        ev_quota = [
+            ev
+            async for ev in copilot_q.stream_chat_events(
+                question="结合周末消息面和短线走势分析下周一机会",
+                page_context="全球宏观与资讯",
+            )
+        ]
+        news_calls_executed = [
+            e for e in ev_quota if e["type"] == "tool_result" and e["tool"] == "get_news_catalyst"
+        ]
+        assert len(news_calls_executed) == 4
+        assert any(e["type"] == "reasoning" for e in ev_quota)
+        assert any(e["type"] == "status" and e["phase"] == "synthesizing" for e in ev_quota)
+        final_text = "".join(e["content"] for e in ev_quota if e["type"] == "delta")
+        assert "拓维信息" in final_text
+        assert ev_quota[-1]["type"] == "done"
+        assert ev_quota[-1]["tool_calls_count"] == 16
+
+        # 3. 验证“模型仅输出思考流、正文为空”时绝不静默返回空 done（兜底产出真实数据速答）
+        class _EmptyContentGateway:
+            async def stream_chat_round(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                tools: list[dict[str, Any]] | None = None,
+                tier: str = "default",
+                model_override: str | None = None,
+                temperature: float = 0.25,
+            ) -> AsyncIterator[dict[str, Any]]:
+                if tools:
+                    yield {
+                        "type": "round_end",
+                        "content": "",
+                        "reasoning": "思考一下",
+                        "tool_calls": [
+                            {
+                                "id": "tc_only",
+                                "type": "function",
+                                "function": {"name": "get_sentiment_cycle", "arguments": "{}"},
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "model": "mock/r1",
+                    }
+                    return
+                yield {"type": "reasoning", "content": "只输出思考但未产出正文"}
+                yield {
+                    "type": "round_end",
+                    "content": "",
+                    "reasoning": "只输出思考但未产出正文",
+                    "tool_calls": [],
+                    "finish_reason": "length",
+                    "model": "mock/r1",
+                }
+
+        copilot_empty = CopilotAgentService(container, _EmptyContentGateway(), container.tool_registry)  # type: ignore[arg-type]
+        ev_empty = [
+            ev
+            async for ev in copilot_empty.stream_chat_events(
+                question="分析连板情绪", page_context="短线情绪与联动"
+            )
+        ]
+        empty_deltas = "".join(e["content"] for e in ev_empty if e["type"] == "delta")
+        assert "拓维信息" in empty_deltas
+        assert ev_empty[-1]["type"] == "done"
+
+        # 4. 验证实时插话（steer_run）与断点续写（continue_from + cached_tool_context）
+        steer_messages_seen: list[list[dict[str, Any]]] = []
+
+        class _SteerGateway:
+            async def stream_chat_round(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                tools: list[dict[str, Any]] | None = None,
+                tier: str = "default",
+                model_override: str | None = None,
+                temperature: float = 0.25,
+            ) -> AsyncIterator[dict[str, Any]]:
+                steer_messages_seen.append(list(messages))
+                if len(steer_messages_seen) == 1:
+                    yield {
+                        "type": "round_end",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "tc_s1",
+                                "type": "function",
+                                "function": {"name": "get_sentiment_cycle", "arguments": "{}"},
+                            }
+                        ],
+                        "finish_reason": "tool_calls",
+                        "model": "mock/steer",
+                    }
+                else:
+                    yield {"type": "text", "content": "已按实时补充指令聚焦贵州茅台与AI算力。"}
+                    yield {
+                        "type": "round_end",
+                        "content": "已按实时补充指令聚焦贵州茅台与AI算力。",
+                        "tool_calls": [],
+                        "finish_reason": "stop",
+                        "model": "mock/steer",
+                    }
+
+        copilot_steer = CopilotAgentService(container, _SteerGateway(), container.tool_registry)  # type: ignore[arg-type]
+        ev_steer: list[dict[str, Any]] = []
+        steered = False
+        async for ev in copilot_steer.stream_chat_events(
+            question="看下今天盘面",
+            page_context="市场总览",
+            run_id="run_live_steer_1",
+        ):
+            ev_steer.append(ev)
+            if ev["type"] == "tool_result" and not steered:
+                steered = True
+                res = copilot_steer.steer_run("run_live_steer_1", "重点补充贵州茅台")
+                assert res["accepted"] is True
+                assert res["queued_count"] == 1
+
+        assert any(
+            e["type"] == "steer_applied" and "贵州茅台" in e["message"] for e in ev_steer
+        )
+        assert any(
+            "重点补充贵州茅台" in str(m.get("content") or "")
+            for m in steer_messages_seen[-1]
+        )
+
+        # 验证续写参数透传
+        cont_msgs: list[list[dict[str, Any]]] = []
+
+        class _ContinueGateway:
+            async def stream_chat_round(
+                self,
+                messages: list[dict[str, Any]],
+                *,
+                tools: list[dict[str, Any]] | None = None,
+                tier: str = "default",
+                model_override: str | None = None,
+                temperature: float = 0.25,
+            ) -> AsyncIterator[dict[str, Any]]:
+                cont_msgs.append(list(messages))
+                yield {"type": "text", "content": "（续写部分）关键风控位关注30日线。"}
+                yield {
+                    "type": "round_end",
+                    "content": "（续写部分）关键风控位关注30日线。",
+                    "tool_calls": [],
+                    "finish_reason": "stop",
+                    "model": "mock/cont",
+                }
+
+        copilot_cont = CopilotAgentService(container, _ContinueGateway(), container.tool_registry)  # type: ignore[arg-type]
+        ev_cont = [
+            ev
+            async for ev in copilot_cont.stream_chat_events(
+                question="分析茅台",
+                continue_from="第一部分：茅台当前处于强势区，",
+                cached_tool_context=[{"tool": "get_spot_quote", "label": "实时报价", "summary": "现价1688"}],
+            )
+        ]
+        assert any("第一部分：茅台当前处于强势区" in str(m.get("content") or "") for m in cont_msgs[0])
+        assert any("现价1688" in str(m.get("content") or "") for m in cont_msgs[0])
+        assert "续写部分" in "".join(e["content"] for e in ev_cont if e["type"] == "delta")
+
+        # 5. 验证主动停止（stop_run）立即中断阻塞中的模型等待，且 REST 控制端点可用
+        class _SlowCancelGateway:
+            async def stream_chat_round(self, *args: Any, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+                await asyncio.sleep(30)
+                yield {"type": "round_end", "content": "", "tool_calls": [], "model": "mock/slow"}
+
+        copilot_stop = CopilotAgentService(container, _SlowCancelGateway(), container.tool_registry)  # type: ignore[arg-type]
+        stopped_events: list[dict[str, Any]] = []
+
+        async def _consume_until_stop() -> None:
+            async for ev in copilot_stop.stream_chat_events(
+                question="慢查询测试", run_id="run_stop_1"
+            ):
+                stopped_events.append(ev)
+
+        consumer_task = asyncio.create_task(_consume_until_stop())
+        await asyncio.sleep(0.08)
+        stop_res = copilot_stop.stop_run("run_stop_1")
+        assert stop_res == {"stopped": True, "run_id": "run_stop_1"}
+        await asyncio.wait_for(consumer_task, timeout=2.0)
+        assert stopped_events[-1]["type"] == "done"
+        assert stopped_events[-1]["stopped"] is True
+
+        # 验证 HTTP 控制路由返回规范响应
+        app = create_app()
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            r_steer = await client.post(
+                "/api/v1/agents/copilot/runs/nonexistent_run/steer",
+                json={"message": "补充分析半导体"},
+            )
+            assert r_steer.status_code == 200
+            assert r_steer.json() == {"accepted": False, "run_id": "nonexistent_run", "queued_count": 0}
+
+            r_stop = await client.post("/api/v1/agents/copilot/runs/nonexistent_run/stop")
+            assert r_stop.status_code == 200
+            assert r_stop.json() == {"stopped": False, "run_id": "nonexistent_run"}
+    finally:
+        await container.shutdown()

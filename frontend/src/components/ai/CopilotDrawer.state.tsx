@@ -6,34 +6,61 @@ import { collectLivePageState, useCopilotContext } from "../../stores/copilotCon
 import { COPILOT_MAX_WIDTH, COPILOT_MIN_WIDTH, useSettings } from "../../stores/settings";
 import { toast } from "../../stores/toast";
 import type { CopilotProposalCardData } from "../../types/evolution";
-import type { CopilotActionCardData, CopilotHistoryItem, CopilotToolTrace } from "../../types/market";
+import type {
+  CopilotActionCardData,
+  CopilotHistoryItem,
+  CopilotMessageStatus,
+  CopilotQueuedMessage,
+  CopilotSteerNote,
+  CopilotToolTrace,
+} from "../../types/market";
 import { ToolTraceList } from "./CopilotDrawer.ToolTraceList";
 
-type CopilotEntry =
+export type CopilotEntry =
   | {
       kind: "message";
       id?: string;
       role: "user" | "assistant";
       content: string;
       prompt?: string;
+      status?: CopilotMessageStatus;
+      statusMessage?: string;
+      reasoning?: string;
+      steers?: CopilotSteerNote[];
       toolTraces?: CopilotToolTrace[];
       proposalCards?: CopilotProposalCardData[];
       actionCards?: CopilotActionCardData[];
       mode?: string;
       model?: string;
+      finishReason?: string;
+      errorMessage?: string;
+      elapsedMs?: number;
+      createdAt?: number;
     }
   | { kind: "divider"; label: string };
 
-interface Props {
+export interface CopilotSession {
+  id: string;
+  title: string;
+  updatedAt: number;
+  pageContext: string;
+  focusSymbol?: string;
+  entries: CopilotEntry[];
+}
+
+export interface Props {
   open: boolean;
   onClose: () => void;
   pageContext: string;
   focusSymbol?: string;
 }
 
-const SESSION_KEY = "alphapulse.copilot.entries.v2";
+export const SESSION_KEY = "alphapulse.copilot.entries.v2";
+const SESSIONS_STORAGE_KEY = "alphapulse.copilot.sessions.v1";
+const MAX_SESSIONS = 15;
+const MAX_ENTRIES_PER_SESSION = 60;
 
-const CONTEXT_PROMPTS: Record<string, string[]> = {
+export const CONTEXT_PROMPTS: Record<string, string[]> = {
   市场总览: [
     "结合当前页面指数、涨跌家数分布与大盘建议仓位，研判今天盘面风格和操作策略。",
     "帮我检查一下我当前的模拟持仓与自选股，哪些股票触发了止损或价格提醒？",
@@ -86,24 +113,156 @@ const CONTEXT_PROMPTS: Record<string, string[]> = {
   ],
 };
 
-const DEFAULT_PROMPTS = [
+export const DEFAULT_PROMPTS = [
   "分析当前页面展示的全部核心数据，提炼最关键的盘面结论与风险提示。",
   "查一下今天完整的连板天梯、涨停炸板情绪与最新 S/A 级消息面催化。",
   "帮我深度分析贵州茅台或宁德时代的实时走势、基本面排雷与交易计划。",
 ];
 
-function loadSessionEntries(): CopilotEntry[] {
+function makeId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function deriveSessionTitle(entries: CopilotEntry[], fallback: string): string {
+  const firstUser = entries.find((e) => e.kind === "message" && e.role === "user");
+  if (firstUser && firstUser.kind === "message") {
+    const clean = firstUser.content.replace(/\s+/g, " ").trim();
+    return clean.length > 22 ? `${clean.slice(0, 22)}…` : clean;
+  }
+  return fallback || "新对话";
+}
+
+/** 清洗从存储恢复的消息：绝不让刷新后的旧消息残留 streaming/running 状态导致永久卡在“思考中”。 */
+function sanitizeLoadedEntries(raw: unknown): CopilotEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CopilotEntry[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as CopilotEntry;
+    if (rec.kind === "divider") {
+      if (typeof rec.label === "string") out.push(rec);
+      continue;
+    }
+    if (rec.kind !== "message") continue;
+    if (rec.role === "user") {
+      out.push({
+        ...rec,
+        id: rec.id || makeId("usr"),
+      });
+      continue;
+    }
+    const traces = Array.isArray(rec.toolTraces)
+      ? rec.toolTraces.map((tr) =>
+          tr.status === "running"
+            ? { ...tr, status: "stopped" as const, error: tr.error || "会话已重新加载" }
+            : tr
+        )
+      : undefined;
+    const steers = Array.isArray(rec.steers)
+      ? rec.steers.map((st) => (st.status === "pending" ? { ...st, status: "applied" as const } : st))
+      : undefined;
+    const wasStreaming = rec.status === "streaming";
+    const resolvedStatus: CopilotMessageStatus = wasStreaming
+      ? "stopped"
+      : rec.status || (rec.content?.trim() ? "done" : "stopped");
+    out.push({
+      ...rec,
+      id: rec.id || makeId("asst"),
+      status: resolvedStatus,
+      statusMessage: undefined,
+      toolTraces: traces,
+      steers,
+    });
+  }
+  return out.slice(-MAX_ENTRIES_PER_SESSION);
+}
+
+function createEmptySession(pageContext: string, focusSymbol?: string): CopilotSession {
+  return {
+    id: makeId("sess"),
+    title: "新对话",
+    updatedAt: Date.now(),
+    pageContext,
+    focusSymbol,
+    entries: [],
+  };
+}
+
+function compactHistoryContent(text: string, maxChars = 4800): string {
+  const clean = text.trim();
+  if (clean.length <= maxChars) return clean;
+  const headLen = Math.floor(maxChars * 0.72);
+  const tailLen = maxChars - headLen - 20;
+  return `${clean.slice(0, headLen)}\n…（中间内容已精简）…\n${clean.slice(-Math.max(200, tailLen))}`;
+}
+
+export function loadSessionEntries(): CopilotEntry[] {
   try {
     const raw = window.sessionStorage.getItem(SESSION_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw) as CopilotEntry[];
-    return Array.isArray(parsed) ? parsed : [];
+    return sanitizeLoadedEntries(JSON.parse(raw));
   } catch {
     return [];
   }
 }
 
-export { type CopilotEntry, type Props, SESSION_KEY, CONTEXT_PROMPTS, DEFAULT_PROMPTS, loadSessionEntries, ToolTraceList };
+function loadPersistedSessions(pageContext: string, focusSymbol?: string): {
+  sessions: CopilotSession[];
+  activeId: string;
+} {
+  try {
+    const raw = window.localStorage.getItem(SESSIONS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { sessions?: CopilotSession[]; activeId?: string };
+      if (Array.isArray(parsed.sessions) && parsed.sessions.length > 0) {
+        const cleaned = parsed.sessions
+          .filter((s) => s && typeof s.id === "string")
+          .slice(0, MAX_SESSIONS)
+          .map((s) => ({
+            ...s,
+            entries: sanitizeLoadedEntries(s.entries),
+          }));
+        if (cleaned.length > 0) {
+          const validActive = cleaned.some((s) => s.id === parsed.activeId)
+            ? String(parsed.activeId)
+            : cleaned[0].id;
+          return { sessions: cleaned, activeId: validActive };
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  // 平滑迁移旧版 sessionStorage 对话记录
+  const legacyEntries = loadSessionEntries();
+  const initial: CopilotSession = {
+    id: makeId("sess"),
+    title: deriveSessionTitle(legacyEntries, "新对话"),
+    updatedAt: Date.now(),
+    pageContext,
+    focusSymbol,
+    entries: legacyEntries,
+  };
+  return { sessions: [initial], activeId: initial.id };
+}
+
+function savePersistedSessions(sessions: CopilotSession[], activeId: string) {
+  try {
+    const compact = sessions.slice(0, MAX_SESSIONS).map((s) => ({
+      ...s,
+      entries: s.entries.slice(-MAX_ENTRIES_PER_SESSION),
+    }));
+    window.localStorage.setItem(
+      SESSIONS_STORAGE_KEY,
+      JSON.stringify({ sessions: compact, activeId })
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export { ToolTraceList };
 
 export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol = "" }: Props) {
   const width = useSettings((s) => s.copilotWidth);
@@ -111,8 +270,102 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+
   const [decidingPropId, setDecidingPropId] = useState<string | null>(null);
   const [executingCardIds, setExecutingCardIds] = useState<Record<string, "busy" | "done">>({});
+
+  const copilotRoute = useCopilotContext((s) => s.route);
+  const copilotExtras = useCopilotContext((s) => s.extras);
+  const pendingPrompt = useCopilotContext((s) => s.pendingPrompt);
+  const consumePendingPrompt = useCopilotContext((s) => s.consumePendingPrompt);
+  const setGlobalRunning = useCopilotContext((s) => s.setIsRunning);
+
+  const initialStore = useMemo(() => loadPersistedSessions(pageContext, focusSymbol), []);
+  const [sessions, setSessions] = useState<CopilotSession[]>(initialStore.sessions);
+  const [activeSessionId, setActiveSessionId] = useState<string>(initialStore.activeId);
+
+  const activeSession = useMemo(
+    () => sessions.find((s) => s.id === activeSessionId) || sessions[0],
+    [sessions, activeSessionId]
+  );
+  const entries = activeSession?.entries ?? [];
+
+  const [input, setInput] = useState("");
+  const [tier, setTier] = useState<"default" | "fast" | "reasoning">("default");
+  const [enableTools, setEnableTools] = useState(true);
+  const [streaming, setStreaming] = useState(false);
+  const [liveStatusMessage, setLiveStatusMessage] = useState("");
+  const [liveElapsedMs, setLiveElapsedMs] = useState(0);
+  const [queue, setQueue] = useState<CopilotQueuedMessage[]>([]);
+  const [queuePaused, setQueuePaused] = useState(false);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const activeRunIdRef = useRef<string | null>(null);
+  const activeAssistantIdRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+
+  const runStartedAtRef = useRef<number>(0);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const prevCtxRef = useRef<string>(`${pageContext}|${focusSymbol}`);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  const persistTimerRef = useRef<number | undefined>(undefined);
+  const stickToBottomRef = useRef(true);
+
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+  const streamingRef = useRef(streaming);
+  streamingRef.current = streaming;
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+
+  const updateSessionEntries = useCallback(
+    (
+      updater: (prev: CopilotEntry[]) => CopilotEntry[],
+      targetSessionId?: string
+    ) => {
+      const sid = targetSessionId ?? activeSessionIdRef.current;
+      setSessions((prevSessions) =>
+        prevSessions.map((sess) => {
+          if (sess.id !== sid) return sess;
+          const nextEntries = updater(sess.entries);
+          return {
+            ...sess,
+            entries: nextEntries,
+            title: deriveSessionTitle(nextEntries, sess.title || "新对话"),
+            updatedAt: Date.now(),
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const setEntries = useCallback(
+    (value: CopilotEntry[] | ((prev: CopilotEntry[]) => CopilotEntry[])) => {
+      updateSessionEntries((prev) => (typeof value === "function" ? value(prev) : value));
+    },
+    [updateSessionEntries]
+  );
+
+  // 同步运行状态到全局 Store，供 TopBar 在抽屉收起时显示后台运行指示点
+  useEffect(() => {
+    setGlobalRunning(streaming);
+  }, [streaming, setGlobalRunning]);
+
+  // 实时运行耗时计时器（仅流式运行时激活）
+  useEffect(() => {
+    if (!streaming) return;
+    const t = window.setInterval(() => {
+      if (runStartedAtRef.current > 0) {
+        setLiveElapsedMs(Date.now() - runStartedAtRef.current);
+      }
+    }, 250);
+    return () => window.clearInterval(t);
+  }, [streaming]);
 
   const executeCopilotActionCard = async (card: CopilotActionCardData) => {
     setExecutingCardIds((m) => ({ ...m, [card.card_id]: "busy" }));
@@ -163,10 +416,13 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
         queryClient.invalidateQueries({ queryKey: ["battle-plan"] });
       } else if (card.action_type === "set_gate_override") {
         await api.updateIntradayOverride({
-          gate_mode_override: (p.gate_mode_override as "auto" | "OFFENSIVE" | "STRUCTURAL_DIVERGENCE" | "DEFENSIVE_FREEZE") || "auto",
+          gate_mode_override:
+            (p.gate_mode_override as "auto" | "OFFENSIVE" | "STRUCTURAL_DIVERGENCE" | "DEFENSIVE_FREEZE") ||
+            "auto",
           ignore_vix_discount: Boolean(p.ignore_vix_discount),
           unlock_strategies: Boolean(p.unlock_strategies),
-          max_dist_vwap_override: p.max_dist_vwap_override != null ? Number(p.max_dist_vwap_override) : null,
+          max_dist_vwap_override:
+            p.max_dist_vwap_override != null ? Number(p.max_dist_vwap_override) : null,
           note: p.note ? String(p.note) : "Copilot确认覆写",
         });
         queryClient.invalidateQueries({ queryKey: ["intraday-overview"] });
@@ -212,93 +468,77 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
       toast.error((err as Error).message || "执行失败");
     }
   };
-  const copilotRoute = useCopilotContext((s) => s.route);
-  const copilotExtras = useCopilotContext((s) => s.extras);
-  const pendingPrompt = useCopilotContext((s) => s.pendingPrompt);
-  const consumePendingPrompt = useCopilotContext((s) => s.consumePendingPrompt);
 
-  const [entries, setEntries] = useState<CopilotEntry[]>(loadSessionEntries);
-  const [input, setInput] = useState("");
-  const [tier, setTier] = useState<"default" | "fast" | "reasoning">("default");
-  const [streaming, setStreaming] = useState(false);
-
-  const abortRef = useRef<AbortController | null>(null);
-  const activeAssistantIdRef = useRef<string | null>(null);
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const prevCtxRef = useRef<string>(`${pageContext}|${focusSymbol}`);
-  const resizeCleanupRef = useRef<(() => void) | null>(null);
-  const persistTimerRef = useRef<number | undefined>(undefined);
-  const stickToBottomRef = useRef(true);
-
-  const entriesRef = useRef(entries);
-  entriesRef.current = entries;
-
-  const finalizeRunningTraces = useCallback((reason: string, targetId?: string | null) => {
-    const lookupId = targetId ?? activeAssistantIdRef.current;
-    setEntries((prev) => {
-      let idx = -1;
-      if (lookupId) {
-        idx = prev.findIndex(
-          (e) => e.kind === "message" && e.role === "assistant" && e.id === lookupId
-        );
-      }
-      if (idx < 0) {
-        for (let i = prev.length - 1; i >= 0; i--) {
-          const e = prev[i];
-          if (e.kind === "message" && e.role === "assistant") {
-            idx = i;
-            break;
+  const finalizeRunningTraces = useCallback(
+    (
+      reason: string,
+      targetStatus: "error" | "stopped" = "stopped",
+      targetId?: string | null,
+      targetSessionId?: string
+    ) => {
+      const lookupId = targetId ?? activeAssistantIdRef.current;
+      updateSessionEntries((prev) => {
+        let idx = -1;
+        if (lookupId) {
+          idx = prev.findIndex(
+            (e) => e.kind === "message" && e.role === "assistant" && e.id === lookupId
+          );
+        }
+        if (idx < 0) {
+          for (let i = prev.length - 1; i >= 0; i--) {
+            const e = prev[i];
+            if (e.kind === "message" && e.role === "assistant") {
+              idx = i;
+              break;
+            }
           }
         }
-      }
-      if (idx < 0) return prev;
-      const target = prev[idx];
-      if (target.kind !== "message" || !target.toolTraces?.length) {
-        return prev;
-      }
-      if (!target.toolTraces.some((t) => t.status === "running")) return prev;
-      const patchedTraces = target.toolTraces.map((t) =>
-        t.status === "running" ? { ...t, status: "error" as const, error: reason } : t
-      );
-      const next = [...prev];
-      next[idx] = { ...target, toolTraces: patchedTraces };
-      return next;
-    });
-  }, []);
+        if (idx < 0) return prev;
+        const target = prev[idx];
+        if (target.kind !== "message") return prev;
+        const patchedTraces = target.toolTraces?.map((t) =>
+          t.status === "running" ? { ...t, status: targetStatus, error: reason } : t
+        );
+        const next = [...prev];
+        next[idx] = {
+          ...target,
+          toolTraces: patchedTraces,
+        };
+        return next;
+      }, targetSessionId);
+    },
+    [updateSessionEntries]
+  );
 
   useEffect(() => {
     return () => {
+      const rid = activeRunIdRef.current;
+      if (rid) {
+        void api.stopCopilotRun(rid).catch(() => {});
+      }
       abortRef.current?.abort();
       resizeCleanupRef.current?.();
       window.clearTimeout(persistTimerRef.current);
-      try {
-        window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(entriesRef.current.slice(-40)));
-      } catch {
-        // ignore
-      }
+      setGlobalRunning(false);
+      savePersistedSessions(sessionsRef.current, activeSessionIdRef.current);
     };
-  }, []);
+  }, [setGlobalRunning]);
 
-  // 防抖持久化会话到 sessionStorage（避免 SSE 流式每 token 触发 50~200 次/秒同步序列化）
+  // 防抖持久化多会话到 localStorage
   useEffect(() => {
     window.clearTimeout(persistTimerRef.current);
-    const delay = streaming ? 600 : 120;
+    const delay = streaming ? 700 : 120;
     persistTimerRef.current = window.setTimeout(() => {
-      try {
-        window.sessionStorage.setItem(SESSION_KEY, JSON.stringify(entries.slice(-40)));
-      } catch {
-        // ignore
-      }
+      savePersistedSessions(sessions, activeSessionId);
     }, delay);
-  }, [entries, streaming]);
+  }, [sessions, activeSessionId, streaming]);
 
   // 当页面或焦点标的变化且已有对话历史时，插入上下文切换分隔线
   useEffect(() => {
     const nextCtx = `${pageContext}|${focusSymbol}`;
     if (prevCtxRef.current === nextCtx) return;
     prevCtxRef.current = nextCtx;
-    setEntries((prev) => {
+    updateSessionEntries((prev) => {
       const hasMessages = prev.some((e) => e.kind === "message");
       if (!hasMessages) return prev;
       const label = `上下文已切换至 · ${pageContext}${focusSymbol ? ` · ${focusSymbol}` : ""}`;
@@ -308,12 +548,12 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
       }
       return [...prev, { kind: "divider", label }];
     });
-  }, [pageContext, focusSymbol]);
+  }, [pageContext, focusSymbol, updateSessionEntries]);
 
-  // 仅当用户原本贴近底部时自动跟随滚动，允许流式输出期间向上回看历史消息不被强拉
+  // 仅当用户贴近底部时自动跟随滚动，允许流式期间自由回看历史
   useEffect(() => {
     const el = listRef.current;
-    if (el && stickToBottomRef.current) {
+    if (el && open && stickToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
     }
   }, [entries, open]);
@@ -323,7 +563,7 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(112, Math.max(32, el.scrollHeight))}px`;
+    el.style.height = `${Math.min(120, Math.max(32, el.scrollHeight))}px`;
   }, [input, open]);
 
   const quickQuestions = useMemo(
@@ -331,176 +571,773 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
     [pageContext]
   );
 
-  const sendQuestionRef = useRef<(rawQ: string) => Promise<void>>(async () => {});
+  const runCopilotStream = useCallback(
+    async ({
+      question,
+      history,
+      assistantId,
+      sessionId,
+      continueFrom,
+      cachedToolContext,
+    }: {
+      question: string;
+      history: CopilotHistoryItem[];
+      assistantId: string;
+      sessionId: string;
+      continueFrom?: string;
+      cachedToolContext?: Array<{ tool: string; label?: string; summary?: string }>;
+    }) => {
+      abortRef.current?.abort();
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
 
-  // 响应外部跨组件发起的「一键问 AI」（命令面板直达 / 右键诊股 / 速览浮窗 AI 诊股）
-  useEffect(() => {
-    if (!open || !pendingPrompt || streaming) return;
-    const prompt = consumePendingPrompt();
-    if (prompt) {
-      void sendQuestionRef.current(prompt);
-    }
-  }, [open, pendingPrompt, streaming, consumePendingPrompt]);
+      const runId = makeId("run");
+      activeRunIdRef.current = runId;
+      activeAssistantIdRef.current = assistantId;
+      runStartedAtRef.current = Date.now();
+      setLiveElapsedMs(0);
+      setLiveStatusMessage(continueFrom ? "正在续写剩余分析…" : "正在连接 AI 引擎…");
+      setStreaming(true);
 
-  if (!open) return null;
+      const liveCtx = collectLivePageState(
+        queryClient,
+        location.pathname,
+        pageContext,
+        focusSymbol,
+        { route: copilotRoute, extras: copilotExtras }
+      );
 
-  const sendQuestion = async (rawQ: string) => {
-    const q = rawQ.trim();
-    if (!q || streaming) return;
+      const updateAssistant = (
+        updater: (
+          msg: Extract<CopilotEntry, { kind: "message" }>
+        ) => Extract<CopilotEntry, { kind: "message" }>
+      ) => {
+        updateSessionEntries((prev) => {
+          const idx = prev.findIndex(
+            (e) => e.kind === "message" && e.role === "assistant" && e.id === assistantId
+          );
+          if (idx < 0) return prev;
+          const target = prev[idx];
+          if (target.kind !== "message") return prev;
+          const next = [...prev];
+          next[idx] = updater(target);
+          return next;
+        }, sessionId);
+      };
 
-    abortRef.current?.abort();
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
+      try {
+        await streamCopilotChat(
+          {
+            question: question.slice(0, 1950),
+            page_context: pageContext,
+            focus_symbol: liveCtx.focusSymbol,
+            tier,
+            history,
+            page_state: liveCtx.pageState,
+            enable_tools: enableTools,
+            run_id: runId,
+            continue_from: continueFrom ? continueFrom.slice(-7200) : undefined,
+            cached_tool_context: cachedToolContext?.length ? cachedToolContext : undefined,
+          },
+          {
+            onMeta: (meta) => {
+              if (meta.run_id) activeRunIdRef.current = meta.run_id;
+              updateAssistant((last) => ({
+                ...last,
+                model: meta.model,
+              }));
+            },
+            onStatus: (ev) => {
+              if (ev.message) setLiveStatusMessage(ev.message);
+              updateAssistant((last) => ({
+                ...last,
+                statusMessage: ev.message,
+              }));
+            },
+            onReasoning: (chunk) => {
+              setLiveStatusMessage("模型深度思考中…");
+              updateAssistant((last) => ({
+                ...last,
+                reasoning: (last.reasoning || "") + chunk,
+                statusMessage: "模型深度思考中…",
+              }));
+            },
+            onSteerApplied: (message) => {
+              setLiveStatusMessage("已吸收实时补充指令，继续推演…");
+              updateAssistant((last) => {
+                const prevSteers = last.steers || [];
+                let matched = false;
+                const nextSteers: CopilotSteerNote[] = prevSteers.map((st) => {
+                  if (!matched && st.status === "pending" && st.message === message) {
+                    matched = true;
+                    return { ...st, status: "applied" };
+                  }
+                  return st;
+                });
+                if (!matched) {
+                  nextSteers.push({
+                    id: makeId("steer"),
+                    message,
+                    status: "applied",
+                    createdAt: Date.now(),
+                  });
+                }
+                return { ...last, steers: nextSteers };
+              });
+            },
+            onToolStart: (ev) => {
+              setLiveStatusMessage(`正在调取：${ev.label}…`);
+              updateAssistant((last) => ({
+                ...last,
+                statusMessage: `正在调取：${ev.label}…`,
+                toolTraces: [
+                  ...(last.toolTraces || []),
+                  {
+                    call_id: ev.call_id,
+                    tool: ev.tool,
+                    label: ev.label,
+                    arguments: ev.arguments,
+                    status: "running",
+                  },
+                ],
+              }));
+            },
+            onToolResult: (ev) => {
+              updateAssistant((last) => {
+                const prevTraces = last.toolTraces || [];
+                const idx = prevTraces.findIndex((t) => t.call_id === ev.call_id);
+                const updatedTrace: CopilotToolTrace = {
+                  call_id: ev.call_id,
+                  tool: ev.tool,
+                  label: ev.label,
+                  arguments: idx >= 0 ? prevTraces[idx].arguments : undefined,
+                  status: ev.ok ? "done" : "error",
+                  duration_ms: ev.duration_ms,
+                  summary: ev.summary,
+                  error: ev.error,
+                };
+                const nextTraces =
+                  idx >= 0
+                    ? [...prevTraces.slice(0, idx), updatedTrace, ...prevTraces.slice(idx + 1)]
+                    : [...prevTraces, updatedTrace];
+                return { ...last, toolTraces: nextTraces };
+              });
+            },
+            onProposalCard: (card) => {
+              updateAssistant((last) => {
+                const prevCards = last.proposalCards || [];
+                if (prevCards.some((c) => c.proposal_id === card.proposal_id)) return last;
+                return { ...last, proposalCards: [...prevCards, card] };
+              });
+            },
+            onActionCard: (card) => {
+              updateAssistant((last) => {
+                const prevCards = last.actionCards || [];
+                if (prevCards.some((c) => c.card_id === card.card_id)) return last;
+                return { ...last, actionCards: [...prevCards, card] };
+              });
+            },
+            onDelta: (chunk) => {
+              setLiveStatusMessage("正在生成分析结论…");
+              updateAssistant((last) => ({
+                ...last,
+                content: last.content + chunk,
+                statusMessage: undefined,
+              }));
+            },
+            onDone: (info) => {
+              if (abortRef.current !== ctrl) return;
+              const elapsed =
+                runStartedAtRef.current > 0 ? Date.now() - runStartedAtRef.current : 0;
+              const stopped = Boolean(info?.stopped);
+              if (stopped) {
+                finalizeRunningTraces("已停止", "stopped", assistantId, sessionId);
+              }
+              updateAssistant((last) => ({
+                ...last,
+                mode: info?.mode || last.mode,
+                status: stopped ? "stopped" : "done",
+                finishReason: info?.finish_reason || (stopped ? "stopped" : "stop"),
+                statusMessage: undefined,
+                elapsedMs: (last.elapsedMs || 0) + elapsed,
+              }));
+              activeRunIdRef.current = null;
+              activeAssistantIdRef.current = null;
+              setLiveStatusMessage("");
+              setStreaming(false);
+            },
+            onError: (msg) => {
+              if (abortRef.current !== ctrl) return;
+              const elapsed =
+                runStartedAtRef.current > 0 ? Date.now() - runStartedAtRef.current : 0;
+              finalizeRunningTraces("连接中断", "error", assistantId, sessionId);
+              updateAssistant((last) => ({
+                ...last,
+                status: "error",
+                errorMessage: msg,
+                statusMessage: undefined,
+                elapsedMs: (last.elapsedMs || 0) + elapsed,
+              }));
+              if (queueRef.current.length > 0) {
+                setQueuePaused(true);
+              }
+              activeRunIdRef.current = null;
+              activeAssistantIdRef.current = null;
+              setLiveStatusMessage("");
+              setStreaming(false);
+            },
+          },
+          ctrl.signal
+        );
+      } catch (err) {
+        if (abortRef.current !== ctrl) return;
+        if ((err as Error).name !== "AbortError") {
+          const msg = (err as Error).message || "流式连接异常中断";
+          finalizeRunningTraces("连接中断", "error", assistantId, sessionId);
+          updateAssistant((last) => ({
+            ...last,
+            status: "error",
+            errorMessage: msg,
+            statusMessage: undefined,
+          }));
+          activeRunIdRef.current = null;
+          activeAssistantIdRef.current = null;
+          setLiveStatusMessage("");
+          setStreaming(false);
+        }
+      }
+    },
+    [
+      queryClient,
+      location.pathname,
+      pageContext,
+      focusSymbol,
+      copilotRoute,
+      copilotExtras,
+      tier,
+      enableTools,
+      updateSessionEntries,
+      finalizeRunningTraces,
+    ]
+  );
 
-    // 采集最近 10 条历史对话供后端多轮记忆
-    const history: CopilotHistoryItem[] = entries
+  const stopGeneration = useCallback(
+    (opts?: { keepQueue?: boolean }) => {
+      const keepQueue = opts?.keepQueue ?? true;
+      const rid = activeRunIdRef.current;
+      const asstId = activeAssistantIdRef.current;
+      const sid = activeSessionIdRef.current;
+      const elapsed = runStartedAtRef.current > 0 ? Date.now() - runStartedAtRef.current : 0;
+
+      if (rid) {
+        void api.stopCopilotRun(rid).catch(() => {});
+      }
+      abortRef.current?.abort();
+      abortRef.current = null;
+
+      if (asstId) {
+        finalizeRunningTraces("已手动停止", "stopped", asstId, sid);
+        updateSessionEntries((prev) => {
+          const idx = prev.findIndex(
+            (e) => e.kind === "message" && e.role === "assistant" && e.id === asstId
+          );
+          if (idx < 0) return prev;
+          const target = prev[idx];
+          if (target.kind !== "message") return prev;
+          const next = [...prev];
+          next[idx] = {
+            ...target,
+            status: "stopped",
+            finishReason: "stopped",
+            statusMessage: undefined,
+            elapsedMs: (target.elapsedMs || 0) + elapsed,
+          };
+          return next;
+        }, sid);
+      }
+
+      if (!keepQueue) {
+        setQueue([]);
+        setQueuePaused(false);
+      } else if (queueRef.current.length > 0) {
+        setQueuePaused(true);
+      }
+
+      activeRunIdRef.current = null;
+      activeAssistantIdRef.current = null;
+      setLiveStatusMessage("");
+      setStreaming(false);
+    },
+    [finalizeRunningTraces, updateSessionEntries]
+  );
+
+  const buildHistoryBeforeIndex = (list: CopilotEntry[], exclusiveIndex: number): CopilotHistoryItem[] =>
+    list
+      .slice(0, exclusiveIndex)
       .filter(
         (e): e is Extract<CopilotEntry, { kind: "message" }> =>
           e.kind === "message" && Boolean(e.content.trim())
       )
       .slice(-10)
-      .map((m) => ({ role: m.role, content: m.content }));
+      .map((m) => ({ role: m.role, content: compactHistoryContent(m.content) }));
 
-    // 实时采集当前页面路由、焦点证券及活跃 React Query 视图参数
-    const liveCtx = collectLivePageState(
-      queryClient,
-      location.pathname,
-      pageContext,
-      focusSymbol,
-      { route: copilotRoute, extras: copilotExtras }
-    );
+  const sendQuestion = useCallback(
+    async (rawQ: string) => {
+      const q = rawQ.trim();
+      if (!q || streamingRef.current) return;
 
-    const assistantId = `asst-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    activeAssistantIdRef.current = assistantId;
+      const sid = activeSessionIdRef.current;
+      const currentEntries = entriesRef.current;
+      const history = buildHistoryBeforeIndex(currentEntries, currentEntries.length);
 
-    setInput("");
-    setStreaming(true);
-    setEntries((prev) => [
-      ...prev,
-      { kind: "message", role: "user", content: q },
-      { kind: "message", id: assistantId, role: "assistant", content: "", prompt: q, toolTraces: [] },
-    ]);
+      const userId = makeId("usr");
+      const assistantId = makeId("asst");
+      stickToBottomRef.current = true;
+      setInput("");
 
-    const updateLastAssistant = (
-      updater: (msg: Extract<CopilotEntry, { kind: "message" }>) => Extract<CopilotEntry, { kind: "message" }>
-    ) => {
-      setEntries((prev) => {
+      updateSessionEntries(
+        (prev) => [
+          ...prev,
+          { kind: "message", id: userId, role: "user", content: q, createdAt: Date.now() },
+          {
+            kind: "message",
+            id: assistantId,
+            role: "assistant",
+            content: "",
+            prompt: q,
+            status: "streaming",
+            statusMessage: "正在分析意图与规划数据调用…",
+            toolTraces: [],
+            steers: [],
+            createdAt: Date.now(),
+          },
+        ],
+        sid
+      );
+
+      await runCopilotStream({
+        question: q,
+        history,
+        assistantId,
+        sessionId: sid,
+      });
+    },
+    [runCopilotStream, updateSessionEntries]
+  );
+
+  const sendQuestionRef = useRef(sendQuestion);
+  sendQuestionRef.current = sendQuestion;
+
+  // 实时插话（Codex 风格：在当前运行中直接注入补充/纠偏内容；若恰好收尾则自动转入下一轮不丢失）
+  const steerActiveRun = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      if (!text) return;
+
+      if (!streamingRef.current) {
+        await sendQuestionRef.current(text);
+        return;
+      }
+
+      setInput("");
+      const runId = activeRunIdRef.current;
+      const asstId = activeAssistantIdRef.current;
+      const sid = activeSessionIdRef.current;
+
+      if (!runId || !asstId) {
+        setQueuePaused(false);
+        setQueue((prev) => [{ id: makeId("q"), text, createdAt: Date.now() }, ...prev]);
+        return;
+      }
+
+      const steerId = makeId("steer");
+      updateSessionEntries((prev) => {
         const idx = prev.findIndex(
-          (e) => e.kind === "message" && e.role === "assistant" && e.id === assistantId
+          (e) => e.kind === "message" && e.role === "assistant" && e.id === asstId
         );
         if (idx < 0) return prev;
         const target = prev[idx];
         if (target.kind !== "message") return prev;
         const next = [...prev];
-        next[idx] = updater(target);
+        next[idx] = {
+          ...target,
+          steers: [
+            ...(target.steers || []),
+            { id: steerId, message: text, status: "pending", createdAt: Date.now() },
+          ],
+        };
         return next;
-      });
-    };
+      }, sid);
 
-    try {
-      await streamCopilotChat(
-        {
-          question: q,
-          page_context: pageContext,
-          focus_symbol: liveCtx.focusSymbol,
-          tier,
-          history,
-          page_state: liveCtx.pageState,
-          enable_tools: true,
-        },
-        {
-          onMeta: (meta) => {
-            updateLastAssistant((last) => ({
-              ...last,
-              model: meta.model,
-            }));
-          },
-          onToolStart: (ev) => {
-            updateLastAssistant((last) => ({
-              ...last,
-              toolTraces: [
-                ...(last.toolTraces || []),
-                {
-                  call_id: ev.call_id,
-                  tool: ev.tool,
-                  label: ev.label,
-                  arguments: ev.arguments,
-                  status: "running",
-                },
-              ],
-            }));
-          },
-          onToolResult: (ev) => {
-            updateLastAssistant((last) => {
-              const prevTraces = last.toolTraces || [];
-              const idx = prevTraces.findIndex((t) => t.call_id === ev.call_id);
-              const updatedTrace: CopilotToolTrace = {
-                call_id: ev.call_id,
-                tool: ev.tool,
-                label: ev.label,
-                arguments: idx >= 0 ? prevTraces[idx].arguments : undefined,
-                status: ev.ok ? "done" : "error",
-                duration_ms: ev.duration_ms,
-                summary: ev.summary,
-                error: ev.error,
-              };
-              const nextTraces =
-                idx >= 0
-                  ? [...prevTraces.slice(0, idx), updatedTrace, ...prevTraces.slice(idx + 1)]
-                  : [...prevTraces, updatedTrace];
-              return { ...last, toolTraces: nextTraces };
-            });
-          },
-          onProposalCard: (card) => {
-            updateLastAssistant((last) => {
-              const prevCards = last.proposalCards || [];
-              if (prevCards.some((c) => c.proposal_id === card.proposal_id)) return last;
-              return { ...last, proposalCards: [...prevCards, card] };
-            });
-          },
-          onActionCard: (card) => {
-            updateLastAssistant((last) => {
-              const prevCards = last.actionCards || [];
-              if (prevCards.some((c) => c.card_id === card.card_id)) return last;
-              return { ...last, actionCards: [...prevCards, card] };
-            });
-          },
-          onDelta: (chunk) => {
-            updateLastAssistant((last) => ({
-              ...last,
-              content: last.content + chunk,
-            }));
-          },
-          onDone: (info) => {
-            if (abortRef.current !== ctrl) return;
-            if (info?.mode) {
-              updateLastAssistant((last) => ({ ...last, mode: info.mode }));
-            }
-            activeAssistantIdRef.current = null;
-            setStreaming(false);
-          },
-          onError: (msg) => {
-            if (abortRef.current !== ctrl) return;
-            finalizeRunningTraces("连接中断", assistantId);
-            updateLastAssistant((last) => ({
-              ...last,
-              content: last.content ? `${last.content}\n\n> 请求中断：${msg}` : `请求中断：${msg}`,
-            }));
-            activeAssistantIdRef.current = null;
-            setStreaming(false);
-          },
-        },
-        ctrl.signal
+      try {
+        const res = await api.steerCopilotRun(runId, text);
+        if (res.accepted) {
+          toast.ok("已实时提交补充指令，将在下一阶段生效", { durationMs: 2200 });
+          return;
+        }
+      } catch {
+        // 回退至队列确保消息不丢失
+      }
+
+      // 若原运行刚刚结束未能注入，移除 pending 标记并立即作为下一轮执行
+      updateSessionEntries((prev) => {
+        const idx = prev.findIndex(
+          (e) => e.kind === "message" && e.role === "assistant" && e.id === asstId
+        );
+        if (idx < 0) return prev;
+        const target = prev[idx];
+        if (target.kind !== "message") return prev;
+        const next = [...prev];
+        next[idx] = {
+          ...target,
+          steers: (target.steers || []).filter((s) => s.id !== steerId),
+        };
+        return next;
+      }, sid);
+
+      if (!streamingRef.current) {
+        await sendQuestionRef.current(text);
+      } else {
+        setQueuePaused(false);
+        setQueue((prev) => [{ id: makeId("q"), text, createdAt: Date.now() }, ...prev]);
+      }
+    },
+    [updateSessionEntries]
+  );
+
+  const enqueueMessage = useCallback((rawText: string) => {
+    const text = rawText.trim();
+    if (!text) return;
+    setInput("");
+    if (!streamingRef.current) {
+      void sendQuestionRef.current(text);
+      return;
+    }
+    setQueuePaused(false);
+    setQueue((prev) => [...prev, { id: makeId("q"), text, createdAt: Date.now() }]);
+    toast.ok("已加入待发送队列，当前轮完成后自动执行", { durationMs: 2000 });
+  }, []);
+
+  const promoteQueueItem = useCallback(
+    (queueId: string) => {
+      const target = queueRef.current.find((q) => q.id === queueId);
+      if (!target) return;
+      setQueue((prev) => prev.filter((q) => q.id !== queueId));
+      void steerActiveRun(target.text);
+    },
+    [steerActiveRun]
+  );
+
+  const editQueueItem = useCallback((queueId: string) => {
+    const target = queueRef.current.find((q) => q.id === queueId);
+    if (!target) return;
+    setQueue((prev) => prev.filter((q) => q.id !== queueId));
+    setInput(target.text);
+    textareaRef.current?.focus();
+  }, []);
+
+  const removeQueueItem = useCallback((queueId: string) => {
+    setQueue((prev) => prev.filter((q) => q.id !== queueId));
+  }, []);
+
+  const clearQueue = useCallback(() => {
+    setQueue([]);
+    setQueuePaused(false);
+  }, []);
+
+  const resumeQueue = useCallback(() => {
+    setQueuePaused(false);
+  }, []);
+
+  // 自动消费待发送队列（仅在非流式且未暂停时弹出首项执行）
+  useEffect(() => {
+    if (streaming || queuePaused || queue.length === 0) return;
+    const [nextItem, ...rest] = queue;
+    setQueue(rest);
+    void sendQuestionRef.current(nextItem.text);
+  }, [streaming, queuePaused, queue]);
+
+  // 续写被停止、中断或长度截断的助手回复（复用已拉取工具摘要，原气泡无缝续写）
+  const continueMessage = useCallback(
+    async (assistantId: string) => {
+      if (streamingRef.current) return;
+      const sid = activeSessionIdRef.current;
+      const list = entriesRef.current;
+      const idx = list.findIndex(
+        (e) => e.kind === "message" && e.role === "assistant" && e.id === assistantId
       );
-    } catch (err) {
-      if (abortRef.current !== ctrl) return;
-      if ((err as Error).name !== "AbortError") {
-        activeAssistantIdRef.current = null;
-        setStreaming(false);
+      if (idx < 0) return;
+      const target = list[idx];
+      if (target.kind !== "message") return;
+
+      // 查找对应的用户提问及其之前的历史记录
+      let promptIdx = idx;
+      let question = (target.prompt || "").trim();
+      for (let i = idx - 1; i >= 0; i--) {
+        const prev = list[i];
+        if (prev.kind === "message" && prev.role === "user") {
+          promptIdx = i;
+          if (!question) question = prev.content.trim();
+          break;
+        }
+      }
+      if (!question) return;
+
+      const history = buildHistoryBeforeIndex(list, promptIdx);
+      const cachedToolContext = (target.toolTraces || [])
+        .filter((tr) => tr.status === "done")
+        .map((tr) => ({
+          tool: tr.tool,
+          label: tr.label,
+          summary: tr.summary || "",
+        }));
+      const continueFrom = target.content.trim();
+
+      stickToBottomRef.current = true;
+      updateSessionEntries((prev) => {
+        const next = [...prev];
+        const cur = next[idx];
+        if (!cur || cur.kind !== "message") return prev;
+        next[idx] = {
+          ...cur,
+          status: "streaming",
+          errorMessage: undefined,
+          finishReason: undefined,
+          statusMessage: continueFrom ? "正在紧接断点续写分析…" : "正在继续执行分析…",
+        };
+        return next;
+      }, sid);
+
+      await runCopilotStream({
+        question,
+        history,
+        assistantId,
+        sessionId: sid,
+        continueFrom: continueFrom || undefined,
+        cachedToolContext,
+      });
+    },
+    [runCopilotStream, updateSessionEntries]
+  );
+
+  // 重新生成指定助手回复（截断该条之后的历史，干净重跑）
+  const regenerateMessage = useCallback(
+    async (assistantId: string) => {
+      if (streamingRef.current) return;
+      const sid = activeSessionIdRef.current;
+      const list = entriesRef.current;
+      const idx = list.findIndex(
+        (e) => e.kind === "message" && e.role === "assistant" && e.id === assistantId
+      );
+      if (idx < 0) return;
+      const target = list[idx];
+      if (target.kind !== "message") return;
+
+      let promptIdx = idx;
+      let question = (target.prompt || "").trim();
+      for (let i = idx - 1; i >= 0; i--) {
+        const prev = list[i];
+        if (prev.kind === "message" && prev.role === "user") {
+          promptIdx = i;
+          if (!question) question = prev.content.trim();
+          break;
+        }
+      }
+      if (!question) return;
+
+      const history = buildHistoryBeforeIndex(list, promptIdx);
+      const newAsstId = makeId("asst");
+      stickToBottomRef.current = true;
+
+      updateSessionEntries(
+        (prev) => [
+          ...prev.slice(0, idx),
+          {
+            kind: "message",
+            id: newAsstId,
+            role: "assistant",
+            content: "",
+            prompt: question,
+            status: "streaming",
+            statusMessage: "正在重新生成分析…",
+            toolTraces: [],
+            steers: [],
+            createdAt: Date.now(),
+          },
+        ],
+        sid
+      );
+
+      await runCopilotStream({
+        question,
+        history,
+        assistantId: newAsstId,
+        sessionId: sid,
+      });
+    },
+    [runCopilotStream, updateSessionEntries]
+  );
+
+  // 编辑任意一条用户消息并从该节点重新分叉生成
+  const editAndResendUserMessage = useCallback(
+    async (entryIndex: number, newText: string) => {
+      const q = newText.trim();
+      if (!q || streamingRef.current) return;
+      const sid = activeSessionIdRef.current;
+      const list = entriesRef.current;
+      if (entryIndex < 0 || entryIndex >= list.length) return;
+
+      const history = buildHistoryBeforeIndex(list, entryIndex);
+      const userId = makeId("usr");
+      const assistantId = makeId("asst");
+      stickToBottomRef.current = true;
+
+      updateSessionEntries(
+        (prev) => [
+          ...prev.slice(0, entryIndex),
+          { kind: "message", id: userId, role: "user", content: q, createdAt: Date.now() },
+          {
+            kind: "message",
+            id: assistantId,
+            role: "assistant",
+            content: "",
+            prompt: q,
+            status: "streaming",
+            statusMessage: "正在按新问题重新分析…",
+            toolTraces: [],
+            steers: [],
+            createdAt: Date.now(),
+          },
+        ],
+        sid
+      );
+
+      await runCopilotStream({
+        question: q,
+        history,
+        assistantId,
+        sessionId: sid,
+      });
+    },
+    [runCopilotStream, updateSessionEntries]
+  );
+
+  const deleteEntryAt = useCallback(
+    (entryIndex: number) => {
+      if (streamingRef.current) return;
+      updateSessionEntries((prev) => prev.filter((_, i) => i !== entryIndex));
+    },
+    [updateSessionEntries]
+  );
+
+  // 多会话管理
+  const createNewSession = useCallback(() => {
+    if (streamingRef.current) {
+      stopGeneration({ keepQueue: false });
+    }
+    const fresh = createEmptySession(pageContext, focusSymbol);
+    setSessions((prev) => [fresh, ...prev].slice(0, MAX_SESSIONS));
+    setActiveSessionId(fresh.id);
+    setQueue([]);
+    setQueuePaused(false);
+    setInput("");
+  }, [pageContext, focusSymbol, stopGeneration]);
+
+  const switchSession = useCallback(
+    (targetId: string) => {
+      if (targetId === activeSessionIdRef.current) return;
+      if (streamingRef.current) {
+        stopGeneration({ keepQueue: false });
+      }
+      setActiveSessionId(targetId);
+      setQueue([]);
+      setQueuePaused(false);
+    },
+    [stopGeneration]
+  );
+
+  const deleteSession = useCallback(
+    (targetId: string) => {
+      if (targetId === activeSessionIdRef.current && streamingRef.current) {
+        stopGeneration({ keepQueue: false });
+      }
+      setSessions((prev) => {
+        const remaining = prev.filter((s) => s.id !== targetId);
+        if (remaining.length === 0) {
+          const fresh = createEmptySession(pageContext, focusSymbol);
+          setActiveSessionId(fresh.id);
+          return [fresh];
+        }
+        if (targetId === activeSessionIdRef.current) {
+          setActiveSessionId(remaining[0].id);
+        }
+        return remaining;
+      });
+    },
+    [pageContext, focusSymbol, stopGeneration]
+  );
+
+  const clearCurrentSession = useCallback(() => {
+    if (streamingRef.current) {
+      stopGeneration({ keepQueue: false });
+    }
+    setEntries([]);
+    setQueue([]);
+    setQueuePaused(false);
+  }, [setEntries, stopGeneration]);
+
+  const exportCurrentSessionMarkdown = useCallback(() => {
+    const msgs = entriesRef.current.filter(
+      (e): e is Extract<CopilotEntry, { kind: "message" }> => e.kind === "message"
+    );
+    if (msgs.length === 0) {
+      toast.info("当前会话暂无可导出的内容");
+      return;
+    }
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
+    const lines: string[] = [
+      `# AlphaPulse AI 投研对话记录`,
+      `- 导出时间：${now.toLocaleString("zh-CN")}`,
+      `- 页面上下文：${pageContext}${focusSymbol ? ` · ${focusSymbol}` : ""}`,
+      "",
+    ];
+    for (const m of msgs) {
+      if (m.role === "user") {
+        lines.push(`## 用户提问`, "", m.content, "");
+      } else {
+        const toolCount = (m.toolTraces || []).filter((t) => t.status === "done").length;
+        lines.push(
+          `## AI 助手回复${toolCount > 0 ? `（调用 ${toolCount} 项真实数据）` : ""}`,
+          "",
+          m.content || "（无正文）",
+          ""
+        );
       }
     }
-  };
-  sendQuestionRef.current = sendQuestion;
+    const blob = new Blob([lines.join("\n")], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `alphapulse-ai-${stamp}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast.ok("已导出 Markdown 投研记录");
+  }, [pageContext, focusSymbol]);
+
+  // 响应外部跨组件发起的「一键问 AI」（空闲时立即执行，运行中自动加入队列不丢失）
+  useEffect(() => {
+    if (!open || !pendingPrompt) return;
+    const prompt = consumePendingPrompt();
+    if (!prompt) return;
+    if (streamingRef.current) {
+      setQueuePaused(false);
+      setQueue((prev) => [...prev, { id: makeId("q"), text: prompt, createdAt: Date.now() }]);
+      toast.ok("当前任务运行中，已将提问加入待发送队列", { durationMs: 2200 });
+    } else {
+      void sendQuestionRef.current(prompt);
+    }
+  }, [open, pendingPrompt, consumePendingPrompt]);
 
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -526,11 +1363,101 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
     window.addEventListener("mouseup", cleanup);
   };
 
+  // 计算最新助手消息是否可一键继续（已停止 / 连接中断 / 长度截断 / 空正文）
+  const lastAssistantMeta = useMemo(() => {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (e.kind === "message" && e.role === "assistant" && e.id) {
+        const isTruncated = e.finishReason === "length";
+        const isStopped = e.status === "stopped";
+        const isError = e.status === "error";
+        const isEmptyDone = e.status !== "streaming" && !e.content.trim();
+        const canContinue = isStopped || isError || isTruncated || isEmptyDone;
+        let label = "";
+        if (isStopped) label = "已手动停止，可无缝续写或重新生成";
+        else if (isError) label = `连接中断：${e.errorMessage || "请重试或继续"}`;
+        else if (isTruncated) label = "模型触及单次输出上限，内容尚未写完";
+        else if (isEmptyDone) label = "上一轮未输出正文，可点击继续或重试";
+        return { id: e.id, canContinue, label };
+      }
+    }
+    return { id: "", canContinue: false, label: "" };
+  }, [entries]);
+
+  const lastUserPrompt = useMemo(() => {
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (e.kind === "message" && e.role === "user") return e.content;
+    }
+    return "";
+  }, [entries]);
+
+  const pendingSteerCount = useMemo(() => {
+    const asstId = activeAssistantIdRef.current;
+    if (!streaming || !asstId) return 0;
+    const target = entries.find(
+      (e) => e.kind === "message" && e.role === "assistant" && e.id === asstId
+    );
+    if (!target || target.kind !== "message") return 0;
+    return (target.steers || []).filter((s) => s.status === "pending").length;
+  }, [entries, streaming]);
+
   const hasAnyMessage = entries.some((e) => e.kind === "message");
-  return { onClose, pageContext, focusSymbol, width, navigate, queryClient, decidingPropId, setDecidingPropId,
-    executingCardIds, executeCopilotActionCard, entries, setEntries, input, setInput, tier,
-    setTier, streaming, setStreaming, abortRef, activeAssistantIdRef, listRef, textareaRef,
-    stickToBottomRef, finalizeRunningTraces, quickQuestions, sendQuestion, startResize,
+
+  return {
+    open,
+    onClose,
+    pageContext,
+    focusSymbol,
+    width,
+    navigate,
+    queryClient,
+    decidingPropId,
+    setDecidingPropId,
+    executingCardIds,
+    executeCopilotActionCard,
+    sessions,
+    activeSessionId,
+    entries,
+    setEntries,
+    input,
+    setInput,
+    tier,
+    setTier,
+    enableTools,
+    setEnableTools,
+    streaming,
+    liveStatusMessage,
+    liveElapsedMs,
+    pendingSteerCount,
+    queue,
+    queuePaused,
+    activeAssistantIdRef,
+    listRef,
+    textareaRef,
+    stickToBottomRef,
+    quickQuestions,
+    sendQuestion,
+    steerActiveRun,
+    enqueueMessage,
+    stopGeneration,
+    continueMessage,
+    regenerateMessage,
+    editAndResendUserMessage,
+    deleteEntryAt,
+    promoteQueueItem,
+    editQueueItem,
+    removeQueueItem,
+    clearQueue,
+    resumeQueue,
+    createNewSession,
+    switchSession,
+    deleteSession,
+    clearCurrentSession,
+    exportCurrentSessionMarkdown,
+    startResize,
     hasAnyMessage,
+    lastAssistantMeta,
+    lastUserPrompt,
   } as const;
 }

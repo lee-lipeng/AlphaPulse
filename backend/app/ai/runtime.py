@@ -401,14 +401,23 @@ class AgentRuntime:
             return response
 
     async def _stream(self, name: str, iterator: AsyncIterator[Any], tier: str) -> AsyncIterator[Any]:
-        # 每次等上游下一项单独计时，不将客户端消费耗时算作模型超时。
+        # 每次等上游下一项单独计时，不将客户端消费耗时算作模型超时；
+        # Copilot 多轮工具结果汇总后首包 TTFT 可能长于逐 token 间隔，为首包提供更宽裕等待窗口。
+        first_chunk = True
         async with self.node(name, "stream"), aclosing(iterator):
             while True:
+                base_timeout = self.timeout(tier)
+                wait_sec = (
+                    max(base_timeout, 75.0)
+                    if (name == "copilot" and first_chunk and base_timeout >= 10.0)
+                    else base_timeout
+                )
                 try:
-                    async with asyncio.timeout(self.timeout(tier)):
+                    async with asyncio.timeout(wait_sec):
                         item = await anext(iterator)
                 except StopAsyncIteration:
                     return
+                first_chunk = False
                 yield item
 
     def stream_chat_round(self, **kwargs: Any) -> AsyncIterator[dict[str, Any]]:

@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.api.sse_utils import safe_json_dumps
+from app.api.sse_utils import safe_json_dumps, sse_stream_with_heartbeat
 from app.container import get_container
 from app.schemas import agents as responses
 
@@ -35,7 +35,7 @@ class CopilotHistoryItem(BaseModel):
     """Copilot 多轮对话历史单条消息。"""
 
     role: Literal["user", "assistant"]
-    content: str = Field(..., max_length=6000)
+    content: str = Field(..., max_length=16000)
 
 
 class CopilotChatRequest(BaseModel):
@@ -48,6 +48,19 @@ class CopilotChatRequest(BaseModel):
     history: list[CopilotHistoryItem] = Field(default_factory=list, max_length=24)
     page_state: dict[str, Any] = Field(default_factory=dict, description="当前页面实时路由/筛选条件/视图状态")
     enable_tools: bool = Field(default=True, description="是否启用全量真实数据 Function Calling 工具集")
+    run_id: str | None = Field(default=None, max_length=64, description="前端会话运行 ID，用于实时插话与服务端停止")
+    continue_from: str | None = Field(default=None, max_length=8000, description="中断或截断时传入已输出正文以无缝续写")
+    cached_tool_context: list[dict[str, Any]] = Field(
+        default_factory=list,
+        max_length=24,
+        description="续写时复用本轮已拉取的真实工具摘要，避免重复拉取",
+    )
+
+
+class CopilotSteerRequest(BaseModel):
+    """向运行中 Copilot 会话注入实时补充/纠偏指令。"""
+
+    message: str = Field(..., min_length=1, max_length=2000)
 
 
 @router.post("/debate/stream")
@@ -109,8 +122,8 @@ async def parse_nl_screen(req: NaturalLanguageScreenRequest) -> dict[str, Any]:
 
 
 @router.post("/copilot/stream")
-async def stream_copilot(req: CopilotChatRequest) -> StreamingResponse:
-    """全局上下文感知 AI Copilot 副驾驶流式问答（支持原生 Function Calling 工具调用轨迹与多轮上下文）。"""
+async def stream_copilot(req: CopilotChatRequest, request: Request) -> StreamingResponse:
+    """全局上下文感知 AI Copilot 副驾驶流式问答（支持原生 Function Calling、思考流、实时插话、续写与 SSE 心跳保活）。"""
     c = get_container()
 
     async def _event_stream() -> AsyncIterator[str]:
@@ -123,13 +136,40 @@ async def stream_copilot(req: CopilotChatRequest) -> StreamingResponse:
                 history=[h.model_dump() for h in req.history],
                 page_state=req.page_state,
                 enable_tools=req.enable_tools,
+                run_id=req.run_id,
+                continue_from=req.continue_from,
+                cached_tool_context=req.cached_tool_context,
             ):
                 yield f"data: {safe_json_dumps(evt)}\n\n"
         except Exception as exc:  # noqa: BLE001
             yield f"data: {safe_json_dumps({'type': 'error', 'message': str(exc)})}\n\n"
+        finally:
+            if req.run_id:
+                c.copilot_service.stop_run(req.run_id)
 
+    hb_sec = c.runtime_config.current.runtime_profiles.sse_heartbeat_seconds
     return StreamingResponse(
-        _event_stream(),
+        sse_stream_with_heartbeat(_event_stream(), request=request, heartbeat_interval=hb_sec),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@router.post(
+    "/copilot/runs/{run_id}/steer",
+    response_model=responses.CopilotSteerResponse,
+    response_model_exclude_unset=True,
+)
+async def steer_copilot_run(run_id: str, req: CopilotSteerRequest) -> dict[str, Any]:
+    """向正在运行的 AI Copilot 会话实时提交补充/纠偏内容。"""
+    return get_container().copilot_service.steer_run(run_id, req.message)
+
+
+@router.post(
+    "/copilot/runs/{run_id}/stop",
+    response_model=responses.CopilotStopResponse,
+    response_model_exclude_unset=True,
+)
+async def stop_copilot_run(run_id: str) -> dict[str, Any]:
+    """主动取消正在运行的 AI Copilot 会话。"""
+    return get_container().copilot_service.stop_run(run_id)

@@ -1,18 +1,48 @@
 /**
- * 全局上下文感知 + 全量数据工具调用 AI 助手右侧停靠栏（非模态挤压布局）：
+ * 全局上下文感知 + 全量数据工具调用 AI 助手右侧停靠栏（Codex 级实时交互工作台）：
  * - 实时采集当前页面路由、焦点标的与 React Query 活跃视图参数，自动传给后端 Function Calling 引擎；
- * - 支持多轮对话历史记忆、模型档位切换（主力 / 快速 / 推理）与实时工具调用轨迹折叠卡片；
- * - 左边缘支持拖拽调节宽度（360px–560px，自动持久化）；会话保存于 sessionStorage。
+ * - 支持实时思考过程折叠展示、工具调用轨迹、运行中即时停止 / 无缝续写 / 实时插话 / 待发送队列；
+ * - 支持多会话本地持久化切换、用户消息编辑重发、Markdown 导出及后台持续运行（收起不中断）；
+ * - 左边缘支持拖拽调节宽度（360px–560px，自动持久化）。
  */
 
-import { Select } from "../ui/FormControls";
-import { CheckCircle2, Copy, Cpu, Database, PanelRight, RefreshCw, RotateCcw, Send, Square, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Copy,
+  Cpu,
+  Database,
+  Download,
+  History,
+  Loader2,
+  PanelRight,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Square,
+  Trash2,
+  X,
+  Zap,
+} from "lucide-react";
 import { api } from "../../lib/api";
 import { useOverlayDismiss } from "../../stores/overlayStack";
 import { toast } from "../../stores/toast";
+import { Select } from "../ui/FormControls";
 import { MarkdownLite } from "../ui/MarkdownLite";
-import { ToolTraceList } from "./CopilotDrawer.state";
-import { useCopilotDrawerState } from "./CopilotDrawer.state";
+import { CopilotComposer } from "./CopilotDrawer.Composer";
+import { ReasoningBlock } from "./CopilotDrawer.ReasoningBlock";
+import { ToolTraceList, useCopilotDrawerState } from "./CopilotDrawer.state";
+
+function formatShortTime(ts: number): string {
+  const diff = Math.max(0, Date.now() - ts);
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}小时前`;
+  return new Date(ts).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" });
+}
 
 export function CopilotDrawer(
   props: Parameters<typeof useCopilotDrawerState>[0] & { onSwitchToWatchlist?: () => void }
@@ -20,25 +50,109 @@ export function CopilotDrawer(
   const { onSwitchToWatchlist, ...stateProps } = props;
   useOverlayDismiss("copilot-drawer", stateProps.open, stateProps.onClose);
   const state = useCopilotDrawerState(stateProps);
-  if (!state) return null;
-  const { onClose, pageContext, focusSymbol, width, navigate, queryClient, decidingPropId, setDecidingPropId,
-    executingCardIds, executeCopilotActionCard, entries, setEntries, input, setInput, tier,
-    setTier, streaming, setStreaming, abortRef, activeAssistantIdRef, listRef, textareaRef,
-    stickToBottomRef, finalizeRunningTraces, quickQuestions, sendQuestion, startResize,
+
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [editingIdx, setEditingIdx] = useState<number | null>(null);
+  const [editingText, setEditingText] = useState("");
+  const historyContainerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!historyOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      const container = historyContainerRef.current;
+      if (container && !container.contains(ev.target as Node)) {
+        setHistoryOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    return () => document.removeEventListener("mousedown", onPointerDown);
+  }, [historyOpen]);
+
+  const {
+    open,
+    onClose,
+    pageContext,
+    focusSymbol,
+    width,
+    navigate,
+    queryClient,
+    decidingPropId,
+    setDecidingPropId,
+    executingCardIds,
+    executeCopilotActionCard,
+    sessions,
+    activeSessionId,
+    entries,
+    input,
+    setInput,
+    tier,
+    setTier,
+    enableTools,
+    setEnableTools,
+    streaming,
+    liveStatusMessage,
+    liveElapsedMs,
+    pendingSteerCount,
+    queue,
+    queuePaused,
+    activeAssistantIdRef,
+    listRef,
+    textareaRef,
+    stickToBottomRef,
+    quickQuestions,
+    sendQuestion,
+    steerActiveRun,
+    enqueueMessage,
+    stopGeneration,
+    continueMessage,
+    regenerateMessage,
+    editAndResendUserMessage,
+    deleteEntryAt,
+    promoteQueueItem,
+    editQueueItem,
+    removeQueueItem,
+    clearQueue,
+    resumeQueue,
+    createNewSession,
+    switchSession,
+    deleteSession,
+    clearCurrentSession,
+    exportCurrentSessionMarkdown,
+    startResize,
     hasAnyMessage,
+    lastAssistantMeta,
+    lastUserPrompt,
   } = state;
 
   return (
     <aside
       aria-label="AI 助手"
+      aria-hidden={!open}
       style={{ width }}
       onKeyDown={(e) => {
         if (e.key === "Escape") {
+          if (historyOpen) {
+            e.stopPropagation();
+            setHistoryOpen(false);
+            return;
+          }
+          if (editingIdx !== null) {
+            e.stopPropagation();
+            setEditingIdx(null);
+            return;
+          }
+          if (streaming) {
+            e.stopPropagation();
+            stopGeneration();
+            return;
+          }
           e.stopPropagation();
           onClose();
         }
       }}
-      className="fey-glass relative my-2.5 mr-2.5 flex h-[calc(100%-20px)] shrink-0 flex-col overflow-hidden rounded-[var(--radius-panel)]"
+      className={`fey-glass relative my-2.5 mr-2.5 h-[calc(100%-20px)] shrink-0 flex-col overflow-hidden rounded-[var(--radius-panel)] ${
+        open ? "flex" : "hidden"
+      }`}
     >
       {/* 左侧宽度拖拽热区 */}
       <div
@@ -49,62 +163,198 @@ export function CopilotDrawer(
         className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize transition-colors hover:bg-accent/40"
       />
 
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-3.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span className="shrink-0 text-base font-semibold text-fg-strong">AI 助手</span>
-          <span className="tag truncate text-2xs text-accent" title={`${pageContext}${focusSymbol ? ` · ${focusSymbol}` : ""}`}>
-            {pageContext}
-            {focusSymbol ? ` · ${focusSymbol}` : ""}
-          </span>
+      {/* 双层紧凑顶栏：主行放标题与窗口操作，副行放档位/数据工具/会话操作，360px 窄宽零拥挤 */}
+      <div ref={historyContainerRef} className="relative shrink-0 border-b border-line">
+        <div className="flex h-10 items-center justify-between gap-2 px-3">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span className="shrink-0 whitespace-nowrap text-base font-semibold text-fg-strong">
+              AI 助手
+            </span>
+            <span
+              className="tag min-w-0 truncate text-2xs text-accent"
+              title={`${pageContext}${focusSymbol ? ` · ${focusSymbol}` : ""}`}
+            >
+              {pageContext}
+              {focusSymbol ? ` · ${focusSymbol}` : ""}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setHistoryOpen((v) => !v)}
+              aria-expanded={historyOpen}
+              className={`rounded-xs p-1 transition-colors ${
+                historyOpen
+                  ? "bg-accent-soft text-accent"
+                  : "text-faint hover:bg-raised hover:text-fg-strong"
+              }`}
+              aria-label="历史会话"
+              title={`历史会话 (${sessions.length})`}
+            >
+              <History className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setHistoryOpen(false);
+                createNewSession();
+              }}
+              className="rounded-xs p-1 text-faint transition-colors hover:bg-raised hover:text-fg-strong"
+              aria-label="新建对话"
+              title="新建对话"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+
+            {onSwitchToWatchlist && (
+              <button
+                type="button"
+                onClick={onSwitchToWatchlist}
+                className="rounded-xs p-1 text-faint transition-colors hover:bg-raised hover:text-accent"
+                aria-label="切换至自选与持仓盯盘窄栏"
+                title="切换至自选与持仓盯盘窄栏 (])"
+              >
+                <PanelRight className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-xs p-1 text-faint transition-colors hover:bg-raised hover:text-fg-strong"
+              aria-label="收起 AI 助手 (Ctrl+J)"
+              title="收起 AI 助手（后台继续运行，Ctrl+J）"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Select
-            aria-label="模型档位"
-            value={tier}
-            disabled={streaming}
-            onChange={(e) => setTier(e.target.value as "default" | "fast" | "reasoning")}
-            className="select select-sm h-6 pr-6 text-2xs text-muted"
-            title="选择 AI 助手推理档位"
-          >
-            <option value="default">主力</option>
-            <option value="fast">快速</option>
-            <option value="reasoning">推理</option>
-          </Select>
-          {hasAnyMessage && (
+
+        <div className="flex h-8 items-center justify-between gap-2 border-t border-line/60 bg-surface/35 px-3">
+          <div className="flex shrink-0 items-center gap-1.5">
+            <Select
+              aria-label="模型档位"
+              value={tier}
+              disabled={streaming}
+              onChange={(e) => setTier(e.target.value as "default" | "fast" | "reasoning")}
+              className="select select-sm h-6 pr-5 text-2xs text-muted"
+              title="选择 AI 助手推理档位"
+            >
+              <option value="default">主力</option>
+              <option value="fast">快速</option>
+              <option value="reasoning">推理</option>
+            </Select>
+
             <button
               type="button"
               disabled={streaming}
-              onClick={() => setEntries([])}
-              className="inline-flex items-center gap-1 text-xs text-faint transition-colors hover:text-fg-strong disabled:opacity-40"
-              title="清空当前对话记录"
+              aria-pressed={enableTools}
+              onClick={() => setEnableTools((v) => !v)}
+              className={`inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-xs border px-2 text-2xs transition-colors disabled:opacity-45 ${
+                enableTools
+                  ? "border-ok/35 bg-ok/10 text-ok"
+                  : "border-line bg-surface text-faint hover:text-fg"
+              }`}
+              title={
+                enableTools
+                  ? "已启用全站真实数据工具（Function Calling），点击可切换为纯对话模式"
+                  : "当前为纯对话模式，点击启用实时数据工具"
+              }
             >
-              <RotateCcw className="h-3 w-3" />
-              清空
+              <Database className="h-3 w-3 shrink-0" />
+              <span>数据工具</span>
             </button>
+          </div>
+
+          {hasAnyMessage && (
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={exportCurrentSessionMarkdown}
+                className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-xs px-1.5 text-2xs text-faint transition-colors hover:bg-raised hover:text-fg-strong"
+                aria-label="导出对话为 Markdown"
+                title="导出对话为 Markdown"
+              >
+                <Download className="h-3 w-3 shrink-0" />
+                <span>导出</span>
+              </button>
+              <button
+                type="button"
+                onClick={clearCurrentSession}
+                className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-xs px-1.5 text-2xs text-faint transition-colors hover:bg-raised hover:text-danger"
+                aria-label="清空当前对话"
+                title="清空当前对话记录"
+              >
+                <RotateCcw className="h-3 w-3 shrink-0" />
+                <span>清空</span>
+              </button>
+            </div>
           )}
-          {onSwitchToWatchlist && (
-            <button
-              type="button"
-              onClick={onSwitchToWatchlist}
-              className="rounded-xs p-1 text-faint transition-colors hover:bg-raised hover:text-accent"
-              aria-label="切换至自选与持仓盯盘窄栏"
-              title="切换至自选与持仓盯盘窄栏 (])"
-            >
-              <PanelRight className="h-3.5 w-3.5" />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-0.5 text-faint transition-colors hover:text-fg-strong"
-            aria-label="收起 AI 助手 (Ctrl+J)"
-            title="收起 AI 助手 (Ctrl+J)"
-          >
-            <X className="h-4 w-4" />
-          </button>
         </div>
+
+        {/* 历史多会话切换浮层 */}
+        {historyOpen && (
+          <div className="overlay-surface absolute top-10 right-2 left-2 z-30 max-h-72 overflow-y-auto p-2 text-xs">
+            <div className="mb-1.5 flex items-center justify-between border-b border-line pb-1.5">
+              <span className="font-semibold text-fg-strong">会话历史（本地保存）</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setHistoryOpen(false);
+                  createNewSession();
+                }}
+                className="inline-flex items-center gap-1 text-2xs font-medium text-accent hover:underline"
+              >
+                <Plus className="h-3 w-3" />
+                新建对话
+              </button>
+            </div>
+            <div className="space-y-1">
+              {sessions.map((sess) => {
+                const isActive = sess.id === activeSessionId;
+                const msgCount = sess.entries.filter((e) => e.kind === "message").length;
+                return (
+                  <div
+                    key={sess.id}
+                    className={`flex items-center justify-between gap-2 rounded-xs border px-2 py-1.5 transition-colors ${
+                      isActive
+                        ? "border-accent/50 bg-accent-soft/60 text-fg-strong"
+                        : "border-transparent bg-canvas/70 text-fg hover:border-line hover:bg-raised"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        switchSession(sess.id);
+                        setHistoryOpen(false);
+                      }}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="truncate font-medium">{sess.title || "新对话"}</div>
+                      <div className="mt-0.5 flex items-center gap-2 text-2xs text-faint">
+                        <span>{sess.pageContext}</span>
+                        <span>{msgCount} 条消息</span>
+                        <span>{formatShortTime(sess.updatedAt)}</span>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteSession(sess.id)}
+                      className="shrink-0 rounded-xs p-1 text-faint transition-colors hover:bg-raised hover:text-danger"
+                      title="删除会话"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
       </div>
 
+      {/* 主消息区 */}
       <div
         ref={listRef}
         onScroll={(e) => {
@@ -122,7 +372,8 @@ export function CopilotDrawer(
               </div>
               <p className="mt-1">
                 当前挂载页面「{pageContext}
-                {focusSymbol ? ` · ${focusSymbol}` : ""}」。可直接询问任意个股（支持中文名/代码）、完整连板天梯与涨跌停池、竞价异动、主力资金、国家队宽基、四源消息面或当前页面全量数据：
+                {focusSymbol ? ` · ${focusSymbol}` : ""}」。运行中支持随时<strong>停止</strong>、
+                <strong>无缝续写</strong>、<strong>实时插话引导</strong>与<strong>多任务排队</strong>，收起抽屉后台持续运行：
               </p>
             </div>
             <div className="space-y-1.5">
@@ -153,215 +404,439 @@ export function CopilotDrawer(
               );
             }
 
+            if (entry.role === "user") {
+              const isEditing = editingIdx === idx;
+              return (
+                <div
+                  key={entry.id || `usr-${idx}`}
+                  className="group ml-6 rounded-sm border border-line-strong bg-raised px-3 py-2 text-base leading-[1.65] text-fg-strong"
+                >
+                  {isEditing ? (
+                    <div className="space-y-2">
+                      <textarea
+                        rows={3}
+                        autoFocus
+                        value={editingText}
+                        onChange={(e) => setEditingText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            const nextText = editingText.trim();
+                            setEditingIdx(null);
+                            if (nextText) void editAndResendUserMessage(idx, nextText);
+                          }
+                        }}
+                        className="input w-full text-sm"
+                      />
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setEditingIdx(null)}
+                          className="btn btn-sm h-6 px-2 text-2xs"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!editingText.trim() || streaming}
+                          onClick={() => {
+                            const nextText = editingText.trim();
+                            setEditingIdx(null);
+                            if (nextText) void editAndResendUserMessage(idx, nextText);
+                          }}
+                          className="btn btn-primary btn-sm h-6 px-2 text-2xs"
+                        >
+                          保存并重发
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="whitespace-pre-wrap">{entry.content}</div>
+                      <div className="mt-1 flex items-center justify-end gap-2 text-2xs text-faint opacity-0 transition-opacity group-hover:opacity-100">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard
+                              ?.writeText(entry.content)
+                              .then(() => toast.ok("已复制提问", { durationMs: 1800 }))
+                              .catch(() => toast.error("复制失败"));
+                          }}
+                          className="inline-flex items-center gap-0.5 hover:text-fg-strong"
+                        >
+                          <Copy className="h-2.5 w-2.5" />
+                          复制
+                        </button>
+                        {!streaming && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingIdx(idx);
+                                setEditingText(entry.content);
+                              }}
+                              className="inline-flex items-center gap-0.5 hover:text-accent"
+                            >
+                              <Pencil className="h-2.5 w-2.5" />
+                              编辑重发
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => deleteEntryAt(idx)}
+                              className="inline-flex items-center gap-0.5 hover:text-danger"
+                            >
+                              <Trash2 className="h-2.5 w-2.5" />
+                              删除
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            }
+
             const isStreamingHere =
               streaming &&
-              entry.role === "assistant" &&
               (activeAssistantIdRef.current
                 ? entry.id === activeAssistantIdRef.current
                 : idx === entries.length - 1);
             const traces = entry.toolTraces || [];
+            const steers = entry.steers || [];
+            const hasContent = Boolean(entry.content.trim());
+            const isStopped = entry.status === "stopped";
+            const isError = entry.status === "error";
+            const isTruncated = entry.finishReason === "length";
+            const needsRecovery = !isStreamingHere && (isStopped || isError || isTruncated || !hasContent);
+            const okToolCount = traces.filter((t) => t.status === "done").length;
 
             return (
               <div
-                key={`msg-${idx}`}
-                className={`group rounded-sm border px-3 py-2.5 text-base leading-[1.7] ${
-                  entry.role === "user"
-                    ? "ml-6 border-line-strong bg-raised text-fg-strong"
-                    : "border-line bg-canvas text-fg"
-                }`}
+                key={entry.id || `asst-${idx}`}
+                className="group rounded-sm border border-line bg-canvas px-3 py-2.5 text-base leading-[1.7] text-fg"
               >
-                {entry.role === "user" ? (
-                  <div className="whitespace-pre-wrap">{entry.content}</div>
-                ) : (
+                {traces.length > 0 && <ToolTraceList traces={traces} />}
+
+                {entry.reasoning && (
+                  <ReasoningBlock
+                    reasoning={entry.reasoning}
+                    isThinking={isStreamingHere}
+                    hasContent={hasContent}
+                  />
+                )}
+
+                {/* 本轮实时插话记录标签 */}
+                {steers.length > 0 && (
+                  <div className="mb-2 space-y-1">
+                    {steers.map((st) => (
+                      <div
+                        key={st.id}
+                        className="flex items-center justify-between gap-2 rounded-xs border border-accent/30 bg-accent-soft/45 px-2 py-1 text-2xs"
+                      >
+                        <span className="inline-flex min-w-0 items-center gap-1 text-fg">
+                          <Zap className="h-3 w-3 shrink-0 text-accent" />
+                          <span className="truncate" title={st.message}>
+                            实时指令：{st.message}
+                          </span>
+                        </span>
+                        <span
+                          className={`shrink-0 text-2xs ${
+                            st.status === "applied" ? "text-ok" : "text-accent"
+                          }`}
+                        >
+                          {st.status === "applied" ? "已注入" : "待生效"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* 正文或精准状态反馈（彻底杜绝结束后仍显示“思考中…”的假卡死） */}
+                {hasContent ? (
                   <div>
-                    {traces.length > 0 && <ToolTraceList traces={traces} />}
-                    <MarkdownLite
-                      text={
-                        entry.content ||
+                    <MarkdownLite text={entry.content} />
+                    {isStreamingHere && <span className="caret" />}
+                  </div>
+                ) : isStreamingHere ? (
+                  <div className="flex items-center gap-2 py-1 text-sm text-muted">
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+                    <span>
+                      {entry.statusMessage ||
                         (traces.some((t) => t.status === "running")
                           ? "正在拉取真实数据并汇总分析…"
-                          : "思考中…")
-                      }
-                    />
-                    {entry.proposalCards && entry.proposalCards.length > 0 && (
-                      <div className="mt-2.5 space-y-2">
-                        {entry.proposalCards.map((pc) => (
-                          <div
-                            key={pc.proposal_id}
-                            className="rounded-sm border border-accent/40 bg-panel p-2.5 text-xs"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="inline-flex items-center gap-1 font-semibold text-fg-strong">
-                                <Cpu className="h-3.5 w-3.5 text-accent" />
-                                {pc.title}
-                              </span>
-                              <span className="tag text-2xs text-accent">{pc.status}</span>
-                            </div>
-                            <div className="mt-1 text-2xs text-faint">
-                              域：{pc.domain_label} · 周期：{pc.regime_label} · 编号：{pc.proposal_id}
-                            </div>
-                            {pc.verdict && (
-                              <p className="mt-1 text-2xs leading-relaxed text-muted">{pc.verdict}</p>
-                            )}
-                            {Object.keys(pc.diff || {}).length > 0 && (
-                              <div className="num mt-1.5 space-y-0.5 rounded-xs border border-line bg-canvas px-2 py-1 text-2xs">
-                                {Object.entries(pc.diff).slice(0, 4).map(([k, v]) => (
-                                  <div key={k} className="flex items-center justify-between gap-2">
-                                    <span className="truncate text-faint">{k}</span>
-                                    <span className="shrink-0 text-fg">
-                                      {String(v.before)} → <strong className="text-accent">{String(v.after)}</strong>
-                                    </span>
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                              {pc.status === "awaiting_approval" && (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={decidingPropId === pc.proposal_id}
-                                    onClick={async () => {
-                                      setDecidingPropId(pc.proposal_id);
-                                      try {
-                                        await api.decideEvolutionProposal(pc.proposal_id, {
-                                          decision: "start_shadow",
-                                          shadow_days: 5,
-                                        });
-                                        toast.ok("已启动 5 日 Shadow 双轨影子赛马");
-                                        queryClient.invalidateQueries({ queryKey: ["evolution-overview"] });
-                                      } catch (err) {
-                                        toast.error((err as Error).message || "启动失败");
-                                      } finally {
-                                        setDecidingPropId(null);
-                                      }
-                                    }}
-                                    className="btn btn-sm"
-                                  >
-                                    启动影子赛马
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={decidingPropId === pc.proposal_id}
-                                    onClick={async () => {
-                                      setDecidingPropId(pc.proposal_id);
-                                      try {
-                                        await api.decideEvolutionProposal(pc.proposal_id, {
-                                          decision: "approve",
-                                        });
-                                        toast.ok("提案已批准生效并进入观察期保护");
-                                        queryClient.invalidateQueries({ queryKey: ["evolution-overview"] });
-                                      } catch (err) {
-                                        toast.error((err as Error).message || "批准失败");
-                                      } finally {
-                                        setDecidingPropId(null);
-                                      }
-                                    }}
-                                    className="btn btn-primary btn-sm"
-                                  >
-                                    批准生效
-                                  </button>
-                                </>
-                              )}
+                          : "深度思考中…")}
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    className={`flex items-center gap-2 rounded-xs border px-2.5 py-2 text-xs ${
+                      isError
+                        ? "border-danger/35 bg-danger/8 text-danger"
+                        : "border-warn/35 bg-warn/8 text-warn"
+                    }`}
+                  >
+                    {isError ? (
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    ) : (
+                      <Square className="h-3 w-3 shrink-0" />
+                    )}
+                    <span className="min-w-0 flex-1">
+                      {isError
+                        ? `请求中断：${entry.errorMessage || "请检查模型网关连接"}`
+                        : isStopped
+                          ? okToolCount > 0
+                            ? `已停止生成（已保留 ${okToolCount} 项真实数据，点击下方「继续」可直接整合结论）`
+                            : "已停止生成，可点击下方「继续」或「重试」"
+                          : "模型本次未返回正文内容，可点击下方「继续」或「重试」"}
+                    </span>
+                  </div>
+                )}
+
+                {/* 部分输出后中断/停止/截断的明确提示条 */}
+                {hasContent && !isStreamingHere && (isError || isStopped || isTruncated) && (
+                  <div
+                    className={`mt-2 flex items-center gap-1.5 rounded-xs border px-2 py-1 text-2xs ${
+                      isError
+                        ? "border-danger/35 bg-danger/8 text-danger"
+                        : "border-warn/35 bg-warn/8 text-warn"
+                    }`}
+                  >
+                    {isError ? (
+                      <AlertCircle className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <Square className="h-2.5 w-2.5 shrink-0" />
+                    )}
+                    <span className="truncate">
+                      {isError
+                        ? `连接中断：${entry.errorMessage || "内容未完整生成"}`
+                        : isTruncated
+                          ? "已触及单次输出长度上限，可点击「继续」无缝续写"
+                          : "已手动停止生成，可点击「继续」从断点接着写"}
+                    </span>
+                  </div>
+                )}
+
+                {/* 策略演化提案交互卡 */}
+                {entry.proposalCards && entry.proposalCards.length > 0 && (
+                  <div className="mt-2.5 space-y-2">
+                    {entry.proposalCards.map((pc) => (
+                      <div
+                        key={pc.proposal_id}
+                        className="rounded-sm border border-accent/40 bg-panel p-2.5 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1 font-semibold text-fg-strong">
+                            <Cpu className="h-3.5 w-3.5 text-accent" />
+                            {pc.title}
+                          </span>
+                          <span className="tag text-2xs text-accent">{pc.status}</span>
+                        </div>
+                        <div className="mt-1 text-2xs text-faint">
+                          域：{pc.domain_label} · 周期：{pc.regime_label} · 编号：{pc.proposal_id}
+                        </div>
+                        {pc.verdict && (
+                          <p className="mt-1 text-2xs leading-relaxed text-muted">{pc.verdict}</p>
+                        )}
+                        {Object.keys(pc.diff || {}).length > 0 && (
+                          <div className="num mt-1.5 space-y-0.5 rounded-xs border border-line bg-canvas px-2 py-1 text-2xs">
+                            {Object.entries(pc.diff)
+                              .slice(0, 4)
+                              .map(([k, v]) => (
+                                <div key={k} className="flex items-center justify-between gap-2">
+                                  <span className="truncate text-faint">{k}</span>
+                                  <span className="shrink-0 text-fg">
+                                    {String(v.before)} →{" "}
+                                    <strong className="text-accent">{String(v.after)}</strong>
+                                  </span>
+                                </div>
+                              ))}
+                          </div>
+                        )}
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                          {pc.status === "awaiting_approval" && (
+                            <>
                               <button
                                 type="button"
-                                onClick={() => navigate("/evolution")}
-                                className="text-2xs text-accent hover:underline"
+                                disabled={decidingPropId === pc.proposal_id}
+                                onClick={async () => {
+                                  setDecidingPropId(pc.proposal_id);
+                                  try {
+                                    await api.decideEvolutionProposal(pc.proposal_id, {
+                                      decision: "start_shadow",
+                                      shadow_days: 5,
+                                    });
+                                    toast.ok("已启动 5 日 Shadow 双轨影子赛马");
+                                    queryClient.invalidateQueries({
+                                      queryKey: ["evolution-overview"],
+                                    });
+                                  } catch (err) {
+                                    toast.error((err as Error).message || "启动失败");
+                                  } finally {
+                                    setDecidingPropId(null);
+                                  }
+                                }}
+                                className="btn btn-sm"
                               >
-                                前往进化中心 →
+                                启动影子赛马
                               </button>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {/* 超短线 Confirm-Before-Write 一键确认执行卡 */}
-                    {entry.actionCards && entry.actionCards.length > 0 && (
-                      <div className="mt-2.5 space-y-2">
-                        {entry.actionCards.map((ac) => {
-                          const state = executingCardIds[ac.card_id];
-                          return (
-                            <div
-                              key={ac.card_id}
-                              className="rounded-sm border border-ok/40 bg-ok/5 p-2.5 text-xs"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="font-semibold text-fg-strong">{ac.title}</span>
-                                {ac.live_price != null && (
-                                  <span className="num text-2xs text-accent">
-                                    现 ¥{ac.live_price.toFixed(2)}
-                                  </span>
-                                )}
-                              </div>
-                              {ac.summary && (
-                                <p className="mt-1 text-2xs leading-relaxed text-muted">{ac.summary}</p>
-                              )}
-                              <div className="num mt-1.5 flex flex-wrap gap-1.5 rounded-xs border border-line bg-canvas px-2 py-1 text-2xs text-muted">
-                                {Object.entries(ac.payload || {}).map(([k, v]) => (
-                                  <span key={k}>
-                                    {k}: <strong className="text-fg-strong">{String(v)}</strong>
-                                  </span>
-                                ))}
-                              </div>
-                              <div className="mt-2 flex items-center justify-end gap-2">
-                                {state === "done" ? (
-                                  <span className="inline-flex items-center gap-1 text-2xs font-medium text-ok">
-                                    <CheckCircle2 className="h-3.5 w-3.5" />
-                                    已落库生效
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    disabled={state === "busy"}
-                                    onClick={() => void executeCopilotActionCard(ac)}
-                                    className="btn btn-primary btn-sm"
-                                  >
-                                    {state === "busy" ? "执行中…" : "确认写入生效"}
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                    {isStreamingHere && <span className="caret" />}
-                    {!isStreamingHere && entry.content && (
-                      <div className="mt-2 flex items-center justify-between gap-2 border-t border-line pt-1.5 text-2xs text-faint opacity-75 transition-opacity group-hover:opacity-100">
-                        <span className="num truncate">
-                          {entry.mode === "quant_fallback"
-                            ? "本地真实数据降级"
-                            : entry.mode === "prefetch_fallback"
-                              ? "智能预取分析"
-                              : entry.model || "Function Calling"}
-                        </span>
-                        <div className="flex shrink-0 items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={decidingPropId === pc.proposal_id}
+                                onClick={async () => {
+                                  setDecidingPropId(pc.proposal_id);
+                                  try {
+                                    await api.decideEvolutionProposal(pc.proposal_id, {
+                                      decision: "approve",
+                                    });
+                                    toast.ok("提案已批准生效并进入观察期保护");
+                                    queryClient.invalidateQueries({
+                                      queryKey: ["evolution-overview"],
+                                    });
+                                  } catch (err) {
+                                    toast.error((err as Error).message || "批准失败");
+                                  } finally {
+                                    setDecidingPropId(null);
+                                  }
+                                }}
+                                className="btn btn-primary btn-sm"
+                              >
+                                批准生效
+                              </button>
+                            </>
+                          )}
                           <button
                             type="button"
-                            onClick={() => {
-                              navigator.clipboard
-                                ?.writeText(entry.content)
-                                .then(() => toast.ok("回答已复制到剪贴板", { durationMs: 2000 }))
-                                .catch(() => toast.error("复制失败"));
-                            }}
-                            className="inline-flex items-center gap-1 hover:text-fg-strong"
+                            onClick={() => navigate("/evolution")}
+                            className="text-2xs text-accent hover:underline"
                           >
-                            <Copy className="h-3 w-3" />
-                            复制
+                            前往进化中心 →
                           </button>
-                          {entry.prompt && !streaming && (
-                            <button
-                              type="button"
-                              onClick={() => void sendQuestion(entry.prompt!)}
-                              className="inline-flex items-center gap-1 hover:text-accent"
-                            >
-                              <RefreshCw className="h-3 w-3" />
-                              重新生成
-                            </button>
-                          )}
                         </div>
                       </div>
-                    )}
+                    ))}
+                  </div>
+                )}
+
+                {/* 超短线 Confirm-Before-Write 一键确认执行卡 */}
+                {entry.actionCards && entry.actionCards.length > 0 && (
+                  <div className="mt-2.5 space-y-2">
+                    {entry.actionCards.map((ac) => {
+                      const execState = executingCardIds[ac.card_id];
+                      return (
+                        <div
+                          key={ac.card_id}
+                          className="rounded-sm border border-ok/40 bg-ok/5 p-2.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-fg-strong">{ac.title}</span>
+                            {ac.live_price != null && (
+                              <span className="num text-2xs text-accent">
+                                现 ¥{ac.live_price.toFixed(2)}
+                              </span>
+                            )}
+                          </div>
+                          {ac.summary && (
+                            <p className="mt-1 text-2xs leading-relaxed text-muted">{ac.summary}</p>
+                          )}
+                          <div className="num mt-1.5 flex flex-wrap gap-1.5 rounded-xs border border-line bg-canvas px-2 py-1 text-2xs text-muted">
+                            {Object.entries(ac.payload || {}).map(([k, v]) => (
+                              <span key={k}>
+                                {k}: <strong className="text-fg-strong">{String(v)}</strong>
+                              </span>
+                            ))}
+                          </div>
+                          <div className="mt-2 flex items-center justify-end gap-2">
+                            {execState === "done" ? (
+                              <span className="inline-flex items-center gap-1 text-2xs font-medium text-ok">
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                已落库生效
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={execState === "busy"}
+                                onClick={() => void executeCopilotActionCard(ac)}
+                                className="btn btn-primary btn-sm"
+                              >
+                                {execState === "busy" ? "执行中…" : "确认写入生效"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* 助手消息底部工具栏（无论正文是否为空，只要非流式即提供完整恢复与操作） */}
+                {!isStreamingHere && (
+                  <div
+                    className={`mt-2 flex items-center justify-between gap-2 border-t border-line pt-1.5 text-2xs text-faint transition-opacity ${
+                      needsRecovery ? "opacity-100" : "opacity-75 group-hover:opacity-100"
+                    }`}
+                  >
+                    <span className="num truncate">
+                      {entry.mode === "quant_fallback"
+                        ? "本地真实数据降级"
+                        : entry.mode === "prefetch_fallback"
+                          ? "智能预取分析"
+                          : entry.model || "Function Calling"}
+                      {entry.elapsedMs ? ` · ${(entry.elapsedMs / 1000).toFixed(1)}s` : ""}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {entry.id && !streaming && (
+                        <button
+                          type="button"
+                          onClick={() => void continueMessage(entry.id!)}
+                          className={`inline-flex items-center gap-1 ${
+                            needsRecovery
+                              ? "font-medium text-accent hover:underline"
+                              : "hover:text-accent"
+                          }`}
+                          title={needsRecovery ? "紧接断点无缝续写" : "基于当前内容继续深挖补充"}
+                        >
+                          <Play className="h-3 w-3" />
+                          {needsRecovery ? "继续" : "续写"}
+                        </button>
+                      )}
+                      {hasContent && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard
+                              ?.writeText(entry.content)
+                              .then(() => toast.ok("回答已复制到剪贴板", { durationMs: 2000 }))
+                              .catch(() => toast.error("复制失败"));
+                          }}
+                          className="inline-flex items-center gap-1 hover:text-fg-strong"
+                        >
+                          <Copy className="h-3 w-3" />
+                          复制
+                        </button>
+                      )}
+                      {entry.id && !streaming && (
+                        <button
+                          type="button"
+                          onClick={() => void regenerateMessage(entry.id!)}
+                          className="inline-flex items-center gap-1 hover:text-accent"
+                          title="重新生成此回复"
+                        >
+                          <RefreshCw className="h-3 w-3" />
+                          重试
+                        </button>
+                      )}
+                      {!streaming && (
+                        <button
+                          type="button"
+                          onClick={() => deleteEntryAt(idx)}
+                          className="inline-flex items-center gap-1 hover:text-danger"
+                          title="删除此条回复"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -370,48 +845,36 @@ export function CopilotDrawer(
         )}
       </div>
 
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          void sendQuestion(input);
+      {/* Codex 级底部实时控制与输入台 */}
+      <CopilotComposer
+        input={input}
+        setInput={setInput}
+        textareaRef={textareaRef}
+        streaming={streaming}
+        liveStatusMessage={liveStatusMessage}
+        liveElapsedMs={liveElapsedMs}
+        pendingSteerCount={pendingSteerCount}
+        queue={queue}
+        queuePaused={queuePaused}
+        canContinueLast={lastAssistantMeta.canContinue}
+        lastStoppedReasonLabel={lastAssistantMeta.label}
+        lastUserPrompt={lastUserPrompt}
+        onSend={(text) => void sendQuestion(text)}
+        onSteer={(text) => void steerActiveRun(text)}
+        onEnqueue={enqueueMessage}
+        onStop={() => stopGeneration()}
+        onContinueLast={() => {
+          if (lastAssistantMeta.id) void continueMessage(lastAssistantMeta.id);
         }}
-        className="flex items-end gap-2 border-t border-line bg-canvas p-3"
-      >
-        <textarea
-          ref={textareaRef}
-          rows={1}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey) {
-              e.preventDefault();
-              void sendQuestion(input);
-            }
-          }}
-          placeholder="可问任意个股、连板池、消息面或当前页面数据（Enter 发送）…"
-          className="input flex-1"
-        />
-        {streaming ? (
-          <button
-            type="button"
-            onClick={() => {
-              abortRef.current?.abort();
-              finalizeRunningTraces("已手动停止");
-              activeAssistantIdRef.current = null;
-              setStreaming(false);
-            }}
-            className="btn shrink-0"
-          >
-            <Square className="h-3 w-3 text-danger" />
-            停止
-          </button>
-        ) : (
-          <button type="submit" disabled={!input.trim()} className="btn btn-primary shrink-0">
-            <Send className="h-3 w-3" />
-            发送
-          </button>
-        )}
-      </form>
+        onRegenerateLast={() => {
+          if (lastAssistantMeta.id) void regenerateMessage(lastAssistantMeta.id);
+        }}
+        onPromoteQueueItem={promoteQueueItem}
+        onEditQueueItem={editQueueItem}
+        onRemoveQueueItem={removeQueueItem}
+        onClearQueue={clearQueue}
+        onResumeQueue={resumeQueue}
+      />
     </aside>
   );
 }
