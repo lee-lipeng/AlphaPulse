@@ -320,6 +320,7 @@ async def socket(b):
 async def settings(b):
     m = QA()
     p = await m.setup(b, "/settings")
+    await expect(p.get_by_text("桌面端程序自动更新", exact=True)).to_have_count(0)
     await p.get_by_text("AI 模型设置", exact=True).click()
     key = p.get_by_placeholder("Ollama 本地模型可留空")
     await key.fill("FIXTURE_ONLY")
@@ -329,6 +330,175 @@ async def settings(b):
         await p.get_by_role("button", name=re.compile("^保存配置")).click()
     body, = m.payloads("/ai/config")
     assert body["default_model"] == "qwen/qwen-plus" and "api_key" not in body["direct_providers"]["qwen"], body
+    assert not m.errors, m.errors
+    await p.close()
+
+
+async def desktop_updater(b):
+    cors_headers = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "*",
+        "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    }
+
+    class DesktopQA(QA):
+        async def req(self, r):
+            u = urlparse(r.request.url)
+            if u.scheme == "http" and u.netloc == "127.0.0.1:18000":
+                if r.request.method == "OPTIONS":
+                    return await r.fulfill(status=204, headers=cors_headers)
+                if u.path.endswith("/system/health"):
+                    return await r.fulfill(
+                        headers=cors_headers,
+                        json={
+                            "status": "ok",
+                            "app": "AlphaPulse",
+                            "version": "2.0.0",
+                            "session": "closed",
+                            "is_trading_day": False,
+                            "is_market_live": False,
+                            "lake_stats": {
+                                "covered_symbols": 10,
+                                "daily_bar_rows": 100,
+                                "index_bar_rows": 10,
+                            },
+                            "llm_mode": "litellm_direct",
+                            "llm_default_model": "deepseek/deepseek-chat",
+                            "providers": [],
+                        },
+                    )
+                return await r.fulfill(status=503, headers=cors_headers, json={"detail": "QA503"})
+            return await super().req(r)
+
+    m = DesktopQA()
+    p = await b.new_page(
+        viewport={"width": 1440, "height": 930},
+        locale="zh-CN",
+        timezone_id="Asia/Shanghai",
+    )
+    m.p = p
+    p.on("pageerror", lambda e: m.errors.append(str(e)[:160]))
+    p.on(
+        "console",
+        lambda msg: (
+            m.errors.append(msg.text[:160])
+            if msg.type == "error"
+            and "503" not in msg.text
+            and "Failed to load resource" not in msg.text
+            and "ERR_CONNECTION_REFUSED" not in msg.text
+            else None
+        ),
+    )
+    p.set_default_timeout(9000)
+    await p.add_init_script("""
+      (() => {
+        const calls = [];
+        window.__AP_UPD_CALLS__ = calls;
+        const state = {
+          current_version: "2.0.0",
+          releases_url: "https://github.com/lee-lipeng/AlphaPulse/releases",
+          config: {
+            auto_update_enabled: false,
+            auto_download: true,
+            skipped_version: null,
+            last_checked_at: null,
+          },
+          phase: "idle",
+          message: "",
+          latest_release: null,
+          downloaded_bytes: 0,
+          total_bytes: 0,
+          downloaded_file: null,
+          sha256_verified: false,
+          sha256_expected: null,
+          last_error: null,
+        };
+        const emit = () => {
+          window.dispatchEvent(new CustomEvent("alphapulse:update-state", { detail: structuredClone(state) }));
+        };
+        window.__TAURI_INTERNALS__ = {
+          invoke: async (cmd, args) => {
+            calls.push({ cmd, args: args ?? null });
+            if (cmd === "backend_status") {
+              return { alive: true, managed: true, bundled: true, phase: "ready", message: "", endpoint: "http://127.0.0.1:18000" };
+            }
+            if (cmd === "window_is_maximized") return false;
+            if (cmd === "desktop_update_status") return structuredClone(state);
+            if (cmd === "desktop_update_set_config") {
+              state.config.auto_update_enabled = Boolean(args?.autoUpdateEnabled);
+              if (typeof args?.autoDownload === "boolean") {
+                state.config.auto_download = args.autoDownload;
+              }
+              emit();
+              return structuredClone(state);
+            }
+            if (cmd === "desktop_update_check") {
+              state.config.last_checked_at = "2026-12-28T02:00:00Z";
+              state.phase = "available";
+              state.message = "发现新版本 v2.1.0";
+              state.latest_release = {
+                version: "2.1.0",
+                tag_name: "v2.1.0",
+                name: "AlphaPulse v2.1.0",
+                body: "- 新增桌面端自动更新设置",
+                published_at: "2026-12-28T01:30:00Z",
+                html_url: "https://github.com/lee-lipeng/AlphaPulse/releases/tag/v2.1.0",
+                asset_name: "AlphaPulse_2.1.0_x64-setup.exe",
+                asset_size: 125829120,
+                asset_download_url: "https://github.com/lee-lipeng/AlphaPulse/releases/download/v2.1.0/AlphaPulse_2.1.0_x64-setup.exe",
+                checksums_url: "https://github.com/lee-lipeng/AlphaPulse/releases/download/v2.1.0/SHA256SUMS.txt",
+              };
+              emit();
+              return structuredClone(state);
+            }
+            if (cmd === "desktop_update_download") {
+              state.phase = "ready";
+              state.message = "新版本 v2.1.0 安装包已就绪（SHA-256 校验通过）";
+              state.downloaded_bytes = 125829120;
+              state.total_bytes = 125829120;
+              state.downloaded_file = "C:\\\\Users\\\\Demo\\\\AppData\\\\Local\\\\AlphaPulse\\\\updates\\\\AlphaPulse_2.1.0_x64-setup.exe";
+              state.sha256_verified = true;
+              emit();
+              return structuredClone(state);
+            }
+            if (cmd === "desktop_open_releases_page") return null;
+            return null;
+          },
+        };
+      })();
+    """)
+    await p.route("**/*", m.req)
+    await p.route_web_socket("**/*", lambda ws: setattr(m, "ws", ws))
+    await p.goto(BASE + "/settings")
+
+    panel = p.locator("#desktop-update")
+    await expect(panel.get_by_text("桌面端程序自动更新", exact=True)).to_be_visible()
+    await expect(
+        panel.get_by_text("https://github.com/lee-lipeng/AlphaPulse/releases", exact=True)
+    ).to_be_visible()
+
+    toggle = panel.get_by_role("switch", name="开启桌面端程序自动更新")
+    await expect(toggle).to_have_attribute("aria-checked", "false")
+    await toggle.click()
+    await expect(toggle).to_have_attribute("aria-checked", "true")
+
+    await panel.get_by_role("radio", name="仅提醒").click()
+    await panel.get_by_role("button", name="检查更新", exact=True).click()
+    await expect(panel.get_by_text("发现新版本 v2.1.0", exact=True)).to_be_visible()
+    await expect(p.locator("header").get_by_role("button", name="v2.1.0", exact=True)).to_be_visible()
+
+    await panel.get_by_role("button", name="下载安装包", exact=True).click()
+    await expect(panel.get_by_text("新版本 v2.1.0 安装包已就绪", exact=True)).to_be_visible()
+    await expect(panel.get_by_text("SHA-256 校验通过", exact=True)).to_be_visible()
+    await expect(p.locator("header").get_by_role("button", name="安装 v2.1.0", exact=True)).to_be_visible()
+
+    await panel.get_by_role("button", name="GitHub Releases", exact=True).click()
+    calls = await p.evaluate("() => window.__AP_UPD_CALLS__")
+    open_calls = [c for c in calls if c["cmd"] == "desktop_open_releases_page"]
+    assert open_calls and open_calls[-1]["args"]["url"] == "https://github.com/lee-lipeng/AlphaPulse/releases", open_calls
+    set_calls = [c for c in calls if c["cmd"] == "desktop_update_set_config"]
+    assert set_calls[0]["args"] == {"autoUpdateEnabled": True, "autoDownload": True}, set_calls
+    assert set_calls[1]["args"] == {"autoUpdateEnabled": True, "autoDownload": False}, set_calls
     assert not m.errors, m.errors
     await p.close()
 
@@ -566,7 +736,7 @@ async def virtual_screener(b):
     await p.close()
 
 
-TESTS = (workspaces, virtual_screener, overview_budget, review, missing_review, switch, sizer, socket, settings, mobile, watchlist_search, legacy_routes)
+TESTS = (workspaces, virtual_screener, overview_budget, review, missing_review, switch, sizer, socket, settings, desktop_updater, mobile, watchlist_search, legacy_routes)
 
 
 async def run():

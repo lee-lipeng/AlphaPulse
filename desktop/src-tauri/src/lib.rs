@@ -5,6 +5,7 @@
 //! - 内置系统托盘常驻与盘中后台守护：点击关闭按钮隐藏至托盘，彻底退出前调用 DuckDB CHECKPOINT 刷盘并精准回收子进程。
 
 mod runtime_bundle;
+mod updater;
 
 use serde::Serialize;
 use std::fs::{self, OpenOptions};
@@ -729,6 +730,69 @@ fn window_close(window: tauri::Window) {
     let _ = window.close();
 }
 
+#[tauri::command]
+fn desktop_update_status(app: AppHandle) -> Result<updater::UpdateStatus, String> {
+    let state = app
+        .try_state::<updater::UpdaterState>()
+        .ok_or_else(|| "更新服务未初始化".to_string())?;
+    Ok(state.snapshot())
+}
+
+#[tauri::command]
+fn desktop_update_set_config(
+    app: AppHandle,
+    auto_update_enabled: bool,
+    auto_download: Option<bool>,
+) -> Result<updater::UpdateStatus, String> {
+    updater::update_config(&app, auto_update_enabled, auto_download)
+}
+
+#[tauri::command]
+async fn desktop_update_check(app: AppHandle) -> Result<updater::UpdateStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || updater::check_for_updates(&app, false))
+        .await
+        .map_err(|e| format!("检查更新任务执行失败: {e}"))
+}
+
+#[tauri::command]
+async fn desktop_update_download(app: AppHandle) -> Result<updater::UpdateStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || updater::download_latest_update(&app))
+        .await
+        .map_err(|e| format!("下载更新任务执行失败: {e}"))
+}
+
+#[tauri::command]
+fn desktop_update_cancel_download(app: AppHandle) -> updater::UpdateStatus {
+    updater::cancel_active_download(&app)
+}
+
+#[tauri::command]
+async fn desktop_update_install(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        updater::install_ready_update(&app, |handle| {
+            if let Some(state) = handle.try_state::<BackendState>() {
+                state.allow_exit.store(true, Ordering::SeqCst);
+            }
+            stop_managed_backend(handle);
+        })
+    })
+    .await
+    .map_err(|e| format!("安装更新任务执行失败: {e}"))?
+}
+
+#[tauri::command]
+fn desktop_update_skip_version(
+    app: AppHandle,
+    version: Option<String>,
+) -> Result<updater::UpdateStatus, String> {
+    updater::skip_version(&app, version)
+}
+
+#[tauri::command]
+fn desktop_open_releases_page(url: Option<String>) -> Result<(), String> {
+    updater::open_releases_page(url)
+}
+
 fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let item_show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
     let item_overview = MenuItem::with_id(app, "nav_overview", "市场总览", true, None::<&str>)?;
@@ -736,6 +800,7 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let item_auction = MenuItem::with_id(app, "nav_auction", "集合竞价", true, None::<&str>)?;
     let item_review = MenuItem::with_id(app, "nav_review", "复盘进化", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
+    let item_check_update = MenuItem::with_id(app, "check_update", "检查程序更新", true, None::<&str>)?;
     let item_restart = MenuItem::with_id(
         app,
         "restart_backend",
@@ -755,6 +820,7 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             &item_auction,
             &item_review,
             &sep1,
+            &item_check_update,
             &item_restart,
             &sep2,
             &item_quit,
@@ -771,6 +837,13 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             "nav_overview" => navigate_main_window(app_handle, "/"),
             "nav_auction" => navigate_main_window(app_handle, "/auction"),
             "nav_review" => navigate_main_window(app_handle, "/review"),
+            "check_update" => {
+                navigate_main_window(app_handle, "/settings?tab=settings#desktop-update");
+                let handle = app_handle.clone();
+                thread::spawn(move || {
+                    let _ = updater::check_for_updates(&handle, false);
+                });
+            }
             "restart_backend" => {
                 let handle = app_handle.clone();
                 thread::spawn(move || {
@@ -907,6 +980,7 @@ pub fn run() {
             restarting: AtomicBool::new(false),
             meta: Mutex::new(initial_meta),
         })
+        .manage(updater::UpdaterState::new())
         .invoke_handler(tauri::generate_handler![
             backend_status,
             restart_backend,
@@ -915,7 +989,15 @@ pub fn run() {
             window_minimize,
             window_toggle_maximize,
             window_is_maximized,
-            window_close
+            window_close,
+            desktop_update_status,
+            desktop_update_set_config,
+            desktop_update_check,
+            desktop_update_download,
+            desktop_update_cancel_download,
+            desktop_update_install,
+            desktop_update_skip_version,
+            desktop_open_releases_page
         ])
         .setup(|app| {
             let _ = setup_system_tray(app.handle());
@@ -924,6 +1006,8 @@ pub fn run() {
             thread::spawn(move || {
                 let _ = start_or_restart_backend_internal(&handle, false);
             });
+            // 启动桌面端后台自动更新巡检（严格遵循用户在设置中的 auto_update_enabled 开关）
+            updater::spawn_auto_update_loop(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

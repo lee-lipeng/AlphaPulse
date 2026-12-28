@@ -19,7 +19,9 @@ import {
   getDesktopBackendStatus,
   isTauriRuntime,
   type DesktopBackendStatus,
+  type DesktopUpdateStatus,
 } from "../../lib/env";
+import { useDesktopUpdater } from "../../stores/desktopUpdater";
 import { hasActiveOverlay } from "../../stores/overlayStack";
 import { useCopilotContext } from "../../stores/copilotContext";
 import { useLinkageDrawer } from "../../stores/linkageDrawer";
@@ -151,6 +153,58 @@ export function TerminalLayout() {
     };
     window.addEventListener("alphapulse:navigate", onExternalNav);
     return () => window.removeEventListener("alphapulse:navigate", onExternalNav);
+  }, [navigate]);
+
+  // 桌面端程序自动更新状态同步与发现新版本 / 下载就绪温和提示（同一版本+阶段仅提示一次）
+  const notifiedUpdateRef = useRef<string>("");
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const store = useDesktopUpdater.getState();
+    void store.refreshStatus();
+
+    const onUpdateState = (e: Event) => {
+      const detail = (e as CustomEvent<DesktopUpdateStatus | null>).detail;
+      if (!detail || typeof detail !== "object") return;
+      useDesktopUpdater.getState().applyEventStatus(detail);
+
+      const relVer = detail.latest_release?.version;
+      if (!relVer || window.location.pathname.startsWith("/settings")) return;
+      const isSkipped = detail.config.skipped_version === relVer;
+      if (detail.phase === "ready") {
+        const key = `ready:${relVer}`;
+        if (notifiedUpdateRef.current !== key) {
+          notifiedUpdateRef.current = key;
+          toast.ok(`新版本 AlphaPulse v${relVer} 已下载并校验就绪`, {
+            detail: "可前往系统设置安装并重启，绝不打断盘中盯盘。",
+            durationMs: 7000,
+            action: {
+              label: "前往安装",
+              onClick: () => navigate("/settings?tab=settings#desktop-update"),
+            },
+          });
+        }
+      } else if (
+        detail.phase === "available" &&
+        !isSkipped &&
+        (!detail.config.auto_download || !detail.latest_release?.asset_download_url)
+      ) {
+        const key = `available:${relVer}`;
+        if (notifiedUpdateRef.current !== key) {
+          notifiedUpdateRef.current = key;
+          toast.info(`发现新版本 AlphaPulse v${relVer}`, {
+            detail: "可在系统设置中下载官方安装包或查看 GitHub Releases。",
+            durationMs: 6000,
+            action: {
+              label: "查看更新",
+              onClick: () => navigate("/settings?tab=settings#desktop-update"),
+            },
+          });
+        }
+      }
+    };
+
+    window.addEventListener("alphapulse:update-state", onUpdateState);
+    return () => window.removeEventListener("alphapulse:update-state", onUpdateState);
   }, [navigate]);
 
   const [cmdOpen, setCmdOpen] = useState(false);

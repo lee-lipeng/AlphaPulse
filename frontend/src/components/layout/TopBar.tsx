@@ -11,6 +11,7 @@ import { useIsFetching, useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Bot,
+  Download,
   Loader2,
   Menu,
   PanelRight,
@@ -28,6 +29,7 @@ import {
 } from "../../lib/env";
 import { computeSessionCountdown, formatSessionLabel } from "../../lib/format";
 import { useCopilotContext } from "../../stores/copilotContext";
+import { useDesktopUpdater } from "../../stores/desktopUpdater";
 import type { SystemHealth } from "../../types/market";
 import { IconButton } from "../ui/Button";
 import { Kbd } from "../ui/Tooltip";
@@ -218,6 +220,21 @@ export function TopBar({
 
   const isDesktop = isTauriRuntime();
   const isSettingsActive = location.pathname.startsWith("/settings");
+  const updateStatus = useDesktopUpdater((s) => s.status);
+  const updateVer = updateStatus?.latest_release?.version || "";
+  const updatePhase = updateStatus?.phase || "idle";
+  const updateSkipped = Boolean(updateVer && updateStatus?.config.skipped_version === updateVer);
+  const showUpdatePill =
+    isDesktop &&
+    !updateSkipped &&
+    (updatePhase === "ready" ||
+      updatePhase === "downloading" ||
+      updatePhase === "verifying" ||
+      updatePhase === "available");
+  const updatePct =
+    updateStatus && updateStatus.total_bytes > 0
+      ? Math.min(100, Math.round((updateStatus.downloaded_bytes / updateStatus.total_bytes) * 100))
+      : null;
 
   return (
     <div className="shrink-0">
@@ -358,6 +375,44 @@ export function TopBar({
               title={`今日作战计划触发就绪：${livePlanTrigger.firstReady.name} · ${livePlanTrigger.firstReady.detail}`}
             >
               就绪 {livePlanTrigger.readyCnt}
+            </button>
+          )}
+
+          {showUpdatePill && (
+            <button
+              type="button"
+              onClick={() => navigate("/settings?tab=settings#desktop-update")}
+              className={`hidden shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-semibold transition-colors sm:inline-flex ${
+                updatePhase === "ready"
+                  ? "bg-ok/15 text-ok hover:bg-ok/25"
+                  : "bg-accent-soft text-accent-strong hover:bg-accent/25"
+              }`}
+              title={
+                updatePhase === "ready"
+                  ? `新版本 v${updateVer} 安装包已就绪，点击前往安装重启`
+                  : updatePhase === "downloading"
+                    ? `正在后台下载 v${updateVer} 更新包`
+                    : updatePhase === "verifying"
+                      ? `正在校验 v${updateVer} 安装包完整性`
+                      : `发现新版本 v${updateVer}，点击查看更新详情`
+              }
+            >
+              {updatePhase === "downloading" || updatePhase === "verifying" ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <Download className="h-3 w-3" />
+              )}
+              <span className="num">
+                {updatePhase === "ready"
+                  ? `安装 v${updateVer}`
+                  : updatePhase === "downloading"
+                    ? updatePct !== null
+                      ? `更新 ${updatePct}%`
+                      : "下载更新…"
+                    : updatePhase === "verifying"
+                      ? "校验中"
+                      : `v${updateVer}`}
+              </span>
             </button>
           )}
 

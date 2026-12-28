@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { getExternalApiKey } from "../lib/env";
@@ -29,6 +30,7 @@ export { CAPABILITY_LABELS, getProviderPrefix };
 
 export function useSettingsPageState() {
   const queryClient = useQueryClient();
+  const location = useLocation();
 
   // 界面与交互全局设置
   const theme = useSettings((s) => s.theme);
@@ -70,6 +72,16 @@ export function useSettingsPageState() {
   const [settingsTab, setSettingsTab] = useState<"appearance" | "llm" | "data" | "plugins">(
     "appearance"
   );
+
+  // 通过顶栏更新胶囊或托盘「检查程序更新」跳转至 #desktop-update 时，自动切回首分组并滚动定位
+  useEffect(() => {
+    if (location.hash !== "#desktop-update") return;
+    setSettingsTab("appearance");
+    const raf = window.requestAnimationFrame(() => {
+      document.getElementById("desktop-update")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [location.hash, location.key]);
   const [backupPass, setBackupPass] = useState("");
   const [restorePass, setRestorePass] = useState("");
   const [restoreMode, setRestoreMode] = useState<"merge" | "replace">("merge");

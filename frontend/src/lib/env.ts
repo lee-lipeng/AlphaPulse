@@ -10,6 +10,9 @@
 const DEFAULT_DESKTOP_API_BASE = "http://127.0.0.1:18000";
 const EXTERNAL_API_KEY_STORAGE_KEY = "alphapulse.external_api_key";
 
+/** 官方桌面端 GitHub Releases 更新页面固定地址 */
+export const GITHUB_RELEASES_URL = "https://github.com/lee-lipeng/AlphaPulse/releases";
+
 /** 读取本地外部访问鉴权密钥（优先 localStorage，回退 VITE_EXTERNAL_API_KEY） */
 export function getExternalApiKey(): string {
   if (typeof window !== "undefined") {
@@ -92,6 +95,56 @@ export interface DesktopBackendStatus {
   log_path?: string | null;
 }
 
+/** 桌面端自动更新阶段状态 */
+export type DesktopUpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "installing"
+  | "error";
+
+/** 持久化在桌面端的自动更新偏好设置 */
+export interface DesktopUpdateConfig {
+  auto_update_enabled: boolean;
+  auto_download: boolean;
+  skipped_version?: string | null;
+  last_checked_at?: string | null;
+}
+
+/** GitHub Releases 检出的新版本元信息 */
+export interface DesktopReleaseInfo {
+  version: string;
+  tag_name: string;
+  name: string;
+  body: string;
+  published_at?: string | null;
+  html_url: string;
+  asset_name?: string | null;
+  asset_size?: number | null;
+  asset_download_url?: string | null;
+  checksums_url?: string | null;
+}
+
+/** Tauri 桌面宿主上报的完整更新状态快照 */
+export interface DesktopUpdateStatus {
+  current_version: string;
+  releases_url: string;
+  config: DesktopUpdateConfig;
+  phase: DesktopUpdatePhase | string;
+  message: string;
+  latest_release?: DesktopReleaseInfo | null;
+  downloaded_bytes: number;
+  total_bytes: number;
+  downloaded_file?: string | null;
+  sha256_verified: boolean;
+  sha256_expected?: string | null;
+  last_error?: string | null;
+}
+
 /** 调用 Tauri 2 宿主命令（非桌面端返回 null） */
 async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Promise<T | null> {
   if (!isTauriRuntime()) return null;
@@ -107,6 +160,80 @@ async function invokeTauri<T>(cmd: string, args?: Record<string, unknown>): Prom
   } catch {
     return null;
   }
+}
+
+/** 调用 Tauri 2 宿主命令并透传错误信息（供需要明确提示结果的交互操作使用） */
+async function invokeTauriStrict<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前非桌面端运行环境");
+  }
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: {
+      invoke?: <R>(command: string, payload?: Record<string, unknown>) => Promise<R>;
+    };
+  };
+  const invoke = win.__TAURI_INTERNALS__?.invoke;
+  if (typeof invoke !== "function") {
+    throw new Error("未检测到 Tauri 宿主通信通道");
+  }
+  try {
+    return await invoke<T>(cmd, args);
+  } catch (err) {
+    throw new Error(typeof err === "string" ? err : err instanceof Error ? err.message : String(err));
+  }
+}
+
+/** 获取桌面端自动更新配置与实时状态（非桌面端返回 null） */
+export async function getDesktopUpdateStatus(): Promise<DesktopUpdateStatus | null> {
+  return invokeTauri<DesktopUpdateStatus>("desktop_update_status");
+}
+
+/** 保存桌面端自动更新开关与下载策略 */
+export async function setDesktopUpdateConfig(
+  autoUpdateEnabled: boolean,
+  autoDownload?: boolean
+): Promise<DesktopUpdateStatus> {
+  return invokeTauriStrict<DesktopUpdateStatus>("desktop_update_set_config", {
+    autoUpdateEnabled,
+    ...(autoDownload !== undefined ? { autoDownload } : {}),
+  });
+}
+
+/** 立即向 GitHub Releases 发起一次手动版本检查 */
+export async function checkDesktopUpdate(): Promise<DesktopUpdateStatus> {
+  return invokeTauriStrict<DesktopUpdateStatus>("desktop_update_check");
+}
+
+/** 下载当前检出的新版本安装包并执行 SHA-256 校验 */
+export async function downloadDesktopUpdate(): Promise<DesktopUpdateStatus> {
+  return invokeTauriStrict<DesktopUpdateStatus>("desktop_update_download");
+}
+
+/** 取消进行中的安装包下载 */
+export async function cancelDesktopUpdateDownload(): Promise<DesktopUpdateStatus | null> {
+  return invokeTauri<DesktopUpdateStatus>("desktop_update_cancel_download");
+}
+
+/** 刷盘关闭受管后端并启动已校验就绪的安装向导 */
+export async function installDesktopUpdate(): Promise<void> {
+  await invokeTauriStrict<void>("desktop_update_install");
+}
+
+/** 设置或清除要忽略的目标版本号 */
+export async function skipDesktopUpdateVersion(version: string | null): Promise<DesktopUpdateStatus> {
+  return invokeTauriStrict<DesktopUpdateStatus>("desktop_update_skip_version", { version });
+}
+
+/** 使用系统默认浏览器安全打开官方 GitHub Releases 页面 */
+export async function openDesktopReleasesPage(url?: string): Promise<void> {
+  const safeTarget = sanitizeExternalUrl(url) ?? GITHUB_RELEASES_URL;
+  if (isTauriRuntime()) {
+    await invokeTauriStrict<void>("desktop_open_releases_page", {
+      url: safeTarget.startsWith(GITHUB_RELEASES_URL) ? safeTarget : GITHUB_RELEASES_URL,
+    });
+    return;
+  }
+  window.open(GITHUB_RELEASES_URL, "_blank", "noopener,noreferrer");
 }
 
 /** 在 Tauri 桌面端查询宿主侧本地后端状态（Web 端返回 null） */

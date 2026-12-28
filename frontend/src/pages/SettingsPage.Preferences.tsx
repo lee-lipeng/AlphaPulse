@@ -1,4 +1,5 @@
 import { Lock } from "lucide-react";
+import { DesktopUpdatePanel } from "../components/widgets/DesktopUpdatePanel";
 import { Button, PageHeader, Panel, SecretInput, Segmented, Switch } from "../components/ui/primitives";
 import { refreshMarketConnection } from "../stores/marketSocket";
 import { setExternalApiKey } from "../lib/env";
@@ -404,6 +405,8 @@ export function renderPreferences(state: NonNullable<ReturnType<typeof useSettin
           </div>
         </div>
       </Panel>
+
+      <DesktopUpdatePanel />
 
       <Panel
         title={
