@@ -7,7 +7,7 @@
 **开源、本地优先（Local-First）、零付费数据源的 A 股全周期智能投研与交易决策终端**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v2.0.0-6366f1?style=flat-square)](https://github.com/lee-lipeng/AlphaPulse/releases)
+[![Release](https://img.shields.io/badge/Release-v2.1.0-6366f1?style=flat-square)](https://github.com/lee-lipeng/AlphaPulse/releases)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776ab?style=flat-square)](backend/pyproject.toml)
 [![React 19](https://img.shields.io/badge/React-19-087ea4?style=flat-square)](frontend/package.json)
 [![Windows Desktop](https://img.shields.io/badge/Desktop-Windows%20x64-f59e0b?style=flat-square)](desktop/README.md)
@@ -98,7 +98,7 @@ AlphaPulse 面向个人进阶交易者与量化投研爱好者，将 **行情看
 ## 快速开始
 
 ### 1. Windows 原生桌面端（最简单 · 免环境）
-前往 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases) 下载 `AlphaPulse_2.0.0_x64-setup.exe`（推荐）或 `.msi` 安装包。安装包已内置独立 Python 3.12 后端与 14 个官方插件，安装即直启。详情见 [desktop/README.md](desktop/README.md)。
+前往 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases) 下载 `AlphaPulse_2.1.0_x64-setup.exe`（推荐）或 `.msi` 安装包。安装包已内置独立 Python 3.12 后端与 14 个官方插件，安装即直启。详情见 [desktop/README.md](desktop/README.md)。
 
 ### 2. Docker Compose（Linux / NAS / 跨平台推荐）
 ```bash
