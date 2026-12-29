@@ -6,6 +6,7 @@
 
 import { useState, type ChangeEvent, type RefObject } from "react";
 import { Bell, BookmarkPlus, Check, Copy, LayoutGrid, LayoutList, Plus, Search, Trash2, Upload, X, Zap } from "lucide-react";
+import { IntradaySparkline } from "../components/charts/IntradaySparkline";
 import { DEFAULT_WATCHLIST_GROUP, QuickAlertPopover } from "../components/widgets/QuickAlertPopover";
 import {
   Button,
@@ -25,7 +26,7 @@ import {
 } from "../lib/format";
 import { useQuickPeek } from "../stores/quickPeek";
 import { toast } from "../stores/toast";
-import type { DynamicWatchlistGroup, DynamicWatchlistItem, WatchlistEntry } from "../types/market";
+import type { BatchIntraday1mItem, DynamicWatchlistGroup, DynamicWatchlistItem, WatchlistEntry } from "../types/market";
 
 export function WatchlistFilterBar({
   totalCount,
@@ -364,12 +365,16 @@ export function WatchlistImportPanel({
 
 export function WatchlistGalleryGrid({
   rows,
+  sparkMap = {},
+  sparkLoading = false,
   onOpenStock,
   onDeleteWatchlist,
   onPinDynamicStock,
   pinningSym,
 }: {
   rows: Array<WatchlistEntry | DynamicWatchlistItem>;
+  sparkMap?: Record<string, BatchIntraday1mItem>;
+  sparkLoading?: boolean;
   onOpenStock: (symbol: string) => void;
   onDeleteWatchlist: (row: WatchlistEntry) => void;
   onPinDynamicStock?: (row: DynamicWatchlistItem) => void;
@@ -397,6 +402,7 @@ export function WatchlistGalleryGrid({
         const digits = priceDigitsOf(row.symbol);
         const cls = trendClass(q?.pct_chg);
         const hasAlert = row.alert_above != null || row.alert_below != null;
+        const spark = sparkMap[row.symbol] ?? sparkMap[row.symbol.toUpperCase()];
         return (
           <div
             key={row.id}
@@ -467,7 +473,19 @@ export function WatchlistGalleryGrid({
               </span>
             </div>
 
-            <div className="mt-2.5 flex items-end justify-between gap-2">
+            <div className="mt-2">
+              <IntradaySparkline
+                points={spark?.points}
+                events={spark?.events}
+                pctChg={q?.pct_chg}
+                height={42}
+                showVolume
+                interactive
+                loading={sparkLoading && !spark}
+              />
+            </div>
+
+            <div className="mt-2 flex items-end justify-between gap-2">
               <div>
                 <TickCell value={q?.price} className={`block leading-none ${cls}`}>
                   <SplitPrice value={q?.price} digits={digits} className="text-lg font-medium" />

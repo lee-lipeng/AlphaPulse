@@ -138,14 +138,14 @@ export function MacroNewsHubPage() {
   );
 }
 
-/** 8. 复盘与进化中心（每日复盘与作战计划 + AI 自进化中心 v5.0） */
+/** 8. 复盘与进化中心（每日复盘与作战计划 + AI 自进化中心） */
 export function ReviewEvolutionHubPage() {
   return (
     <WorkspaceHub
       defaultTab="review"
       tabs={[
         { id: "review", label: "每日复盘与交割归因", icon: ClipboardCheck, render: () => <DailyReviewPage /> },
-        { id: "evolution", label: "AI 自进化中心", badge: "v5.0", icon: Cpu, render: () => <EvolutionStudioPage /> },
+        { id: "evolution", label: "AI 自进化中心", icon: Cpu, render: () => <EvolutionStudioPage /> },
       ]}
     />
   );

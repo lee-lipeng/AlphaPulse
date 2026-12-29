@@ -29,7 +29,7 @@ AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端�
    - 内置前端页面自动识别 Tauri WebView 宿主环境，直连本地 `http://127.0.0.1:18000` 与 `ws://127.0.0.1:18000/ws/market`。
 4. **可控程序自动更新（GitHub Releases）**：
    - 在桌面端「系统与集成中心 → 终端外观、AI 与数据湖 → 桌面端程序自动更新」中可自主选择是否开启自动更新（默认关闭，尊重本地优先隐私；配置持久化至 `%USERPROFILE%\.alphapulse\desktop-update.json`）。
-   - 更新源固定对接官方 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases)，开启后支持选择「自动下载并提示安装」或「仅提醒」，下载完成前自动对照 `SHA256SUMS.txt` 校验完整性；点击安装重启前自动完成 DuckDB `CHECKPOINT` 刷盘并安全退出，绝不打断盘中盯盘。
+   - 更新源固定对接官方 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases)，开启自动更新后将自动检测最新版本并在后台静默下载与对照 `SHA256SUMS.txt` 校验完整性；就绪后在右上角提示用户安装，点击后经二次确认即自动完成 DuckDB `CHECKPOINT` 刷盘并安全覆盖升级重启，绝不打断盘中盯盘。
 
 ---
 

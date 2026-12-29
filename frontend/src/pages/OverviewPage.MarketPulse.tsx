@@ -1,5 +1,6 @@
 import { Bell, BookmarkPlus, Check, Copy, Download, ExternalLink, RefreshCw, Trash2, Upload, Zap } from "lucide-react";
 import { IndexOverviewChart } from "../components/charts/IndexOverviewChart";
+import { IntradaySparkline } from "../components/charts/IntradaySparkline";
 import { WatchlistAddForm } from "../components/widgets/WatchlistAddForm";
 import { DEFAULT_WATCHLIST_GROUP, QuickAlertPopover } from "../components/widgets/QuickAlertPopover";
 import { WatchlistFilterBar, WatchlistGalleryGrid, WatchlistImportPanel } from "./OverviewPage.WatchGallery";
@@ -54,7 +55,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
     watchFileRef, excludeStBreadth, setExcludeStBreadth, indicesQuery, watchlistQuery,
     dynamicGroupItemsQuery, dynamicGroups, activeDynamicGroup, activeDynamicGroupLive,
     refreshingDynId, pinningSym, breadthQuery, watchlist, breadthDist, portfolio, liveIndices,
-    liveWatchlist, watchGroups, sortedRows, sortKey, sortDir, toggleSort, maxAmount, maxBucketCount,
+    liveWatchlist, watchGroups, sortedRows, sortKey, sortDir, toggleSort, watchSparkMap, watchSparkLoading, maxAmount, maxBucketCount,
     handleRefreshDynamicGroup, handleChangeDynamicScope, handleDeleteDynamicGroup,
     handlePinDynamicStock, handleCreateWatchlistGroup, handleDeleteWatchlistGroup,
     handleBatchImportWatchlist, handleWatchFileChange, handleDeleteWatchlist,
@@ -375,10 +376,12 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
           )}
 
           {(activeDynamicGroup ? dynamicGroupItemsQuery.isLoading && sortedRows.length === 0 : watchlistQuery.isLoading && liveWatchlist.length === 0) ? (
-            <SkeletonTable rows={6} cols={6} />
+            <SkeletonTable rows={6} cols={7} />
           ) : watchViewMode === "gallery" ? (
             <WatchlistGalleryGrid
               rows={sortedRows}
+              sparkMap={watchSparkMap}
+              sparkLoading={watchSparkLoading}
               onOpenStock={(sym) => navigate(`/technical/${encodeURIComponent(sym)}`)}
               onDeleteWatchlist={handleDeleteWatchlist}
               onPinDynamicStock={(row) => void handlePinDynamicStock(row)}
@@ -390,6 +393,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                 <thead>
                   <tr>
                     <th>标的</th>
+                    <th className="w-[120px] text-center @[780px]:w-[136px]">分时走势</th>
                     <SortableTh
                       label="最新价"
                       field="price"
@@ -417,7 +421,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                       activeKey={sortKey}
                       direction={sortDir}
                       onToggle={toggleSort}
-                      className="hidden @[740px]:table-cell"
+                      className="hidden @[880px]:table-cell"
                     />
                     <SortableTh
                       label="总市值(亿)"
@@ -425,7 +429,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                       activeKey={sortKey}
                       direction={sortDir}
                       onToggle={toggleSort}
-                      className="hidden @[860px]:table-cell"
+                      className="hidden @[1000px]:table-cell"
                     />
                     <th className="sticky right-0 z-10 w-24 border-l border-line bg-panel text-right">
                       快捷操作
@@ -435,7 +439,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                 <tbody>
                   {sortedRows.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="py-10 text-center text-faint">
+                      <td colSpan={8} className="py-10 text-center text-faint">
                         {activeDynamicGroupLive
                           ? `当前策略「${activeDynamicGroupLive.strategy_name}」在「${activeDynamicGroupLive.universe_scope_label}」中暂无满足条件的标的，可切换股票池或点击上方「立即刷新」。`
                           : (
@@ -452,6 +456,8 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                       const cls = trendClass(q?.pct_chg);
                       const hasAlert = row.alert_above != null || row.alert_below != null;
                       const isDynRow = "is_dynamic" in row && row.is_dynamic;
+                      const spark =
+                        watchSparkMap[row.symbol] ?? watchSparkMap[row.symbol.toUpperCase()];
                       return (
                         <tr
                           key={isDynRow ? `dyn-${row.symbol}` : row.id}
@@ -522,6 +528,18 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                               </div>
                             </div>
                           </td>
+                          <td className="w-[120px] py-1.5 @[780px]:w-[136px]">
+                            <div className="mx-auto w-[108px] @[780px]:w-[124px]">
+                              <IntradaySparkline
+                                points={spark?.points}
+                                events={spark?.events}
+                                pctChg={q?.pct_chg}
+                                height={32}
+                                interactive
+                                loading={watchSparkLoading && !spark}
+                              />
+                            </div>
+                          </td>
                           <td className={`num text-right font-medium ${cls}`}>
                             <TickCell value={q?.price}>{formatPrice(q?.price, digits)}</TickCell>
                           </td>
@@ -543,10 +561,10 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                               {formatAmount(q?.amount)}
                             </MicroBar>
                           </td>
-                          <td className="num hidden text-right text-muted @[740px]:table-cell">
+                          <td className="num hidden text-right text-muted @[880px]:table-cell">
                             {q?.turnover_rate ? `${q.turnover_rate.toFixed(2)}%` : "—"}
                           </td>
-                          <td className="num hidden text-right text-muted @[860px]:table-cell">
+                          <td className="num hidden text-right text-muted @[1000px]:table-cell">
                             {formatMarketCapYi(q?.total_mv)}
                           </td>
                           <td

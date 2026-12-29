@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
+import { useRightDockResize } from "../../hooks/useRightDockResize";
 import { api, streamCopilotChat } from "../../lib/api";
 import { collectLivePageState, useCopilotContext } from "../../stores/copilotContext";
-import { COPILOT_MAX_WIDTH, COPILOT_MIN_WIDTH, useSettings } from "../../stores/settings";
+import { COPILOT_DEFAULT_WIDTH, COPILOT_MIN_WIDTH, useSettings } from "../../stores/settings";
 import { toast } from "../../stores/toast";
 import type { CopilotProposalCardData } from "../../types/evolution";
 import type {
@@ -269,8 +270,22 @@ function savePersistedSessions(sessions: CopilotSession[], activeId: string) {
 export { ToolTraceList };
 
 export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol = "" }: Props) {
-  const width = useSettings((s) => s.copilotWidth);
-  const setWidth = useSettings((s) => s.setCopilotWidth);
+  const storedWidth = useSettings((s) => s.copilotWidth);
+  const setStoredWidth = useSettings((s) => s.setCopilotWidth);
+  const {
+    clampedWidth: width,
+    minWidth,
+    maxWidth,
+    isResizing,
+    startResize,
+    resetWidth,
+    handleResizeKeyDown,
+  } = useRightDockResize({
+    width: storedWidth,
+    setWidth: setStoredWidth,
+    minWidth: COPILOT_MIN_WIDTH,
+    defaultWidth: COPILOT_DEFAULT_WIDTH,
+  });
   const location = useLocation();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -314,7 +329,6 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
   const listRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevCtxRef = useRef<string>(`${pageContext}|${focusSymbol}`);
-  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const persistTimerRef = useRef<number | undefined>(undefined);
   const stickToBottomRef = useRef(true);
 
@@ -605,7 +619,6 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
         void api.stopCopilotRun(rid).catch(() => {});
       }
       abortRef.current?.abort();
-      resizeCleanupRef.current?.();
       window.clearTimeout(persistTimerRef.current);
       setGlobalRunning(false);
       savePersistedSessions(sessionsRef.current, activeSessionIdRef.current);
@@ -1459,30 +1472,6 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
     }
   }, [open, pendingPrompt, consumePendingPrompt]);
 
-  const startResize = (e: React.MouseEvent) => {
-    e.preventDefault();
-    resizeCleanupRef.current?.();
-    const startX = e.clientX;
-    const startW = width;
-    document.body.style.userSelect = "none";
-    document.body.style.cursor = "col-resize";
-
-    const onMove = (ev: MouseEvent) => {
-      const delta = startX - ev.clientX;
-      setWidth(Math.min(COPILOT_MAX_WIDTH, Math.max(COPILOT_MIN_WIDTH, startW + delta)));
-    };
-    const cleanup = () => {
-      document.body.style.userSelect = "";
-      document.body.style.cursor = "";
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", cleanup);
-      resizeCleanupRef.current = null;
-    };
-    resizeCleanupRef.current = cleanup;
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", cleanup);
-  };
-
   // 计算最新助手消息是否可一键继续（已停止 / 连接中断 / 长度截断 / 空正文）
   const lastAssistantMeta = useMemo(() => {
     for (let i = entries.length - 1; i >= 0; i--) {
@@ -1575,7 +1564,12 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
     deleteSession,
     clearCurrentSession,
     exportCurrentSessionMarkdown,
+    minWidth,
+    maxWidth,
+    isResizing,
     startResize,
+    resetWidth,
+    handleResizeKeyDown,
     hasAnyMessage,
     lastAssistantMeta,
     lastUserPrompt,

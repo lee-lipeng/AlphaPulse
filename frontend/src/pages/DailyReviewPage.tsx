@@ -151,42 +151,54 @@ export function DailyReviewPage() {
         </div>
       )}
 
-      {/* v5.0 四步盘后复盘快捷导航锚点条 */}
+      {/* 四步盘后复盘快捷导航锚点条（全幅实体背景紧贴顶栏 tab 下缘，杜绝后方卡片与边角样式泄露） */}
       <nav
         aria-label="盘后复盘四步导航"
-        className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 rounded-sm border border-line bg-panel/95 px-3 py-1.5 text-xs backdrop-blur-sm"
+        style={{ top: "calc(var(--hub-sticky-top, -1rem) - 1px)" }}
+        className="sticky z-[15] -mx-3 border-y border-line bg-panel px-3 py-2 text-xs shadow-[0_6px_16px_rgb(0_0_0/0.24)] sm:-mx-6 sm:px-6 2xl:-mx-7 2xl:px-7"
       >
-        <span className="font-semibold text-fg-strong">超短复盘流水线</span>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {[
-            ["review-step-sentiment", "① 情绪定性与大盘"],
-            ["review-step-plan", "② 明日作战计划单"],
-            ["review-step-replay", "③ 梯队与分时联动"],
-            ["review-step-journal", "④ 错题日志与交割"],
-          ].map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => {
-                const el = document.getElementById(id);
-                if (!el) return;
-                const scroller = document.querySelector("main");
-                if (scroller && scroller.scrollHeight > scroller.clientHeight + 20) {
-                  const targetTop =
-                    el.getBoundingClientRect().top -
-                    scroller.getBoundingClientRect().top +
-                    scroller.scrollTop -
-                    52;
-                  scroller.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
-                } else {
-                  el.scrollIntoView({ behavior: "smooth", block: "start" });
-                }
-              }}
-              className="rounded-xs border border-line bg-canvas px-2 py-0.5 text-2xs text-muted transition-colors hover:border-accent hover:text-accent"
-            >
-              {label}
-            </button>
-          ))}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="h-3.5 w-1 rounded-full bg-accent" aria-hidden="true" />
+            <span className="font-semibold text-fg-strong">超短复盘流水线</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              ["review-step-sentiment", "① 情绪定性与大盘"],
+              ["review-step-plan", "② 明日作战计划单"],
+              ["review-step-replay", "③ 梯队与分时联动"],
+              ["review-step-journal", "④ 错题日志与交割"],
+            ].map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={(e) => {
+                  const el = document.getElementById(id);
+                  if (!el) return;
+                  const scroller = document.querySelector("main");
+                  const navEl = e.currentTarget.closest("nav");
+                  const tabbarEl = document.querySelector(".hub-tabbar");
+                  const stickyOffset =
+                    (tabbarEl?.getBoundingClientRect().height ?? 0) +
+                    (navEl?.getBoundingClientRect().height ?? 40) +
+                    12;
+                  if (scroller && scroller.scrollHeight > scroller.clientHeight + 20) {
+                    const targetTop =
+                      el.getBoundingClientRect().top -
+                      scroller.getBoundingClientRect().top +
+                      scroller.scrollTop -
+                      stickyOffset;
+                    scroller.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+                  } else {
+                    el.scrollIntoView({ behavior: "smooth", block: "start" });
+                  }
+                }}
+                className="rounded-full border border-line bg-canvas px-2.5 py-1 text-2xs font-medium text-muted transition-colors hover:border-accent/60 hover:bg-accent-soft/50 hover:text-fg-strong"
+              >
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
       </nav>
 
@@ -248,7 +260,7 @@ export function DailyReviewPage() {
       )}
 
       {/* v4.0 月度交易盈亏日历热力图与纪律体检：点击任意日期即可时空穿梭 */}
-      <div id="review-step-sentiment" className="scroll-mt-14">
+      <div id="review-step-sentiment" className="scroll-mt-24">
         <ErrorBoundary resetKey="review-calendar">
           <ReviewCalendarCard
             selectedDate={displayDate}
@@ -266,7 +278,7 @@ export function DailyReviewPage() {
       </ErrorBoundary>
 
       {/* OPT-25：盘前作战图一屏聚合面板（含可交互作战计划表 BattlePlanSheet） + 知行合一复盘闭环卡 */}
-      <div id="review-step-plan" className="scroll-mt-14 space-y-4">
+      <div id="review-step-plan" className="scroll-mt-24 space-y-4">
         <PreMarketBattlePlanPanel tradeDate={childTradeDate} disableAutoRefresh={true} />
         {displayDate && (
           <ErrorBoundary resetKey={`plan-compliance-${displayDate}`}>
@@ -276,7 +288,7 @@ export function DailyReviewPage() {
       </div>
 
       {/* 盘后分时联动复盘（首屏并行拉取默认交易日，历史切换时按 userPickedDate 精准拉取） */}
-      <div id="review-step-replay" className="scroll-mt-14">
+      <div id="review-step-replay" className="scroll-mt-24">
         <ErrorBoundary resetKey={`post-replay-${childTradeDate || "latest"}`}>
           <PostMarketReplayPanel tradeDate={childTradeDate} enabled={true} />
         </ErrorBoundary>

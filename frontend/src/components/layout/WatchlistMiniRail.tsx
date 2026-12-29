@@ -10,10 +10,16 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, ArrowUpDown, Bot, Calculator, Eye, RefreshCw, ShieldAlert, X, Zap } from "lucide-react";
 import { useBatchIntradayCurves } from "../../hooks/useBatchIntradayCurves";
 import { preferSocketQuote, useMarketSocket } from "../../hooks/useMarketSocket";
+import { useRightDockResize } from "../../hooks/useRightDockResize";
 import { api } from "../../lib/api";
 import { evaluatePlanLiveState } from "../../lib/battlePlanEval";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { useQuickPeek } from "../../stores/quickPeek";
+import {
+  useSettings,
+  WATCHLIST_RAIL_DEFAULT_WIDTH,
+  WATCHLIST_RAIL_MIN_WIDTH,
+} from "../../stores/settings";
 import { IntradaySparkline } from "../charts/IntradaySparkline";
 import { WatchlistAddForm } from "../widgets/WatchlistAddForm";
 import { DEFAULT_WATCHLIST_GROUP, QuickAlertPopover } from "../widgets/QuickAlertPopover";
@@ -33,6 +39,22 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const openPeek = useQuickPeek((s) => s.openPeek);
+  const storedWidth = useSettings((s) => s.watchlistRailWidth);
+  const setStoredWidth = useSettings((s) => s.setWatchlistRailWidth);
+  const {
+    clampedWidth,
+    minWidth,
+    maxWidth,
+    isResizing,
+    startResize,
+    resetWidth,
+    handleResizeKeyDown,
+  } = useRightDockResize({
+    width: storedWidth,
+    setWidth: setStoredWidth,
+    minWidth: WATCHLIST_RAIL_MIN_WIDTH,
+    defaultWidth: WATCHLIST_RAIL_DEFAULT_WIDTH,
+  });
   const [tab, setTab] = useState<"watch" | "portfolio">("watch");
   const [groupFilter, setGroupFilter] = useState<string>("ALL");
   const [refreshingDyn, setRefreshingDyn] = useState(false);
@@ -172,10 +194,13 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
     return copy;
   }, [activeDynamicGroup, dynamicItems, watchItems, groupFilter, sortMode, ws.quotes]);
 
-  const sparkSymbols = useMemo(
-    () => (open && showSparklines ? subSyms.slice(0, 20) : []),
-    [open, showSparklines, subSyms]
-  );
+  const sparkSymbols = useMemo(() => {
+    if (!open) return [];
+    if (tab === "portfolio") {
+      return positions.slice(0, 32).map((p) => p.symbol);
+    }
+    return showSparklines ? subSyms.slice(0, 20) : [];
+  }, [open, tab, showSparklines, positions, subSyms]);
   const { seriesMap: sparkMap, isLoading: sparkLoading } = useBatchIntradayCurves(sparkSymbols, {
     enabled: sparkSymbols.length > 0,
   });
@@ -186,10 +211,38 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
   const peekPfList = positions.map((p) => ({ symbol: p.symbol, name: p.name }));
 
   return (
-    <aside
-      aria-label="自选与持仓盯盘窄边栏"
-      className="fey-glass my-2.5 mr-2.5 flex h-[calc(100%-20px)] w-[268px] shrink-0 flex-col overflow-hidden rounded-[var(--radius-panel)]"
+    <div
+      style={{ width: clampedWidth }}
+      className="relative my-2.5 mr-2.5 flex h-[calc(100%-20px)] shrink-0"
     >
+      {/* 左侧宽度拖拽热区（最大限制为页面宽度的 1/3） */}
+      <div
+        role="separator"
+        tabIndex={0}
+        aria-orientation="vertical"
+        aria-label="拖拽调节自选个股栏宽度"
+        aria-valuemin={minWidth}
+        aria-valuemax={maxWidth}
+        aria-valuenow={clampedWidth}
+        title="拖拽调节自选栏宽度（最大为页面宽度的 1/3，双击恢复默认）"
+        onMouseDown={startResize}
+        onDoubleClick={resetWidth}
+        onKeyDown={handleResizeKeyDown}
+        className="group/resize absolute inset-y-2 -left-1.5 z-20 flex w-3 cursor-col-resize items-center justify-center focus-visible:outline-none"
+      >
+        <span
+          className={`h-full w-[2px] rounded-full transition-colors ${
+            isResizing
+              ? "bg-accent"
+              : "bg-transparent group-hover/resize:bg-accent/65 group-focus-visible/resize:bg-accent/80"
+          }`}
+        />
+      </div>
+
+      <aside
+        aria-label="自选与持仓盯盘窄边栏"
+        className="fey-glass flex h-full w-full flex-col overflow-hidden rounded-[var(--radius-panel)]"
+      >
       <div className="flex items-center justify-between gap-1.5 border-b border-line px-2.5 py-2">
         <Segmented<"watch" | "portfolio">
           size="sm"
@@ -334,7 +387,7 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
                   type="button"
                   onClick={() => setGroupFilter(dg.group_id)}
                   title={`动态策略分组：${dg.strategy_name} (${dg.universe_scope_label})`}
-                  className={`inline-flex max-w-[130px] items-center gap-0.5 rounded-xs border px-1.5 py-0.2 text-2xs ${
+                  className={`inline-flex max-w-[200px] items-center gap-0.5 rounded-xs border px-1.5 py-0.2 text-2xs ${
                     groupFilter === dg.group_id
                       ? "border-info bg-info/20 font-medium text-fg-strong"
                       : "border-info/35 bg-info/8 text-info hover:border-info"
@@ -504,12 +557,15 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
           positions.map((pos) => {
             const q = ws.quotes[pos.symbol];
             const px = q?.price ?? pos.market_price;
+            const todayPct = q?.pct_chg ?? pos.today_pct_chg;
+            const todayCls = trendClass(todayPct);
             const pnlPct =
               pos.avg_cost > 0 ? ((px - pos.avg_cost) / pos.avg_cost) * 100 : pos.unrealized_pnl_pct;
             const digits = priceDigitsOf(pos.symbol);
             const distStop =
               pos.stop_loss != null && px > 0 ? ((px - pos.stop_loss) / px) * 100 : null;
             const stopDanger = distStop !== null && distStop <= 2.0;
+            const spark = sparkMap[pos.symbol] ?? sparkMap[pos.symbol.toUpperCase()];
 
             return (
               <div
@@ -560,20 +616,25 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
                         );
                       })()}
                     </div>
-                    <div className="num text-2xs text-faint">
-                      成本 {formatPrice(pos.avg_cost, digits)} · {pos.weight_pct.toFixed(0)}%仓
+                    <div className="num flex flex-wrap items-center gap-x-1.5 text-2xs text-faint">
+                      <span>{pos.symbol}</span>
+                      <span>成本 {formatPrice(pos.avg_cost, digits)}</span>
+                      <span>{pos.weight_pct.toFixed(0)}%仓</span>
+                      <span className={`font-medium ${trendClass(pnlPct)}`}>
+                        盈 {formatPct(pnlPct)}
+                      </span>
                     </div>
                   </button>
                   <div className="flex shrink-0 items-center gap-0.5">
                     <div className="text-right">
                       <TickCell
                         value={px}
-                        className={`num block text-xs font-semibold ${trendClass(q?.pct_chg ?? pnlPct)}`}
+                        className={`num block text-xs font-semibold ${todayCls}`}
                       >
                         {formatPrice(px, digits)}
                       </TickCell>
-                      <span className={`num block text-2xs font-medium ${trendClass(pnlPct)}`}>
-                        盈 {formatPct(pnlPct)}
+                      <span className={`num block text-2xs font-medium ${todayCls}`}>
+                        {formatPct(todayPct)}
                       </span>
                     </div>
                     <QuickAlertPopover
@@ -609,6 +670,16 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
                     </button>
                   </div>
                 </div>
+                <div className="mt-1.5">
+                  <IntradaySparkline
+                    points={spark?.points}
+                    events={spark?.events}
+                    pctChg={todayPct}
+                    height={34}
+                    interactive
+                    loading={sparkLoading && !spark}
+                  />
+                </div>
                 {(distStop !== null || pos.target_price != null) && (
                   <div
                     className={`num mt-1 flex flex-wrap items-center justify-between gap-1 text-2xs ${
@@ -643,6 +714,7 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
         )}
       </div>
       <RedlineSandboxModal symbol={redlineSym} onClose={() => setRedlineSym(null)} />
-    </aside>
+      </aside>
+    </div>
   );
 }

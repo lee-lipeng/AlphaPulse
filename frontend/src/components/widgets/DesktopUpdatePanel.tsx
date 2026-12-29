@@ -1,8 +1,9 @@
 /**
  * 桌面端程序自动更新设置与管理面板（仅在 Tauri 桌面客户端渲染）：
- * - 用户显式选择是否开启自动更新（默认关闭），开启后支持选择「自动下载并提示安装」或「仅提醒」；
- * - 更新源固定指向 https://github.com/lee-lipeng/AlphaPulse/releases，提供一键检查、进度下载、
- *   SHA-256 校验状态展示、发布说明预览及安全刷盘重启安装流程。
+ * - 用户显式选择是否开启自动更新（默认关闭）；开启后自动检测最新版本并后台静默下载与校验，
+ *   下载就绪后在右上角直接提示安装（经确认后原地覆盖升级并重启）；
+ * - 更新源固定指向 https://github.com/lee-lipeng/AlphaPulse/releases，提供手动检查、进度展示、
+ *   SHA-256 校验状态展示及发布说明预览。
  */
 
 import { useEffect, useState } from "react";
@@ -27,7 +28,6 @@ import {
   ConfirmPopover,
   Notice,
   Panel,
-  Segmented,
   Switch,
 } from "../ui/primitives";
 
@@ -61,7 +61,6 @@ export function DesktopUpdatePanel() {
   const installing = useDesktopUpdater((s) => s.installing);
   const refreshStatus = useDesktopUpdater((s) => s.refreshStatus);
   const setAutoUpdate = useDesktopUpdater((s) => s.setAutoUpdate);
-  const setAutoDownload = useDesktopUpdater((s) => s.setAutoDownload);
   const checkNow = useDesktopUpdater((s) => s.checkNow);
   const downloadNow = useDesktopUpdater((s) => s.downloadNow);
   const cancelDownload = useDesktopUpdater((s) => s.cancelDownload);
@@ -83,7 +82,6 @@ export function DesktopUpdatePanel() {
   const currentVersion = status?.current_version || "2.2.1";
   const releasesUrl = status?.releases_url || GITHUB_RELEASES_URL;
   const autoEnabled = Boolean(status?.config.auto_update_enabled);
-  const autoDownload = status?.config.auto_download ?? true;
   const skippedVersion = status?.config.skipped_version || null;
   const phase = status?.phase || "idle";
   const rel = status?.latest_release ?? null;
@@ -127,54 +125,22 @@ export function DesktopUpdatePanel() {
           </div>
         }
       >
-        {/* 1. 用户自主选择：是否开启自动更新 + 发现新版本时的处理方式 */}
-        <div className="grid grid-cols-1 gap-px border-b border-line bg-line @[760px]/main:grid-cols-2">
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-panel p-3.5">
-            <div className="min-w-[180px] flex-1">
-              <div className="text-sm font-semibold text-fg-strong">开启程序自动更新</div>
-              <div className="mt-0.5 text-xs text-faint">
-                {autoEnabled
-                  ? "已开启：桌面端启动后及每 6 小时自动检测 GitHub Releases 新版本（不会在盘中强行重启）"
-                  : "默认关闭：不会自动联网检查更新，可随时手动点击右上角「检查更新」或打开 Releases"}
-              </div>
-            </div>
-            <Switch
-              ariaLabel="开启桌面端程序自动更新"
-              on={autoEnabled}
-              disabled={busyConfig || isInstalling}
-              onChange={() => void setAutoUpdate(!autoEnabled)}
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-panel p-3.5">
-            <div className="min-w-[180px] flex-1">
-              <div className="flex items-center gap-1.5 text-sm font-semibold text-fg-strong">
-                <span>发现新版本时的处理方式</span>
-                {!autoEnabled && (
-                  <span className="rounded-xs border border-line bg-canvas px-1.5 py-0.2 text-2xs font-normal text-faint">
-                    开启自动更新后生效
-                  </span>
-                )}
-              </div>
-              <div className="mt-0.5 text-xs text-faint">
-                {autoDownload
-                  ? "后台自动下载官方安装包并校验 SHA-256，就绪后提醒你自主点击安装重启"
-                  : "仅检查并提醒存在新版本，由你决定是否下载安装包或前往 Releases"}
-              </div>
-            </div>
-            <div className={autoEnabled ? "" : "opacity-60"}>
-              <Segmented<"auto_download" | "notify_only">
-                size="sm"
-                ariaLabel="自动更新处理方式"
-                value={autoDownload ? "auto_download" : "notify_only"}
-                onChange={(v) => void setAutoDownload(v === "auto_download")}
-                options={[
-                  { value: "auto_download", label: "自动下载并提示" },
-                  { value: "notify_only", label: "仅提醒" },
-                ]}
-              />
+        {/* 1. 用户自主选择：是否开启自动更新（开启后自动检测并后台静默下载，就绪后右上角提示安装） */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line bg-panel p-3.5">
+          <div className="min-w-[200px] flex-1">
+            <div className="text-sm font-semibold text-fg-strong">开启程序自动更新</div>
+            <div className="mt-0.5 text-xs text-faint">
+              {autoEnabled
+                ? "已开启：桌面端启动后及每 6 小时自动检测 GitHub Releases 新版本并在后台静默下载与 SHA-256 校验，就绪后在右上角提示确认安装（绝不打断盘中盯盘）"
+                : "默认关闭：不会自动联网检查或下载更新，可随时手动点击右上角「检查更新」或打开 Releases"}
             </div>
           </div>
+          <Switch
+            ariaLabel="开启桌面端程序自动更新"
+            on={autoEnabled}
+            disabled={busyConfig || isInstalling}
+            onChange={() => void setAutoUpdate(!autoEnabled)}
+          />
         </div>
 
         {/* 2. 更新链接、检查时间与当前版本状态区 */}
@@ -392,9 +358,10 @@ export function DesktopUpdatePanel() {
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   <ConfirmPopover
-                    title={`立即安装 AlphaPulse v${rel.version}？`}
+                    confirmVariant="primary"
+                    title={`确定立即安装 AlphaPulse v${rel.version}？`}
                     description="桌面端将先执行 DuckDB 刷盘并安全关闭当前窗口与本地后端，随后自动覆盖升级并重启。"
-                    confirmLabel="立即安装并重启"
+                    confirmLabel="确定安装"
                     onConfirm={() => installNow()}
                   >
                     {(triggerProps) => (

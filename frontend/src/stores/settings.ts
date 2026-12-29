@@ -199,6 +199,7 @@ interface SettingsState {
   autoRefresh: boolean;
   refreshOverrides: Record<string, RefreshOverride>;
   copilotWidth: number;
+  watchlistRailWidth: number;
   setTheme: (t: ThemeId) => void;
   setQuoteColorMode: (m: QuoteColorMode) => void;
   setCustomQuoteColors: (patch: Partial<CustomQuoteColors>) => void;
@@ -209,6 +210,7 @@ interface SettingsState {
   setAutoRefresh: (on: boolean) => void;
   setRefreshOverride: (page: string, value: RefreshOverride) => void;
   setCopilotWidth: (w: number) => void;
+  setWatchlistRailWidth: (w: number) => void;
 }
 
 export function getThemeSignature(s: Pick<SettingsState, "theme" | "quoteColorMode" | "customQuoteColors">): string {
@@ -216,8 +218,23 @@ export function getThemeSignature(s: Pick<SettingsState, "theme" | "quoteColorMo
   return `${s.theme}-${s.quoteColorMode}-${s.quoteColorMode === "custom" ? `${c.up}-${c.down}-${c.flat}` : ""}-${c.accent}`;
 }
 
-export const COPILOT_MIN_WIDTH = 360;
-export const COPILOT_MAX_WIDTH = 560;
+/** 右侧折叠栏最大宽度比例（限制为页面宽度的 1/3） */
+export const RIGHT_DOCK_MAX_VIEWPORT_RATIO = 1 / 3;
+export const WATCHLIST_RAIL_MIN_WIDTH = 268;
+export const WATCHLIST_RAIL_DEFAULT_WIDTH = 280;
+export const COPILOT_MIN_WIDTH = 320;
+export const COPILOT_DEFAULT_WIDTH = 400;
+
+/** 动态计算右侧折叠栏允许的最大像素宽度（不超过视口宽度的 1/3，且不低于最小可用宽度） */
+export function getRightDockMaxWidth(minWidth: number, viewportWidth?: number): number {
+  const vw =
+    viewportWidth ??
+    (typeof window !== "undefined"
+      ? document.documentElement.clientWidth || window.innerWidth
+      : 1440);
+  if (!Number.isFinite(vw) || vw <= 0) return Math.max(minWidth, 480);
+  return Math.max(minWidth, Math.floor(vw * RIGHT_DOCK_MAX_VIEWPORT_RATIO));
+}
 
 export const useSettings = create<SettingsState>()(
   persist(
@@ -230,7 +247,8 @@ export const useSettings = create<SettingsState>()(
       tickFlash: true,
       autoRefresh: true,
       refreshOverrides: {},
-      copilotWidth: 400,
+      copilotWidth: COPILOT_DEFAULT_WIDTH,
+      watchlistRailWidth: WATCHLIST_RAIL_DEFAULT_WIDTH,
       setTheme: (theme) => set({ theme }),
       setQuoteColorMode: (quoteColorMode) => set({ quoteColorMode }),
       setCustomQuoteColors: (patch) =>
@@ -272,7 +290,17 @@ export const useSettings = create<SettingsState>()(
         }),
       setCopilotWidth: (w) =>
         set({
-          copilotWidth: Math.min(COPILOT_MAX_WIDTH, Math.max(COPILOT_MIN_WIDTH, Math.round(w))),
+          copilotWidth: Math.min(
+            getRightDockMaxWidth(COPILOT_MIN_WIDTH),
+            Math.max(COPILOT_MIN_WIDTH, Math.round(w))
+          ),
+        }),
+      setWatchlistRailWidth: (w) =>
+        set({
+          watchlistRailWidth: Math.min(
+            getRightDockMaxWidth(WATCHLIST_RAIL_MIN_WIDTH),
+            Math.max(WATCHLIST_RAIL_MIN_WIDTH, Math.round(w))
+          ),
         }),
     }),
     {
@@ -315,6 +343,10 @@ export const useSettings = create<SettingsState>()(
             ? (prev.quoteColorMode as QuoteColorMode)
             : currentState.quoteColorMode,
           customQuoteColors: sanitizeCustomQuoteColors(prev.customQuoteColors),
+          watchlistRailWidth:
+            typeof prev.watchlistRailWidth === "number" && Number.isFinite(prev.watchlistRailWidth)
+              ? prev.watchlistRailWidth
+              : currentState.watchlistRailWidth,
         };
       },
     }

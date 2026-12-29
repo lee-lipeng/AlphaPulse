@@ -110,7 +110,6 @@ export type DesktopUpdatePhase =
 /** 持久化在桌面端的自动更新偏好设置 */
 export interface DesktopUpdateConfig {
   auto_update_enabled: boolean;
-  auto_download: boolean;
   skipped_version?: string | null;
   last_checked_at?: string | null;
 }
@@ -188,14 +187,12 @@ export async function getDesktopUpdateStatus(): Promise<DesktopUpdateStatus | nu
   return invokeTauri<DesktopUpdateStatus>("desktop_update_status");
 }
 
-/** 保存桌面端自动更新开关与下载策略 */
+/** 保存桌面端自动更新开关设置 */
 export async function setDesktopUpdateConfig(
-  autoUpdateEnabled: boolean,
-  autoDownload?: boolean
+  autoUpdateEnabled: boolean
 ): Promise<DesktopUpdateStatus> {
   return invokeTauriStrict<DesktopUpdateStatus>("desktop_update_set_config", {
     autoUpdateEnabled,
-    ...(autoDownload !== undefined ? { autoDownload } : {}),
   });
 }
 

@@ -3,7 +3,7 @@
  * - 实时采集当前页面路由、焦点标的与 React Query 活跃视图参数，自动传给后端 Function Calling 引擎；
  * - 支持实时思考过程折叠展示、工具调用轨迹、运行中即时停止 / 无缝续写 / 实时插话 / 待发送队列；
  * - 支持多会话本地持久化切换、用户消息编辑重发、Markdown 导出及后台持续运行（收起不中断）；
- * - 左边缘支持拖拽调节宽度（360px–560px，自动持久化）。
+ * - 左边缘支持拖拽调节宽度（最大宽度限制为页面宽度的 1/3，自动持久化）。
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -187,50 +187,72 @@ export function CopilotDrawer(
     deleteSession,
     clearCurrentSession,
     exportCurrentSessionMarkdown,
+    minWidth,
+    maxWidth,
+    isResizing,
     startResize,
+    resetWidth,
+    handleResizeKeyDown,
     hasAnyMessage,
     lastAssistantMeta,
     lastUserPrompt,
   } = state;
 
   return (
-    <aside
-      aria-label="AI 助手"
-      aria-hidden={!open}
+    <div
       style={{ width }}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") {
-          if (historyOpen) {
-            e.stopPropagation();
-            setHistoryOpen(false);
-            return;
-          }
-          if (editingIdx !== null) {
-            e.stopPropagation();
-            setEditingIdx(null);
-            return;
-          }
-          if (streaming) {
-            e.stopPropagation();
-            stopGeneration();
-            return;
-          }
-          e.stopPropagation();
-          onClose();
-        }
-      }}
-      className={`fey-glass relative my-2.5 mr-2.5 h-[calc(100%-20px)] shrink-0 flex-col overflow-hidden rounded-[var(--radius-panel)] ${
-        open ? "flex" : "hidden"
-      }`}
+      className={`relative my-2.5 mr-2.5 h-[calc(100%-20px)] shrink-0 ${open ? "flex" : "hidden"}`}
     >
-      {/* 左侧宽度拖拽热区 */}
+      {/* 左侧宽度拖拽热区（最大限制为页面宽度的 1/3） */}
       <div
         role="separator"
+        tabIndex={0}
         aria-orientation="vertical"
         aria-label="拖拽调节 AI 助手宽度"
+        aria-valuemin={minWidth}
+        aria-valuemax={maxWidth}
+        aria-valuenow={width}
+        title="拖拽调节 AI 助手宽度（最大为页面宽度的 1/3，双击恢复默认）"
         onMouseDown={startResize}
-        className="absolute inset-y-0 -left-1 z-10 w-2 cursor-col-resize transition-colors hover:bg-accent/40"
-      />
+        onDoubleClick={resetWidth}
+        onKeyDown={handleResizeKeyDown}
+        className="group/resize absolute inset-y-2 -left-1.5 z-20 flex w-3 cursor-col-resize items-center justify-center focus-visible:outline-none"
+      >
+        <span
+          className={`h-full w-[2px] rounded-full transition-colors ${
+            isResizing
+              ? "bg-accent"
+              : "bg-transparent group-hover/resize:bg-accent/65 group-focus-visible/resize:bg-accent/80"
+          }`}
+        />
+      </div>
+
+      <aside
+        aria-label="AI 助手"
+        aria-hidden={!open}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            if (historyOpen) {
+              e.stopPropagation();
+              setHistoryOpen(false);
+              return;
+            }
+            if (editingIdx !== null) {
+              e.stopPropagation();
+              setEditingIdx(null);
+              return;
+            }
+            if (streaming) {
+              e.stopPropagation();
+              stopGeneration();
+              return;
+            }
+            e.stopPropagation();
+            onClose();
+          }
+        }}
+        className="fey-glass relative flex h-full w-full flex-col overflow-hidden rounded-[var(--radius-panel)]"
+      >
 
       {/* 双层紧凑顶栏：主行放标题与窗口操作，副行放档位/数据工具/会话操作，360px 窄宽零拥挤 */}
       <div ref={historyContainerRef} className="relative shrink-0 border-b border-line">
@@ -1122,6 +1144,7 @@ export function CopilotDrawer(
         onClearQueue={clearQueue}
         onResumeQueue={resumeQueue}
       />
-    </aside>
+      </aside>
+    </div>
   );
 }

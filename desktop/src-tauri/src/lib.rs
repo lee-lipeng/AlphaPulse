@@ -744,9 +744,8 @@ fn desktop_update_status(app: AppHandle) -> Result<updater::UpdateStatus, String
 fn desktop_update_set_config(
     app: AppHandle,
     auto_update_enabled: bool,
-    auto_download: Option<bool>,
 ) -> Result<updater::UpdateStatus, String> {
-    updater::update_config(&app, auto_update_enabled, auto_download)
+    updater::update_config(&app, auto_update_enabled)
 }
 
 #[tauri::command]

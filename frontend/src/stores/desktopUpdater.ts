@@ -24,10 +24,11 @@ interface DesktopUpdaterStore {
   loaded: boolean;
   busyConfig: boolean;
   installing: boolean;
+  installConfirmOpen: boolean;
   refreshStatus: () => Promise<void>;
   applyEventStatus: (next: DesktopUpdateStatus) => void;
+  setInstallConfirmOpen: (open: boolean) => void;
   setAutoUpdate: (enabled: boolean) => Promise<void>;
-  setAutoDownload: (autoDownload: boolean) => Promise<void>;
   checkNow: () => Promise<void>;
   downloadNow: () => Promise<void>;
   cancelDownload: () => Promise<void>;
@@ -41,6 +42,7 @@ export const useDesktopUpdater = create<DesktopUpdaterStore>((set, get) => ({
   loaded: false,
   busyConfig: false,
   installing: false,
+  installConfirmOpen: false,
 
   refreshStatus: async () => {
     if (!isTauriRuntime()) return;
@@ -53,46 +55,32 @@ export const useDesktopUpdater = create<DesktopUpdaterStore>((set, get) => ({
   },
 
   applyEventStatus: (next) => {
-    set({
+    set((prev) => ({
       status: next,
       loaded: true,
       installing: next.phase === "installing",
-    });
+      installConfirmOpen: next.phase === "ready" ? prev.installConfirmOpen : false,
+    }));
+  },
+
+  setInstallConfirmOpen: (open) => {
+    set({ installConfirmOpen: open });
   },
 
   setAutoUpdate: async (enabled) => {
     if (get().busyConfig) return;
     set({ busyConfig: true });
     try {
-      const autoDownload = get().status?.config.auto_download ?? true;
-      const next = await setDesktopUpdateConfig(enabled, autoDownload);
+      const next = await setDesktopUpdateConfig(enabled);
       set({ status: next, loaded: true });
       toast.ok(
         enabled
-          ? "已开启桌面端程序自动更新，正在检查 GitHub Releases 最新版本"
-          : "已关闭桌面端程序自动更新（仍可随时手动检查）",
+          ? "已开启桌面端自动更新，将自动检测并在后台静默下载新版本"
+          : "已关闭桌面端自动更新（仍可随时手动检查）",
         { durationMs: 2600 }
       );
     } catch (err) {
       toast.error((err as Error).message || "保存自动更新设置失败");
-    } finally {
-      set({ busyConfig: false });
-    }
-  },
-
-  setAutoDownload: async (autoDownload) => {
-    if (get().busyConfig) return;
-    set({ busyConfig: true });
-    try {
-      const enabled = get().status?.config.auto_update_enabled ?? false;
-      const next = await setDesktopUpdateConfig(enabled, autoDownload);
-      set({ status: next, loaded: true });
-      toast.ok(
-        autoDownload ? "已切换为「自动下载并提示安装」" : "已切换为「仅检查并提醒」",
-        { durationMs: 2000 }
-      );
-    } catch (err) {
-      toast.error((err as Error).message || "更新下载策略失败");
     } finally {
       set({ busyConfig: false });
     }
@@ -105,9 +93,17 @@ export const useDesktopUpdater = create<DesktopUpdaterStore>((set, get) => ({
       if (next.phase === "up_to_date") {
         toast.ok(`当前已是最新版本 v${next.current_version}`, { durationMs: 2400 });
       } else if (next.phase === "available" && next.latest_release) {
-        toast.info(`发现新版本 v${next.latest_release.version}`, { durationMs: 3200 });
+        if (next.config.auto_update_enabled && next.latest_release.asset_download_url) {
+          toast.info(`发现新版本 v${next.latest_release.version}，正在后台静默下载…`, {
+            durationMs: 3200,
+          });
+        } else {
+          toast.info(`发现新版本 v${next.latest_release.version}`, { durationMs: 3200 });
+        }
       } else if (next.phase === "ready" && next.latest_release) {
-        toast.ok(`新版本 v${next.latest_release.version} 安装包已就绪`, { durationMs: 3200 });
+        toast.ok(`新版本 v${next.latest_release.version} 已就绪，可点击右上角安装`, {
+          durationMs: 3200,
+        });
       } else if (next.phase === "error") {
         toast.error(next.last_error || next.message || "检查更新失败");
       }

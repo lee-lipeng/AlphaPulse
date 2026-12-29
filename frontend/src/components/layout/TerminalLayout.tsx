@@ -174,19 +174,19 @@ export function TerminalLayout() {
         const key = `ready:${relVer}`;
         if (notifiedUpdateRef.current !== key) {
           notifiedUpdateRef.current = key;
-          toast.ok(`新版本 AlphaPulse v${relVer} 已下载并校验就绪`, {
-            detail: "可前往系统设置安装并重启，绝不打断盘中盯盘。",
+          toast.ok(`新版本 AlphaPulse v${relVer} 已在后台下载就绪`, {
+            detail: `点击右上角「安装 v${relVer}」确认后即可自动安装并重启，绝不打断盘中盯盘。`,
             durationMs: 7000,
             action: {
-              label: "前往安装",
-              onClick: () => navigate("/settings?tab=settings#desktop-update"),
+              label: "立即安装",
+              onClick: () => useDesktopUpdater.getState().setInstallConfirmOpen(true),
             },
           });
         }
       } else if (
         detail.phase === "available" &&
         !isSkipped &&
-        (!detail.config.auto_download || !detail.latest_release?.asset_download_url)
+        (!detail.config.auto_update_enabled || !detail.latest_release?.asset_download_url)
       ) {
         const key = `available:${relVer}`;
         if (notifiedUpdateRef.current !== key) {

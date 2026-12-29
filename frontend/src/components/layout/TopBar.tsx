@@ -32,6 +32,7 @@ import { useCopilotContext } from "../../stores/copilotContext";
 import { useDesktopUpdater } from "../../stores/desktopUpdater";
 import type { SystemHealth } from "../../types/market";
 import { IconButton } from "../ui/Button";
+import { ConfirmPopover } from "../ui/ConfirmPopover";
 import { Kbd } from "../ui/Tooltip";
 import type { NavGroup } from "./navConfig";
 import { ThemePopover } from "./ThemePopover";
@@ -221,20 +222,22 @@ export function TopBar({
   const isDesktop = isTauriRuntime();
   const isSettingsActive = location.pathname.startsWith("/settings");
   const updateStatus = useDesktopUpdater((s) => s.status);
+  const updateInstalling = useDesktopUpdater((s) => s.installing);
+  const installConfirmOpen = useDesktopUpdater((s) => s.installConfirmOpen);
+  const setInstallConfirmOpen = useDesktopUpdater((s) => s.setInstallConfirmOpen);
+  const installNow = useDesktopUpdater((s) => s.installNow);
   const updateVer = updateStatus?.latest_release?.version || "";
   const updatePhase = updateStatus?.phase || "idle";
   const updateSkipped = Boolean(updateVer && updateStatus?.config.skipped_version === updateVer);
-  const showUpdatePill =
+  const updateReady = isDesktop && !updateSkipped && updatePhase === "ready" && Boolean(updateVer);
+  const updateIsInstalling = isDesktop && (updatePhase === "installing" || updateInstalling);
+  const updateManualAvailable =
     isDesktop &&
     !updateSkipped &&
-    (updatePhase === "ready" ||
-      updatePhase === "downloading" ||
-      updatePhase === "verifying" ||
-      updatePhase === "available");
-  const updatePct =
-    updateStatus && updateStatus.total_bytes > 0
-      ? Math.min(100, Math.round((updateStatus.downloaded_bytes / updateStatus.total_bytes) * 100))
-      : null;
+    updatePhase === "available" &&
+    Boolean(updateVer) &&
+    (!updateStatus?.config.auto_update_enabled ||
+      !updateStatus?.latest_release?.asset_download_url);
 
   return (
     <div className="shrink-0">
@@ -378,41 +381,52 @@ export function TopBar({
             </button>
           )}
 
-          {showUpdatePill && (
+          {updateReady && (
+            <ConfirmPopover
+              align="right"
+              confirmVariant="primary"
+              open={installConfirmOpen}
+              onOpenChange={setInstallConfirmOpen}
+              title={`确定安装 AlphaPulse v${updateVer}？`}
+              description="系统将先完成 DuckDB 数据刷盘并安全关闭当前窗口与本地后端，随后自动覆盖升级并重启（个人数据与配置不受影响）。"
+              confirmLabel="确定安装"
+              cancelLabel="取消"
+              onConfirm={() => installNow()}
+            >
+              {(triggerProps) => (
+                <button
+                  type="button"
+                  {...triggerProps}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-ok/15 px-2.5 py-0.5 text-2xs font-semibold text-ok transition-colors hover:bg-ok/25"
+                  title={`新版本 v${updateVer} 已后台下载并校验就绪，点击确认后自动安装并重启`}
+                >
+                  <Download className="h-3 w-3" />
+                  <span className="num">安装 v{updateVer}</span>
+                </button>
+              )}
+            </ConfirmPopover>
+          )}
+
+          {!updateReady && updateIsInstalling && (
+            <span
+              role="status"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full bg-accent-soft px-2.5 py-0.5 text-2xs font-semibold text-accent-strong"
+              title="正在完成刷盘并启动覆盖升级程序…"
+            >
+              <Loader2 className="h-3 w-3 animate-spin" />
+              <span>正在安装…</span>
+            </span>
+          )}
+
+          {!updateReady && !updateIsInstalling && updateManualAvailable && (
             <button
               type="button"
               onClick={() => navigate("/settings?tab=settings#desktop-update")}
-              className={`hidden shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-2xs font-semibold transition-colors sm:inline-flex ${
-                updatePhase === "ready"
-                  ? "bg-ok/15 text-ok hover:bg-ok/25"
-                  : "bg-accent-soft text-accent-strong hover:bg-accent/25"
-              }`}
-              title={
-                updatePhase === "ready"
-                  ? `新版本 v${updateVer} 安装包已就绪，点击前往安装重启`
-                  : updatePhase === "downloading"
-                    ? `正在后台下载 v${updateVer} 更新包`
-                    : updatePhase === "verifying"
-                      ? `正在校验 v${updateVer} 安装包完整性`
-                      : `发现新版本 v${updateVer}，点击查看更新详情`
-              }
+              className="hidden shrink-0 items-center gap-1 rounded-full bg-accent-soft px-2 py-0.5 text-2xs font-semibold text-accent-strong transition-colors hover:bg-accent/25 sm:inline-flex"
+              title={`发现新版本 v${updateVer}，点击查看更新详情`}
             >
-              {updatePhase === "downloading" || updatePhase === "verifying" ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <Download className="h-3 w-3" />
-              )}
-              <span className="num">
-                {updatePhase === "ready"
-                  ? `安装 v${updateVer}`
-                  : updatePhase === "downloading"
-                    ? updatePct !== null
-                      ? `更新 ${updatePct}%`
-                      : "下载更新…"
-                    : updatePhase === "verifying"
-                      ? "校验中"
-                      : `v${updateVer}`}
-              </span>
+              <Download className="h-3 w-3" />
+              <span className="num">v{updateVer}</span>
             </button>
           )}
 

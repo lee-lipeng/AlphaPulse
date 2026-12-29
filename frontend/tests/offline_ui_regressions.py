@@ -399,7 +399,6 @@ async def desktop_updater(b):
           releases_url: "https://github.com/lee-lipeng/AlphaPulse/releases",
           config: {
             auto_update_enabled: false,
-            auto_download: true,
             skipped_version: null,
             last_checked_at: null,
           },
@@ -416,6 +415,18 @@ async def desktop_updater(b):
         const emit = () => {
           window.dispatchEvent(new CustomEvent("alphapulse:update-state", { detail: structuredClone(state) }));
         };
+        const releaseObj = {
+          version: "2.1.0",
+          tag_name: "v2.1.0",
+          name: "AlphaPulse v2.1.0",
+          body: "- 新增桌面端自动更新设置",
+          published_at: "2026-12-28T01:30:00Z",
+          html_url: "https://github.com/lee-lipeng/AlphaPulse/releases/tag/v2.1.0",
+          asset_name: "AlphaPulse_2.1.0_x64-setup.exe",
+          asset_size: 125829120,
+          asset_download_url: "https://github.com/lee-lipeng/AlphaPulse/releases/download/v2.1.0/AlphaPulse_2.1.0_x64-setup.exe",
+          checksums_url: "https://github.com/lee-lipeng/AlphaPulse/releases/download/v2.1.0/SHA256SUMS.txt",
+        };
         window.__TAURI_INTERNALS__ = {
           invoke: async (cmd, args) => {
             calls.push({ cmd, args: args ?? null });
@@ -425,29 +436,36 @@ async def desktop_updater(b):
             if (cmd === "window_is_maximized") return false;
             if (cmd === "desktop_update_status") return structuredClone(state);
             if (cmd === "desktop_update_set_config") {
+              const turnedOn = !state.config.auto_update_enabled && Boolean(args?.autoUpdateEnabled);
               state.config.auto_update_enabled = Boolean(args?.autoUpdateEnabled);
-              if (typeof args?.autoDownload === "boolean") {
-                state.config.auto_download = args.autoDownload;
-              }
               emit();
+              if (turnedOn) {
+                setTimeout(() => {
+                  state.config.last_checked_at = "2026-12-28T02:00:00Z";
+                  state.latest_release = structuredClone(releaseObj);
+                  state.phase = "downloading";
+                  state.downloaded_bytes = 62914560;
+                  state.total_bytes = 125829120;
+                  state.message = "正在下载 AlphaPulse_2.1.0_x64-setup.exe…";
+                  emit();
+                }, 40);
+                setTimeout(() => {
+                  state.phase = "ready";
+                  state.message = "新版本 v2.1.0 安装包已就绪（SHA-256 校验通过）";
+                  state.downloaded_bytes = 125829120;
+                  state.total_bytes = 125829120;
+                  state.downloaded_file = "C:\\\\Users\\\\Demo\\\\AppData\\\\Local\\\\AlphaPulse\\\\updates\\\\AlphaPulse_2.1.0_x64-setup.exe";
+                  state.sha256_verified = true;
+                  emit();
+                }, 120);
+              }
               return structuredClone(state);
             }
             if (cmd === "desktop_update_check") {
               state.config.last_checked_at = "2026-12-28T02:00:00Z";
               state.phase = "available";
               state.message = "发现新版本 v2.1.0";
-              state.latest_release = {
-                version: "2.1.0",
-                tag_name: "v2.1.0",
-                name: "AlphaPulse v2.1.0",
-                body: "- 新增桌面端自动更新设置",
-                published_at: "2026-12-28T01:30:00Z",
-                html_url: "https://github.com/lee-lipeng/AlphaPulse/releases/tag/v2.1.0",
-                asset_name: "AlphaPulse_2.1.0_x64-setup.exe",
-                asset_size: 125829120,
-                asset_download_url: "https://github.com/lee-lipeng/AlphaPulse/releases/download/v2.1.0/AlphaPulse_2.1.0_x64-setup.exe",
-                checksums_url: "https://github.com/lee-lipeng/AlphaPulse/releases/download/v2.1.0/SHA256SUMS.txt",
-              };
+              state.latest_release = structuredClone(releaseObj);
               emit();
               return structuredClone(state);
             }
@@ -460,6 +478,12 @@ async def desktop_updater(b):
               state.sha256_verified = true;
               emit();
               return structuredClone(state);
+            }
+            if (cmd === "desktop_update_install") {
+              state.phase = "installing";
+              state.message = "正在刷盘关闭本地后端并启动覆盖升级程序…";
+              emit();
+              return null;
             }
             if (cmd === "desktop_open_releases_page") return null;
             return null;
@@ -476,29 +500,39 @@ async def desktop_updater(b):
     await expect(
         panel.get_by_text("https://github.com/lee-lipeng/AlphaPulse/releases", exact=True)
     ).to_be_visible()
+    # 已移除「发现新版本时的处理方式」与「仅提醒」选项
+    await expect(panel.get_by_text("发现新版本时的处理方式")).to_have_count(0)
+    await expect(panel.get_by_role("radio", name="仅提醒")).to_have_count(0)
 
     toggle = panel.get_by_role("switch", name="开启桌面端程序自动更新")
     await expect(toggle).to_have_attribute("aria-checked", "false")
     await toggle.click()
     await expect(toggle).to_have_attribute("aria-checked", "true")
 
-    await panel.get_by_role("radio", name="仅提醒").click()
-    await panel.get_by_role("button", name="检查更新", exact=True).click()
-    await expect(panel.get_by_text("发现新版本 v2.1.0", exact=True)).to_be_visible()
-    await expect(p.locator("header").get_by_role("button", name="v2.1.0", exact=True)).to_be_visible()
-
-    await panel.get_by_role("button", name="下载安装包", exact=True).click()
+    # 开启自动更新后，后台静默检测下载，就绪后右上角提示安装
     await expect(panel.get_by_text("新版本 v2.1.0 安装包已就绪", exact=True)).to_be_visible()
     await expect(panel.get_by_text("SHA-256 校验通过", exact=True)).to_be_visible()
-    await expect(p.locator("header").get_by_role("button", name="安装 v2.1.0", exact=True)).to_be_visible()
+    install_pill = p.locator("header").get_by_role("button", name="安装 v2.1.0", exact=True)
+    await expect(install_pill).to_be_visible()
 
     await panel.get_by_role("button", name="GitHub Releases", exact=True).click()
+
+    # 离开设置页至首页，点击右上角「安装 v2.1.0」应弹出二次确认而不是跳转设置页，确认后直接触发安装
+    await p.locator("header").get_by_role("link", name="市场总览").click()
+    await expect(p).to_have_url(BASE + "/")
+    await install_pill.click()
+    await expect(p).to_have_url(BASE + "/")
+    dialog = p.get_by_role("alertdialog")
+    await expect(dialog.get_by_text("确定安装 AlphaPulse v2.1.0？", exact=True)).to_be_visible()
+    await dialog.get_by_role("button", name="确定安装", exact=True).click()
+
     calls = await p.evaluate("() => window.__AP_UPD_CALLS__")
     open_calls = [c for c in calls if c["cmd"] == "desktop_open_releases_page"]
     assert open_calls and open_calls[-1]["args"]["url"] == "https://github.com/lee-lipeng/AlphaPulse/releases", open_calls
     set_calls = [c for c in calls if c["cmd"] == "desktop_update_set_config"]
-    assert set_calls[0]["args"] == {"autoUpdateEnabled": True, "autoDownload": True}, set_calls
-    assert set_calls[1]["args"] == {"autoUpdateEnabled": True, "autoDownload": False}, set_calls
+    assert set_calls == [{"cmd": "desktop_update_set_config", "args": {"autoUpdateEnabled": True}}], set_calls
+    install_calls = [c for c in calls if c["cmd"] == "desktop_update_install"]
+    assert len(install_calls) == 1, install_calls
     assert not m.errors, m.errors
     await p.close()
 

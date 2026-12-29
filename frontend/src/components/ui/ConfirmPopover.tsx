@@ -6,7 +6,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, Info } from "lucide-react";
 import { useFocusTrap, useOverlayDismiss } from "../../stores/overlayStack";
 import { Button } from "./Button";
 
@@ -15,6 +15,9 @@ export interface ConfirmPopoverProps {
   description?: string;
   confirmLabel?: string;
   cancelLabel?: string;
+  confirmVariant?: "danger" | "primary";
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onConfirm: () => void | Promise<void>;
   align?: "right" | "left";
   children: (triggerProps: {
@@ -28,11 +31,23 @@ export function ConfirmPopover({
   description,
   confirmLabel = "确认删除",
   cancelLabel = "取消",
+  confirmVariant = "danger",
+  open: controlledOpen,
+  onOpenChange,
   onConfirm,
   align = "right",
   children,
 }: ConfirmPopoverProps) {
-  const [open, setOpen] = useState(false);
+  const [internalOpen, setInternalOpen] = useState(false);
+  const isControlled = controlledOpen !== undefined;
+  const open = isControlled ? controlledOpen : internalOpen;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (!isControlled) setInternalOpen(next);
+      onOpenChange?.(next);
+    },
+    [isControlled, onOpenChange]
+  );
   const [busy, setBusy] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -102,7 +117,7 @@ export function ConfirmPopover({
       {children({
         onClick: () => {
           if (!open) updatePos();
-          setOpen((v) => !v);
+          setOpen(!open);
         },
         "aria-expanded": open,
       })}
@@ -131,10 +146,17 @@ export function ConfirmPopover({
             className="overlay-surface animate-overlay-in w-[264px] p-3 text-left"
           >
             <div className="flex items-start gap-2">
-              <AlertTriangle
-                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn"
-                aria-hidden="true"
-              />
+              {confirmVariant === "primary" ? (
+                <Info
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent"
+                  aria-hidden="true"
+                />
+              ) : (
+                <AlertTriangle
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warn"
+                  aria-hidden="true"
+                />
+              )}
               <div className="min-w-0 flex-1">
                 <div id={`${id}-title`} className="text-sm font-medium text-fg-strong">
                   {title}
@@ -153,7 +175,7 @@ export function ConfirmPopover({
               </Button>
               <Button
                 size="sm"
-                variant="danger"
+                variant={confirmVariant}
                 loading={busy}
                 autoFocus
                 onClick={() => void handleConfirm()}

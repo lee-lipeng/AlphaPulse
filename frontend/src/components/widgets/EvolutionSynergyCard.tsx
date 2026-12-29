@@ -26,7 +26,7 @@ export function EvolutionSynergyCard({ domainCount }: { domainCount: number }) {
 
   return (
     <Panel
-      title="AEE v5.0 全站跨模块协同自进化闭环"
+      title="AEE 全站跨模块协同自进化闭环"
       meta={
         <span className="inline-flex items-center gap-1.5 text-xs text-accent">
           <Cpu className="h-3.5 w-3.5" />

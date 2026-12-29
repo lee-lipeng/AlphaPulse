@@ -5,8 +5,8 @@
 //!   保证共享代理 / NAT 出口 IP 环境下仍可稳定检出最新版本；
 //! - 传输与完整性安全：Windows 侧基于原生 WinHTTP（自动继承系统代理 / PAC 与环境变量代理），
 //!   严格限制 HTTPS 与 GitHub 可信下载域名，流式下载同时计算 SHA-256 并对接 `SHA256SUMS.txt` 校验；
-//! - 尊重用户选择：配置持久化于 `~/.alphapulse/desktop-update.json`，默认关闭自动更新，
-//!   由用户在设置界面自主开启；下载就绪后仅提醒而不强行打断盘中盯盘，点击安装时先优雅落盘 DuckDB 再拉起安装向导。
+//! - 尊重用户选择：配置持久化于 `~/.alphapulse/desktop-update.json`，默认关闭自动更新；
+//!   开启后自动检测最新版本并在后台静默下载与校验，就绪后在右上角提示安装，确认后先优雅落盘 DuckDB 再原地覆盖升级重启。
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,19 +38,12 @@ const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CHECKSUM_BODY_BYTES: usize = 256 * 1024;
 const MAX_RELEASE_NOTES_CHARS: usize = 8_000;
 
-fn default_true() -> bool {
-    true
-}
-
 /// 持久化于 `~/.alphapulse/desktop-update.json` 的桌面端自动更新偏好配置
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateConfig {
-    /// 是否开启程序自动更新（默认 false，由用户在设置界面显式选择开启）
+    /// 是否开启程序自动更新（默认 false；开启后自动检测最新版本并后台静默下载校验，就绪后提示安装）
     #[serde(default)]
     pub auto_update_enabled: bool,
-    /// 开启自动更新时是否自动后台静默下载安装包并校验（true=自动下载后提示安装；false=仅检查并提醒）
-    #[serde(default = "default_true")]
-    pub auto_download: bool,
     /// 用户主动忽略的目标版本号（自动检查时跳过，手动检查不受限）
     #[serde(default)]
     pub skipped_version: Option<String>,
@@ -63,7 +56,6 @@ impl Default for UpdateConfig {
     fn default() -> Self {
         Self {
             auto_update_enabled: false,
-            auto_download: true,
             skipped_version: None,
             last_checked_at: None,
         }
@@ -1686,7 +1678,7 @@ fn extract_version_from_filename(filename: &str) -> Option<String> {
 // 核心更新业务流程（检查 / 下载校验 / 安装重启 / 自动后台循环）
 // ============================================================================
 
-/// 检查 GitHub Releases 最新版本；若为自动检查且用户开启自动下载，则自动衔接静默下载
+/// 检查 GitHub Releases 最新版本；开启自动更新后检测到新版本将自动在后台静默下载并校验
 pub fn check_for_updates(app: &AppHandle, is_auto: bool) -> UpdateStatus {
     let Some(state) = app.try_state::<UpdaterState>() else {
         return UpdaterState::new().snapshot();
@@ -1702,12 +1694,12 @@ pub fn check_for_updates(app: &AppHandle, is_auto: bool) -> UpdateStatus {
     let _guard = AtomicResetGuard(&state.busy);
 
     // 每次检查前保留原已就绪信息，仅在确实需要联网检查时切入 checking
-    let auto_download = {
+    let auto_update_enabled = {
         let g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         if is_auto && !g.config.auto_update_enabled {
             return state.snapshot();
         }
-        g.config.auto_download
+        g.config.auto_update_enabled
     };
 
     mutate_and_emit(app, |s| {
@@ -1810,10 +1802,19 @@ pub fn check_for_updates(app: &AppHandle, is_auto: bool) -> UpdateStatus {
         s.last_error = None;
     });
 
-    if is_auto && auto_download && has_asset {
-        // 在同一互斥周期内直接衔接后台静默下载，释放 guard 后重新进入以免死锁
+    if is_auto && has_asset {
+        // 自动检查已处于后台线程，释放互斥后直接衔接后台静默下载
         drop(_guard);
         return download_latest_update(app);
+    }
+
+    if !is_auto && auto_update_enabled && has_asset {
+        // 已开启自动更新时，手动检查命中新版本后同样自动转入后台静默下载（不阻塞检查按钮返回）
+        drop(_guard);
+        let handle = app.clone();
+        thread::spawn(move || {
+            let _ = download_latest_update(&handle);
+        });
     }
 
     status
@@ -2058,11 +2059,10 @@ pub fn cancel_active_download(app: &AppHandle) -> UpdateStatus {
     UpdaterState::new().snapshot()
 }
 
-/// 更新自动更新设置并落盘；从关闭切为开启时在后台静默发起一次版本检查
+/// 更新自动更新设置并落盘；从关闭切为开启时在后台静默发起版本检查与下载
 pub fn update_config(
     app: &AppHandle,
     auto_update_enabled: bool,
-    auto_download: Option<bool>,
 ) -> Result<UpdateStatus, String> {
     let state = app
         .try_state::<UpdaterState>()
@@ -2072,9 +2072,6 @@ pub fn update_config(
         let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
         let was_enabled = g.config.auto_update_enabled;
         g.config.auto_update_enabled = auto_update_enabled;
-        if let Some(ad) = auto_download {
-            g.config.auto_download = ad;
-        }
         save_update_config(&g.config)?;
         !was_enabled && auto_update_enabled
     };
@@ -2418,17 +2415,23 @@ not-a-hash  bad.exe\n";
         let path = dir.join("desktop-update.json");
         let def = load_config_from_path(&path);
         assert!(!def.auto_update_enabled);
-        assert!(def.auto_download);
 
         let updated = UpdateConfig {
             auto_update_enabled: true,
-            auto_download: false,
             skipped_version: Some("2.0.1".to_string()),
             last_checked_at: Some("2026-12-28T02:00:00Z".to_string()),
         };
         save_config_to_path(&path, &updated).unwrap();
         let loaded = load_config_from_path(&path);
         assert_eq!(loaded, updated);
+
+        // 兼容旧版配置文件中遗留的 auto_download 字段
+        let legacy_json = r#"{"auto_update_enabled":true,"auto_download":false,"skipped_version":"2.0.2"}"#;
+        fs::write(&path, legacy_json).unwrap();
+        let from_legacy = load_config_from_path(&path);
+        assert!(from_legacy.auto_update_enabled);
+        assert_eq!(from_legacy.skipped_version.as_deref(), Some("2.0.2"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 

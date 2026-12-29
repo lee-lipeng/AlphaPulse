@@ -5,7 +5,17 @@
  *   将 19 个零散侧栏页面收束为 10 个高内聚工作台。
  */
 
-import { Suspense, useCallback, useEffect, useMemo, type ComponentType, type ReactNode } from "react";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import { useLocation, useSearchParams } from "react-router-dom";
 import type { LucideIcon } from "lucide-react";
 import { hasActiveOverlay } from "../../stores/overlayStack";
@@ -67,6 +77,22 @@ export function WorkspaceHub({
 
   const activeId = validIds.has(rawTab) ? rawTab : savedTab || defaultTab;
   const activeTab = tabs.find((t) => t.id === activeId) || tabs[0];
+  const tabbarRef = useRef<HTMLDivElement | null>(null);
+  const [tabbarHeight, setTabbarHeight] = useState(41);
+
+  useEffect(() => {
+    const el = tabbarRef.current;
+    if (!el) return;
+    const syncHeight = () => {
+      const h = Math.round(el.getBoundingClientRect().height);
+      if (h > 0) setTabbarHeight(h);
+    };
+    syncHeight();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(syncHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     if (rawTab && !validIds.has(rawTab)) {
@@ -121,10 +147,11 @@ export function WorkspaceHub({
   return (
     <div className="space-y-4">
       <div
+        ref={tabbarRef}
         role="tablist"
         aria-label="工作台视图切换"
-        className="hub-tabbar sticky -top-4 z-10 -mx-3 -mt-4 mb-1 flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2 backdrop-blur-md sm:-mx-6 sm:px-6 2xl:-mx-7 2xl:px-7"
-        style={{ background: "color-mix(in srgb, var(--color-canvas) 78%, transparent)" }}
+        className="hub-tabbar sticky -top-4 z-20 -mx-3 -mt-4 mb-1 flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2 backdrop-blur-md sm:-mx-6 sm:px-6 2xl:-mx-7 2xl:px-7"
+        style={{ background: "color-mix(in srgb, var(--color-canvas) 96%, transparent)" }}
       >
         <div className="flex flex-wrap items-center gap-4">
           {tabs.map((tab, idx) => {
@@ -159,7 +186,10 @@ export function WorkspaceHub({
         {trailing && <div className="flex items-center gap-2">{trailing}</div>}
       </div>
 
-      <div className="fey-hub-content">
+      <div
+        className="fey-hub-content"
+        style={{ "--hub-sticky-top": `calc(${tabbarHeight}px - 1rem)` } as CSSProperties}
+      >
         <ErrorBoundary resetKey={activeTab.id}>
           <Suspense fallback={<TabSkeleton />}>{activeTab.render()}</Suspense>
         </ErrorBoundary>

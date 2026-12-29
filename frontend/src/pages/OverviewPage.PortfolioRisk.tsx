@@ -1,4 +1,5 @@
 import { Plus, ShieldAlert, Trash2 } from "lucide-react";
+import { IntradaySparkline } from "../components/charts/IntradaySparkline";
 import { Button, NumberInput, SecuritySearchInput, TickCell, interactiveRowProps } from "../components/ui/primitives";
 import { formatPct, formatSigned, priceDigitsOf, trendClass } from "../lib/format";
 import type { useOverviewPageState } from "./OverviewPage.state";
@@ -9,6 +10,7 @@ export function renderPortfolioRisk(state: NonNullable<ReturnType<typeof useOver
     navigate, posSymbol, setPosSymbol, posShares, setPosShares, posCost, setPosCost, posStop,
     setPosStop, posTarget, setPosTarget, posTouched, setPosTouched, savingPos, editingPosSym,
     setEditingPosSym, editPosStop, setEditPosStop, editPosTarget, setEditPosTarget, portfolio,
+    portfolioSparkMap, portfolioSparkLoading,
     ws, posValidation, handleSavePosition, handlePatchPositionInline, handleDeletePosition,
   } = state;
   if (!portfolio) return null;
@@ -257,8 +259,11 @@ export function renderPortfolioRisk(state: NonNullable<ReturnType<typeof useOver
                   <tr>
                     <th>持仓标的</th>
                     <th>所属方向</th>
+                    <th className="w-[120px] text-center @[780px]:w-[136px]">分时走势</th>
+                    <th className="text-right">最新价</th>
+                    <th className="text-right">涨跌幅</th>
+                    <th className="text-right">成本价</th>
                     <th className="text-right">股数</th>
-                    <th className="text-right">成本 / 现价</th>
                     <th className="text-right">浮动盈亏</th>
                     <th className="text-right">仓位占比</th>
                     <th className="text-right">止损 / 保护位</th>
@@ -269,11 +274,16 @@ export function renderPortfolioRisk(state: NonNullable<ReturnType<typeof useOver
                   {portfolio.positions.map((pos) => {
                     const liveQ = ws.quotes[pos.symbol];
                     const livePx = liveQ?.price ?? pos.market_price;
+                    const todayPct = liveQ?.pct_chg ?? pos.today_pct_chg;
+                    const todayCls = trendClass(todayPct);
                     const pnl = (livePx - pos.avg_cost) * pos.shares;
                     const pnlPct =
                       pos.avg_cost > 0 ? ((livePx - pos.avg_cost) / pos.avg_cost) * 100 : 0;
                     const pnlCls = trendClass(pnl);
                     const digits = priceDigitsOf(pos.symbol);
+                    const spark =
+                      portfolioSparkMap[pos.symbol] ??
+                      portfolioSparkMap[pos.symbol.toUpperCase()];
 
                     return (
                       <tr
@@ -290,6 +300,37 @@ export function renderPortfolioRisk(state: NonNullable<ReturnType<typeof useOver
                         <td>
                           <span className="tag">{pos.theme}</span>
                         </td>
+                        <td className="w-[120px] py-1.5 @[780px]:w-[136px]">
+                          <div className="mx-auto w-[108px] @[780px]:w-[124px]">
+                            <IntradaySparkline
+                              points={spark?.points}
+                              events={spark?.events}
+                              pctChg={todayPct}
+                              height={32}
+                              interactive
+                              loading={portfolioSparkLoading && !spark}
+                            />
+                          </div>
+                        </td>
+                        <td className={`num text-right font-medium ${todayCls}`}>
+                          <TickCell value={livePx}>{livePx.toFixed(digits)}</TickCell>
+                        </td>
+                        <td className="num text-right">
+                          <span
+                            className={`inline-block min-w-[66px] rounded-full px-2 py-0.5 text-center font-medium ${
+                              todayPct > 0
+                                ? "bg-[var(--color-up-soft)] up"
+                                : todayPct < 0
+                                  ? "bg-[var(--color-down-soft)] down"
+                                  : "bg-surface text-muted"
+                            }`}
+                          >
+                            {formatPct(todayPct)}
+                          </span>
+                        </td>
+                        <td className="num text-right text-muted">
+                          {pos.avg_cost.toFixed(digits)}
+                        </td>
                         <td className="num text-right">
                           <div>{pos.shares}</div>
                           {pos.available_shares != null && (
@@ -297,16 +338,6 @@ export function renderPortfolioRisk(state: NonNullable<ReturnType<typeof useOver
                               {pos.is_t0_eligible ? "T+0可卖" : `可卖 ${pos.available_shares}`}
                             </div>
                           )}
-                        </td>
-                        <td className="num text-right">
-                          <span className="text-muted">{pos.avg_cost.toFixed(digits)}</span>
-                          <span className="mx-1 text-faint">/</span>
-                          <TickCell
-                            value={livePx}
-                            className={trendClass(liveQ?.pct_chg ?? pos.today_pct_chg)}
-                          >
-                            {livePx.toFixed(digits)}
-                          </TickCell>
                         </td>
                         <td className={`num text-right font-medium ${pnlCls}`}>
                           {formatSigned(pnl)} ({formatPct(pnlPct)})

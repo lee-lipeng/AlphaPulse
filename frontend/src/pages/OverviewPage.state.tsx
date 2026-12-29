@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { DEFAULT_WATCHLIST_GROUP } from "../components/widgets/QuickAlertPopover";
 import { useTableSort } from "../components/ui/primitives";
+import { useBatchIntradayCurves } from "../hooks/useBatchIntradayCurves";
 import { preferSocketQuote, useMarketConnection, useMarketSocket } from "../hooks/useMarketSocket";
 import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
 import { api } from "../lib/api";
@@ -352,6 +353,29 @@ export function useOverviewPageState() {
     "overview-watchlist"
   );
 
+  // 批量获取当前自选观察可见标的的 1m 分时曲线（含 VWAP 均价与关键节点，最多 32 只/批）
+  const watchSparkSymbols = useMemo(
+    () => (lowerDeckTab === "portfolio" ? [] : sortedRows.slice(0, 32).map((r) => r.symbol)),
+    [lowerDeckTab, sortedRows]
+  );
+  const { seriesMap: watchSparkMap, isLoading: watchSparkLoading } = useBatchIntradayCurves(
+    watchSparkSymbols,
+    { enabled: watchSparkSymbols.length > 0 }
+  );
+
+  // 批量获取模拟持仓标的的 1m 分时曲线（含 VWAP 均价与关键节点）
+  const portfolioSparkSymbols = useMemo(
+    () =>
+      lowerDeckTab === "watch"
+        ? []
+        : (portfolio?.positions || []).slice(0, 32).map((p) => p.symbol),
+    [lowerDeckTab, portfolio?.positions]
+  );
+  const { seriesMap: portfolioSparkMap, isLoading: portfolioSparkLoading } =
+    useBatchIntradayCurves(portfolioSparkSymbols, {
+      enabled: portfolioSparkSymbols.length > 0,
+    });
+
   const maxAmount = useMemo(() => {
     const sourceRows = activeDynamicGroup ? liveDynamicItems : liveWatchlist;
     return Math.max(1, ...sourceRows.map((r) => r.quote?.amount || 0));
@@ -660,7 +684,8 @@ export function useOverviewPageState() {
     watchlistQuery, dynamicGroupsQuery, dynamicGroupItemsQuery, dynamicGroups, activeDynamicGroup,
     activeDynamicGroupLive, refreshingDynId, pinningSym, breadthQuery, globalMacroStrip, autoSync,
     indices, watchlist, breadthDist, macro, portfolio, ws, liveIndices, liveWatchlist, watchGroups,
-    sortedRows, sortKey, sortDir, toggleSort, maxAmount, maxBucketCount, posValidation, refreshAll,
+    sortedRows, sortKey, sortDir, toggleSort, watchSparkMap, watchSparkLoading,
+    portfolioSparkMap, portfolioSparkLoading, maxAmount, maxBucketCount, posValidation, refreshAll,
     handleRefreshDynamicGroup, handleChangeDynamicScope, handleDeleteDynamicGroup,
     handleCreateWatchlistGroup, handleDeleteWatchlistGroup,
     handlePinDynamicStock, handleBatchImportWatchlist,
