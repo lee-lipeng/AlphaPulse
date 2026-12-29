@@ -165,8 +165,9 @@ def test_tencent_auction_virtual_match_unmatched_star_and_native_limits() -> Non
     assert q.pct_chg == pytest.approx(10.0)
     assert q.has_orderbook is True
     assert len(q.bids) == 1
-    assert q.bids[0].volume_lots == pytest.approx(200.0)
-    assert q.auction_unmatched_bid_lots == pytest.approx(50.0)
+    # 腾讯科创板五档/竞价挂单量(parts[9..28])已按手(100股)返回，直接保留原手数不再除以 100
+    assert q.bids[0].volume_lots == pytest.approx(20000.0)
+    assert q.auction_unmatched_bid_lots == pytest.approx(5000.0)
     assert q.up_limit == pytest.approx(60.0)
     assert q.down_limit == pytest.approx(40.0)
 

@@ -622,10 +622,10 @@ async def watchlist_search(b):
     await expect(search).to_have_value("平安银行 · 000001.SZ")
     async with p.expect_response(lambda r: r.url.endswith("/watchlist") and r.request.method == "POST"):
         await add.click()
-    await expect(p.get_by_text(re.compile("已将.*平安银行.*加入自选观察"))).to_be_visible()
+    await expect(p.get_by_text(re.compile("已将.*平安银行.*加入自选"))).to_be_visible()
     await expect(p.get_by_role("button", name="其他分组 (1)", exact=True)).to_be_visible()
     assert m.payloads("/watchlist")[0] == {
-        "symbol": B, "name": "平安银行", "group_name": "核心观察",
+        "symbol": B, "name": "平安银行", "group_name": "自选股",
     }
 
     await p.keyboard.press("]")
@@ -713,6 +713,9 @@ async def overview_budget(b):
             if path.endswith("/indices"):
                 self.requests.append(path)
                 return await r.fulfill(json={"items": [], "indices": [], "buckets": []})
+            if path.endswith("/watchlist/dynamic-groups"):
+                self.requests.append(path)
+                return await r.fulfill(json={"items": []})
             if path.startswith("/api/v1/overview/"):
                 self.requests.append(path)
                 if path.endswith("/personal"):
@@ -731,7 +734,8 @@ async def overview_budget(b):
     await expect(p.get_by_text("今日涨跌概况")).to_be_visible()
     await p.wait_for_timeout(1700)
     assert m.requests.count("/api/v1/system/health") == 1
-    assert len(m.requests) <= 5 and sum("/overview/" in path for path in m.requests) == 2, m.requests
+    assert m.requests.count("/api/v1/watchlist/dynamic-groups") == 1, m.requests
+    assert len(m.requests) <= 6 and sum("/overview/" in path for path in m.requests) == 2, m.requests
     assert not m.errors, m.errors
     await p.close()
 
@@ -751,7 +755,7 @@ async def virtual_screener(b):
     m = ScreenerQA()
     p = await m.setup(b, "/screener", width=1440)
     # 等待模板请求完成和离线状态栏挂载，避免按下与松开鼠标之间按钮被布局位移。
-    await expect(p.get_by_text("0 套策略", exact=True)).to_be_visible()
+    await expect(p.get_by_text("个人专属 · 0 套", exact=True)).to_be_visible()
     await expect(p.get_by_text("无法连接本地后端 API", exact=False)).to_be_visible()
     async with p.expect_response(lambda r: urlparse(r.url).path.endswith("/screener/run"), timeout=20000) as scan:
         await p.get_by_role("button", name="按当前条件扫描").press("Enter")

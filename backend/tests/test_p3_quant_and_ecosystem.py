@@ -110,7 +110,7 @@ async def test_backtest_heatmap_walk_forward_and_indicator_exit(tmp_path: Path) 
         bt = PortfolioBacktestEngine(lake=lake, screener=screener)
         simple_dsl = {
             "logic": "AND",
-            "conditions": [{"field": "above_ma20", "op": "==", "value": 1}],
+            "rules": [{"field": "above_ma20", "op": "==", "value": 1}],
         }
 
         single = await bt.run_backtest(
