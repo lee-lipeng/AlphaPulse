@@ -144,6 +144,9 @@ class DatabaseManager:
             ("limit_up_daily_records", "circ_mv", "REAL NOT NULL DEFAULT 0.0"),
             ("trade_journal_entries", "entry_pattern", "TEXT NOT NULL DEFAULT ''"),
             ("trade_journal_entries", "market_stage", "TEXT NOT NULL DEFAULT ''"),
+            ("custom_strategies", "origin", "TEXT NOT NULL DEFAULT 'manual'"),
+            ("custom_strategies", "nl_prompt", "TEXT NOT NULL DEFAULT ''"),
+            ("custom_strategies", "backtest_summary_json", "TEXT NOT NULL DEFAULT ''"),
         ]
         for table, col, col_type in migrations:
             res = await conn.execute(text(f"PRAGMA table_info({table})"))
@@ -184,6 +187,9 @@ class DatabaseManager:
             "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS circ_mv DOUBLE PRECISION NOT NULL DEFAULT 0.0",
             "ALTER TABLE trade_journal_entries ADD COLUMN IF NOT EXISTS entry_pattern TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE trade_journal_entries ADD COLUMN IF NOT EXISTS market_stage TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE custom_strategies ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'manual'",
+            "ALTER TABLE custom_strategies ADD COLUMN IF NOT EXISTS nl_prompt TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE custom_strategies ADD COLUMN IF NOT EXISTS backtest_summary_json TEXT NOT NULL DEFAULT ''",
             "CREATE INDEX IF NOT EXISTS idx_decision_rec_date_src ON decision_signal_records (trade_date, source_engine)",
             "CREATE INDEX IF NOT EXISTS idx_decision_rec_status_date ON decision_signal_records (outcome_status, trade_date)",
             "CREATE INDEX IF NOT EXISTS idx_evo_prop_status_dom ON evolution_proposals (status, domain)",

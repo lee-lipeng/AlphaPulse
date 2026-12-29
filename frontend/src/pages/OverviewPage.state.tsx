@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SHORT_TERM_GROUPS } from "../components/widgets/QuickAlertPopover";
 import { useTableSort } from "../components/ui/primitives";
@@ -9,7 +9,7 @@ import { api } from "../lib/api";
 import { readFileAsBase64 } from "../lib/exportDoc";
 import { validatePositionInput } from "../lib/validation";
 import { scheduleUndoable, toast } from "../stores/toast";
-import type { WatchlistEntry } from "../types/market";
+import type { DynamicWatchlistItem, WatchlistEntry } from "../types/market";
 
 type WatchSortField = "price" | "pct_chg" | "amount" | "turnover" | "total_mv";
 
@@ -69,6 +69,7 @@ export { type WatchSortField, IndexSparkline };
 
 export function useOverviewPageState() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const { intervalMs } = useRefreshPolicy("overview");
   const wsConn = useMarketConnection();
@@ -78,6 +79,9 @@ export function useOverviewPageState() {
   const [distTab, setDistTab] = useState<"full" | "indices">("full");
   const [lowerDeckTab, setLowerDeckTab] = useState<"watch" | "portfolio" | "all">("watch");
   const [watchGroupFilter, setWatchGroupFilter] = useState<string>("ALL");
+  const [refreshingDynId, setRefreshingDynId] = useState<string | null>(null);
+  const [pinningSym, setPinningSym] = useState<string | null>(null);
+  const handledWatchGroupParamRef = useRef<string>("");
   const [watchSearch, setWatchSearch] = useState("");
   const [watchViewMode, setWatchViewModeState] = useState<"table" | "gallery">(() => {
     try {
@@ -134,6 +138,53 @@ export function useOverviewPageState() {
     refetchInterval: wsLive ? false : intervalMs,
   });
 
+  const dynamicGroupsQuery = useQuery({
+    queryKey: ["dynamic-watchlist-groups"],
+    queryFn: ({ signal }) => api.getDynamicWatchlistGroups({ signal }),
+    staleTime: 30_000,
+  });
+
+  const dynamicGroups = useMemo(
+    () => dynamicGroupsQuery.data?.items || [],
+    [dynamicGroupsQuery.data?.items]
+  );
+
+  const activeDynamicGroup = useMemo(
+    () => dynamicGroups.find((g) => g.group_id === watchGroupFilter) ?? null,
+    [dynamicGroups, watchGroupFilter]
+  );
+
+  // 支持从选股页或 AI 助手卡片通过 /?watch_group=dyn_xxx 直达对应动态策略自选分组
+  const urlWatchGroup = searchParams.get("watch_group") || "";
+  useEffect(() => {
+    if (!urlWatchGroup || handledWatchGroupParamRef.current === urlWatchGroup) return;
+    if (urlWatchGroup.startsWith("dyn_")) {
+      const exists = dynamicGroups.some((g) => g.group_id === urlWatchGroup);
+      if (!exists) {
+        if (!dynamicGroupsQuery.isFetching) void dynamicGroupsQuery.refetch();
+        return;
+      }
+    }
+    handledWatchGroupParamRef.current = urlWatchGroup;
+    setWatchGroupFilter(urlWatchGroup);
+    if (lowerDeckTab === "portfolio") setLowerDeckTab("watch");
+    const next = new URLSearchParams(searchParams);
+    next.delete("watch_group");
+    setSearchParams(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlWatchGroup, dynamicGroups]);
+
+  const dynamicGroupItemsQuery = useQuery({
+    queryKey: ["dynamic-watchlist-items", activeDynamicGroup?.group_id ?? ""],
+    queryFn: ({ signal }) =>
+      api.getDynamicWatchlistGroupItems(activeDynamicGroup!.group_id, false, { signal }),
+    enabled: Boolean(activeDynamicGroup),
+    refetchInterval: activeDynamicGroup
+      ? Math.max(30_000, (activeDynamicGroup.refresh_interval_sec || 60) * 1000)
+      : false,
+    staleTime: 15_000,
+  });
+
   const breadthQuery = useQuery({
     queryKey: ["breadth-distribution", excludeStBreadth],
     queryFn: ({ signal }) => api.getBreadthDistribution(false, { signal }, excludeStBreadth),
@@ -188,6 +239,8 @@ export function useOverviewPageState() {
 
   const indices = indicesQuery.data?.items || [];
   const watchlist = watchlistQuery.data?.items || [];
+  const dynamicItemsRaw = dynamicGroupItemsQuery.data?.items || [];
+  const activeDynamicGroupLive = dynamicGroupItemsQuery.data?.group ?? activeDynamicGroup;
   const breadthDist = breadthQuery.data ?? null;
   const macro = macroQuery.data ?? null;
   const portfolio = portfolioQuery.data ?? null;
@@ -199,13 +252,14 @@ export function useOverviewPageState() {
   }, [portfolio, editingCapital]);
 
   const subscribeSymbols = useMemo(() => {
-    // 优先级保底：持仓 > 指数 > 自选（确保 100 只上限时持仓永不被淘汰）
+    // 优先级保底：持仓 > 指数 > 当前动态策略组 > 静态自选（确保 100 只上限时高优标的永不被淘汰）
     const set = new Set<string>();
     portfolio?.positions.forEach((p) => set.add(p.symbol));
     indices.forEach((i) => set.add(i.symbol));
+    dynamicItemsRaw.forEach((d) => set.add(d.symbol));
     watchlist.forEach((w) => set.add(w.symbol));
     return Array.from(set);
-  }, [indices, watchlist, portfolio]);
+  }, [indices, watchlist, dynamicItemsRaw, portfolio]);
 
   const ws = useMarketSocket(subscribeSymbols);
 
@@ -227,6 +281,21 @@ export function useOverviewPageState() {
     [watchlist, ws.quotes]
   );
 
+  const staticSymbolSet = useMemo(
+    () => new Set(liveWatchlist.map((w) => w.symbol)),
+    [liveWatchlist]
+  );
+
+  const liveDynamicItems = useMemo<DynamicWatchlistItem[]>(
+    () =>
+      dynamicItemsRaw.map((item) => ({
+        ...item,
+        in_static_watchlist: staticSymbolSet.has(item.symbol) || item.in_static_watchlist,
+        quote: preferSocketQuote(ws.quotes[item.symbol], item.quote) ?? item.quote,
+      })),
+    [dynamicItemsRaw, staticSymbolSet, ws.quotes]
+  );
+
   const watchGroups = useMemo(() => {
     const counts = new Map<string, number>();
     for (const g of SHORT_TERM_GROUPS) counts.set(g, 0);
@@ -239,24 +308,25 @@ export function useOverviewPageState() {
     );
   }, [liveWatchlist]);
 
-  const filteredWatchlist = useMemo(() => {
-    const byGroup =
-      watchGroupFilter === "ALL"
+  const filteredWatchlist = useMemo<Array<WatchlistEntry | DynamicWatchlistItem>>(() => {
+    const base: Array<WatchlistEntry | DynamicWatchlistItem> = activeDynamicGroup
+      ? liveDynamicItems
+      : watchGroupFilter === "ALL"
         ? liveWatchlist
         : liveWatchlist.filter((w) => (w.group_name || "核心观察") === watchGroupFilter);
     const q = watchSearch.trim().toLowerCase();
-    if (!q) return byGroup;
-    return byGroup.filter(
+    if (!q) return base;
+    return base.filter(
       (w) =>
         w.symbol.toLowerCase().includes(q) ||
         w.name.toLowerCase().includes(q) ||
         (w.group_name || "").toLowerCase().includes(q) ||
         (w.note || "").toLowerCase().includes(q)
     );
-  }, [liveWatchlist, watchGroupFilter, watchSearch]);
+  }, [activeDynamicGroup, liveDynamicItems, liveWatchlist, watchGroupFilter, watchSearch]);
 
   const sortExtractors = useMemo<
-    Record<WatchSortField, (row: WatchlistEntry) => number | null | undefined>
+    Record<WatchSortField, (row: WatchlistEntry | DynamicWatchlistItem) => number | null | undefined>
   >(
     () => ({
       price: (r) => r.quote?.price,
@@ -276,10 +346,10 @@ export function useOverviewPageState() {
     "overview-watchlist"
   );
 
-  const maxAmount = useMemo(
-    () => Math.max(1, ...liveWatchlist.map((r) => r.quote?.amount || 0)),
-    [liveWatchlist]
-  );
+  const maxAmount = useMemo(() => {
+    const sourceRows = activeDynamicGroup ? liveDynamicItems : liveWatchlist;
+    return Math.max(1, ...sourceRows.map((r) => r.quote?.amount || 0));
+  }, [activeDynamicGroup, liveDynamicItems, liveWatchlist]);
 
   const maxBucketCount = useMemo(
     () => Math.max(1, ...(breadthDist?.buckets.map((b) => b.count) || [1])),
@@ -307,13 +377,79 @@ export function useOverviewPageState() {
     ]);
   };
 
+  const handleRefreshDynamicGroup = async (groupId: string) => {
+    if (refreshingDynId === groupId) return;
+    setRefreshingDynId(groupId);
+    try {
+      const res = await api.getDynamicWatchlistGroupItems(groupId, true);
+      queryClient.setQueryData(["dynamic-watchlist-items", groupId], res);
+      await queryClient.invalidateQueries({ queryKey: ["dynamic-watchlist-groups"] });
+      toast.ok(
+        `动态分组「${res.group.name}」已刷新：扫描 ${res.group.last_scanned_count} 只，命中 ${res.group.last_matched_count} 只`
+      );
+    } catch (err) {
+      toast.error((err as Error).message || "刷新动态分组失败");
+    } finally {
+      setRefreshingDynId((cur) => (cur === groupId ? null : cur));
+    }
+  };
+
+  const handleChangeDynamicScope = async (
+    groupId: string,
+    scope: "core" | "watchlist" | "lake"
+  ) => {
+    setRefreshingDynId(groupId);
+    try {
+      const res = await api.updateDynamicWatchlistGroup(groupId, { universe_scope: scope });
+      queryClient.setQueryData(["dynamic-watchlist-items", groupId], res);
+      await queryClient.invalidateQueries({ queryKey: ["dynamic-watchlist-groups"] });
+      toast.ok(`已切换股票池为「${res.group.universe_scope_label}」并重算命中 ${res.group.last_matched_count} 只`);
+    } catch (err) {
+      toast.error((err as Error).message || "切换动态分组股票池失败");
+    } finally {
+      setRefreshingDynId((cur) => (cur === groupId ? null : cur));
+    }
+  };
+
+  const handleDeleteDynamicGroup = async (groupId: string, name: string) => {
+    try {
+      await api.deleteDynamicWatchlistGroup(groupId);
+      if (watchGroupFilter === groupId) setWatchGroupFilter("ALL");
+      await queryClient.invalidateQueries({ queryKey: ["dynamic-watchlist-groups"] });
+      toast.ok(`已移除动态策略分组「${name}」（底层策略已保留）`);
+    } catch (err) {
+      toast.error((err as Error).message || "移除动态分组失败");
+    }
+  };
+
+  const handlePinDynamicStock = async (row: DynamicWatchlistItem) => {
+    if (pinningSym === row.symbol) return;
+    setPinningSym(row.symbol);
+    try {
+      await api.addWatchlist({
+        symbol: row.symbol,
+        name: row.name,
+        group_name: "策略精选",
+        note: row.note ? `[${row.group_name}] ${row.note}` : `来自策略动态组：${row.group_name}`,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      toast.ok(`已将 ${row.name} (${row.symbol}) 固定加入静态自选「策略精选」`);
+    } catch (err) {
+      toast.error((err as Error).message || "固定加入自选失败");
+    } finally {
+      setPinningSym((cur) => (cur === row.symbol ? null : cur));
+    }
+  };
+
   const handleBatchImportWatchlist = async (payload: {
     raw_text?: string;
     content_base64?: string;
   }) => {
     setImportingWatch(true);
     try {
-      const res = await api.importWatchlistBatch({ ...payload, group_name: watchGroupFilter === "ALL" ? "核心观察" : watchGroupFilter });
+      const targetGroup =
+        watchGroupFilter === "ALL" || activeDynamicGroup ? "核心观察" : watchGroupFilter;
+      const res = await api.importWatchlistBatch({ ...payload, group_name: targetGroup });
       await watchlistQuery.refetch();
       toast.ok(
         `自选导入完成：识别 ${res.parsed_count} 只，新增 ${res.added_count} 只（跳过重复 ${res.skipped_count}）`
@@ -482,9 +618,12 @@ export function useOverviewPageState() {
     posTarget, setPosTarget, posTouched, setPosTouched, savingPos, editingPosSym, setEditingPosSym,
     editPosStop, setEditPosStop, editPosTarget, setEditPosTarget, capitalInput, setCapitalInput,
     editingCapital, setEditingCapital, excludeStBreadth, setExcludeStBreadth, indicesQuery,
-    watchlistQuery, breadthQuery, globalMacroStrip, autoSync, indices, watchlist, breadthDist,
-    macro, portfolio, ws, liveIndices, liveWatchlist, watchGroups, sortedRows, sortKey,
-    sortDir, toggleSort, maxAmount, maxBucketCount, posValidation, refreshAll, handleBatchImportWatchlist,
+    watchlistQuery, dynamicGroupsQuery, dynamicGroupItemsQuery, dynamicGroups, activeDynamicGroup,
+    activeDynamicGroupLive, refreshingDynId, pinningSym, breadthQuery, globalMacroStrip, autoSync,
+    indices, watchlist, breadthDist, macro, portfolio, ws, liveIndices, liveWatchlist, watchGroups,
+    sortedRows, sortKey, sortDir, toggleSort, maxAmount, maxBucketCount, posValidation, refreshAll,
+    handleRefreshDynamicGroup, handleChangeDynamicScope, handleDeleteDynamicGroup,
+    handlePinDynamicStock, handleBatchImportWatchlist,
     handleWatchFileChange, handleDeleteWatchlist, handleTriggerEodSync, handleSavePosition,
     handlePatchPositionInline, handleDeletePosition, handleSaveCapital, anyFetching,
   } as const;

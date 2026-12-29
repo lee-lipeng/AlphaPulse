@@ -5,7 +5,7 @@
  */
 
 import type { ChangeEvent, RefObject } from "react";
-import { Bell, Copy, LayoutGrid, LayoutList, Search, Trash2, Upload, X } from "lucide-react";
+import { Bell, BookmarkPlus, Check, Copy, LayoutGrid, LayoutList, Search, Trash2, Upload, X, Zap } from "lucide-react";
 import { QuickAlertPopover } from "../components/widgets/QuickAlertPopover";
 import {
   Button,
@@ -24,11 +24,12 @@ import {
 } from "../lib/format";
 import { useQuickPeek } from "../stores/quickPeek";
 import { toast } from "../stores/toast";
-import type { WatchlistEntry } from "../types/market";
+import type { DynamicWatchlistGroup, DynamicWatchlistItem, WatchlistEntry } from "../types/market";
 
 export function WatchlistFilterBar({
   totalCount,
   watchGroups,
+  dynamicGroups = [],
   watchGroupFilter,
   setWatchGroupFilter,
   watchSearch,
@@ -38,6 +39,7 @@ export function WatchlistFilterBar({
 }: {
   totalCount: number;
   watchGroups: Array<[string, number]>;
+  dynamicGroups?: DynamicWatchlistGroup[];
   watchGroupFilter: string;
   setWatchGroupFilter: (grp: string) => void;
   watchSearch: string;
@@ -73,6 +75,35 @@ export function WatchlistFilterBar({
             {grp} ({cnt})
           </button>
         ))}
+
+        {dynamicGroups.length > 0 && (
+          <>
+            <span className="mx-1 h-3.5 w-px bg-line-strong" aria-hidden="true" />
+            {dynamicGroups.map((dg) => {
+              const active = watchGroupFilter === dg.group_id;
+              return (
+                <button
+                  key={dg.group_id}
+                  type="button"
+                  onClick={() => setWatchGroupFilter(dg.group_id)}
+                  title={`动态策略分组 · 绑定策略「${dg.strategy_name}」(${dg.universe_scope_label}) · 上次刷新：${dg.last_refreshed_at || "待刷新"}`}
+                  className={`inline-flex items-center gap-1 rounded-xs border px-2 py-0.5 transition-colors ${
+                    active
+                      ? "border-info bg-info/20 font-semibold text-fg-strong"
+                      : "border-info/35 bg-info/8 text-info hover:border-info/70 hover:bg-info/15"
+                  }`}
+                >
+                  <Zap className="h-2.5 w-2.5 shrink-0 text-info" />
+                  <span className="rounded-xs bg-info/20 px-1 text-[10px] font-medium text-info">
+                    动态
+                  </span>
+                  <span className="max-w-[120px] truncate">{dg.name}</span>
+                  <span className="num">({dg.last_matched_count})</span>
+                </button>
+              );
+            })}
+          </>
+        )}
       </div>
 
       <div className="flex items-center gap-1.5">
@@ -211,10 +242,14 @@ export function WatchlistGalleryGrid({
   rows,
   onOpenStock,
   onDeleteWatchlist,
+  onPinDynamicStock,
+  pinningSym,
 }: {
-  rows: WatchlistEntry[];
+  rows: Array<WatchlistEntry | DynamicWatchlistItem>;
   onOpenStock: (symbol: string) => void;
   onDeleteWatchlist: (row: WatchlistEntry) => void;
+  onPinDynamicStock?: (row: DynamicWatchlistItem) => void;
+  pinningSym?: string | null;
 }) {
   const openPeek = useQuickPeek((s) => s.openPeek);
 
@@ -325,27 +360,61 @@ export function WatchlistGalleryGrid({
                 className="inline-flex items-center gap-1"
                 onClick={(e) => e.stopPropagation()}
               >
-                <QuickAlertPopover
-                  symbol={row.symbol}
-                  name={row.name}
-                  price={q?.price}
-                  watchlistId={row.id}
-                  initialGroup={row.group_name}
-                  initialNote={row.note}
-                  initialAbove={row.alert_above}
-                  initialBelow={row.alert_below}
-                  compact
-                />
-                <QuickSymActions symbol={row.symbol} alwaysVisible hideAlert compactIconsOnly />
-                <button
-                  type="button"
-                  onClick={() => onDeleteWatchlist(row)}
-                  aria-label={`将 ${row.name} 移出自选`}
-                  className="p-1 text-faint opacity-70 transition-opacity hover:text-danger group-hover:opacity-100"
-                  title="移出自选（5秒内可撤销）"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                {"is_dynamic" in row && row.is_dynamic ? (
+                  <>
+                    {row.score != null && (
+                      <span className="num rounded-xs border border-info/35 bg-info/10 px-1.5 py-0.5 text-2xs font-medium text-info">
+                        {row.score.toFixed(0)}分
+                      </span>
+                    )}
+                    <QuickSymActions symbol={row.symbol} alwaysVisible hideAlert compactIconsOnly />
+                    {row.in_static_watchlist ? (
+                      <span
+                        className="inline-flex items-center gap-0.5 px-1 text-2xs text-ok"
+                        title="已在静态自选中"
+                      >
+                        <Check className="h-3 w-3" />
+                      </span>
+                    ) : (
+                      onPinDynamicStock && (
+                        <button
+                          type="button"
+                          disabled={pinningSym === row.symbol}
+                          onClick={() => onPinDynamicStock(row)}
+                          aria-label={`固定 ${row.name} 到静态自选`}
+                          className="p-1 text-faint hover:text-ok"
+                          title="固定加入静态自选「策略精选」"
+                        >
+                          <BookmarkPlus className="h-3.5 w-3.5" />
+                        </button>
+                      )
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <QuickAlertPopover
+                      symbol={row.symbol}
+                      name={row.name}
+                      price={q?.price}
+                      watchlistId={row.id}
+                      initialGroup={row.group_name}
+                      initialNote={row.note}
+                      initialAbove={row.alert_above}
+                      initialBelow={row.alert_below}
+                      compact
+                    />
+                    <QuickSymActions symbol={row.symbol} alwaysVisible hideAlert compactIconsOnly />
+                    <button
+                      type="button"
+                      onClick={() => onDeleteWatchlist(row)}
+                      aria-label={`将 ${row.name} 移出自选`}
+                      className="p-1 text-faint opacity-70 transition-opacity hover:text-danger group-hover:opacity-100"
+                      title="移出自选（5秒内可撤销）"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
@@ -354,7 +423,12 @@ export function WatchlistGalleryGrid({
                 className="mt-2 truncate border-t border-line/60 pt-1.5 text-2xs text-faint"
                 title={row.note}
               >
-                {row.note}
+                {"is_dynamic" in row && row.is_dynamic
+                  ? row.note
+                      .replace(/\s*\(1=是,\s*0=否\)=1(?:\.0+)?/g, "")
+                      .replace(/\s*\(1=是,\s*0=否\)=0(?:\.0+)?/g, "(否)")
+                      .replace(/\s*\(1=是,\s*0=否\)/g, "")
+                  : row.note}
               </div>
             )}
           </div>

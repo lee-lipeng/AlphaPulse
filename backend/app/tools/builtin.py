@@ -16,6 +16,7 @@ from .builtin_intraday import register_intraday_tools
 from .builtin_macro import register_macro_tools
 from .builtin_market import register_market_tools
 from .builtin_research import register_research_tools
+from .builtin_strategy_actions import register_strategy_and_workbench_tools
 
 
 def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
@@ -26,3 +27,4 @@ def register_builtin_tools(registry: AlphaPulseToolRegistry) -> None:
     register_derivatives_tools(registry)
     register_macro_tools(registry)
     register_evolution_tools(registry)
+    register_strategy_and_workbench_tools(registry)

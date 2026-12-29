@@ -1,4 +1,4 @@
-import { Bell, Copy, Download, Trash2, Upload } from "lucide-react";
+import { Bell, BookmarkPlus, Check, Copy, Download, ExternalLink, RefreshCw, Trash2, Upload, Zap } from "lucide-react";
 import { IndexOverviewChart } from "../components/charts/IndexOverviewChart";
 import { WatchlistAddForm } from "../components/widgets/WatchlistAddForm";
 import { QuickAlertPopover } from "../components/widgets/QuickAlertPopover";
@@ -6,6 +6,7 @@ import { WatchlistFilterBar, WatchlistGalleryGrid, WatchlistImportPanel } from "
 import {
   BreadthSpectrum,
   Button,
+  ConfirmPopover,
   DataState,
   Kbd,
   MicroBar,
@@ -34,14 +35,28 @@ import {
 import { toast } from "../stores/toast";
 import type { useOverviewPageState } from "./OverviewPage.state";
 
+/** 精简动态策略命中理由文案（去除布尔因子冗余的 `(1=是, 0=否)` 与 `(== 1)` 说明）。 */
+function formatCompactReason(note: string, isDyn: boolean): string {
+  if (!isDyn || !note) return note;
+  return note
+    .replace(/\s*\(1=是,\s*0=否\)=1(?:\.0+)?/g, "")
+    .replace(/\s*\(1=是,\s*0=否\)=0(?:\.0+)?/g, "(否)")
+    .replace(/\s*\(1=是,\s*0=否\)/g, "")
+    .replace(/\s*\(==\s*1(?:\.0+)?\)/g, "")
+    .replace(/\s*==\s*1(?:\.0+)?(?=\s|·|$)/g, "")
+    .trim();
+}
+
 export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOverviewPageState>>) {
   const { navigate, distTab, setDistTab, lowerDeckTab, setLowerDeckTab, watchGroupFilter, setWatchGroupFilter,
     watchSearch, setWatchSearch, watchViewMode, setWatchViewMode,
     showWatchImport, setShowWatchImport, watchImportText, setWatchImportText, importingWatch,
     watchFileRef, excludeStBreadth, setExcludeStBreadth, indicesQuery, watchlistQuery,
-    breadthQuery,  watchlist, breadthDist, portfolio, liveIndices, liveWatchlist,
-    watchGroups, sortedRows, sortKey, sortDir, toggleSort, maxAmount, maxBucketCount, handleBatchImportWatchlist,
-    handleWatchFileChange, handleDeleteWatchlist,
+    dynamicGroupItemsQuery, dynamicGroups, activeDynamicGroup, activeDynamicGroupLive,
+    refreshingDynId, pinningSym, breadthQuery, watchlist, breadthDist, portfolio, liveIndices,
+    liveWatchlist, watchGroups, sortedRows, sortKey, sortDir, toggleSort, maxAmount, maxBucketCount,
+    handleRefreshDynamicGroup, handleChangeDynamicScope, handleDeleteDynamicGroup,
+    handlePinDynamicStock, handleBatchImportWatchlist, handleWatchFileChange, handleDeleteWatchlist,
   } = state;
   return (<>
 
@@ -152,7 +167,9 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             <span className="panel-title">自选观察</span>
             <div className="flex flex-wrap items-center gap-1.5">
               <WatchlistAddForm
-                groupName={watchGroupFilter === "ALL" ? "核心观察" : watchGroupFilter}
+                groupName={
+                  watchGroupFilter === "ALL" || activeDynamicGroup ? "核心观察" : watchGroupFilter
+                }
               />
               <Button
                 size="sm"
@@ -193,10 +210,11 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             </div>
           </div>
 
-          {/* 超短线自选分组 Tab + 行内筛选 + 列表/画廊视图切换 */}
+          {/* 超短线自选分组 Tab + 动态策略分组 + 行内筛选 + 列表/画廊视图切换 */}
           <WatchlistFilterBar
             totalCount={liveWatchlist.length}
             watchGroups={watchGroups}
+            dynamicGroups={dynamicGroups}
             watchGroupFilter={watchGroupFilter}
             setWatchGroupFilter={setWatchGroupFilter}
             watchSearch={watchSearch}
@@ -204,6 +222,141 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             watchViewMode={watchViewMode}
             setWatchViewMode={setWatchViewMode}
           />
+
+          {/* 动态策略自选分组单行紧凑控制条（约 32px 高，不额外占用纵向空间） */}
+          {activeDynamicGroupLive && (
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-info/25 bg-info/6 px-3 py-1 text-2xs">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Zap className="h-3 w-3 shrink-0 text-info" />
+                <span
+                  className="max-w-[200px] truncate font-medium text-fg-strong"
+                  title={activeDynamicGroupLive.strategy_name}
+                >
+                  {activeDynamicGroupLive.strategy_name}
+                </span>
+                <span
+                  className={`shrink-0 rounded-xs border px-1 py-0.2 text-[10px] ${
+                    activeDynamicGroupLive.library_type === "custom"
+                      ? "border-ok/40 bg-ok/12 text-ok"
+                      : "border-line-strong bg-canvas text-faint"
+                  }`}
+                >
+                  {activeDynamicGroupLive.library_type === "custom" ? "自定义" : "模块"}
+                </span>
+                <span className="num whitespace-nowrap text-muted">
+                  命中 <strong className="text-fg-strong">{activeDynamicGroupLive.last_matched_count}</strong>/
+                  {activeDynamicGroupLive.last_scanned_count}
+                  {activeDynamicGroupLive.last_refreshed_at
+                    ? ` · ${activeDynamicGroupLive.last_refreshed_at.slice(11)}`
+                    : ""}
+                </span>
+                {!activeDynamicGroupLive.strategy_exists && (
+                  <span className="shrink-0 rounded-xs border border-danger/45 bg-danger/10 px-1 py-0.2 text-[10px] text-danger">
+                    策略已删
+                  </span>
+                )}
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <div
+                  role="group"
+                  aria-label="动态分组扫描股票池"
+                  className="inline-flex h-6 items-center rounded-full border border-line bg-canvas/75 p-0.5"
+                >
+                  {(
+                    [
+                      { value: "core", label: "核心龙头" },
+                      { value: "watchlist", label: "自选池" },
+                      { value: "lake", label: "全数据湖" },
+                    ] as const
+                  ).map((opt) => {
+                    const active = activeDynamicGroupLive.universe_scope === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        disabled={refreshingDynId === activeDynamicGroupLive.group_id}
+                        aria-pressed={active}
+                        onClick={() => {
+                          if (!active) {
+                            void handleChangeDynamicScope(
+                              activeDynamicGroupLive.group_id,
+                              opt.value
+                            );
+                          }
+                        }}
+                        className={`h-5 rounded-full px-2 text-2xs transition-colors disabled:opacity-50 ${
+                          active
+                            ? "bg-info/20 font-medium text-fg-strong"
+                            : "text-muted hover:text-fg-strong"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  disabled={
+                    !activeDynamicGroupLive.strategy_exists ||
+                    refreshingDynId === activeDynamicGroupLive.group_id ||
+                    dynamicGroupItemsQuery.isFetching
+                  }
+                  onClick={() => void handleRefreshDynamicGroup(activeDynamicGroupLive.group_id)}
+                  className="inline-flex h-6 items-center gap-1 rounded-full border border-info/40 bg-info/14 px-2.5 text-2xs font-medium text-info transition-colors hover:bg-info/22 disabled:opacity-50"
+                  title="立即重跑绑定策略刷新满足条件的个股"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${
+                      refreshingDynId === activeDynamicGroupLive.group_id ||
+                      dynamicGroupItemsQuery.isFetching
+                        ? "animate-spin"
+                        : ""
+                    }`}
+                  />
+                  刷新
+                </button>
+                {activeDynamicGroupLive.strategy_exists && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      navigate(
+                        `/screener?strategy_id=${encodeURIComponent(activeDynamicGroupLive.strategy_id)}&tab=dsl`
+                      )
+                    }
+                    className="inline-flex h-6 items-center gap-1 rounded-full border border-line bg-canvas/75 px-2.5 text-2xs text-muted transition-colors hover:border-accent hover:text-fg-strong"
+                    title="前往条件选股页查看或编辑该策略规则"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    策略
+                  </button>
+                )}
+                <ConfirmPopover
+                  title={`移除动态分组「${activeDynamicGroupLive.name}」？`}
+                  description="仅解除自选动态分组订阅，不会删除策略库中的原策略。"
+                  onConfirm={() =>
+                    handleDeleteDynamicGroup(
+                      activeDynamicGroupLive.group_id,
+                      activeDynamicGroupLive.name
+                    )
+                  }
+                >
+                  {(triggerProps) => (
+                    <button
+                      type="button"
+                      {...triggerProps}
+                      aria-label="移除此动态策略分组"
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-full border border-transparent text-faint transition-colors hover:border-danger/35 hover:bg-danger/10 hover:text-danger"
+                      title="移除此动态策略分组"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  )}
+                </ConfirmPopover>
+              </div>
+            </div>
+          )}
 
           {showWatchImport && (
             <WatchlistImportPanel
@@ -216,13 +369,15 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             />
           )}
 
-          {watchlistQuery.isLoading && liveWatchlist.length === 0 ? (
+          {(activeDynamicGroup ? dynamicGroupItemsQuery.isLoading && sortedRows.length === 0 : watchlistQuery.isLoading && liveWatchlist.length === 0) ? (
             <SkeletonTable rows={6} cols={6} />
           ) : watchViewMode === "gallery" ? (
             <WatchlistGalleryGrid
               rows={sortedRows}
               onOpenStock={(sym) => navigate(`/technical/${encodeURIComponent(sym)}`)}
               onDeleteWatchlist={handleDeleteWatchlist}
+              onPinDynamicStock={(row) => void handlePinDynamicStock(row)}
+              pinningSym={pinningSym}
             />
           ) : (
             <div className="overflow-x-auto">
@@ -276,7 +431,13 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                   {sortedRows.length === 0 ? (
                     <tr>
                       <td colSpan={7} className="py-10 text-center text-faint">
-                        当前分组暂无自选标的，可在右上角输入代码添加或按 <Kbd>Ctrl+K</Kbd> 检索全市场标的。
+                        {activeDynamicGroupLive
+                          ? `当前策略「${activeDynamicGroupLive.strategy_name}」在「${activeDynamicGroupLive.universe_scope_label}」中暂无满足条件的标的，可切换股票池或点击上方「立即刷新」。`
+                          : (
+                            <>
+                              当前分组暂无自选标的，可在右上角输入代码添加或按 <Kbd>Ctrl+K</Kbd> 检索全市场标的。
+                            </>
+                          )}
                       </td>
                     </tr>
                   ) : (
@@ -285,9 +446,10 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                       const digits = priceDigitsOf(row.symbol);
                       const cls = trendClass(q?.pct_chg);
                       const hasAlert = row.alert_above != null || row.alert_below != null;
+                      const isDynRow = "is_dynamic" in row && row.is_dynamic;
                       return (
                         <tr
-                          key={row.id}
+                          key={isDynRow ? `dyn-${row.symbol}` : row.id}
                           {...interactiveRowProps(
                             () => navigate(`/technical/${encodeURIComponent(row.symbol)}`),
                             row.symbol
@@ -318,9 +480,23 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                                     <span>{row.symbol}</span>
                                     <Copy className="h-2.5 w-2.5 opacity-0 transition-opacity group-hover:opacity-75" />
                                   </button>
-                                  <span className="rounded-full bg-surface px-1.5 py-0.2 text-2xs text-muted">
-                                    {row.group_name || "核心观察"}
-                                  </span>
+                                  {isDynRow ? (
+                                    <>
+                                      <span className="inline-flex items-center gap-0.5 rounded-full border border-info/35 bg-info/10 px-1.5 py-0.2 text-2xs font-medium text-info">
+                                        <Zap className="h-2.5 w-2.5" />
+                                        {row.score != null ? `${row.score.toFixed(0)}分` : "动态命中"}
+                                      </span>
+                                      {row.theme && (
+                                        <span className="rounded-full bg-surface px-1.5 py-0.2 text-2xs text-muted">
+                                          {row.theme}
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <span className="rounded-full bg-surface px-1.5 py-0.2 text-2xs text-muted">
+                                      {row.group_name || "核心观察"}
+                                    </span>
+                                  )}
                                   {hasAlert && (
                                     <span
                                       className="inline-flex items-center gap-0.5 text-2xs text-accent"
@@ -331,8 +507,11 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                                   )}
                                 </div>
                                 {row.note && (
-                                  <div className="max-w-[240px] truncate text-2xs text-faint @[1080px]:max-w-[420px]" title={row.note}>
-                                    {row.note}
+                                  <div
+                                    className="max-w-[240px] truncate text-2xs text-faint @[1080px]:max-w-[420px]"
+                                    title={formatCompactReason(row.note, isDynRow)}
+                                  >
+                                    {formatCompactReason(row.note, isDynRow)}
                                   </div>
                                 )}
                               </div>
@@ -370,27 +549,55 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="inline-flex items-center justify-end gap-1">
-                              <QuickAlertPopover
-                                symbol={row.symbol}
-                                name={row.name}
-                                price={q?.price}
-                                watchlistId={row.id}
-                                initialGroup={row.group_name}
-                                initialNote={row.note}
-                                initialAbove={row.alert_above}
-                                initialBelow={row.alert_below}
-                                compact
-                              />
-                              <QuickSymActions symbol={row.symbol} alwaysVisible hideAlert compactIconsOnly />
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteWatchlist(row)}
-                                aria-label={`将 ${row.name} 移出自选`}
-                                className="p-1 text-faint opacity-75 transition-opacity hover:text-danger group-hover:opacity-100"
-                                title="移出自选（5秒内可撤销）"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
+                              {isDynRow ? (
+                                <>
+                                  {row.in_static_watchlist ? (
+                                    <span
+                                      className="inline-flex items-center gap-0.5 rounded-xs border border-ok/35 bg-ok/10 px-1.5 py-0.5 text-2xs text-ok"
+                                      title="该标的已在您的静态自选池中"
+                                    >
+                                      <Check className="h-3 w-3" />
+                                      已自选
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={pinningSym === row.symbol}
+                                      onClick={() => void handlePinDynamicStock(row)}
+                                      className="inline-flex items-center gap-0.5 rounded-xs border border-line-strong bg-canvas px-1.5 py-0.5 text-2xs text-fg hover:border-ok hover:text-ok"
+                                      title="将此动态命中标的固定加入静态自选「策略精选」"
+                                    >
+                                      <BookmarkPlus className="h-3 w-3" />
+                                      加自选
+                                    </button>
+                                  )}
+                                  <QuickSymActions symbol={row.symbol} alwaysVisible hideAlert compactIconsOnly />
+                                </>
+                              ) : (
+                                <>
+                                  <QuickAlertPopover
+                                    symbol={row.symbol}
+                                    name={row.name}
+                                    price={q?.price}
+                                    watchlistId={row.id}
+                                    initialGroup={row.group_name}
+                                    initialNote={row.note}
+                                    initialAbove={row.alert_above}
+                                    initialBelow={row.alert_below}
+                                    compact
+                                  />
+                                  <QuickSymActions symbol={row.symbol} alwaysVisible hideAlert compactIconsOnly />
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteWatchlist(row)}
+                                    aria-label={`将 ${row.name} 移出自选`}
+                                    className="p-1 text-faint opacity-75 transition-opacity hover:text-danger group-hover:opacity-100"
+                                    title="移出自选（5秒内可撤销）"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </td>
                         </tr>

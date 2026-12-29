@@ -142,6 +142,71 @@ export const marketApi = {
       ...opts,
     }),
 
+  // === 策略动态自选分组 ===
+  getDynamicWatchlistGroups: (opts?: RequestOptions) =>
+    requestJson<{ items: import("../types/market").DynamicWatchlistGroup[]; count: number }>(
+      "/api/v1/watchlist/dynamic-groups",
+      opts
+    ),
+
+  createDynamicWatchlistGroup: (payload: {
+    strategy_id: string;
+    name?: string;
+    universe_scope?: "core" | "watchlist" | "lake";
+    exclude_st?: boolean;
+    exclude_bse?: boolean;
+    max_items?: number;
+    refresh_interval_sec?: number;
+    run_immediately?: boolean;
+  }) =>
+    requestJson<import("../types/market").DynamicWatchlistGroupDetailResponse>(
+      "/api/v1/watchlist/dynamic-groups",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+        timeoutMs: 45_000,
+      }
+    ),
+
+  getDynamicWatchlistGroupItems: (
+    groupId: string,
+    refresh = false,
+    opts?: RequestOptions
+  ) =>
+    requestJson<import("../types/market").DynamicWatchlistGroupDetailResponse>(
+      `/api/v1/watchlist/dynamic-groups/${encodeURIComponent(groupId)}/items?refresh=${refresh}`,
+      {
+        timeoutMs: 45_000,
+        ...opts,
+      }
+    ),
+
+  updateDynamicWatchlistGroup: (
+    groupId: string,
+    payload: {
+      name?: string;
+      universe_scope?: "core" | "watchlist" | "lake";
+      exclude_st?: boolean;
+      exclude_bse?: boolean;
+      max_items?: number;
+      refresh_interval_sec?: number;
+    }
+  ) =>
+    requestJson<import("../types/market").DynamicWatchlistGroupDetailResponse>(
+      `/api/v1/watchlist/dynamic-groups/${encodeURIComponent(groupId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+        timeoutMs: 45_000,
+      }
+    ),
+
+  deleteDynamicWatchlistGroup: (groupId: string) =>
+    requestJson<{ deleted: boolean; group_id: string }>(
+      `/api/v1/watchlist/dynamic-groups/${encodeURIComponent(groupId)}`,
+      { method: "DELETE" }
+    ),
+
   importWatchlistBatch: (payload: {
     raw_text?: string;
     content_base64?: string;

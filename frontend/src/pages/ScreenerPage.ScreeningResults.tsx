@@ -1,5 +1,5 @@
 import { DataTable } from "../components/ui/DataTable";
-import { Download } from "lucide-react";
+import { Download, Zap } from "lucide-react";
 import { Button, MicroBar, QuickSymActions, SortableTh, interactiveRowProps } from "../components/ui/primitives";
 import { api } from "../lib/api";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../lib/format";
@@ -8,9 +8,25 @@ import type { useScreenerPageState } from "./ScreenerPage.state";
 
 export function renderScreeningResults(state: NonNullable<ReturnType<typeof useScreenerPageState>>) {
   const {
-    navigate, queryClient, result, running, selectedSyms, setSelectedSyms, batchBusy,
-    setBatchBusy, handleAddToWatchlist, handleExportCsv, matchSort,
+    navigate,
+    queryClient,
+    activeStrategy,
+    dynamicGroupByStrategy,
+    subscribingSid,
+    handleSubscribeDynamicGroup,
+    result,
+    running,
+    selectedSyms,
+    setSelectedSyms,
+    batchBusy,
+    setBatchBusy,
+    handleAddToWatchlist,
+    handleExportCsv,
+    matchSort,
   } = state;
+  const activeDynGroup = activeStrategy
+    ? dynamicGroupByStrategy.get(activeStrategy.strategy_id)
+    : undefined;
   return (
     <section className="panel">
       <div className="panel-head">
@@ -98,6 +114,20 @@ export function renderScreeningResults(state: NonNullable<ReturnType<typeof useS
               </Button>
             </>
           )}
+          <Button
+            size="sm"
+            variant={activeDynGroup ? "primary" : "default"}
+            loading={Boolean(activeStrategy && subscribingSid === activeStrategy.strategy_id)}
+            onClick={() => void handleSubscribeDynamicGroup(activeStrategy)}
+            title={
+              activeDynGroup
+                ? `已绑定至自选动态分组「${activeDynGroup.name}」，点击前往行情首页查看实时个股`
+                : "将当前选股策略添加为自选股「动态策略分组」，自动按策略实时刷新满足条件的个股"
+            }
+          >
+            <Zap className="h-3 w-3 text-info" />
+            {activeDynGroup ? "查看自选动态分组" : "添加策略为自选动态分组"}
+          </Button>
           <Button
             size="sm"
             disabled={!result || result.matches.length === 0 || batchBusy}

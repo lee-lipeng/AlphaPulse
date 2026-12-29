@@ -15,9 +15,11 @@ import { useScreenerPageState } from "./ScreenerPage.state";
 
 export function ScreenerPage() {
   const state = useScreenerPageState();
-  const { activeId, screenerTab, dsl, universeScope, setUniverseScope, excludeSt, setExcludeSt,
+  const { activeId, activeStrategy, customStrategies, moduleStrategies, screenerTab, dsl, saveName,
+    nlMeta, savingCustom, universeScope, setUniverseScope, excludeSt, setExcludeSt,
     excludeBse, setExcludeBse, running, setRunning, tiltCollapsed, setTiltCollapsed, scanAbortRef,
-    tiltAlert, catalog, currentScreenTarget, executeScreen,
+    tiltAlert, currentScreenTarget, executeScreen, handleSelectStrategy, handleSaveCustom,
+    requestCopilotAsk,
   } = state;
 
   return (
@@ -127,14 +129,24 @@ export function ScreenerPage() {
       )}{renderScreeningDesk(state)}<div className={screenerTab === "backtest" ? "" : "hidden"}>
         <StrategyBacktestPanel
           strategyId={activeId}
-          customDsl={
-            catalog?.strategies.find((s) => s.strategy_id === activeId)?.source === "plugin"
-              ? undefined
-              : dsl
-          }
+          activeStrategy={activeStrategy}
+          customStrategies={customStrategies}
+          moduleStrategies={moduleStrategies}
+          customDsl={activeStrategy?.source === "plugin" ? undefined : dsl}
           strategyLabel={
-            catalog?.strategies.find((s) => s.strategy_id === activeId)?.name || activeId
+            activeStrategy?.name ||
+            nlMeta?.name ||
+            saveName.trim() ||
+            "当前临时/自然语言策略"
           }
+          draftName={saveName || nlMeta?.name || ""}
+          draftOrigin={nlMeta ? "nl_screener" : "manual"}
+          draftNlPrompt={nlMeta?.prompt || activeStrategy?.nl_prompt || ""}
+          draftDescription={nlMeta?.explanation || activeStrategy?.description || ""}
+          savingCustom={savingCustom}
+          onSelectStrategy={(s) => handleSelectStrategy(s, { openBacktest: true })}
+          onSaveCustomStrategy={(opts) => handleSaveCustom(opts)}
+          onAskCopilot={requestCopilotAsk}
         />
       </div>
     </div>

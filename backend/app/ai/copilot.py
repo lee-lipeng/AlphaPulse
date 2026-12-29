@@ -136,16 +136,21 @@ _INTENT_KEYWORDS: list[tuple[tuple[str, ...], str]] = [
     (("期权", "pcr", "PCR", "痛点", "max pain", "qvix", "QVIX", "隐含波动率", "gamma", "认购", "认沽", "期权龙虎榜"), "get_options_market_overview"),
     (("机构多空", "中信期货", "中信空单", "多空单", "中金所", "持买单", "持卖单", "净空单", "净多单", "国泰君安"), "get_cffex_institution_positions"),
     (("趋势", "轮动", "宽度", "rrg", "RRG", "风格", "大小盘"), "get_trend_and_rotation"),
-    (("选股", "筛选", "策略库", "因子"), "list_screener_strategies"),
+    (("多因子", "综合打分", "宏观自适应"), "run_multifactor_screener"),
+    (("选股", "筛选", "策略库", "自定义策略", "因子"), "list_screener_strategies"),
     (("自选", "监控池", "预警线"), "get_watchlist"),
     (("持仓", "仓位", "浮盈", "止盈", "集中度", "账户"), "get_portfolio_overview"),
+    (("盈亏日历", "月度复盘", "纪律体检"), "get_monthly_review_calendar"),
     (("复盘", "日志", "错题", "观察池"), "get_daily_review"),
     (("研报", "辩论", "多角色"), "get_archived_research_reports"),
     (("大盘", "指数", "全景", "黄白线", "中位数", "涨跌分布", "拥挤度"), "get_market_overview"),
     (("顶底", "共振灯", "温度计", "五维周期", "黄金坑", "极度过热"), "get_market_cycle_resonance"),
     (("买前体检", "买前检查", "能买吗", "风控体检", "反冲动"), "run_pre_trade_checklist"),
+    (("相似形态", "历史相似", "历史走势"), "match_stock_history_rhymes"),
+    (("题材龙头", "同题材", "身位比价", "百亿中军"), "get_theme_leader_matrix"),
     (("净值", "mae", "MAE", "mfe", "MFE", "买卖流水", "行为诊断", "过山车"), "get_portfolio_performance_analytics"),
-    (("组合回测", "回测实验室", "夏普", "卡玛", "牛熊胜率"), "run_strategy_backtest"),
+    (("组合回测", "策略回测", "回测实验室", "夏普", "卡玛", "牛熊胜率", "回测分析"), "run_strategy_backtest"),
+    (("参数热力图", "防过拟合", "walk-forward", "样本外", "参数稳健"), "run_strategy_robustness_check"),
     (("数据湖", "水合", "断档", "健康度"), "get_data_lake_health"),
 ]
 
@@ -366,8 +371,14 @@ class CopilotAgentService:
             "   - 先调用 `get_decision_postmortem_and_timing_gate`、`get_evolution_health_and_policies` 与 `get_market_cycle_regime_diagnosis`，深度核验买卖点触发理由、真实走势偏差根因（严格区分大盘突杀/洗盘打损/冲高未兑现/买点追高/席位陷阱/偶发噪点）与反滞后进化时机门控；\n"
             "   - 若时机门控判定为静默观察、滞后风险暂缓、大盘突杀外因或冷却期，必须向用户如实说明“为何此时不宜盲目改策略”，严禁见错就改；\n"
             "   - 仅当确属内生结构性缺陷且滞后风险可控时，再调用 `simulate_policy_evolution` 在沙箱中执行 Gate 1 红线与 Gate 2 反事实盲测，通过后调用 `propose_policy_evolution` 或 `propose_lhb_seat_label_evolution` 生成带证据的定向提案卡！\n"
-            "5. 同一轮可并行发起多个工具调用以提高分析深度与响应速度；但禁止对同一工具反复微调关键词重复拉取（如新闻快讯单次传 limit=20~30 即可覆盖），常规问题优先控制在 3~8 项高价值工具内高效收口。\n"
-            f"6. 当用户询问“当前页面展示的数据 / 结合我当前页面分析”时，请调用 `get_page_snapshot(page='{page_id}', focus_symbol='{focus_symbol}')` 或当前页面核心工具（{page_tools}）。"
+            "5. **自定义策略设计、自动入库与深度回测分析**：\n"
+            "   - 当用户要求你生成/设计量化选股策略并添加到策略库时：先通过 `list_screener_strategies`（获取可用 28 项因子字段与已有策略）或 `compile_natural_language_strategy` 构造合法透明 JSON DSL；可按需先调用 `run_strategy_screener` 扫描或 `run_strategy_backtest` 运行真实 T+1 组合回测检验收益与回撤；确认策略逻辑清晰后，直接调用 `save_custom_strategy`（可附带 `backtest_summary` 或设置 `run_backtest_after_save=true`）将策略自动写入用户的**「我的自定义策略库」**（与系统模块策略库独立标识）。\n"
+            "   - 当用户要求回测分析某个策略（自定义策略、内置模块策略或刚用自然语言描述的策略）时：直接调用 `run_strategy_backtest`（需要评估参数稳健性/防过拟合时再调用 `run_strategy_robustness_check` 运行参数热力图或 Walk-Forward 样本外盲测），并从收益/超额、最大回撤、夏普/卡玛比率、胜率与盈亏比、牛熊震荡分行情胜率矩阵及参数优化建议给出专业量化诊断。\n"
+            "   - 当用户要求把某个策略（自定义或系统模块）加入「自选股动态分组」实时盯盘时，直接调用 `subscribe_dynamic_watchlist_group` 将该策略绑定为自选观察中的动态策略分组（若用户描述的是全新策略，则先 `save_custom_strategy` 入库再调用 `subscribe_dynamic_watchlist_group` 订阅），分组将自动按策略实时刷新满足条件的标的。\n"
+            "   - 删除自定义策略必须调用 `delete_custom_strategy` 生成确认执行卡，绝不可误删；内置系统模块策略不可修改或删除。\n"
+            "6. **全站系统联动操作能力**：当用户要求把选出的股票批量加入自选、设置价格预警、采纳个股交易计划、修改/登记模拟持仓、记录交易日志/错题本、保存每日复盘笔记或添加盘前作战计划时，主动调用 `propose_workbench_action` 或 `propose_short_term_action` 生成结构化「一键确认执行卡」，让用户在聊天区点一下即可安全落库，大幅提升操作效率。\n"
+            "7. 同一轮可并行发起多个工具调用以提高分析深度与响应速度；但禁止对同一工具反复微调关键词重复拉取（如新闻快讯单次传 limit=20~30 即可覆盖），常规问题优先控制在 3~8 项高价值工具内高效收口。\n"
+            f"8. 当用户询问“当前页面展示的数据 / 结合我当前页面分析”时，请调用 `get_page_snapshot(page='{page_id}', focus_symbol='{focus_symbol}')` 或当前页面核心工具（{page_tools}）。"
             if enable_tools
             else "请严格基于下文中注入的【已获取真实数据】作答，禁止编造任何未提供的数值。"
         )
@@ -584,6 +595,19 @@ class CopilotAgentService:
                     lines.append(
                         f"- **{q_item.get('name')}({q_item.get('symbol')})**：{q_item.get('price')}（{float(q_item.get('pct_chg') or 0):+.2f}%），成交额 {q_item.get('amount', '-')}"
                     )
+            elif res.tool == "run_strategy_backtest":
+                sm = data.get("summary") or {}
+                if data.get("status") == "ok" and sm:
+                    lines.append(
+                        f"- 策略 **{data.get('strategy_name', '')}**：累计收益 **{float(sm.get('total_return_pct') or 0):+.2f}%**（超额 {float(sm.get('excess_return_pct') or 0):+.2f}%），"
+                        f"最大回撤 **{float(sm.get('max_drawdown_pct') or 0):.2f}%**，夏普 {sm.get('sharpe_ratio', '-')}，胜率 {float(sm.get('win_rate_pct') or 0):.1f}%（{sm.get('total_trades', 0)} 笔交易）"
+                    )
+                else:
+                    lines.append(f"- {data.get('message') or res.summary}")
+            elif res.tool == "save_custom_strategy":
+                lines.append(
+                    f"- 已写入「我的自定义策略库」：**{data.get('name', '')}** (`{data.get('strategy_id', '')}`) · 规则：{data.get('readable_rules') or '-'}"
+                )
             elif res.tool == "get_page_snapshot":
                 sections = data.get("sections") or {}
                 for sec_tool, sec_data in sections.items():
@@ -632,7 +656,7 @@ class CopilotAgentService:
                 page_id=page_id,
                 question=clean_q,
                 focus_symbol=effective_focus,
-                max_tools=15,
+                max_tools=18,
             )
             if enable_tools
             else []
@@ -1102,7 +1126,19 @@ class CopilotAgentService:
                             "summary": res.summary,
                             "error": res.error,
                         }
-                        # 当 AI 副驾驶通过超短线受控写工具生成交互确认执行卡时，直接推送前端渲染一键确认卡
+                        # 当 AI 副驾驶成功保存自定义策略至「我的自定义策略库」时，推送前端实时刷新策略库并渲染交互卡片
+                        if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("strategy_saved_card"), dict):
+                            yield {
+                                "type": "strategy_saved",
+                                "strategy": res.data["strategy_saved_card"],
+                            }
+                        # 当 AI 副驾驶成功订阅策略动态自选分组时，推送前端实时刷新动态自选分组并渲染直达卡片
+                        if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("dynamic_group_saved_card"), dict):
+                            yield {
+                                "type": "dynamic_group_saved",
+                                "group": res.data["dynamic_group_saved_card"],
+                            }
+                        # 当 AI 副驾驶通过超短线/工作台受控写工具生成交互确认执行卡时，直接推送前端渲染一键确认卡
                         if res.ok and isinstance(res.data, dict) and isinstance(res.data.get("action_card"), dict):
                             yield {
                                 "type": "action_card",

@@ -6,8 +6,8 @@
 
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useQuery } from "@tanstack/react-query";
-import { Activity, ArrowUpDown, Bot, Calculator, Eye, ShieldAlert, X } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Activity, ArrowUpDown, Bot, Calculator, Eye, RefreshCw, ShieldAlert, X, Zap } from "lucide-react";
 import { useBatchIntradayCurves } from "../../hooks/useBatchIntradayCurves";
 import { preferSocketQuote, useMarketSocket } from "../../hooks/useMarketSocket";
 import { api } from "../../lib/api";
@@ -31,9 +31,11 @@ interface Props {
 
 export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const openPeek = useQuickPeek((s) => s.openPeek);
   const [tab, setTab] = useState<"watch" | "portfolio">("watch");
   const [groupFilter, setGroupFilter] = useState<string>("ALL");
+  const [refreshingDyn, setRefreshingDyn] = useState(false);
   const [sortMode, setSortMode] = useState<WatchSortMode>("default");
   const [showSparklines, setShowSparklines] = useState(false);
   const [openT0Sym, setOpenT0Sym] = useState<string | null>(null);
@@ -44,6 +46,34 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
     queryFn: ({ signal }) => api.getWatchlist({ signal }),
     enabled: open,
     staleTime: 25_000,
+  });
+
+  const dynamicGroupsQuery = useQuery({
+    queryKey: ["dynamic-watchlist-groups"],
+    queryFn: ({ signal }) => api.getDynamicWatchlistGroups({ signal }),
+    enabled: open,
+    staleTime: 30_000,
+  });
+
+  const dynamicGroups = useMemo(
+    () => dynamicGroupsQuery.data?.items || [],
+    [dynamicGroupsQuery.data?.items]
+  );
+
+  const activeDynamicGroup = useMemo(
+    () => dynamicGroups.find((g) => g.group_id === groupFilter) ?? null,
+    [dynamicGroups, groupFilter]
+  );
+
+  const dynamicItemsQuery = useQuery({
+    queryKey: ["dynamic-watchlist-items", activeDynamicGroup?.group_id ?? ""],
+    queryFn: ({ signal }) =>
+      api.getDynamicWatchlistGroupItems(activeDynamicGroup!.group_id, false, { signal }),
+    enabled: open && Boolean(activeDynamicGroup),
+    refetchInterval: activeDynamicGroup
+      ? Math.max(30_000, (activeDynamicGroup.refresh_interval_sec || 60) * 1000)
+      : false,
+    staleTime: 15_000,
   });
 
   const pfQuery = useQuery({
@@ -84,15 +114,17 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
   }, [sentimentQuery.data?.regulatory_watch]);
 
   const watchItems = watchQuery.data?.items || [];
+  const dynamicItems = dynamicItemsQuery.data?.items || [];
   const positions = pfQuery.data?.positions || [];
 
   const subSyms = useMemo(() => {
     if (!open) return [];
     const set = new Set<string>();
     watchItems.forEach((w) => set.add(w.symbol));
+    dynamicItems.forEach((d) => set.add(d.symbol));
     positions.forEach((p) => set.add(p.symbol));
     return Array.from(set);
-  }, [open, watchItems, positions]);
+  }, [open, watchItems, dynamicItems, positions]);
 
   const ws = useMarketSocket(subSyms);
 
@@ -105,8 +137,9 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
   }, [watchItems]);
 
   const filteredWatchItems = useMemo(() => {
-    const base =
-      groupFilter === "ALL"
+    const base = activeDynamicGroup
+      ? dynamicItems
+      : groupFilter === "ALL"
         ? watchItems
         : watchItems.filter((w) => w.group_name === groupFilter);
     if (sortMode === "default") return base;
@@ -130,13 +163,13 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
       return hasHit(b) - hasHit(a) || getPct(b) - getPct(a);
     });
     return copy;
-  }, [watchItems, groupFilter, sortMode, ws.quotes]);
+  }, [activeDynamicGroup, dynamicItems, watchItems, groupFilter, sortMode, ws.quotes]);
 
   const sparkSymbols = useMemo(
     () => (open && showSparklines ? subSyms.slice(0, 20) : []),
     [open, showSparklines, subSyms]
   );
-  const { seriesMap: sparkMap } = useBatchIntradayCurves(sparkSymbols, {
+  const { seriesMap: sparkMap, isLoading: sparkLoading } = useBatchIntradayCurves(sparkSymbols, {
     enabled: sparkSymbols.length > 0,
   });
 
@@ -185,10 +218,13 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
         </div>
       </div>
 
-      {/* 自选快捷行内录入 + 分组过滤 / 排序 / 迷你分时开关 */}
+      {/* 自选快捷行内录入 + 分组过滤（含动态策略组）/ 排序 / 迷你分时开关 */}
       {tab === "watch" && (
         <div className="space-y-1.5 border-b border-line px-2.5 py-2">
-          <WatchlistAddForm groupName={groupFilter === "ALL" ? "核心观察" : groupFilter} compact />
+          <WatchlistAddForm
+            groupName={groupFilter === "ALL" || activeDynamicGroup ? "核心观察" : groupFilter}
+            compact
+          />
           <div className="flex items-center justify-between gap-1 text-2xs">
             <button
               type="button"
@@ -209,21 +245,54 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
                     ? "跌幅↓"
                     : "预警优先"}
             </button>
-            <button
-              type="button"
-              onClick={() => setShowSparklines((v) => !v)}
-              className={`inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 transition-colors ${
-                showSparklines
-                  ? "border-accent bg-accent-deep/50 text-accent"
-                  : "border-line bg-canvas text-muted hover:text-fg-strong"
-              }`}
-              title="在每只自选股下方叠加 1m 实时分时缩略曲线"
-            >
-              <Activity className="h-2.5 w-2.5" />
-              分时线
-            </button>
+            <div className="flex items-center gap-1">
+              {activeDynamicGroup && (
+                <button
+                  type="button"
+                  disabled={refreshingDyn || dynamicItemsQuery.isFetching}
+                  onClick={async () => {
+                    setRefreshingDyn(true);
+                    try {
+                      const res = await api.getDynamicWatchlistGroupItems(
+                        activeDynamicGroup.group_id,
+                        true
+                      );
+                      queryClient.setQueryData(
+                        ["dynamic-watchlist-items", activeDynamicGroup.group_id],
+                        res
+                      );
+                      void queryClient.invalidateQueries({
+                        queryKey: ["dynamic-watchlist-groups"],
+                      });
+                    } finally {
+                      setRefreshingDyn(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-0.5 rounded-xs border border-info/45 bg-info/12 px-1.5 py-0.5 text-info hover:bg-info/20 disabled:opacity-50"
+                  title="按绑定策略立即重新筛选最新满足条件的个股"
+                >
+                  <RefreshCw
+                    className={`h-2.5 w-2.5 ${refreshingDyn || dynamicItemsQuery.isFetching ? "animate-spin" : ""}`}
+                  />
+                  刷新
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowSparklines((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 transition-colors ${
+                  showSparklines
+                    ? "border-accent bg-accent-deep/50 text-accent"
+                    : "border-line bg-canvas text-muted hover:text-fg-strong"
+                }`}
+                title="在每只自选股下方叠加 1m 实时分时缩略曲线"
+              >
+                <Activity className="h-2.5 w-2.5" />
+                分时线
+              </button>
+            </div>
           </div>
-          {watchGroups.length > 1 && (
+          {(watchGroups.length > 1 || dynamicGroups.length > 0) && (
             <div className="flex flex-wrap gap-1">
               <button
                 type="button"
@@ -250,6 +319,22 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
                   {g}
                 </button>
               ))}
+              {dynamicGroups.map((dg) => (
+                <button
+                  key={dg.group_id}
+                  type="button"
+                  onClick={() => setGroupFilter(dg.group_id)}
+                  title={`动态策略分组：${dg.strategy_name} (${dg.universe_scope_label})`}
+                  className={`inline-flex max-w-[130px] items-center gap-0.5 rounded-xs border px-1.5 py-0.2 text-2xs ${
+                    groupFilter === dg.group_id
+                      ? "border-info bg-info/20 font-medium text-fg-strong"
+                      : "border-info/35 bg-info/8 text-info hover:border-info"
+                  }`}
+                >
+                  <Zap className="h-2.5 w-2.5 shrink-0" />
+                  <span className="truncate">{dg.name}</span>
+                </button>
+              ))}
             </div>
           )}
         </div>
@@ -271,9 +356,10 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
                 ((w.alert_above != null && q.price >= w.alert_above) ||
                   (w.alert_below != null && q.price <= w.alert_below));
               const spark = sparkMap[w.symbol];
+              const isDyn = "is_dynamic" in w && w.is_dynamic;
               return (
                 <div
-                  key={w.id}
+                  key={isDyn ? `dyn-${w.symbol}` : w.id}
                   className="group px-2.5 py-2 transition-colors hover:bg-raised"
                 >
                 <div className="flex items-center justify-between gap-1.5">
@@ -368,8 +454,8 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
                       symbol={w.symbol}
                       name={w.name}
                       price={q?.price}
-                      watchlistId={w.id}
-                      initialGroup={w.group_name}
+                      watchlistId={isDyn ? undefined : w.id}
+                      initialGroup={isDyn ? "策略精选" : w.group_name}
                       initialNote={w.note}
                       initialAbove={w.alert_above}
                       initialBelow={w.alert_below}
@@ -391,8 +477,9 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
                     <IntradaySparkline
                       points={spark?.points}
                       pctChg={q?.pct_chg}
-                      height={26}
+                      height={30}
                       interactive={false}
+                      loading={sparkLoading && !spark}
                     />
                   </div>
                 )}

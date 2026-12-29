@@ -1,5 +1,11 @@
 import { consumeSSEStream } from "./sse";
-import type { AgentReportEvent, CopilotActionCardData, DebateDossierMeta } from "../types/market";
+import type {
+  AgentReportEvent,
+  CopilotActionCardData,
+  CopilotDynamicGroupSavedCardData,
+  CopilotSavedStrategyCardData,
+  DebateDossierMeta,
+} from "../types/market";
 import type { CopilotProposalCardData } from "../types/evolution";
 import type { MacroICAgentReport } from "../types/globalMacro";
 
@@ -164,6 +170,8 @@ export async function streamCopilotChat(
     }) => void;
     onProposalCard?: (card: CopilotProposalCardData) => void;
     onActionCard?: (card: CopilotActionCardData) => void;
+    onStrategySaved?: (strategy: CopilotSavedStrategyCardData) => void;
+    onDynamicGroupSaved?: (group: CopilotDynamicGroupSavedCardData) => void;
     onDelta: (chunk: string) => void;
     onDone?: (info?: {
       run_id?: string;
@@ -227,6 +235,10 @@ export async function streamCopilotChat(
         handlers.onProposalCard(evt.proposal as unknown as CopilotProposalCardData);
       } else if (t === "action_card" && evt.card && handlers.onActionCard) {
         handlers.onActionCard(evt.card as unknown as CopilotActionCardData);
+      } else if (t === "strategy_saved" && evt.strategy && handlers.onStrategySaved) {
+        handlers.onStrategySaved(evt.strategy as unknown as CopilotSavedStrategyCardData);
+      } else if (t === "dynamic_group_saved" && evt.group && handlers.onDynamicGroupSaved) {
+        handlers.onDynamicGroupSaved(evt.group as unknown as CopilotDynamicGroupSavedCardData);
       } else if (t === "delta" && evt.content) {
         handlers.onDelta(String(evt.content));
       } else if (t === "error") {

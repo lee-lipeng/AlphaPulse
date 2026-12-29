@@ -419,6 +419,7 @@ export const researchApi = {
     payload: {
       strategy_id?: string | null;
       custom_dsl?: StrategyDsl | null;
+      custom_name?: string | null;
       days?: number;
       max_positions?: number;
       stop_loss_pct?: number;
@@ -445,6 +446,7 @@ export const researchApi = {
     payload: {
       strategy_id?: string | null;
       custom_dsl?: StrategyDsl | null;
+      custom_name?: string | null;
       days?: number;
       max_positions?: number;
       trailing_trigger_pct?: number;
@@ -467,6 +469,7 @@ export const researchApi = {
     payload: {
       strategy_id?: string | null;
       custom_dsl?: StrategyDsl | null;
+      custom_name?: string | null;
       days?: number;
       folds?: number;
       max_positions?: number;
@@ -490,14 +493,25 @@ export const researchApi = {
     category: string;
     description: string;
     dsl: StrategyDsl;
+    origin?: "manual" | "nl_screener" | "ai_assistant";
+    nl_prompt?: string;
+    backtest_summary?: Record<string, unknown> | null;
   }) =>
-    requestJson<{ strategy_id: string; name: string; saved: boolean }>(
-      "/api/v1/research/screener/strategies",
-      {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }
-    ),
+    requestJson<{
+      strategy_id: string;
+      name: string;
+      category?: string;
+      description?: string;
+      source?: "custom";
+      library_type?: "custom";
+      origin?: "manual" | "nl_screener" | "ai_assistant";
+      origin_label?: string;
+      saved: boolean;
+      updated?: boolean;
+    }>("/api/v1/research/screener/strategies", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 
   deleteCustomStrategy: (strategyId: string) =>
     requestJson<{ deleted: boolean; strategy_id: string }>(

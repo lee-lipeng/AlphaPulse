@@ -8,16 +8,31 @@
 
 import { FlaskConical, Play, Sliders } from "lucide-react";
 import { formatPct, trendClass } from "../../lib/format";
-import { Button, Segmented } from "../ui/primitives";
+import { Button, Segmented, Select } from "../ui/primitives";
 import { type LabTab } from "./StrategyBacktestPanel.state";
 import { renderRiskControls } from "./StrategyBacktestPanel.RiskControls";
 import { useStrategyBacktestPanelState } from "./StrategyBacktestPanel.state";
 
 export function StrategyBacktestPanel(props: Parameters<typeof useStrategyBacktestPanelState>[0]) {
   const state = useStrategyBacktestPanelState(props);
-  const { strategyId, strategyLabel, labTab, setLabTab, icFwdDays, setIcFwdDays, result, icRes,
+  const {
+    strategyId,
+    activeStrategy,
+    customStrategies,
+    moduleStrategies,
+    strategyLabel,
+    onSelectStrategy,
+    labTab,
+    setLabTab,
+    icFwdDays,
+    setIcFwdDays,
+    icRes,
     icMutation,
   } = state;
+
+  const allStrategies = [...customStrategies, ...moduleStrategies];
+  const selectValue =
+    activeStrategy?.strategy_id || (strategyId === "adhoc_dsl" ? "adhoc_dsl" : "");
 
   return (
     <div className="panel">
@@ -39,14 +54,65 @@ export function StrategyBacktestPanel(props: Parameters<typeof useStrategyBackte
               { value: "factor_ic", label: "因子 IC (插件)" },
             ]}
           />
-          <span className="text-2xs text-faint">
-            {strategyLabel || strategyId || "自定义DSL"}
-            {result?.strategy_source === "plugin" && (
-              <span className="ml-1.5 rounded-xs border border-accent/40 bg-accent-deep px-1 py-0.5 text-accent">
-                Python 插件
+          {allStrategies.length > 0 && onSelectStrategy ? (
+            <div className="flex items-center gap-1.5">
+              <Select
+                controlSize="sm"
+                aria-label="选择回测策略"
+                value={selectValue}
+                onChange={(e) => {
+                  const found = allStrategies.find((x) => x.strategy_id === e.target.value);
+                  if (found) onSelectStrategy(found);
+                }}
+                className="max-w-[240px]"
+              >
+                {!activeStrategy && (
+                  <option value="adhoc_dsl">✦ 临时/自然语言：{strategyLabel || "未保存策略"}</option>
+                )}
+                {customStrategies.length > 0 && (
+                  <optgroup label={`★ 我的自定义策略库 (${customStrategies.length})`}>
+                    {customStrategies.map((s) => (
+                      <option key={s.strategy_id} value={s.strategy_id}>
+                        [自定义] {s.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {moduleStrategies.length > 0 && (
+                  <optgroup label={`系统模块策略库 (${moduleStrategies.length})`}>
+                    {moduleStrategies.map((s) => (
+                      <option key={s.strategy_id} value={s.strategy_id}>
+                        [{s.source === "plugin" ? "插件" : "模块"}] {s.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </Select>
+              <span
+                className={`shrink-0 whitespace-nowrap rounded-xs border px-1.5 py-0.5 text-2xs font-medium ${
+                  activeStrategy?.source === "custom"
+                    ? "border-ok/40 bg-ok/12 text-ok"
+                    : activeStrategy?.source === "plugin"
+                      ? "border-accent/40 bg-accent-deep text-accent"
+                      : activeStrategy
+                        ? "border-info/35 bg-info/10 text-info"
+                        : "border-warn/40 bg-warn/12 text-warn"
+                }`}
+              >
+                {activeStrategy?.source === "custom"
+                  ? `我的自定义${activeStrategy.origin_label ? ` · ${activeStrategy.origin_label}` : ""}`
+                  : activeStrategy?.source === "plugin"
+                    ? "Python 插件"
+                    : activeStrategy
+                      ? "系统模块"
+                      : "未入库"}
               </span>
-            )}
-          </span>
+            </div>
+          ) : (
+            <span className="text-2xs text-faint">
+              {strategyLabel || strategyId || "自定义DSL"}
+            </span>
+          )}
         </div>
       </div>
 

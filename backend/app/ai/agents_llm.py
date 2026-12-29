@@ -203,8 +203,11 @@ class MultiAgentResearchServiceLlmMixin:
                 {"field": "volume_ratio", "op": ">=", "value": 1.0},
             ]
 
+        clean_title = re.sub(r"^(?:请帮我|帮我|筛选|找出|选出|寻找|查找)+", "", prompt.strip()).strip()
+        if len(clean_title) > 26:
+            clean_title = clean_title[:25].rstrip("、，, ；;") + "…"
         return {
-            "name": f"语义选股：{prompt[:16]}",
+            "name": clean_title or "自然语言选股策略",
             "explanation": f"已通过量化语法编译器解析为 {len(rules)} 条透明可编辑因子规则（逻辑：{logic}），可在下方微调后一键扫描与历史验证。",
             "dsl": {"logic": logic, "rules": rules},
             "parser_mode": "rule_compiler",

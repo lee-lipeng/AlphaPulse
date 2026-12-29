@@ -560,6 +560,34 @@ export interface BigNoodleItem {
   noodle_tag: string;
 }
 
+export interface CopilotSavedStrategyCardData {
+  strategy_id: string;
+  name: string;
+  category: string;
+  description: string;
+  dsl: {
+    logic: "AND" | "OR";
+    rules: Array<{ field: string; op: string; value: number }>;
+  };
+  source: "custom";
+  library_type?: "custom";
+  library_label?: string;
+  origin?: "manual" | "nl_screener" | "ai_assistant";
+  origin_label?: string;
+  nl_prompt?: string;
+  readable_rules?: string;
+  backtest_summary?: {
+    total_return_pct?: number | null;
+    excess_return_pct?: number | null;
+    max_drawdown_pct?: number | null;
+    sharpe_ratio?: number | null;
+    win_rate_pct?: number | null;
+    total_trades?: number | null;
+    days?: number | null;
+  } | null;
+  updated?: boolean;
+}
+
 export interface CopilotActionCardData {
   card_id: string;
   action_type:
@@ -567,7 +595,15 @@ export interface CopilotActionCardData {
     | "update_position_stop_target"
     | "add_battle_plan"
     | "set_gate_override"
-    | "add_blacklist";
+    | "add_blacklist"
+    | "update_lhb_branch_label"
+    | "rollback_policy_version"
+    | "batch_add_watchlist"
+    | "adopt_trade_plan"
+    | "upsert_simulated_position"
+    | "record_trade_journal"
+    | "save_daily_review_note"
+    | "delete_custom_strategy";
   symbol: string;
   name: string;
   live_price: number | null;

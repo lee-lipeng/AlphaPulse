@@ -9,11 +9,13 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
+  BookmarkCheck,
   CheckCircle2,
   Copy,
   Cpu,
   Database,
   Download,
+  FlaskConical,
   History,
   Loader2,
   PanelRight,
@@ -22,12 +24,14 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   Square,
   Trash2,
   X,
   Zap,
 } from "lucide-react";
 import { api } from "../../lib/api";
+import { formatPct, trendClass } from "../../lib/format";
 import { useOverlayDismiss } from "../../stores/overlayStack";
 import { toast } from "../../stores/toast";
 import { Select } from "../ui/FormControls";
@@ -35,6 +39,71 @@ import { MarkdownLite } from "../ui/MarkdownLite";
 import { CopilotComposer } from "./CopilotDrawer.Composer";
 import { ReasoningBlock } from "./CopilotDrawer.ReasoningBlock";
 import { ToolTraceList, useCopilotDrawerState } from "./CopilotDrawer.state";
+
+const ACTION_PAYLOAD_LABELS: Record<string, string> = {
+  items: "自选标的",
+  symbol: "标的",
+  name: "名称",
+  group_name: "自选分组",
+  alert_above: "上破预警",
+  alert_below: "下穿预警",
+  stop_loss: "止损价",
+  target_price: "目标价",
+  entry_price: "计划买价",
+  shares: "股数",
+  avg_cost: "均价",
+  theme: "题材",
+  thesis: "逻辑",
+  note: "备注",
+  role: "角色",
+  entry_trigger: "入场触发",
+  strategy_tag: "策略标签",
+  strategy_id: "策略ID",
+  trade_date: "交易日",
+  direction: "方向",
+  entry_pattern: "入场形态",
+  market_stage: "情绪阶段",
+  mistake_tag: "错题标签",
+  pnl_pct: "盈亏(%)",
+  reflection: "复盘总结",
+  next_plan: "后续计划",
+  user_note: "复盘笔记",
+  reason: "原因",
+  days: "天数",
+  add_to_watchlist: "加自选",
+  add_to_portfolio: "记持仓",
+  record_journal: "记日志",
+  branch_keyword: "营业部关键词",
+  seat_category: "席位分类",
+  seat_label: "席位标签",
+  domain: "策略域",
+  regime: "市场周期",
+  target_version_id: "目标版本",
+  gate_mode_override: "闸门模式",
+  ignore_vix_discount: "忽略VIX折价",
+  unlock_strategies: "解锁策略",
+  max_dist_vwap_override: "最大VWAP偏离",
+};
+
+function formatActionPayloadEntry(key: string, value: unknown): string {
+  if (key === "items" && Array.isArray(value)) {
+    return value
+      .slice(0, 8)
+      .map((it) => {
+        if (it && typeof it === "object") {
+          const rec = it as Record<string, unknown>;
+          return `${rec.name || ""}${rec.symbol ? `(${rec.symbol})` : ""}`.trim();
+        }
+        return String(it);
+      })
+      .filter(Boolean)
+      .join("、");
+  }
+  if (typeof value === "boolean") return value ? "是" : "否";
+  if (value == null) return "—";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
 
 function formatShortTime(ts: number): string {
   const diff = Math.max(0, Date.now() - ts);
@@ -718,15 +787,186 @@ export function CopilotDrawer(
                   </div>
                 )}
 
-                {/* 超短线 Confirm-Before-Write 一键确认执行卡 */}
+                {/* AI 助手自动保存至「我的自定义策略库」的交互卡片 */}
+                {entry.savedStrategies && entry.savedStrategies.length > 0 && (
+                  <div className="mt-2.5 space-y-2">
+                    {entry.savedStrategies.map((st) => {
+                      const bt = st.backtest_summary;
+                      return (
+                        <div
+                          key={st.strategy_id}
+                          className="rounded-sm border border-ok/45 border-l-2 border-l-ok bg-ok/6 p-2.5 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="inline-flex items-center gap-1 font-semibold text-fg-strong">
+                              <BookmarkCheck className="h-3.5 w-3.5 text-ok" />
+                              {st.name}
+                            </span>
+                            <div className="flex items-center gap-1">
+                              <span className="inline-flex items-center gap-0.5 rounded-xs border border-accent/45 bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-accent">
+                                <Sparkles className="h-2.5 w-2.5" />
+                                {st.origin_label || "AI 助手生成"}
+                              </span>
+                              <span className="rounded-xs border border-ok/40 bg-ok/12 px-1.5 py-0.5 text-2xs font-medium text-ok">
+                                我的自定义策略库
+                              </span>
+                            </div>
+                          </div>
+                          {st.description && (
+                            <p className="mt-1 text-2xs leading-relaxed text-muted">
+                              {st.description}
+                            </p>
+                          )}
+                          {st.readable_rules && (
+                            <div className="num mt-1.5 rounded-xs border border-line bg-canvas px-2 py-1 text-2xs text-fg">
+                              规则：{st.readable_rules}
+                            </div>
+                          )}
+                          {bt && bt.total_return_pct != null && (
+                            <div className="num mt-1.5 flex flex-wrap items-center gap-2.5 rounded-xs border border-line bg-canvas px-2 py-1 text-2xs">
+                              <span className={`font-semibold ${trendClass(bt.total_return_pct)}`}>
+                                回测收益 {formatPct(bt.total_return_pct)}
+                              </span>
+                              {bt.max_drawdown_pct != null && (
+                                <span className="text-danger">
+                                  最大回撤 {bt.max_drawdown_pct.toFixed(2)}%
+                                </span>
+                              )}
+                              {bt.win_rate_pct != null && (
+                                <span className="text-fg">
+                                  胜率 {bt.win_rate_pct.toFixed(1)}%
+                                </span>
+                              )}
+                              {bt.sharpe_ratio != null && (
+                                <span className="text-accent">
+                                  夏普 {bt.sharpe_ratio.toFixed(2)}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  const res = await api.createDynamicWatchlistGroup({
+                                    strategy_id: st.strategy_id,
+                                    name: st.name,
+                                    universe_scope: "core",
+                                  });
+                                  void queryClient.invalidateQueries({
+                                    queryKey: ["dynamic-watchlist-groups"],
+                                  });
+                                  toast.ok(
+                                    `已添加到自选动态分组「${res.group.name}」(${res.group.last_matched_count}只)`
+                                  );
+                                  navigate(`/?watch_group=${encodeURIComponent(res.group.group_id)}`);
+                                } catch (err) {
+                                  toast.error((err as Error).message || "订阅动态自选失败");
+                                }
+                              }}
+                              className="btn btn-sm"
+                              title="将此策略加入首页「自选观察」动态分组并实时刷新命中个股"
+                            >
+                              <Zap className="h-3 w-3 text-info" />
+                              加入动态自选
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                navigate(
+                                  `/screener?strategy_id=${encodeURIComponent(st.strategy_id)}&tab=dsl`
+                                )
+                              }
+                              className="btn btn-sm"
+                            >
+                              <Play className="h-3 w-3" />
+                              前往选股扫描
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                navigate(
+                                  `/screener?strategy_id=${encodeURIComponent(st.strategy_id)}&tab=backtest`
+                                )
+                              }
+                              className="btn btn-primary btn-sm"
+                            >
+                              <FlaskConical className="h-3 w-3" />
+                              前往回测实验室
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* AI 助手订阅「策略动态自选分组」交互卡片 */}
+                {entry.savedDynamicGroups && entry.savedDynamicGroups.length > 0 && (
+                  <div className="mt-2.5 space-y-2">
+                    {entry.savedDynamicGroups.map((dg) => (
+                      <div
+                        key={dg.group_id}
+                        className="rounded-sm border border-info/45 border-l-2 border-l-info bg-info/8 p-2.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span className="inline-flex items-center gap-1 font-semibold text-fg-strong">
+                            <Zap className="h-3.5 w-3.5 text-info" />
+                            {dg.name}
+                          </span>
+                          <span className="rounded-xs border border-info/40 bg-info/12 px-1.5 py-0.5 text-2xs font-medium text-info">
+                            动态自选分组 · {dg.last_matched_count} 只
+                          </span>
+                        </div>
+                        <div className="mt-1 text-2xs text-muted">
+                          绑定策略：{dg.strategy_name} · 股票池：{dg.universe_scope_label}
+                        </div>
+                        {dg.top_items && dg.top_items.length > 0 && (
+                          <div className="num mt-1.5 flex flex-wrap gap-1.5 rounded-xs border border-line bg-canvas px-2 py-1 text-2xs">
+                            {dg.top_items.map((it) => (
+                              <span key={it.symbol} className="text-fg">
+                                {it.name}
+                                {it.pct_chg != null && (
+                                  <span className={`ml-0.5 ${trendClass(it.pct_chg)}`}>
+                                    {formatPct(it.pct_chg)}
+                                  </span>
+                                )}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="mt-2 flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              navigate(`/?watch_group=${encodeURIComponent(dg.group_id)}`)
+                            }
+                            className="btn btn-primary btn-sm"
+                          >
+                            <Zap className="h-3 w-3" />
+                            前往自选动态分组查看
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Confirm-Before-Write 一键确认执行卡（覆盖自选/持仓/交易计划/日志/复盘/盘中覆写/策略删除） */}
                 {entry.actionCards && entry.actionCards.length > 0 && (
                   <div className="mt-2.5 space-y-2">
                     {entry.actionCards.map((ac) => {
                       const execState = executingCardIds[ac.card_id];
+                      const isDestructive = ac.action_type === "delete_custom_strategy";
                       return (
                         <div
                           key={ac.card_id}
-                          className="rounded-sm border border-ok/40 bg-ok/5 p-2.5 text-xs"
+                          className={`rounded-sm border p-2.5 text-xs ${
+                            isDestructive
+                              ? "border-danger/45 bg-danger/6"
+                              : "border-ok/40 bg-ok/5"
+                          }`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-semibold text-fg-strong">{ac.title}</span>
@@ -739,10 +979,13 @@ export function CopilotDrawer(
                           {ac.summary && (
                             <p className="mt-1 text-2xs leading-relaxed text-muted">{ac.summary}</p>
                           )}
-                          <div className="num mt-1.5 flex flex-wrap gap-1.5 rounded-xs border border-line bg-canvas px-2 py-1 text-2xs text-muted">
+                          <div className="num mt-1.5 flex flex-wrap gap-x-2.5 gap-y-1 rounded-xs border border-line bg-canvas px-2 py-1 text-2xs text-muted">
                             {Object.entries(ac.payload || {}).map(([k, v]) => (
-                              <span key={k}>
-                                {k}: <strong className="text-fg-strong">{String(v)}</strong>
+                              <span key={k} className="max-w-full break-all">
+                                {ACTION_PAYLOAD_LABELS[k] || k}：
+                                <strong className="text-fg-strong">
+                                  {formatActionPayloadEntry(k, v)}
+                                </strong>
                               </span>
                             ))}
                           </div>
@@ -750,16 +993,20 @@ export function CopilotDrawer(
                             {execState === "done" ? (
                               <span className="inline-flex items-center gap-1 text-2xs font-medium text-ok">
                                 <CheckCircle2 className="h-3.5 w-3.5" />
-                                已落库生效
+                                {isDestructive ? "已确认删除" : "已落库生效"}
                               </span>
                             ) : (
                               <button
                                 type="button"
                                 disabled={execState === "busy"}
                                 onClick={() => void executeCopilotActionCard(ac)}
-                                className="btn btn-primary btn-sm"
+                                className={`btn btn-sm ${isDestructive ? "border-danger/50 text-danger hover:bg-danger/15" : "btn-primary"}`}
                               >
-                                {execState === "busy" ? "执行中…" : "确认写入生效"}
+                                {execState === "busy"
+                                  ? "执行中…"
+                                  : isDestructive
+                                    ? "确认删除"
+                                    : "确认写入生效"}
                               </button>
                             )}
                           </div>

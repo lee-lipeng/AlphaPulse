@@ -179,6 +179,15 @@ class CustomStrategyRequest(BaseModel):
     category: str = Field(default="自定义策略", max_length=32)
     description: str = Field(default="", max_length=400)
     dsl: dict[str, Any]
+    origin: str | None = Field(
+        default=None,
+        pattern="^(manual|nl_screener|ai_assistant)$",
+        description="策略创建来源: manual/nl_screener/ai_assistant",
+    )
+    nl_prompt: str | None = Field(default=None, max_length=1000, description="原始自然语言选股提示词")
+    backtest_summary: dict[str, Any] | None = Field(
+        default=None, description="可选回测绩效摘要快照"
+    )
 
 
 class MultiFactorWeightItem(BaseModel):
@@ -509,6 +518,7 @@ class StrategyBacktestRequest(BaseModel):
 
     strategy_id: str | None = Field(default="builtin_vcp_squeeze_breakout")
     custom_dsl: dict[str, Any] | None = Field(default=None)
+    custom_name: str | None = Field(default=None, max_length=80)
     days: int = Field(default=180, ge=40, le=500)
     max_positions: int = Field(default=5, ge=1, le=12)
     stop_loss_pct: float = Field(default=-6.0, ge=-20.0, le=-1.0)
@@ -532,6 +542,7 @@ class BacktestHeatmapRequest(BaseModel):
 
     strategy_id: str | None = Field(default="builtin_vcp_squeeze_breakout")
     custom_dsl: dict[str, Any] | None = Field(default=None)
+    custom_name: str | None = Field(default=None, max_length=80)
     days: int = Field(default=180, ge=40, le=500)
     max_positions: int = Field(default=5, ge=1, le=12)
     trailing_trigger_pct: float = Field(default=8.0, ge=2.0, le=50.0)
@@ -553,6 +564,7 @@ class BacktestWalkForwardRequest(BaseModel):
 
     strategy_id: str | None = Field(default="builtin_vcp_squeeze_breakout")
     custom_dsl: dict[str, Any] | None = Field(default=None)
+    custom_name: str | None = Field(default=None, max_length=80)
     days: int = Field(default=240, ge=60, le=500)
     folds: int = Field(default=3, ge=2, le=5)
     max_positions: int = Field(default=5, ge=1, le=12)

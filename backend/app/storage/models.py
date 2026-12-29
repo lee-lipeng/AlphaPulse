@@ -54,6 +54,29 @@ class WatchlistItem(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
 
 
+class DynamicWatchlistGroup(Base):
+    """基于选股策略的动态自选分组（依据绑定策略实时刷新满足条件的标的池）。"""
+
+    __tablename__ = "dynamic_watchlist_groups"
+
+    group_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(64))
+    strategy_id: Mapped[str] = mapped_column(String(64), index=True)
+    strategy_name: Mapped[str] = mapped_column(String(100), default="")
+    strategy_source: Mapped[str] = mapped_column(String(24), default="builtin")
+    universe_scope: Mapped[str] = mapped_column(String(16), default="core")
+    exclude_st: Mapped[bool] = mapped_column(Boolean, default=True)
+    exclude_bse: Mapped[bool] = mapped_column(Boolean, default=False)
+    max_items: Mapped[int] = mapped_column(Integer, default=30)
+    refresh_interval_sec: Mapped[int] = mapped_column(Integer, default=60)
+    last_matches_json: Mapped[str] = mapped_column(Text, default="[]")
+    last_matched_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_scanned_count: Mapped[int] = mapped_column(Integer, default=0)
+    last_refreshed_at: Mapped[str] = mapped_column(String(32), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
 class ProviderConfig(Base):
     """数据源适配器持久化配置（敏感 API Key 使用 AES-256-GCM 密文落库）。"""
 
@@ -161,7 +184,7 @@ class NewsArticle(Base):
 
 
 class CustomStrategy(Base):
-    """用户自定义可视化条件选股策略表（FR-13）。"""
+    """用户自定义可视化条件选股策略表（FR-13，含来源标识、自然语言原文与回测绩效快照）。"""
 
     __tablename__ = "custom_strategies"
 
@@ -170,6 +193,9 @@ class CustomStrategy(Base):
     category: Mapped[str] = mapped_column(String(32), default="自定义策略")
     description: Mapped[str] = mapped_column(Text, default="")
     dsl_json: Mapped[str] = mapped_column(Text, default="{}")
+    origin: Mapped[str] = mapped_column(String(24), default="manual")  # manual / nl_screener / ai_assistant
+    nl_prompt: Mapped[str] = mapped_column(Text, default="")
+    backtest_summary_json: Mapped[str] = mapped_column(Text, default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)

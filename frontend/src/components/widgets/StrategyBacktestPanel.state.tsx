@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { useEChart } from "../../hooks/useEChart";
 import { api } from "../../lib/api";
@@ -9,6 +9,8 @@ import type {
   BacktestWalkForwardResponse,
   PortfolioEquityPoint,
   StrategyBacktestResponse,
+  StrategyBacktestSnapshot,
+  StrategyDefinition,
   StrategyDsl,
 } from "../../types/market";
 
@@ -169,12 +171,42 @@ export { type ExitRule, type LabTab, type FactorIcItem, type FactorIcLabResult, 
 
 export function useStrategyBacktestPanelState({
   strategyId,
+  activeStrategy,
+  customStrategies = [],
+  moduleStrategies = [],
   customDsl,
   strategyLabel,
+  draftName = "",
+  draftOrigin = "manual",
+  draftNlPrompt = "",
+  draftDescription = "",
+  savingCustom = false,
+  onSelectStrategy,
+  onSaveCustomStrategy,
+  onAskCopilot,
 }: {
   strategyId?: string;
+  activeStrategy?: StrategyDefinition | null;
+  customStrategies?: StrategyDefinition[];
+  moduleStrategies?: StrategyDefinition[];
   customDsl?: StrategyDsl;
   strategyLabel?: string;
+  draftName?: string;
+  draftOrigin?: "manual" | "nl_screener" | "ai_assistant";
+  draftNlPrompt?: string;
+  draftDescription?: string;
+  savingCustom?: boolean;
+  onSelectStrategy?: (s: StrategyDefinition) => void;
+  onSaveCustomStrategy?: (opts: {
+    strategyId?: string;
+    name?: string;
+    category?: string;
+    description?: string;
+    origin?: "manual" | "nl_screener" | "ai_assistant";
+    nlPrompt?: string;
+    backtestSummary?: StrategyBacktestSnapshot | null;
+  }) => Promise<unknown>;
+  onAskCopilot?: (prompt: string) => void;
 }) {
   const [labTab, setLabTab] = useState<LabTab>("single");
   const [days, setDays] = useState("180");
@@ -188,6 +220,16 @@ export function useStrategyBacktestPanelState({
   const [exitRule, setExitRule] = useState<ExitRule>("none");
   const [wfFolds, setWfFolds] = useState("3");
   const [icFwdDays, setIcFwdDays] = useState<"5" | "10">("5");
+  const [saveTitle, setSaveTitle] = useState(draftName || "");
+  const [saveCat, setSaveCat] = useState("自定义策略");
+
+  useEffect(() => {
+    if (draftName) {
+      setSaveTitle(draftName);
+    } else if (activeStrategy) {
+      setSaveTitle(activeStrategy.source === "custom" ? activeStrategy.name : `${activeStrategy.name} (自定义)`);
+    }
+  }, [draftName, activeStrategy]);
 
   const [result, setResult] = useState<StrategyBacktestResponse | null>(null);
   const [baselineA, setBaselineA] = useState<StrategyBacktestResponse | null>(null);
@@ -195,11 +237,58 @@ export function useStrategyBacktestPanelState({
   const [wfRes, setWfRes] = useState<BacktestWalkForwardResponse | null>(null);
   const [icRes, setIcRes] = useState<FactorIcLabResult | null>(null);
 
+  // 切换至不同策略或修改 DSL 时，自动清空旧策略回测/热力图/WF 结果（保留对比基准 A；刚把同一 DSL 收藏入库时保留当前结果）
+  const strategySignature = useMemo(() => {
+    if (activeStrategy?.source === "plugin") {
+      return `plugin:${activeStrategy.strategy_id}`;
+    }
+    return `dsl:${JSON.stringify(customDsl || null)}`;
+  }, [activeStrategy?.source, activeStrategy?.strategy_id, customDsl]);
+
+  const prevTargetRef = useRef<{ sig: string; id: string | undefined }>({
+    sig: strategySignature,
+    id: strategyId,
+  });
+
+  useEffect(() => {
+    const prev = prevTargetRef.current;
+    const sameDslJustSaved =
+      prev.sig === strategySignature &&
+      prev.id === "adhoc_dsl" &&
+      Boolean(strategyId && strategyId.startsWith("custom_"));
+    const strategyChanged =
+      prev.sig !== strategySignature ||
+      (!sameDslJustSaved && prev.id !== strategyId);
+
+    prevTargetRef.current = { sig: strategySignature, id: strategyId };
+
+    if (sameDslJustSaved && strategyLabel) {
+      setResult((cur) =>
+        cur
+          ? {
+              ...cur,
+              strategy_id: strategyId || cur.strategy_id,
+              strategy_name: strategyLabel,
+              strategy_source: "custom",
+            }
+          : cur
+      );
+      return;
+    }
+
+    if (strategyChanged) {
+      setResult(null);
+      setHeatmapRes(null);
+      setWfRes(null);
+    }
+  }, [strategySignature, strategyId, strategyLabel]);
+
   const mutation = useMutation({
     mutationFn: (override?: { stopLoss?: number; holdDays?: number }) =>
       api.runStrategyBacktest({
-        strategy_id: strategyId || null,
+        strategy_id: strategyId === "adhoc_dsl" ? null : strategyId || null,
         custom_dsl: customDsl || null,
+        custom_name: strategyLabel || null,
         days: Number(days) || 180,
         max_positions: Number(maxPositions) || 5,
         stop_loss_pct: override?.stopLoss ?? (Number(stopLossPct) || -6),
@@ -221,8 +310,9 @@ export function useStrategyBacktestPanelState({
   const heatmapMutation = useMutation({
     mutationFn: () =>
       api.runBacktestHeatmap({
-        strategy_id: strategyId || null,
+        strategy_id: strategyId === "adhoc_dsl" ? null : strategyId || null,
         custom_dsl: customDsl || null,
+        custom_name: strategyLabel || null,
         days: Number(days) || 180,
         max_positions: Number(maxPositions) || 5,
         trailing_trigger_pct: Number(trailingTriggerPct) || 8,
@@ -241,8 +331,9 @@ export function useStrategyBacktestPanelState({
   const wfMutation = useMutation({
     mutationFn: () =>
       api.runBacktestWalkForward({
-        strategy_id: strategyId || null,
+        strategy_id: strategyId === "adhoc_dsl" ? null : strategyId || null,
         custom_dsl: customDsl || null,
+        custom_name: strategyLabel || null,
         days: Math.max(120, Number(days) || 240),
         folds: Number(wfFolds) || 3,
         max_positions: Number(maxPositions) || 5,
@@ -279,11 +370,59 @@ export function useStrategyBacktestPanelState({
 
   const s = result?.summary;
   const sA = baselineA?.summary;
-  return { strategyId, strategyLabel, labTab, setLabTab, days, setDays, maxPositions, setMaxPositions,
-    stopLossPct, setStopLossPct, trailingTriggerPct, setTrailingTriggerPct, trailingDrawdownPct,
-    setTrailingDrawdownPct, maxHoldDays, setMaxHoldDays, useMarketGate, setUseMarketGate,
-    useMacroVixGate, setUseMacroVixGate, exitRule, setExitRule, wfFolds, setWfFolds, icFwdDays,
-    setIcFwdDays, result, baselineA, setBaselineA, heatmapRes, wfRes, icRes, mutation,
-    heatmapMutation, wfMutation, icMutation, s, sA,
+  return {
+    strategyId,
+    activeStrategy,
+    customStrategies,
+    moduleStrategies,
+    customDsl,
+    strategyLabel,
+    draftOrigin,
+    draftNlPrompt,
+    draftDescription,
+    savingCustom,
+    onSelectStrategy,
+    onSaveCustomStrategy,
+    onAskCopilot,
+    saveTitle,
+    setSaveTitle,
+    saveCat,
+    setSaveCat,
+    labTab,
+    setLabTab,
+    days,
+    setDays,
+    maxPositions,
+    setMaxPositions,
+    stopLossPct,
+    setStopLossPct,
+    trailingTriggerPct,
+    setTrailingTriggerPct,
+    trailingDrawdownPct,
+    setTrailingDrawdownPct,
+    maxHoldDays,
+    setMaxHoldDays,
+    useMarketGate,
+    setUseMarketGate,
+    useMacroVixGate,
+    setUseMacroVixGate,
+    exitRule,
+    setExitRule,
+    wfFolds,
+    setWfFolds,
+    icFwdDays,
+    setIcFwdDays,
+    result,
+    baselineA,
+    setBaselineA,
+    heatmapRes,
+    wfRes,
+    icRes,
+    mutation,
+    heatmapMutation,
+    wfMutation,
+    icMutation,
+    s,
+    sA,
   } as const;
 }

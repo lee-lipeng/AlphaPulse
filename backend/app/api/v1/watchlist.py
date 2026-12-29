@@ -15,6 +15,13 @@ from sqlalchemy import delete, select
 
 from app.container import get_container
 from app.core.symbol import CORE_INDICES, Exchange, normalize_symbol
+from app.engines.dynamic_watchlist import (
+    create_or_update_dynamic_group,
+    delete_dynamic_group,
+    get_dynamic_group_items,
+    list_dynamic_groups,
+    update_dynamic_group,
+)
 from app.engines.market_sync import MAINSTREAM_ETFS
 from app.engines.short_term import UNIVERSE_NAME_MAP
 from app.schemas import watchlist as responses
@@ -132,6 +139,103 @@ async def add_watchlist_item(req: WatchlistAddRequest) -> dict[str, Any]:
         sess.add(item)
         await sess.flush()
         return {"id": item.id, "symbol": item.symbol, "name": item.name, "group_name": item.group_name}
+
+
+class DynamicWatchlistGroupCreateRequest(BaseModel):
+    """订阅选股策略为自选动态分组请求体。"""
+
+    strategy_id: str = Field(..., min_length=1, max_length=100, description="绑定的选股策略 ID 或名称")
+    name: str = Field(default="", max_length=64, description="动态分组标题（留空默认沿用策略名）")
+    universe_scope: str = Field(default="core", pattern="^(core|watchlist|lake)$")
+    exclude_st: bool = Field(default=True)
+    exclude_bse: bool = Field(default=False)
+    max_items: int = Field(default=30, ge=5, le=100)
+    refresh_interval_sec: int = Field(default=60, ge=15, le=600)
+    run_immediately: bool = Field(default=True)
+
+
+class DynamicWatchlistGroupPatchRequest(BaseModel):
+    """更新动态策略自选分组配置请求体。"""
+
+    name: str | None = Field(default=None, max_length=64)
+    universe_scope: str | None = Field(default=None, pattern="^(core|watchlist|lake)$")
+    exclude_st: bool | None = Field(default=None)
+    exclude_bse: bool | None = Field(default=None)
+    max_items: int | None = Field(default=None, ge=5, le=100)
+    refresh_interval_sec: int | None = Field(default=None, ge=15, le=600)
+
+
+@router.get(
+    "/dynamic-groups",
+    response_model=responses.DynamicWatchlistGroupListResponse,
+    response_model_exclude_unset=True,
+)
+async def list_dynamic_watchlist_groups() -> dict[str, Any]:
+    """获取全部已订阅的策略动态自选分组清单。"""
+    return await list_dynamic_groups(get_container())
+
+
+@router.post(
+    "/dynamic-groups",
+    response_model=responses.DynamicWatchlistGroupDetailResponse,
+    response_model_exclude_unset=True,
+)
+async def create_dynamic_watchlist_group(
+    req: DynamicWatchlistGroupCreateRequest,
+) -> dict[str, Any]:
+    """将指定自定义/系统选股策略订阅为自选动态分组，并按需立即扫描出实时命中标的。"""
+    try:
+        return await create_or_update_dynamic_group(get_container(), **req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get(
+    "/dynamic-groups/{group_id}/items",
+    response_model=responses.DynamicWatchlistGroupDetailResponse,
+    response_model_exclude_unset=True,
+)
+async def get_dynamic_watchlist_group_items(
+    group_id: str,
+    refresh: bool = Query(False, description="是否忽略缓存立即重跑绑定策略刷新命中标的"),
+) -> dict[str, Any]:
+    """获取指定动态策略自选分组的最新命中个股与实时盘口快照。"""
+    try:
+        return await get_dynamic_group_items(
+            get_container(), group_id, force_refresh=refresh
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.patch(
+    "/dynamic-groups/{group_id}",
+    response_model=responses.DynamicWatchlistGroupDetailResponse,
+    response_model_exclude_unset=True,
+)
+async def patch_dynamic_watchlist_group(
+    group_id: str, req: DynamicWatchlistGroupPatchRequest
+) -> dict[str, Any]:
+    """更新动态策略自选分组名称、股票池范围或过滤开关。"""
+    try:
+        return await update_dynamic_group(
+            get_container(), group_id, **req.model_dump(exclude_unset=True)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.delete(
+    "/dynamic-groups/{group_id}",
+    response_model=responses.DeleteDynamicWatchlistGroupResponse,
+    response_model_exclude_unset=True,
+)
+async def remove_dynamic_watchlist_group(group_id: str) -> dict[str, Any]:
+    """解除动态策略自选分组订阅（不删除底层策略）。"""
+    deleted = await delete_dynamic_group(get_container(), group_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="未找到该动态策略分组")
+    return {"deleted": True, "group_id": group_id}
 
 
 class WatchlistAlertsPatch(BaseModel):

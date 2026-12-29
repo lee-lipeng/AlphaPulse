@@ -430,6 +430,7 @@ class PortfolioBacktestEngineSimulationMixin:
         *,
         strategy_id: str | None = "builtin_right_ma_bull",
         custom_dsl: dict[str, Any] | None = None,
+        custom_name: str | None = None,
         days: int = 180,
         max_positions: int = 5,
         stop_loss_pct: float = -6.0,
@@ -447,6 +448,7 @@ class PortfolioBacktestEngineSimulationMixin:
         ctx = await self._prepare_context(
             strategy_id=strategy_id,
             custom_dsl=custom_dsl,
+            custom_name=custom_name,
             days=days,
             universe_limit=universe_limit,
         )
@@ -483,6 +485,7 @@ class PortfolioBacktestEngineSimulationMixin:
         *,
         strategy_id: str | None = "builtin_right_ma_bull",
         custom_dsl: dict[str, Any] | None = None,
+        custom_name: str | None = None,
         days: int = 180,
         max_positions: int = 5,
         trailing_trigger_pct: float = 8.0,
@@ -499,6 +502,7 @@ class PortfolioBacktestEngineSimulationMixin:
         ctx = await self._prepare_context(
             strategy_id=strategy_id,
             custom_dsl=custom_dsl,
+            custom_name=custom_name,
             days=days,
             universe_limit=universe_limit,
         )

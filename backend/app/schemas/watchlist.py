@@ -38,3 +38,21 @@ class ImportWatchlistBatchResponse(ResponsePayload):
 
 class RemoveWatchlistItemResponse(ResponsePayload):
     deleted: bool | None = None
+
+
+class DynamicWatchlistGroupListResponse(ResponsePayload):
+    items: list[dict[str, Any]]
+    count: int
+
+
+class DynamicWatchlistGroupDetailResponse(ResponsePayload):
+    group: dict[str, Any]
+    quote_source: str | None = None
+    refreshed: bool | None = None
+    strategy_exists: bool | None = None
+    items: list[dict[str, Any]]
+
+
+class DeleteDynamicWatchlistGroupResponse(ResponsePayload):
+    deleted: bool | None = None
+    group_id: str | None = None

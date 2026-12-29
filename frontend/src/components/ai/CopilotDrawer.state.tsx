@@ -8,9 +8,11 @@ import { toast } from "../../stores/toast";
 import type { CopilotProposalCardData } from "../../types/evolution";
 import type {
   CopilotActionCardData,
+  CopilotDynamicGroupSavedCardData,
   CopilotHistoryItem,
   CopilotMessageStatus,
   CopilotQueuedMessage,
+  CopilotSavedStrategyCardData,
   CopilotSteerNote,
   CopilotToolTrace,
 } from "../../types/market";
@@ -30,6 +32,8 @@ export type CopilotEntry =
       toolTraces?: CopilotToolTrace[];
       proposalCards?: CopilotProposalCardData[];
       actionCards?: CopilotActionCardData[];
+      savedStrategies?: CopilotSavedStrategyCardData[];
+      savedDynamicGroups?: CopilotDynamicGroupSavedCardData[];
       mode?: string;
       model?: string;
       finishReason?: string;
@@ -92,9 +96,9 @@ export const CONTEXT_PROMPTS: Record<string, string[]> = {
     "检查当前全球信用利差 HY OAS 与近期偏利空消息面，有哪些尾部风险需要防范？",
   ],
   选股与回测: [
-    "结合当前页面选股结果与大盘环境，帮我进一步精选 3 只并说明逻辑。",
-    "用“站上20日线且均线多头排列、成交额大于20亿、放量”帮我跑一次选股并分析胜率。",
-    "对比当前市场环境下右侧趋势突破与左侧超跌反弹哪类策略更占优？",
+    "帮我设计一套高胜率低回撤的右侧趋势回踩自定义策略，先运行 180 天组合回测分析收益、回撤与胜率，效果好就自动添加到我的自定义策略库。",
+    "对我当前的策略运行组合回测与参数热力图防过拟合检验，分析止损与持有周期如何调优。",
+    "按当前全球宏观自适应多因子模型跑一次选股，并把前 3 只最强标的生成「批量加自选」确认卡。",
   ],
   复盘与进化: [
     "结合当前复盘日期的大盘量能、情绪、连板梯队与次日锚定观察池，做一份核心作战总结。",
@@ -273,6 +277,7 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
 
   const [decidingPropId, setDecidingPropId] = useState<string | null>(null);
   const [executingCardIds, setExecutingCardIds] = useState<Record<string, "busy" | "done">>({});
+  const executingCardRef = useRef<Set<string>>(new Set());
 
   const copilotRoute = useCopilotContext((s) => s.route);
   const copilotExtras = useCopilotContext((s) => s.extras);
@@ -368,6 +373,11 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
   }, [streaming]);
 
   const executeCopilotActionCard = async (card: CopilotActionCardData) => {
+    if (executingCardRef.current.has(card.card_id)) return;
+    if (executingCardIds[card.card_id] === "busy" || executingCardIds[card.card_id] === "done") {
+      return;
+    }
+    executingCardRef.current.add(card.card_id);
     setExecutingCardIds((m) => ({ ...m, [card.card_id]: "busy" }));
     try {
       const p = card.payload || {};
@@ -456,6 +466,82 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
         });
         queryClient.invalidateQueries({ queryKey: ["evolution-overview"] });
         queryClient.invalidateQueries({ queryKey: ["evolution-policies"] });
+      } else if (card.action_type === "batch_add_watchlist") {
+        const groupName = p.group_name ? String(p.group_name) : "AI精选";
+        const items = Array.isArray(p.items) ? (p.items as Array<Record<string, unknown>>) : [];
+        let added = 0;
+        let updated = 0;
+        const wl = await api.getWatchlist();
+        for (const it of items) {
+          const sym = String(it.symbol || "").trim();
+          if (!sym) continue;
+          const existing = wl.items.find(
+            (x) => x.symbol === sym && x.group_name === groupName
+          );
+          if (existing) {
+            if (it.note != null || it.alert_above != null || it.alert_below != null) {
+              await api.updateWatchlistItem(existing.id, {
+                note: it.note != null ? String(it.note) : undefined,
+                alert_above: it.alert_above != null ? Number(it.alert_above) : undefined,
+                alert_below: it.alert_below != null ? Number(it.alert_below) : undefined,
+              });
+              updated += 1;
+            }
+          } else {
+            await api.addWatchlist({
+              symbol: sym,
+              name: it.name ? String(it.name) : "",
+              group_name: groupName,
+              note: it.note ? String(it.note) : "",
+              alert_above: it.alert_above != null ? Number(it.alert_above) : null,
+              alert_below: it.alert_below != null ? Number(it.alert_below) : null,
+            });
+            added += 1;
+          }
+        }
+        queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+        setExecutingCardIds((m) => ({ ...m, [card.card_id]: "done" }));
+        toast.ok(`已加入自选「${groupName}」：新增 ${added} 只${updated ? `，更新 ${updated} 只` : ""}`);
+        return;
+      } else if (card.action_type === "adopt_trade_plan") {
+        await api.adoptTradePlan({
+          symbol: String(p.symbol || card.symbol),
+          entry_price: Number(p.entry_price),
+          stop_loss: Number(p.stop_loss),
+          target_price: p.target_price != null ? Number(p.target_price) : null,
+          shares: p.shares != null ? Number(p.shares) : 0,
+          thesis: p.thesis ? String(p.thesis) : "",
+          strategy_tag: p.strategy_tag ? String(p.strategy_tag) : "AI交易计划",
+          add_to_watchlist: p.add_to_watchlist !== false,
+          add_to_portfolio: Boolean(p.add_to_portfolio),
+          record_journal: p.record_journal !== false,
+        });
+        queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+        queryClient.invalidateQueries({ queryKey: ["portfolio"] });
+        queryClient.invalidateQueries({ queryKey: ["daily-review"] });
+      } else if (card.action_type === "upsert_simulated_position") {
+        await api.upsertPortfolioPosition({
+          symbol: String(p.symbol || card.symbol),
+          shares: Number(p.shares),
+          avg_cost: Number(p.avg_cost),
+          stop_loss: p.stop_loss != null ? Number(p.stop_loss) : null,
+          target_price: p.target_price != null ? Number(p.target_price) : null,
+          theme: p.theme ? String(p.theme) : "",
+          thesis: p.thesis ? String(p.thesis) : "",
+        });
+        queryClient.invalidateQueries({ queryKey: ["portfolio"] });
+      } else if (card.action_type === "record_trade_journal") {
+        await api.createJournalEntry(p);
+        queryClient.invalidateQueries({ queryKey: ["daily-review"] });
+      } else if (card.action_type === "save_daily_review_note") {
+        await api.saveReviewNote({
+          trade_date: String(p.trade_date || new Date().toISOString().slice(0, 10)),
+          user_note: String(p.user_note || ""),
+        });
+        queryClient.invalidateQueries({ queryKey: ["daily-review"] });
+      } else if (card.action_type === "delete_custom_strategy") {
+        await api.deleteCustomStrategy(String(p.strategy_id || ""));
+        queryClient.invalidateQueries({ queryKey: ["screener-strategies"] });
       }
       setExecutingCardIds((m) => ({ ...m, [card.card_id]: "done" }));
       toast.ok(`已执行：${card.title}`);
@@ -466,6 +552,8 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
         return next;
       });
       toast.error((err as Error).message || "执行失败");
+    } finally {
+      executingCardRef.current.delete(card.card_id);
     }
   };
 
@@ -735,6 +823,38 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
                 const prevCards = last.actionCards || [];
                 if (prevCards.some((c) => c.card_id === card.card_id)) return last;
                 return { ...last, actionCards: [...prevCards, card] };
+              });
+            },
+            onStrategySaved: (strategy) => {
+              void queryClient.invalidateQueries({ queryKey: ["screener-strategies"] });
+              toast.ok(
+                strategy.updated
+                  ? `AI 助手已更新自定义策略「${strategy.name}」`
+                  : `AI 助手已自动添加至「我的自定义策略库」：${strategy.name}`
+              );
+              updateAssistant((last) => {
+                const prevList = last.savedStrategies || [];
+                const idx = prevList.findIndex((s) => s.strategy_id === strategy.strategy_id);
+                const nextList =
+                  idx >= 0
+                    ? [...prevList.slice(0, idx), strategy, ...prevList.slice(idx + 1)]
+                    : [...prevList, strategy];
+                return { ...last, savedStrategies: nextList };
+              });
+            },
+            onDynamicGroupSaved: (group) => {
+              void queryClient.invalidateQueries({ queryKey: ["dynamic-watchlist-groups"] });
+              toast.ok(
+                `已添加自选动态分组「${group.name}」· 当前命中 ${group.last_matched_count} 只`
+              );
+              updateAssistant((last) => {
+                const prevList = last.savedDynamicGroups || [];
+                const idx = prevList.findIndex((g) => g.group_id === group.group_id);
+                const nextList =
+                  idx >= 0
+                    ? [...prevList.slice(0, idx), group, ...prevList.slice(idx + 1)]
+                    : [...prevList, group];
+                return { ...last, savedDynamicGroups: nextList };
               });
             },
             onDelta: (chunk) => {

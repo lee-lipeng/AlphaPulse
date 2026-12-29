@@ -100,6 +100,7 @@ class GetNewsFeedResponse(ResponsePayload):
 
 class ListScreenerStrategiesResponse(ResponsePayload):
     strategies: list[dict[str, Any]] | None = None
+    counts: dict[str, int] | None = None
     field_catalog: list[dict[str, Any]] | None = None
     universe_size: int | float | None = None
     lake_hydration: None | dict[str, Any] = None
@@ -150,7 +151,18 @@ class RunMultifactorScreenerResponse(ResponsePayload):
 class SaveCustomStrategyResponse(ResponsePayload):
     strategy_id: str | None = None
     name: str | None = None
+    category: str | None = None
+    description: str | None = None
+    dsl: dict[str, Any] | None = None
+    source: str | None = None
+    library_type: str | None = None
+    library_label: str | None = None
+    origin: str | None = None
+    origin_label: str | None = None
+    nl_prompt: str | None = None
+    backtest_summary: dict[str, Any] | None = None
     saved: bool | None = None
+    updated: bool | None = None
 
 
 class DeleteCustomStrategyResponse(ResponsePayload):

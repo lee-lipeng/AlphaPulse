@@ -328,9 +328,21 @@ def register_derivatives_tools(registry: AlphaPulseToolRegistry) -> None:
     )
 
     async def _run_strategy_backtest(c: AppContainer, args: dict[str, Any]) -> dict[str, Any]:
+        custom_dsl = args.get("dsl") if isinstance(args.get("dsl"), dict) else None
+        custom_name = str(args.get("strategy_name") or "").strip() or None
+        nl_query = str(args.get("natural_query") or "").strip()
+        compiled_explanation = ""
+        if custom_dsl is None and nl_query:
+            parsed = await c.agent_service.parse_natural_language_to_dsl(nl_query, use_llm=True)
+            custom_dsl = parsed["dsl"]
+            custom_name = custom_name or parsed["name"]
+            compiled_explanation = str(parsed.get("explanation") or "")
+
+        sid = None if custom_dsl is not None else (str(args.get("strategy_id") or "").strip() or "builtin_vcp_squeeze_breakout")
         res = await c.backtest_engine.run_backtest(
-            strategy_id=args.get("strategy_id") or "builtin_vcp_squeeze_breakout",
-            custom_dsl=args.get("dsl") if isinstance(args.get("dsl"), dict) else None,
+            strategy_id=sid,
+            custom_dsl=custom_dsl,
+            custom_name=custom_name,
             days=int(args.get("days") or 180),
             max_positions=int(args.get("max_positions") or 5),
             stop_loss_pct=float(args.get("stop_loss_pct") if args.get("stop_loss_pct") is not None else -6.0),
@@ -338,16 +350,28 @@ def register_derivatives_tools(registry: AlphaPulseToolRegistry) -> None:
             trailing_drawdown_pct=float(args.get("trailing_drawdown_pct") or 5.0),
             max_hold_days=int(args.get("max_hold_days") or 10),
             use_market_gate=bool(args.get("use_market_gate", True)),
+            use_macro_vix_gate=bool(args.get("use_macro_vix_gate", False)),
+            exit_indicator_rule=str(args.get("exit_indicator_rule") or "none"),
             universe_limit=int(args.get("universe_limit") or 140),
         )
-        return {
+        out: dict[str, Any] = {
             "as_of": res.get("as_of"),
+            "strategy_id": res.get("strategy_id"),
             "strategy_name": res.get("strategy_name"),
+            "strategy_source": res.get("strategy_source"),
             "status": res.get("status"),
+            "message": res.get("message"),
+            "params": res.get("params"),
             "summary": res.get("summary"),
             "regime_breakdown": res.get("regime_breakdown"),
+            "multi_regime_breakdown": res.get("multi_regime_breakdown"),
             "recent_trades": (res.get("trades") or [])[-12:],
         }
+        if custom_dsl is not None:
+            out["dsl"] = custom_dsl
+        if compiled_explanation:
+            out["nl_explanation"] = compiled_explanation
+        return out
 
     registry.register(
         ToolDefinition(
@@ -355,25 +379,55 @@ def register_derivatives_tools(registry: AlphaPulseToolRegistry) -> None:
             label="组合级事件驱动策略回测",
             category="screener",
             description=(
-                "基于本地 DuckDB 历史日线运行严格 A 股 T+1 组合级事件回测（含涨跌停过滤、滑点佣金印花税、硬止损、移动止盈与沪深300 MA20 大盘闸门），输出夏普/卡玛/最大回撤与牛熊市胜率矩阵。"
+                "基于本地 DuckDB 历史日线运行严格 A 股 T+1 组合级事件回测（含涨跌停过滤、滑点佣金印花税、硬止损、移动追踪止盈、"
+                "指标退出条件、沪深300 MA20 大盘闸门与全球VIX/情绪闸门），输出累计/年化/超额收益、夏普/卡玛/最大回撤、胜率盈亏比、多维行情胜率矩阵与逐笔模拟成交。\n"
+                "支持三种输入方式：传入内置或自定义策略 `strategy_id`（或精确中文名）、直接传入标准 JSON `dsl`、或传入中文 `natural_query` 自动编译并回测。"
             ),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "strategy_id": {"type": "string", "default": "builtin_vcp_squeeze_breakout"},
+                    "strategy_id": {
+                        "type": "string",
+                        "description": "可选：内置或自定义策略 ID（或精确策略名），与 dsl / natural_query 三选一",
+                    },
+                    "dsl": {
+                        "type": "object",
+                        "description": "可选：直接传入透明 JSON DSL 条件树 {logic: 'AND'|'OR', rules: [{field, op, value}]} 进行回测",
+                    },
+                    "natural_query": {
+                        "type": "string",
+                        "description": "可选：直接传中文自然语言选股策略描述，自动编译为 DSL 并执行组合回测",
+                    },
+                    "strategy_name": {
+                        "type": "string",
+                        "description": "可选：使用 dsl 或 natural_query 时的自定义策略展示名",
+                    },
                     "days": {"type": "integer", "default": 180, "minimum": 40, "maximum": 500},
                     "max_positions": {"type": "integer", "default": 5, "minimum": 1, "maximum": 12},
-                    "stop_loss_pct": {"type": "number", "default": -6.0},
-                    "use_market_gate": {"type": "boolean", "default": True},
+                    "stop_loss_pct": {"type": "number", "default": -6.0, "description": "硬止损阈值(%)，如 -6"},
+                    "trailing_trigger_pct": {"type": "number", "default": 8.0, "description": "移动止盈触发涨幅(%)"},
+                    "trailing_drawdown_pct": {"type": "number", "default": 5.0, "description": "触发后从高点回撤止盈(%)"},
+                    "max_hold_days": {"type": "integer", "default": 10, "minimum": 2, "maximum": 60, "description": "最长持有交易日数"},
+                    "use_market_gate": {"type": "boolean", "default": True, "description": "沪深300跌破MA20是否禁止开新仓"},
+                    "use_macro_vix_gate": {"type": "boolean", "default": False, "description": "全球VIX>=26或国内情绪<25是否禁止开新仓"},
+                    "exit_indicator_rule": {
+                        "type": "string",
+                        "enum": ["none", "close_below_ma20", "close_below_ma10", "rsi_overbought_80"],
+                        "default": "none",
+                        "description": "可选技术指标离场规则",
+                    },
+                    "universe_limit": {"type": "integer", "default": 140, "minimum": 30, "maximum": 260},
                 },
             },
             handler=_run_strategy_backtest,
             pages=("screener",),
-            tags=("backtest", "strategy", "组合回测", "夏普"),
-            timeout_sec=30.0,
+            tags=("backtest", "strategy", "dsl", "组合回测", "夏普", "最大回撤"),
+            timeout_sec=65.0,
             summarizer=lambda d: (
                 f"{d.get('strategy_name', '策略回测')} · 收益 {(d.get('summary') or {}).get('total_return_pct', 0):+.2f}% · "
                 f"回撤 {(d.get('summary') or {}).get('max_drawdown_pct', 0):.2f}%"
+                if d.get("status") == "ok" and d.get("summary")
+                else f"{d.get('strategy_name', '策略回测')} · {d.get('message') or d.get('status', '完成')}"
             ),
         )
     )

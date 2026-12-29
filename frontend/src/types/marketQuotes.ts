@@ -58,6 +58,62 @@ export interface WatchlistEntry {
   quote: QuoteSnapshot | null;
 }
 
+export interface DynamicWatchlistGroup {
+  group_id: string;
+  name: string;
+  is_dynamic: true;
+  strategy_id: string;
+  strategy_name: string;
+  strategy_source: "builtin" | "custom" | "plugin" | string;
+  library_type: "custom" | "module";
+  origin?: "manual" | "nl_screener" | "ai_assistant" | null;
+  origin_label?: string | null;
+  strategy_exists: boolean;
+  universe_scope: "core" | "watchlist" | "lake";
+  universe_scope_label: string;
+  exclude_st: boolean;
+  exclude_bse: boolean;
+  max_items: number;
+  refresh_interval_sec: number;
+  last_matched_count: number;
+  last_scanned_count: number;
+  last_refreshed_at: string;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface DynamicWatchlistItem extends WatchlistEntry {
+  is_dynamic: true;
+  in_static_watchlist: boolean;
+  theme: string;
+  score: number | null;
+  reasons: string[];
+  ret_5d?: number | null;
+  ret_20d?: number | null;
+  rps20?: number | null;
+  volume_ratio?: number | null;
+  rsi14?: number | null;
+  bias20?: number | null;
+}
+
+export interface DynamicWatchlistGroupDetailResponse {
+  group: DynamicWatchlistGroup;
+  quote_source?: string;
+  refreshed?: boolean;
+  strategy_exists?: boolean;
+  items: DynamicWatchlistItem[];
+}
+
+export interface CopilotDynamicGroupSavedCardData extends DynamicWatchlistGroup {
+  top_items?: Array<{
+    symbol: string;
+    name: string;
+    price?: number | null;
+    pct_chg?: number | null;
+    score?: number | null;
+  }>;
+}
+
 export interface KlineBar {
   time: string;
   open: number;

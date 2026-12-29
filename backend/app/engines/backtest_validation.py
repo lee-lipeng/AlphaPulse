@@ -13,6 +13,7 @@ class PortfolioBacktestEngineValidationMixin:
         *,
         strategy_id: str | None = "builtin_right_ma_bull",
         custom_dsl: dict[str, Any] | None = None,
+        custom_name: str | None = None,
         days: int = 240,
         folds: int = 3,
         max_positions: int = 5,
@@ -28,6 +29,7 @@ class PortfolioBacktestEngineValidationMixin:
         ctx = await self._prepare_context(
             strategy_id=strategy_id,
             custom_dsl=custom_dsl,
+            custom_name=custom_name,
             days=max(90, int(days)),
             universe_limit=universe_limit,
         )

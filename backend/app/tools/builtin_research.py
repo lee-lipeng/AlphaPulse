@@ -214,13 +214,19 @@ def register_research_tools(registry: AlphaPulseToolRegistry) -> None:
             name="list_screener_strategies",
             label="选股策略库与因子字典",
             category="screener",
-            description="列出「策略选股工厂」中所有内置经典策略、用户自定义策略、外部 Python 策略插件 ID 及支持的量化 DSL 因子字段字典。",
+            description=(
+                "列出「选股与回测」中的全部策略，明确区分「我的自定义策略库」(source='custom', 含 origin 来源与历史回测摘要)"
+                "与「系统模块策略库」(source='builtin' 内置模板 / source='plugin' 外部插件)，并返回全部 28 项 DSL 因子字段字典与多因子预设。"
+            ),
             input_schema={"type": "object", "properties": {}},
             handler=_list_screener_strategies,
             pages=("screener",),
-            tags=("screener", "strategies", "dsl"),
+            tags=("screener", "strategies", "dsl", "自定义策略库", "模块策略库"),
             timeout_sec=12.0,
-            summarizer=lambda d: f"可用策略 {len(d.get('strategies') or d.get('items') or [])} 套",
+            summarizer=lambda d: (
+                f"自定义策略 {(d.get('counts') or {}).get('custom', 0)} 套 · "
+                f"系统模块 {(d.get('counts') or {}).get('module', len(d.get('strategies') or []))} 套"
+            ),
         )
     )
 
@@ -244,7 +250,7 @@ def register_research_tools(registry: AlphaPulseToolRegistry) -> None:
                 exclude_bse=exclude_bse,
             )
         if nl:
-            parsed = await c.agent_service.parse_natural_language_to_dsl(nl, use_llm=False)
+            parsed = await c.agent_service.parse_natural_language_to_dsl(nl, use_llm=True)
             res = await c.screener_engine.run_screen(
                 custom_dsl=parsed["dsl"],
                 run_backtest=run_backtest,
@@ -253,10 +259,25 @@ def register_research_tools(registry: AlphaPulseToolRegistry) -> None:
                 exclude_bse=exclude_bse,
             )
             res["nl_explanation"] = parsed["explanation"]
+            res["compiled_name"] = parsed["name"]
             res["compiled_dsl"] = parsed["dsl"]
             return res
+
+        resolved_sid = sid or "builtin_right_ma_bull"
+        if sid:
+            listed = await c.screener_engine.list_strategies()
+            matched = next(
+                (
+                    s
+                    for s in listed.get("strategies", [])
+                    if s.get("strategy_id") == sid or s.get("name") == sid
+                ),
+                None,
+            )
+            if matched is not None:
+                resolved_sid = str(matched["strategy_id"])
         return await c.screener_engine.run_screen(
-            strategy_id=sid or "builtin_balanced_golden",
+            strategy_id=resolved_sid,
             run_backtest=run_backtest,
             universe_scope=universe_scope,
             exclude_st=exclude_st,
@@ -304,8 +325,12 @@ def register_research_tools(registry: AlphaPulseToolRegistry) -> None:
     # 7. 用户自选监控池、模拟持仓体检与以损定仓
     # =========================================================================
     async def _get_watchlist(c: AppContainer, args: dict[str, Any]) -> dict[str, Any]:
+        from app.engines.dynamic_watchlist import list_dynamic_groups
+
         group_name = str(args.get("group_name") or "").strip()
-        return await query_watchlist(c, group_name=group_name)
+        wl = await query_watchlist(c, group_name=group_name)
+        dyn = await list_dynamic_groups(c)
+        return {**wl, "dynamic_groups": dyn.get("items") or []}
 
     registry.register(
         ToolDefinition(

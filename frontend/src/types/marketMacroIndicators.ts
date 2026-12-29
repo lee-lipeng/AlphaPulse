@@ -595,6 +595,20 @@ export interface StrategyDsl {
   rules: DslRule[];
 }
 
+export interface StrategyBacktestSnapshot {
+  kind?: "portfolio" | "t_plus_n";
+  as_of?: string;
+  days?: number;
+  total_return_pct?: number | null;
+  annualized_return_pct?: number | null;
+  excess_return_pct?: number | null;
+  max_drawdown_pct?: number | null;
+  sharpe_ratio?: number | null;
+  win_rate_pct?: number | null;
+  profit_loss_ratio?: number | null;
+  total_trades?: number | null;
+}
+
 export interface StrategyDefinition {
   strategy_id: string;
   name: string;
@@ -602,10 +616,25 @@ export interface StrategyDefinition {
   description: string;
   dsl: StrategyDsl | null;
   source: "builtin" | "custom" | "plugin";
+  library_type?: "custom" | "module";
+  library_label?: string;
+  origin?: "manual" | "nl_screener" | "ai_assistant";
+  origin_label?: string;
+  nl_prompt?: string;
+  backtest_summary?: StrategyBacktestSnapshot | null;
+  created_at?: string | null;
+  updated_at?: string | null;
 }
 
 export interface ScreenerStrategiesResponse {
   strategies: StrategyDefinition[];
+  counts?: {
+    custom: number;
+    builtin: number;
+    plugin: number;
+    module: number;
+    total: number;
+  };
   field_catalog: Array<{ field: string; label: string; unit: string }>;
   universe_size: number;
   lake_hydration?: {

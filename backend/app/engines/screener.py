@@ -87,13 +87,43 @@ class ScreenerEngine(
         self._universe = universe_engine
         self._screen_lock = asyncio.Lock()
 
-    async def list_strategies(self) -> dict[str, Any]:
-        """列出全部内置策略、自定义 DSL 策略及 Python 外部策略插件。"""
-        items: list[dict[str, Any]] = [{**s, "source": "builtin"} for s in BUILTIN_STRATEGIES]
+    _CUSTOM_ORIGIN_LABELS: dict[str, str] = {
+        "manual": "手动编排",
+        "nl_screener": "自然语言选股",
+        "ai_assistant": "AI 助手生成",
+    }
 
+    @classmethod
+    def _normalize_origin(cls, raw: Any) -> str:
+        val = str(raw or "manual").strip().lower()
+        return val if val in cls._CUSTOM_ORIGIN_LABELS else "manual"
+
+    @staticmethod
+    def _parse_backtest_summary(raw_json: str | None) -> dict[str, Any] | None:
+        if not raw_json or not raw_json.strip():
+            return None
+        try:
+            parsed = json.loads(raw_json)
+            return parsed if isinstance(parsed, dict) and parsed else None
+        except json.JSONDecodeError:
+            return None
+
+    async def list_strategies(self) -> dict[str, Any]:
+        """列出全部内置策略、自定义 DSL 策略及 Python 外部策略插件（明确区分系统模块库与个人自定义库）。"""
+        builtin_items: list[dict[str, Any]] = [
+            {
+                **s,
+                "source": "builtin",
+                "library_type": "module",
+                "library_label": "系统模块策略",
+            }
+            for s in BUILTIN_STRATEGIES
+        ]
+
+        plugin_items: list[dict[str, Any]] = []
         for desc in self._plugins.list_by_category(PluginCategory.STRATEGY, enabled_only=True):
             if isinstance(desc.instance, BaseStrategy):
-                items.append(
+                plugin_items.append(
                     {
                         "strategy_id": desc.instance.strategy_id,
                         "name": desc.instance.name,
@@ -101,17 +131,21 @@ class ScreenerEngine(
                         "description": desc.instance.description or desc.description,
                         "dsl": None,
                         "source": "plugin",
+                        "library_type": "module",
+                        "library_label": "Python 插件策略",
                     }
                 )
 
-        async with self._db.session() as sess:
+        async with self._db.read_session() as sess:
             rows = (
                 await sess.execute(
                     select(CustomStrategy).order_by(CustomStrategy.updated_at.desc())
                 )
             ).scalars().all()
+        custom_items: list[dict[str, Any]] = []
         for r in rows:
-            items.append(
+            origin = self._normalize_origin(getattr(r, "origin", "manual"))
+            custom_items.append(
                 {
                     "strategy_id": r.strategy_id,
                     "name": r.name,
@@ -119,8 +153,20 @@ class ScreenerEngine(
                     "description": r.description,
                     "dsl": json.loads(r.dsl_json or "{}"),
                     "source": "custom",
+                    "library_type": "custom",
+                    "library_label": "我的自定义策略",
+                    "origin": origin,
+                    "origin_label": self._CUSTOM_ORIGIN_LABELS[origin],
+                    "nl_prompt": str(getattr(r, "nl_prompt", "") or ""),
+                    "backtest_summary": self._parse_backtest_summary(
+                        getattr(r, "backtest_summary_json", "")
+                    ),
+                    "created_at": r.created_at.isoformat() if r.created_at else None,
+                    "updated_at": r.updated_at.isoformat() if r.updated_at else None,
                 }
             )
+
+        items: list[dict[str, Any]] = [*builtin_items, *plugin_items, *custom_items]
 
         lake_stats, hyd = await self._lake.run_async(
             lambda: (self._lake.get_stats(), self._lake.get_hydration_stats(min_bars=25))
@@ -128,6 +174,13 @@ class ScreenerEngine(
         cov = max(hyd["covered_count"], hyd["mature_count"], 1)
         return {
             "strategies": items,
+            "counts": {
+                "custom": len(custom_items),
+                "builtin": len(builtin_items),
+                "plugin": len(plugin_items),
+                "module": len(builtin_items) + len(plugin_items),
+                "total": len(items),
+            },
             "field_catalog": DSL_FIELD_CATALOG,
             "multifactor_presets": MULTIFACTOR_PRESETS,
             "universe_size": max(len(ACTIVE_UNIVERSE), lake_stats.get("covered_symbols", 0)),
@@ -139,13 +192,32 @@ class ScreenerEngine(
         }
 
     async def save_custom_strategy(self, payload: dict[str, Any]) -> dict[str, Any]:
-        sid = str(payload.get("strategy_id") or f"custom_{uuid.uuid4().hex[:8]}").strip()
-        name = str(payload.get("name") or "未命名策略").strip()
-        category = str(payload.get("category") or "自定义策略").strip()
-        description = str(payload.get("description") or "").strip()
+        raw_sid = str(payload.get("strategy_id") or "").strip()
+        if raw_sid.startswith("builtin_"):
+            raise ValueError("内置系统模块策略不可覆盖，请保存为新的自定义策略")
+        sid = raw_sid or f"custom_{uuid.uuid4().hex[:8]}"
+        if not sid.startswith("custom_"):
+            sid = f"custom_{sid}"
+        sid = sid[:64]
+        name = str(payload.get("name") or "未命名策略").strip()[:100]
+        if not name:
+            raise ValueError("策略名称不能为空")
+        category = str(payload.get("category") or "自定义策略").strip()[:32] or "自定义策略"
+        description = str(payload.get("description") or "").strip()[:400]
         dsl = payload.get("dsl") or {"logic": "AND", "rules": []}
         self._validate_dsl(dsl)
 
+        origin_provided = payload.get("origin") is not None
+        origin = self._normalize_origin(payload.get("origin"))
+        nl_prompt_provided = payload.get("nl_prompt") is not None
+        nl_prompt = str(payload.get("nl_prompt") or "").strip()[:1000]
+        bt_summary = payload.get("backtest_summary")
+        bt_summary_clean: dict[str, Any] | None = (
+            bt_summary if isinstance(bt_summary, dict) and bt_summary else None
+        )
+
+        now = datetime.now(UTC)
+        is_update = False
         async with self._db.session() as sess:
             row = await sess.get(CustomStrategy, sid)
             if row is None:
@@ -155,17 +227,53 @@ class ScreenerEngine(
                     category=category,
                     description=description,
                     dsl_json=json.dumps(dsl, ensure_ascii=False),
-                    updated_at=datetime.now(UTC),
+                    origin=origin,
+                    nl_prompt=nl_prompt,
+                    backtest_summary_json=(
+                        json.dumps(bt_summary_clean, ensure_ascii=False)
+                        if bt_summary_clean is not None
+                        else ""
+                    ),
+                    created_at=now,
+                    updated_at=now,
                 )
                 sess.add(row)
             else:
+                is_update = True
                 row.name = name
                 row.category = category
                 row.description = description
                 row.dsl_json = json.dumps(dsl, ensure_ascii=False)
-                row.updated_at = datetime.now(UTC)
+                if origin_provided:
+                    row.origin = origin
+                else:
+                    origin = self._normalize_origin(row.origin)
+                if nl_prompt_provided:
+                    row.nl_prompt = nl_prompt
+                else:
+                    nl_prompt = str(row.nl_prompt or "")
+                if bt_summary_clean is not None:
+                    row.backtest_summary_json = json.dumps(bt_summary_clean, ensure_ascii=False)
+                else:
+                    bt_summary_clean = self._parse_backtest_summary(row.backtest_summary_json)
+                row.updated_at = now
 
-        return {"strategy_id": sid, "name": name, "saved": True}
+        return {
+            "strategy_id": sid,
+            "name": name,
+            "category": category,
+            "description": description,
+            "dsl": dsl,
+            "source": "custom",
+            "library_type": "custom",
+            "library_label": "我的自定义策略",
+            "origin": origin,
+            "origin_label": self._CUSTOM_ORIGIN_LABELS[origin],
+            "nl_prompt": nl_prompt,
+            "backtest_summary": bt_summary_clean,
+            "saved": True,
+            "updated": is_update,
+        }
 
     async def delete_custom_strategy(self, strategy_id: str) -> bool:
         async with self._db.session() as sess:

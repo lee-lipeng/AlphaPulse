@@ -49,6 +49,7 @@ class PortfolioBacktestEngine(
         *,
         strategy_id: str | None = "builtin_right_ma_bull",
         custom_dsl: dict[str, Any] | None = None,
+        custom_name: str | None = None,
         days: int = 180,
         universe_limit: int = 180,
     ) -> dict[str, Any]:
@@ -56,15 +57,25 @@ class PortfolioBacktestEngine(
         dsl: dict[str, Any] | None = custom_dsl
         plugin_strategy: BaseStrategy | None = None
         strategy_source = "custom_dsl" if custom_dsl is not None else "builtin"
-        strategy_name = "自定义条件组合"
+        strategy_name = (custom_name or "").strip() or "自定义条件组合"
+        resolved_strategy_id = strategy_id
+        if dsl is not None:
+            self._screener._validate_dsl(dsl)
         if dsl is None and strategy_id:
+            lookup_key = strategy_id.strip()
             builtin = next(
-                (s for s in BUILTIN_STRATEGIES if s["strategy_id"] == strategy_id), None
+                (
+                    s
+                    for s in BUILTIN_STRATEGIES
+                    if s["strategy_id"] == lookup_key or s["name"] == lookup_key
+                ),
+                None,
             )
             if builtin:
                 dsl = builtin["dsl"]
                 strategy_name = builtin["name"]
                 strategy_source = "builtin"
+                resolved_strategy_id = builtin["strategy_id"]
             else:
                 plugins_mgr = getattr(self._screener, "_plugins", None)
                 if plugins_mgr is not None:
@@ -73,24 +84,33 @@ class PortfolioBacktestEngine(
                     ):
                         inst = desc.instance
                         if isinstance(inst, BaseStrategy) and (
-                            inst.strategy_id == strategy_id or desc.plugin_id == strategy_id
+                            inst.strategy_id == lookup_key
+                            or desc.plugin_id == lookup_key
+                            or inst.name == lookup_key
                         ):
                             plugin_strategy = inst
                             strategy_name = inst.name or desc.name
                             strategy_source = "plugin"
+                            resolved_strategy_id = inst.strategy_id
                             break
                 if plugin_strategy is None:
                     listed = await self._screener.list_strategies()
                     found = next(
-                        (s for s in listed.get("strategies", []) if s["strategy_id"] == strategy_id),
+                        (
+                            s
+                            for s in listed.get("strategies", [])
+                            if s["strategy_id"] == lookup_key or s["name"] == lookup_key
+                        ),
                         None,
                     )
                     if found and found.get("dsl"):
                         dsl = found["dsl"]
                         strategy_name = found["name"]
                         strategy_source = str(found.get("source") or "custom")
+                        resolved_strategy_id = str(found["strategy_id"])
         if dsl is None and plugin_strategy is None:
             raise ValueError(f"未找到可用策略 DSL 或策略插件: {strategy_id}")
+        strategy_id = resolved_strategy_id
 
         sim_days = max(40, min(int(days), 500))
         mature_syms = await asyncio.to_thread(

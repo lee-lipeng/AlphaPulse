@@ -1,14 +1,37 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTableSort } from "../components/ui/primitives";
 import { api } from "../lib/api";
 import { queryKeys } from "../lib/queryKeys";
 import { useCopilotContext } from "../stores/copilotContext";
 import { toast } from "../stores/toast";
-import type { DslRule, ScreenerMatchItem, ScreenerRunResponse, StrategyDefinition, StrategyDsl } from "../types/market";
+import type {
+  DslRule,
+  ScreenerMatchItem,
+  ScreenerRunResponse,
+  StrategyBacktestSnapshot,
+  StrategyDefinition,
+  StrategyDsl,
+} from "../types/market";
 
 const OPS: Array<DslRule["op"]> = [">=", ">", "<=", "<", "==", "!="];
+
+const CUSTOM_CATEGORIES = [
+  "自定义策略",
+  "AI自定义",
+  "右侧趋势",
+  "短线波段",
+  "左侧潜伏",
+  "资金动量",
+];
+
+interface NlCompiledMeta {
+  prompt: string;
+  name: string;
+  explanation: string;
+  parser_mode: string;
+}
 
 const NL_EXAMPLES = [
   {
@@ -39,10 +62,19 @@ function loadSavedScope(): "core" | "watchlist" | "lake" {
   return "core";
 }
 
-export { OPS, NL_EXAMPLES, type MatchSortField, SCOPE_STORAGE_KEY, loadSavedScope };
+export {
+  OPS,
+  CUSTOM_CATEGORIES,
+  NL_EXAMPLES,
+  type MatchSortField,
+  type NlCompiledMeta,
+  SCOPE_STORAGE_KEY,
+  loadSavedScope,
+};
 
 export function useScreenerPageState() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
 
   const [activeId, setActiveId] = useState<string>("builtin_right_ma_bull");
@@ -56,8 +88,12 @@ export function useScreenerPageState() {
     ],
   });
   const [saveName, setSaveName] = useState("");
+  const [saveCategory, setSaveCategory] = useState("自定义策略");
   const [nlPrompt, setNlPrompt] = useState("");
+  const [nlMeta, setNlMeta] = useState<NlCompiledMeta | null>(null);
   const [nlLoading, setNlLoading] = useState(false);
+  const [savingCustom, setSavingCustom] = useState(false);
+  const [moduleCollapsed, setModuleCollapsed] = useState(false);
   const [universeScope, setUniverseScope] = useState<"core" | "watchlist" | "lake">(loadSavedScope);
   const [excludeSt, setExcludeSt] = useState(true);
   const [excludeBse, setExcludeBse] = useState(false);
@@ -68,12 +104,32 @@ export function useScreenerPageState() {
   const [tiltCollapsed, setTiltCollapsed] = useState(false);
 
   const scanAbortRef = useRef<AbortController | null>(null);
+  const handledUrlKeyRef = useRef<string>("");
+  const nlInflightRef = useRef(false);
+  const saveInflightRef = useRef(false);
+  const deleteInflightRef = useRef<Set<string>>(new Set());
+  const subscribeInflightRef = useRef<Set<string>>(new Set());
+  const [subscribingSid, setSubscribingSid] = useState<string | null>(null);
 
   const catalogQuery = useQuery({
     queryKey: ["screener-strategies"],
     queryFn: ({ signal }) => api.getScreenerStrategies({ signal }),
     staleTime: 60_000,
   });
+
+  const dynamicGroupsQuery = useQuery({
+    queryKey: ["dynamic-watchlist-groups"],
+    queryFn: ({ signal }) => api.getDynamicWatchlistGroups({ signal }),
+    staleTime: 30_000,
+  });
+
+  const dynamicGroupByStrategy = useMemo(() => {
+    const map = new Map<string, (NonNullable<typeof dynamicGroupsQuery.data>["items"])[number]>();
+    for (const g of dynamicGroupsQuery.data?.items || []) {
+      map.set(g.strategy_id, g);
+    }
+    return map;
+  }, [dynamicGroupsQuery.data?.items]);
 
   // OPT-26：联动盘中红绿灯总闸门与持仓/交易日志检测交易员连亏回撤冷静熔断提醒（复用共享缓存键）
   const tiltQuery = useQuery({
@@ -84,6 +140,14 @@ export function useScreenerPageState() {
   const tiltAlert = tiltQuery.data?.tilt_alert;
 
   const catalog = catalogQuery.data;
+  const customStrategies = useMemo(
+    () => (catalog?.strategies || []).filter((s) => s.source === "custom"),
+    [catalog?.strategies]
+  );
+  const moduleStrategies = useMemo(
+    () => (catalog?.strategies || []).filter((s) => s.source !== "custom"),
+    [catalog?.strategies]
+  );
   const activeStrategy = useMemo(
     () => catalog?.strategies.find((s) => s.strategy_id === activeId) ?? null,
     [catalog?.strategies, activeId]
@@ -135,16 +199,96 @@ export function useScreenerPageState() {
 
   const setCopilotExtras = useCopilotContext((s) => s.setPageExtras);
   const clearCopilotExtras = useCopilotContext((s) => s.clearPageExtras);
+  const requestCopilotAsk = useCopilotContext((s) => s.requestAsk);
+
+  // 支持从 AI 助手「已添加自定义策略」卡片通过 URL 深链直达指定策略与页签
+  const urlStrategyId = searchParams.get("strategy_id") || "";
+  const urlTab = searchParams.get("tab") || "";
+  useEffect(() => {
+    const key = `${urlStrategyId}|${urlTab}`;
+    if (!urlStrategyId && !urlTab) return;
+    if (handledUrlKeyRef.current === key) return;
+
+    if (urlTab === "dsl" || urlTab === "multifactor" || urlTab === "backtest") {
+      setScreenerTab(urlTab);
+    }
+
+    if (urlStrategyId) {
+      const found = catalog?.strategies.find((s) => s.strategy_id === urlStrategyId);
+      if (!found) {
+        if (!catalogQuery.isFetching) {
+          void catalogQuery.refetch();
+        }
+        return;
+      }
+      handledUrlKeyRef.current = key;
+      setActiveId(found.strategy_id);
+      if (found.dsl) setDsl(found.dsl);
+      setNlMeta(null);
+      if (urlTab === "backtest") {
+        setResult((cur) => (cur && cur.strategy_id !== found.strategy_id ? null : cur));
+      } else {
+        void executeScreen({ strategy_id: found.strategy_id });
+      }
+    } else {
+      handledUrlKeyRef.current = key;
+    }
+
+    // 消费后清理 URL 查询参数，避免刷新时反复触发
+    const next = new URLSearchParams(searchParams);
+    next.delete("strategy_id");
+    next.delete("tab");
+    setSearchParams(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlStrategyId, urlTab, catalog?.strategies]);
+
+  // 当当前选中的自定义策略被删除（含通过 AI 助手确认卡远程删除）时，自动回退至有效策略并同步刷新扫描结果，杜绝上下数据错配
+  useEffect(() => {
+    if (!catalog?.strategies || catalog.strategies.length === 0) return;
+    if (!activeId || activeId === "adhoc_dsl") return;
+    const stillExists = catalog.strategies.some((s) => s.strategy_id === activeId);
+    if (stillExists) return;
+
+    const fallback =
+      catalog.strategies.find((s) => s.source === "custom") ||
+      catalog.strategies.find((s) => s.strategy_id === "builtin_right_ma_bull") ||
+      catalog.strategies[0];
+    if (!fallback) return;
+
+    setActiveId(fallback.strategy_id);
+    if (fallback.dsl) setDsl(fallback.dsl);
+    setNlMeta(null);
+    setResult(null);
+    if (screenerTab !== "backtest") {
+      void executeScreen({ strategy_id: fallback.strategy_id });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog?.strategies, activeId]);
 
   useEffect(() => {
-    if (!result) return;
+    const t5 = result?.validation?.horizons.find((h) => h.days === 5);
     setCopilotExtras("/screener", {
-      strategy_id: result.strategy_id,
-      strategy_name: result.strategy_name,
+      active_tab: screenerTab,
+      active_strategy_id: activeId,
+      active_strategy_name: activeStrategy?.name || nlMeta?.name || saveName || "当前自定义DSL",
+      active_strategy_source: activeStrategy?.source || "adhoc_dsl",
+      custom_strategies_count: customStrategies.length,
+      module_strategies_count: moduleStrategies.length,
+      dsl,
+      nl_prompt: nlMeta?.prompt || activeStrategy?.nl_prompt || "",
       universe_scope: universeScope,
-      matched_count: result.matched_count,
-      scanned_count: result.scanned_count,
-      top_matches: (result.matches || []).slice(0, 15).map((m) => ({
+      matched_count: result?.matched_count ?? 0,
+      scanned_count: result?.scanned_count ?? 0,
+      validation_t5: t5
+        ? {
+            samples: t5.samples,
+            win_rate: t5.win_rate,
+            avg_return: t5.avg_return,
+            alpha_vs_hs300: t5.alpha_vs_hs300,
+            max_drawdown: t5.max_drawdown,
+          }
+        : null,
+      top_matches: (result?.matches || []).slice(0, 15).map((m) => ({
         symbol: m.symbol,
         name: m.name,
         price: m.price,
@@ -153,10 +297,24 @@ export function useScreenerPageState() {
         theme: m.theme,
       })),
     });
-  }, [result, universeScope, setCopilotExtras]);
+  }, [
+    screenerTab,
+    activeId,
+    activeStrategy,
+    nlMeta,
+    saveName,
+    customStrategies.length,
+    moduleStrategies.length,
+    dsl,
+    result,
+    universeScope,
+    setCopilotExtras,
+  ]);
 
   useEffect(() => {
-    void executeScreen({ strategy_id: "builtin_right_ma_bull" });
+    if (!urlStrategyId) {
+      void executeScreen({ strategy_id: "builtin_right_ma_bull" });
+    }
     return () => {
       scanAbortRef.current?.abort();
       clearCopilotExtras("/screener");
@@ -217,10 +375,16 @@ export function useScreenerPageState() {
     toast.ok(`已导出 ${result.matches.length} 条选股结果 CSV`);
   };
 
-  const handleSelectStrategy = (s: StrategyDefinition) => {
+  const handleSelectStrategy = (s: StrategyDefinition, opts?: { openBacktest?: boolean }) => {
     setActiveId(s.strategy_id);
+    setNlMeta(null);
     if (s.dsl) {
       setDsl(s.dsl);
+    }
+    if (opts?.openBacktest) {
+      setResult((cur) => (cur && cur.strategy_id !== s.strategy_id ? null : cur));
+      setScreenerTab("backtest");
+      return;
     }
     void executeScreen({ strategy_id: s.strategy_id });
   };
@@ -249,48 +413,119 @@ export function useScreenerPageState() {
     }));
   };
 
-  const handleSaveCustom = async () => {
-    const cleanName = saveName.trim();
+  const buildValidationSnapshot = (): StrategyBacktestSnapshot | null => {
+    const val = result?.validation;
+    if (!val || !val.horizons?.length) return null;
+    const h5 = val.horizons.find((h) => h.days === 5) || val.horizons[0];
+    if (!h5 || h5.samples <= 0) return null;
+    return {
+      kind: "t_plus_n",
+      as_of: result?.as_of,
+      days: h5.days,
+      total_return_pct: h5.avg_return,
+      excess_return_pct: h5.alpha_vs_hs300 ?? null,
+      max_drawdown_pct: h5.max_drawdown,
+      win_rate_pct: h5.win_rate,
+      profit_loss_ratio: h5.profit_loss_ratio ?? null,
+      total_trades: h5.samples,
+    };
+  };
+
+  const handleSaveCustom = async (opts?: {
+    strategyId?: string;
+    name?: string;
+    category?: string;
+    description?: string;
+    origin?: "manual" | "nl_screener" | "ai_assistant";
+    nlPrompt?: string;
+    backtestSummary?: StrategyBacktestSnapshot | null;
+  }) => {
+    if (saveInflightRef.current) return null;
+    const cleanName = (opts?.name ?? saveName).trim() || nlMeta?.name?.trim() || "";
     if (!cleanName) {
       toast.error("请先输入自定义策略名称再保存");
-      return;
+      return null;
     }
+    const resolvedOrigin: "manual" | "nl_screener" | "ai_assistant" =
+      opts?.origin || (nlMeta ? "nl_screener" : "manual");
+    const resolvedCategory = (opts?.category || saveCategory || "自定义策略").trim();
+    const resolvedDesc =
+      (opts?.description || "").trim() ||
+      nlMeta?.explanation ||
+      `可视化条件组合 (${dsl.logic}, ${dsl.rules.length} 条因子规则)`;
+    const resolvedPrompt = opts?.nlPrompt ?? nlMeta?.prompt ?? activeStrategy?.nl_prompt ?? "";
+    const resolvedSummary =
+      opts?.backtestSummary !== undefined ? opts.backtestSummary : buildValidationSnapshot();
+
+    saveInflightRef.current = true;
+    setSavingCustom(true);
     try {
       const res = await api.saveCustomStrategy({
+        strategy_id: opts?.strategyId,
         name: cleanName,
-        category: "自定义策略",
-        description: `可视化条件组合 (${dsl.logic}, ${dsl.rules.length} 条因子规则)`,
+        category: resolvedCategory,
+        description: resolvedDesc,
         dsl,
+        origin: resolvedOrigin,
+        nl_prompt: resolvedPrompt || undefined,
+        backtest_summary: resolvedSummary
+          ? (resolvedSummary as unknown as Record<string, unknown>)
+          : undefined,
       });
       setSaveName("");
       setActiveId(res.strategy_id);
-      await catalogQuery.refetch();
-      toast.ok(`自定义策略「${res.name}」已保存`);
+      setNlMeta(null);
+      await queryClient.invalidateQueries({ queryKey: ["screener-strategies"] });
+      toast.ok(
+        res.updated
+          ? `已更新自定义策略「${res.name}」`
+          : `已添加到「我的自定义策略库」：${res.name}`
+      );
+      return res;
     } catch (err) {
       toast.error((err as Error).message || "保存策略失败");
+      return null;
+    } finally {
+      saveInflightRef.current = false;
+      setSavingCustom(false);
     }
   };
 
   const handleDeleteCustom = async (sid: string, name: string) => {
+    if (deleteInflightRef.current.has(sid)) return;
+    deleteInflightRef.current.add(sid);
     try {
       await api.deleteCustomStrategy(sid);
-      await catalogQuery.refetch();
+      await queryClient.invalidateQueries({ queryKey: ["screener-strategies"] });
       toast.ok(`自定义策略「${name}」已删除`);
     } catch (err) {
       toast.error((err as Error).message || "删除策略失败");
+    } finally {
+      deleteInflightRef.current.delete(sid);
     }
   };
 
   const runNlCompile = async (rawPrompt: string) => {
     const q = rawPrompt.trim();
-    if (!q) return;
+    if (!q || nlInflightRef.current) return;
+    nlInflightRef.current = true;
     setNlPrompt(q);
     setNlLoading(true);
     try {
       const parsed = await api.parseNaturalLanguageScreen(q, true);
       setDsl(parsed.dsl);
       setActiveId("adhoc_dsl");
-      setSaveName(parsed.name.slice(0, 24));
+      const rawSuggested = parsed.name.replace(/^语义选股[:：]\s*/, "").trim() || q;
+      const suggestedName =
+        rawSuggested.length > 32 ? `${rawSuggested.slice(0, 31).trim()}…` : rawSuggested;
+      setSaveName(suggestedName);
+      setSaveCategory("自定义策略");
+      setNlMeta({
+        prompt: q,
+        name: suggestedName,
+        explanation: parsed.explanation,
+        parser_mode: parsed.parser_mode,
+      });
       toast.ok(
         `${parsed.explanation}（${parsed.parser_mode === "llm" ? "AI 模型编译" : "量化语法编译"}）`
       );
@@ -298,7 +533,70 @@ export function useScreenerPageState() {
     } catch (err) {
       toast.error((err as Error).message || "自然语言选股解析失败");
     } finally {
+      nlInflightRef.current = false;
       setNlLoading(false);
+    }
+  };
+
+  const handleSubscribeDynamicGroup = async (target?: StrategyDefinition | null) => {
+    const strat = target ?? activeStrategy;
+    let targetSid = strat?.strategy_id || "";
+    let targetName = strat?.name || "";
+
+    // 若用户对尚未入库的临时/自然语言策略点“加自选动态分组”，自动先保存到自定义策略库再订阅
+    if (!targetSid) {
+      const autoName =
+        saveName.trim() ||
+        nlMeta?.name?.trim() ||
+        `动态策略_${new Date().toISOString().slice(5, 10)}`;
+      const saved = await handleSaveCustom({
+        name: autoName,
+        category: saveCategory || "自定义策略",
+        description:
+          nlMeta?.explanation ||
+          `可视化条件组合 (${dsl.logic}, ${dsl.rules.length} 条因子规则)`,
+        origin: nlMeta ? "nl_screener" : "manual",
+        nlPrompt: nlMeta?.prompt || undefined,
+      });
+      if (!saved?.strategy_id) return;
+      targetSid = saved.strategy_id;
+      targetName = saved.name;
+    }
+
+    const existing = dynamicGroupByStrategy.get(targetSid);
+    if (existing) {
+      navigate(`/?watch_group=${encodeURIComponent(existing.group_id)}`);
+      return;
+    }
+
+    if (subscribeInflightRef.current.has(targetSid)) return;
+    subscribeInflightRef.current.add(targetSid);
+    setSubscribingSid(targetSid);
+    try {
+      const res = await api.createDynamicWatchlistGroup({
+        strategy_id: targetSid,
+        name: targetName,
+        universe_scope: universeScope,
+        exclude_st: excludeSt,
+        exclude_bse: excludeBse,
+        run_immediately: true,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["dynamic-watchlist-groups"] });
+      toast.ok(
+        `已添加到自选动态分组「${res.group.name}」（当前命中 ${res.group.last_matched_count} 只，可在行情首页自选观察实时查看）`,
+        {
+          action: {
+            label: "前往查看",
+            onClick: () => navigate(`/?watch_group=${encodeURIComponent(res.group.group_id)}`),
+          },
+          durationMs: 5000,
+        }
+      );
+    } catch (err) {
+      toast.error((err as Error).message || "订阅自选动态分组失败");
+    } finally {
+      subscribeInflightRef.current.delete(targetSid);
+      setSubscribingSid((cur) => (cur === targetSid ? null : cur));
     }
   };
 
@@ -320,12 +618,65 @@ export function useScreenerPageState() {
   );
 
   const fields = catalog?.field_catalog || [];
-  return { navigate, queryClient, activeId, setActiveId, screenerTab, setScreenerTab, dsl, setDsl,
-    saveName, setSaveName, nlPrompt, setNlPrompt, nlLoading, universeScope, setUniverseScope,
-    excludeSt, setExcludeSt, excludeBse, setExcludeBse, result, running, setRunning, selectedSyms,
-    setSelectedSyms, batchBusy, setBatchBusy, tiltCollapsed, setTiltCollapsed, scanAbortRef,
-    catalogQuery, tiltAlert, catalog, currentScreenTarget, executeScreen, handleAddToWatchlist,
-    handleExportCsv, handleSelectStrategy, handleAddRule, handleUpdateRule, handleRemoveRule,
-    handleSaveCustom, handleDeleteCustom, runNlCompile, matchSort, fields,
+  return {
+    navigate,
+    queryClient,
+    activeId,
+    setActiveId,
+    activeStrategy,
+    customStrategies,
+    moduleStrategies,
+    screenerTab,
+    setScreenerTab,
+    dsl,
+    setDsl,
+    saveName,
+    setSaveName,
+    saveCategory,
+    setSaveCategory,
+    savingCustom,
+    moduleCollapsed,
+    setModuleCollapsed,
+    nlPrompt,
+    setNlPrompt,
+    nlMeta,
+    setNlMeta,
+    nlLoading,
+    universeScope,
+    setUniverseScope,
+    excludeSt,
+    setExcludeSt,
+    excludeBse,
+    setExcludeBse,
+    result,
+    running,
+    setRunning,
+    selectedSyms,
+    setSelectedSyms,
+    batchBusy,
+    setBatchBusy,
+    tiltCollapsed,
+    setTiltCollapsed,
+    scanAbortRef,
+    catalogQuery,
+    tiltAlert,
+    catalog,
+    currentScreenTarget,
+    executeScreen,
+    handleAddToWatchlist,
+    handleExportCsv,
+    handleSelectStrategy,
+    handleAddRule,
+    handleUpdateRule,
+    handleRemoveRule,
+    handleSaveCustom,
+    handleDeleteCustom,
+    handleSubscribeDynamicGroup,
+    dynamicGroupByStrategy,
+    subscribingSid,
+    runNlCompile,
+    requestCopilotAsk,
+    matchSort,
+    fields,
   } as const;
 }
