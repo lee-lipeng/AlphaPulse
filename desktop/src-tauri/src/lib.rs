@@ -320,9 +320,11 @@ fn resolve_launch_spec(app: &AppHandle) -> Result<BackendLaunchSpec, String> {
     let resource_dir = app.path().resource_dir().ok();
     if let Some(preinstalled) = runtime_bundle::locate_preinstalled_runtime(resource_dir.as_deref())
     {
-        // 后台静默清理旧版本可能遗留在 %LOCALAPPDATA%\AlphaPulse\rt 的兜底缓存，释放重复磁盘空间
+        // 后台静默清理旧版本可能遗留在 %LOCALAPPDATA%\AlphaPulse\rt 的兜底缓存，
+        // 以及覆盖升级延迟回收的 <exe_dir>/runtime.old.* / runtime.tmp.* 目录
         thread::spawn(|| {
             runtime_bundle::cleanup_legacy_user_cache_if_unused();
+            runtime_bundle::cleanup_stale_preinstalled_runtime_dirs();
         });
 
         let mut args = vec!["-m".to_string(), "app.cli".to_string()];
@@ -873,7 +875,7 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
 }
 
 /// 处理由 NSIS / WiX 安装器调用的无窗口 CLI 维护命令（不启动 GUI 与后端）：
-/// - `--prepare-runtime [--target <dir>] [--remove-archive]`：安装阶段将内置后端预解压至安装目录；
+/// - `--prepare-runtime [--target <dir>] [--remove-archive] [--defer-old-cleanup]`：安装阶段将内置后端预解压至安装目录；
 /// - `--cleanup-runtime [--target <dir>]`：卸载阶段清理预解压目录。
 pub fn try_handle_cli_maintenance() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -885,6 +887,7 @@ pub fn try_handle_cli_maintenance() -> Option<i32> {
 
     let mut target_override: Option<PathBuf> = None;
     let mut remove_archive = false;
+    let mut defer_old_cleanup = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -898,6 +901,7 @@ pub fn try_handle_cli_maintenance() -> Option<i32> {
                 }
             }
             "--remove-archive" => remove_archive = true,
+            "--defer-old-cleanup" => defer_old_cleanup = true,
             _ => {}
         }
         i += 1;
@@ -922,11 +926,15 @@ pub fn try_handle_cli_maintenance() -> Option<i32> {
             return Some(1);
         };
         let started = Instant::now();
-        return match runtime_bundle::prepare_runtime_into_dir(&locator, &target_dir, remove_archive)
-        {
+        return match runtime_bundle::prepare_runtime_into_dir(
+            &locator,
+            &target_dir,
+            remove_archive,
+            defer_old_cleanup,
+        ) {
             Ok(prepared) => {
                 append_host_log(&format!(
-                    "安装期预解压完成 (v{}, {:.2}s, remove_archive={remove_archive}): {}",
+                    "安装期预解压完成 (v{}, {:.2}s, remove_archive={remove_archive}, defer_old_cleanup={defer_old_cleanup}): {}",
                     prepared.version,
                     started.elapsed().as_secs_f64(),
                     prepared.runtime_dir.display()

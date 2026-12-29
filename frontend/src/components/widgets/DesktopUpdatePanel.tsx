@@ -381,7 +381,7 @@ export function DesktopUpdatePanel() {
                     )}
                   </div>
                   <p className="text-xs text-muted">
-                    点击「立即安装并重启」前将自动完成 DuckDB 刷盘并安全退出桌面端，随后启动官方安装向导覆盖升级，个人数据湖与配置不受影响。
+                    点击「立即安装并重启」前将自动完成 DuckDB 刷盘并安全退出桌面端，随后自动执行免卸载覆盖升级并重启，个人数据湖与配置不受影响。
                   </p>
                   {status?.downloaded_file && (
                     <div className="num truncate text-2xs text-faint" title={status.downloaded_file}>
@@ -393,7 +393,7 @@ export function DesktopUpdatePanel() {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <ConfirmPopover
                     title={`立即安装 AlphaPulse v${rel.version}？`}
-                    description="桌面端将先执行 DuckDB 刷盘并安全关闭当前窗口与本地后端，随后自动启动安装向导。"
+                    description="桌面端将先执行 DuckDB 刷盘并安全关闭当前窗口与本地后端，随后自动覆盖升级并重启。"
                     confirmLabel="立即安装并重启"
                     onConfirm={() => installNow()}
                   >
@@ -420,7 +420,7 @@ export function DesktopUpdatePanel() {
           {phase === "installing" && (
             <div className="flex items-center gap-2 rounded-[var(--radius-sm)] border border-accent/40 bg-canvas/70 px-3 py-2.5 text-xs text-fg">
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
-              <span>{status?.message || "正在刷盘关闭本地后端并启动更新安装向导…"}</span>
+              <span>{status?.message || "正在刷盘关闭本地后端并启动覆盖升级程序…"}</span>
             </div>
           )}
 

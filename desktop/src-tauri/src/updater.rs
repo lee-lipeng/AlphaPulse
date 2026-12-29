@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering as CmpOrdering;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -2182,7 +2183,7 @@ where
 
     mutate_and_emit(app, |s| {
         s.phase = "installing".to_string();
-        s.message = "正在刷盘关闭本地后端并启动更新安装向导…".to_string();
+        s.message = "正在刷盘关闭本地后端并启动覆盖升级程序…".to_string();
         s.last_error = None;
     });
 
@@ -2192,9 +2193,39 @@ where
 
     launch_installer(&canon_installer)?;
 
-    // 启动安装向导成功后立即退出当前桌面客户端，释放主二进制锁以便覆盖更新
+    // 启动覆盖升级程序成功后立即退出当前桌面客户端，释放主二进制锁以便原地替换
     app.exit(0);
     Ok(())
+}
+
+/// 构造 Windows 平台免卸载原地覆盖升级的安装命令与参数：
+/// - NSIS（`.exe`）：`/P`（仅展示进度条）+ `/UPDATE`（跳过旧版卸载直接原地覆盖并保留快捷方式）+ `/R`（完成后自动重启）；
+/// - MSI（`.msi`）：`/i <path> /passive AUTOLAUNCHAPP=1`（被动进度条覆盖升级并自动重启）。
+#[cfg(any(target_os = "windows", test))]
+fn windows_installer_command_spec(
+    installer_path: &Path,
+    ext: &str,
+) -> Result<(OsString, Vec<OsString>), String> {
+    match ext {
+        "exe" => Ok((
+            installer_path.as_os_str().to_os_string(),
+            vec![
+                OsString::from("/P"),
+                OsString::from("/UPDATE"),
+                OsString::from("/R"),
+            ],
+        )),
+        "msi" => Ok((
+            OsString::from("msiexec"),
+            vec![
+                OsString::from("/i"),
+                installer_path.as_os_str().to_os_string(),
+                OsString::from("/passive"),
+                OsString::from("AUTOLAUNCHAPP=1"),
+            ],
+        )),
+        _ => Err(format!("不支持的 Windows 安装包格式: .{ext}")),
+    }
 }
 
 fn launch_installer(installer_path: &Path) -> Result<(), String> {
@@ -2206,23 +2237,13 @@ fn launch_installer(installer_path: &Path) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        match ext.as_str() {
-            "exe" => {
-                Command::new(installer_path)
-                    .spawn()
-                    .map_err(|e| format!("启动 NSIS 安装向导失败: {e}"))?;
-                Ok(())
-            }
-            "msi" => {
-                Command::new("msiexec")
-                    .arg("/i")
-                    .arg(installer_path)
-                    .spawn()
-                    .map_err(|e| format!("启动 MSI 安装向导失败: {e}"))?;
-                Ok(())
-            }
-            _ => Err(format!("不支持的 Windows 安装包格式: .{ext}")),
-        }
+        let (program, args) = windows_installer_command_spec(installer_path, &ext)?;
+        let label = if ext == "msi" { "MSI" } else { "NSIS" };
+        Command::new(program)
+            .args(args)
+            .spawn()
+            .map_err(|e| format!("启动 {label} 覆盖升级程序失败: {e}"))?;
+        Ok(())
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -2415,6 +2436,36 @@ not-a-hash  bad.exe\n";
     fn utc_timestamp_formatting() {
         assert_eq!(format_unix_secs_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_secs_utc(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn windows_installer_command_uses_in_place_update_flags() {
+        let exe_path = Path::new("AlphaPulse_2.2.0_x64-setup.exe");
+        let (exe_prog, exe_args) = windows_installer_command_spec(exe_path, "exe").unwrap();
+        assert_eq!(exe_prog, OsString::from("AlphaPulse_2.2.0_x64-setup.exe"));
+        assert_eq!(
+            exe_args,
+            vec![
+                OsString::from("/P"),
+                OsString::from("/UPDATE"),
+                OsString::from("/R"),
+            ]
+        );
+
+        let msi_path = Path::new("AlphaPulse_2.2.0_x64_zh-CN.msi");
+        let (msi_prog, msi_args) = windows_installer_command_spec(msi_path, "msi").unwrap();
+        assert_eq!(msi_prog, OsString::from("msiexec"));
+        assert_eq!(
+            msi_args,
+            vec![
+                OsString::from("/i"),
+                OsString::from("AlphaPulse_2.2.0_x64_zh-CN.msi"),
+                OsString::from("/passive"),
+                OsString::from("AUTOLAUNCHAPP=1"),
+            ]
+        );
+
+        assert!(windows_installer_command_spec(Path::new("foo.zip"), "zip").is_err());
     }
 
     #[test]

@@ -52,8 +52,13 @@
         "componentRefs": ["AlphaPulseRuntimeHook"]
       },
       "nsis": {
+        "template": "./nsis/installer.nsi",
         "languages": ["SimpChinese", "English"],
+        "customLanguageFiles": {
+          "SimpChinese": "./nsis/SimpChinese.nsh"
+        },
         "displayLanguageSelector": false,
+        "compression": "none",
         "installMode": "currentUser",
         "installerHooks": "./nsis/hooks.nsh"
       }

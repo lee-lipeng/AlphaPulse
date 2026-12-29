@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 pub const MANIFEST_FILENAME: &str = "backend-runtime.manifest.json";
 const READY_MARKER_FILENAME: &str = ".ready";
@@ -334,15 +336,73 @@ pub fn cleanup_legacy_user_cache_if_unused() {
     }
 }
 
-/// 安装阶段预解压入口：将归档校验并原子解压至指定目录（默认 `<exe_dir>/runtime`），可选删除大归档节省磁盘。
+/// 在 Windows 上覆盖升级刚结束后端进程时，杀软或句柄释放可能造成极短暂目录改名失败，重试数次提升原子切换稳健性。
+fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 5 {
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("目录改名失败")))
+}
+
+/// 清理与目标预解压目录同级的过期临时/旧版目录（`runtime.old.*` 与 `runtime.tmp.*`）。
+pub fn cleanup_stale_sibling_runtime_dirs(target_dir: &Path) {
+    let Some(parent) = target_dir.parent() else {
+        return;
+    };
+    let base_name = target_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("runtime")
+        .to_ascii_lowercase();
+    let old_prefix = format!("{base_name}.old.");
+    let tmp_prefix = format!("{base_name}.tmp.");
+
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let lower = name.to_string_lossy().to_ascii_lowercase();
+        if !lower.starts_with(&old_prefix) && !lower.starts_with(&tmp_prefix) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+/// 新版客户端启动后后台调用：静默回收覆盖升级延迟清理的 `<exe_dir>/runtime.old.*` 与残留 `runtime.tmp.*`。
+pub fn cleanup_stale_preinstalled_runtime_dirs() {
+    if let Ok(target_dir) = default_preinstalled_runtime_dir() {
+        cleanup_stale_sibling_runtime_dirs(&target_dir);
+    }
+}
+
+/// 安装阶段预解压入口：将归档校验并原子解压至指定目录（默认 `<exe_dir>/runtime`），
+/// 可选删除大归档节省磁盘，并支持延迟旧目录清理（由新版启动后后台回收，避免阻塞安装进度条）。
 pub fn prepare_runtime_into_dir(
     locator: &BundledRuntimeLocator,
     target_dir: &Path,
     remove_archive: bool,
+    defer_old_cleanup: bool,
 ) -> io::Result<PreparedBundledRuntime> {
     if let Some(python_exe) = check_ready_runtime(target_dir, &locator.manifest) {
         if remove_archive {
             let _ = fs::remove_file(&locator.archive_path);
+        }
+        if !defer_old_cleanup {
+            cleanup_stale_sibling_runtime_dirs(target_dir);
         }
         return Ok(PreparedBundledRuntime {
             python_exe,
@@ -397,21 +457,24 @@ pub fn prepare_runtime_into_dir(
         let _ = fs::remove_dir_all(&old_dir);
     }
     let moved_old = if target_dir.exists() {
-        fs::rename(target_dir, &old_dir).is_ok()
+        rename_with_retry(target_dir, &old_dir).is_ok()
     } else {
         false
     };
 
-    if let Err(rename_err) = fs::rename(&tmp_dir, target_dir) {
+    if let Err(rename_err) = rename_with_retry(&tmp_dir, target_dir) {
         if moved_old {
-            let _ = fs::rename(&old_dir, target_dir);
+            let _ = rename_with_retry(&old_dir, target_dir);
         }
         let _ = fs::remove_dir_all(&tmp_dir);
         return Err(rename_err);
     }
 
-    if moved_old {
-        let _ = fs::remove_dir_all(&old_dir);
+    if !defer_old_cleanup {
+        if moved_old {
+            let _ = fs::remove_dir_all(&old_dir);
+        }
+        cleanup_stale_sibling_runtime_dirs(target_dir);
     }
 
     if remove_archive {
@@ -427,24 +490,28 @@ pub fn prepare_runtime_into_dir(
     })
 }
 
-/// 卸载阶段安全清理预解压的运行时目录（严格限定目录名为 `runtime` 或包含 `.ready` 标记，防止误删）。
+/// 卸载阶段安全清理预解压的运行时目录（严格限定目录名为 `runtime` 或包含 `.ready` 标记，防止误删），
+/// 同时清理同级遗留的 `runtime.old.*` / `runtime.tmp.*`。
 pub fn cleanup_runtime_dir(target_dir: &Path) -> io::Result<()> {
-    if !target_dir.exists() {
-        return Ok(());
-    }
     let is_runtime_name = target_dir
         .file_name()
         .and_then(|s| s.to_str())
         .map(|s| s.eq_ignore_ascii_case("runtime"))
         .unwrap_or(false);
     let has_marker = target_dir.join(READY_MARKER_FILENAME).is_file();
-    if !is_runtime_name && !has_marker {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("拒绝清理非运行时目录: {}", target_dir.display()),
-        ));
+    if target_dir.exists() {
+        if !is_runtime_name && !has_marker {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("拒绝清理非运行时目录: {}", target_dir.display()),
+            ));
+        }
+        fs::remove_dir_all(target_dir)?;
     }
-    fs::remove_dir_all(target_dir)
+    if is_runtime_name || has_marker {
+        cleanup_stale_sibling_runtime_dirs(target_dir);
+    }
+    Ok(())
 }
 
 /// 边读取边计算 SHA-256 的流式 Reader，单次磁盘 I/O 同时完成校验与解压。
@@ -887,7 +954,7 @@ mod tests {
         };
         let target_dir = base.join("runtime");
 
-        let prepared = prepare_runtime_into_dir(&locator, &target_dir, true).unwrap();
+        let prepared = prepare_runtime_into_dir(&locator, &target_dir, true, false).unwrap();
         assert!(prepared.extracted_now);
         assert!(prepared.python_exe.is_file());
         assert!(!archive.exists(), "remove_archive=true 后应移除大归档");
@@ -897,7 +964,7 @@ mod tests {
         );
 
         // 幂等二次调用应直接命中缓存（无需归档再次存在）
-        let again = prepare_runtime_into_dir(&locator, &target_dir, true).unwrap();
+        let again = prepare_runtime_into_dir(&locator, &target_dir, true, false).unwrap();
         assert!(!again.extracted_now);
 
         // 卸载清理防误删护栏与正常清理
@@ -906,6 +973,74 @@ mod tests {
         assert!(cleanup_runtime_dir(&unsafe_dir).is_err());
         cleanup_runtime_dir(&target_dir).unwrap();
         assert!(!target_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_runtime_deferred_cleanup_preserves_old_until_async_sweep() {
+        let make_archive = |payload: &[u8], out_path: &Path| -> String {
+            let mut tar = Vec::new();
+            append_tar_entry(&mut tar, "python.exe", payload, b'0');
+            tar.resize(tar.len() + TAR_BLOCK_SIZE * 2, 0);
+            let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(&tar).unwrap();
+            let gz_bytes = enc.finish().unwrap();
+            let digest = Sha256::digest(&gz_bytes);
+            let sha_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            fs::write(out_path, &gz_bytes).unwrap();
+            sha_hex
+        };
+
+        let base = std::env::temp_dir().join(format!("ap_defer_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target_dir = base.join("runtime");
+
+        let archive_v1 = base.join("rt_v1.tar.gz");
+        let sha_v1 = make_archive(b"py-v1", &archive_v1);
+        let loc_v1 = BundledRuntimeLocator {
+            manifest: BundledRuntimeManifest {
+                schema_version: 1,
+                app_version: "2.1.0".to_string(),
+                archive: "rt_v1.tar.gz".to_string(),
+                python_relpath: "python.exe".to_string(),
+                sha256: sha_v1,
+            },
+            archive_path: archive_v1,
+        };
+        prepare_runtime_into_dir(&loc_v1, &target_dir, true, true).unwrap();
+        assert_eq!(fs::read(target_dir.join("python.exe")).unwrap(), b"py-v1");
+
+        // 覆盖升级到 v2 并开启延迟清理：主目录立即可用，旧目录重命名为 runtime.old.<pid> 留待后台回收
+        let archive_v2 = base.join("rt_v2.tar.gz");
+        let sha_v2 = make_archive(b"py-v2", &archive_v2);
+        let loc_v2 = BundledRuntimeLocator {
+            manifest: BundledRuntimeManifest {
+                schema_version: 1,
+                app_version: "2.2.0".to_string(),
+                archive: "rt_v2.tar.gz".to_string(),
+                python_relpath: "python.exe".to_string(),
+                sha256: sha_v2,
+            },
+            archive_path: archive_v2,
+        };
+        prepare_runtime_into_dir(&loc_v2, &target_dir, true, true).unwrap();
+        assert_eq!(fs::read(target_dir.join("python.exe")).unwrap(), b"py-v2");
+
+        let old_dir = base.join(format!("runtime.old.{}", std::process::id()));
+        assert!(old_dir.is_dir(), "defer_old_cleanup=true 时应暂留 runtime.old.<pid>");
+        let stale_tmp = base.join("runtime.tmp.99999");
+        fs::create_dir_all(&stale_tmp).unwrap();
+
+        cleanup_stale_sibling_runtime_dirs(&target_dir);
+        assert!(!old_dir.exists(), "后台回收应清理 runtime.old.*");
+        assert!(!stale_tmp.exists(), "后台回收应清理残留 runtime.tmp.*");
+        assert_eq!(
+            fs::read(target_dir.join("python.exe")).unwrap(),
+            b"py-v2",
+            "后台回收不得影响当前活跃 runtime"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
