@@ -80,7 +80,7 @@ export function DesktopUpdatePanel() {
 
   if (!isDesktop) return null;
 
-  const currentVersion = status?.current_version || "2.1.0";
+  const currentVersion = status?.current_version || "2.2.0";
   const releasesUrl = status?.releases_url || GITHUB_RELEASES_URL;
   const autoEnabled = Boolean(status?.config.auto_update_enabled);
   const autoDownload = status?.config.auto_download ?? true;

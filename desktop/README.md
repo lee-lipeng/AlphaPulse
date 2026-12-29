@@ -1,6 +1,6 @@
 # AlphaPulse 桌面客户端指南
 
-> [返回项目首页](../README.md) · [下载 v2.1.0 安装包 (Releases)](https://github.com/lee-lipeng/AlphaPulse/releases) · [生产部署指南](../docs/DEPLOYMENT.md)
+> [返回项目首页](../README.md) · [下载 v2.2.0 安装包 (Releases)](https://github.com/lee-lipeng/AlphaPulse/releases) · [生产部署指南](../docs/DEPLOYMENT.md)
 
 AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端，默认搭载 **Fey Atelier 暗夜画廊**界面（无边框自定义标题栏、`#08080c` 零闪烁首屏底色、6 套深浅金融主题）、**系统托盘盘中常驻守护**与**本地后端静默拉起/优雅回收**。
 

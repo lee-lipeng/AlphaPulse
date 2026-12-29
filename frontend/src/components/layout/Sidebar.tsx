@@ -140,7 +140,7 @@ export function Sidebar({
                 AlphaPulse
               </span>
               <span className="num rounded bg-surface px-1.5 py-0.5 text-2xs text-faint">
-                v{health?.version ?? "2.1.0"}
+                v{health?.version ?? "2.2.0"}
               </span>
             </div>
           )}
