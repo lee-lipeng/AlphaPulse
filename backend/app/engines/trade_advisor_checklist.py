@@ -40,9 +40,18 @@ class TradeAdvisorEngineChecklistMixin:
 
         async def _load_bars() -> Any:
             if self._market_sync is not None:
-                return await self._market_sync.ensure_period_bars(
-                    symbol, period="day", limit=150, adjust="qfq"
-                )
+                try:
+                    pair = await asyncio.wait_for(
+                        self._market_sync.ensure_period_bars(
+                            symbol, period="day", limit=150, adjust="qfq"
+                        ),
+                        timeout=4.5,
+                    )
+                    if isinstance(pair, tuple) and not pair[0].is_empty():
+                        return pair
+                except Exception:  # noqa: BLE001
+                    pass
+            # 远端同步瞬时超时时无缝回退本地数据湖已水合日 K，杜绝误报「K 线/筹码数据不足」
             return (
                 await self._lake.run_async(
                     lambda: self._lake.get_daily_bars(symbol, limit=150, is_index=is_index)
@@ -52,10 +61,10 @@ class TradeAdvisorEngineChecklistMixin:
 
         pf_data, opt_fusion, df_pair, cached_intraday = await asyncio.gather(
             _safe(self._risk.get_portfolio_overview(), 3.0),
-            _safe(self._options.get_stock_derivatives_fusion(symbol), 6.0)
+            _safe(self._options.get_stock_derivatives_fusion(symbol), 9.0)
             if self._options is not None
             else asyncio.sleep(0, result=None),
-            _safe(_load_bars(), 3.0),
+            _safe(_load_bars(), 6.0),
             _safe(self._cache.get("intraday:overview:v2:ALL:1"), 1.0),
         )
         if not cached_intraday:

@@ -289,8 +289,30 @@ export function IntradayStrategyPage() {
           </section>
         )}{renderStrategySignals(state)}{historyQuery.data && historyQuery.data.items.length > 0 && (
           <section className="panel">
-            <div className="panel-head">
-              <span className="panel-title">盘中策略历史信号 T+1 兑现追踪</span>
+            <div className="panel-head flex-wrap gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="panel-title">盘中策略历史信号 T+1 兑现追踪</span>
+                {(() => {
+                  const dates = Array.from(
+                    new Set(historyQuery.data.items.slice(0, 12).map((x) => x.trade_date).filter(Boolean))
+                  );
+                  if (dates.length === 0) return null;
+                  const latestD = dates[0];
+                  const isCrossDay = Boolean(data?.trade_date && latestD !== data.trade_date);
+                  return (
+                    <span
+                      className={`num rounded-xs border px-1.5 py-0.5 text-2xs ${
+                        isCrossDay
+                          ? "border-warn/40 bg-warn/10 text-warn"
+                          : "border-line bg-canvas text-muted"
+                      }`}
+                      title="仅展示已完成或跨交易日归档的历史触发记录，用于复盘验证次日 T+1 兑现胜率"
+                    >
+                      {isCrossDay ? `跨日历史归档 · 最新 ${latestD}` : `归档至 ${latestD}`}
+                    </span>
+                  );
+                })()}
+              </div>
               <span className="num panel-meta">
                 已结算 {historyQuery.data.stats.realized_count} / {historyQuery.data.stats.total_signals} 笔 ·
                 次日收盘胜率 {historyQuery.data.stats.t1_close_win_rate.toFixed(1)}% ·

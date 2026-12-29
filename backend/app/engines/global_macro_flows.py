@@ -524,9 +524,11 @@ class GlobalMacroEngineFlowsMixin:
 
         top_pick = sorted_assets[0]["name"]
         weak_pick = sorted_assets[-1]["name"]
+        # 统一采用标准四舍五入（与前端 JS toFixed(0) 一致），避免 Python 银行家舍入导致 18.5 显示 18 vs 19 差 1 分
+        risk_temp_int = int(risk_temp + 0.5) if risk_temp >= 0 else -int(-risk_temp + 0.5)
         cio_headline = (
             f"当前处于「{cycle_risk['quadrant']['label'].split('（')[0]}」×「{liquidity['signal']}」×「{cycle_risk['dollar_smile']['label']}」，"
-            f"风险温度 {risk_temp:.0f}/100；相对顺风：{top_pick}，相对承压：{weak_pick}。"
+            f"风险温度 {risk_temp_int}/100；相对顺风：{top_pick}，相对承压：{weak_pick}。"
         )
 
         return {

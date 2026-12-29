@@ -119,7 +119,9 @@ class SectorLinkageEngineAuctionMixin:
             window_label = "盘后复盘与次日预案窗口"
 
         mode = str((gate or {}).get("mode") or "STRUCTURAL_DIVERGENCE")
-        pos_cap = int((gate or {}).get("position_cap_pct") or 50)
+        # 显式判空：退潮防守局 position_cap_pct=0 为合法值，禁止使用 `or 50` 误覆盖
+        raw_cap = (gate or {}).get("position_cap_pct")
+        pos_cap = int(raw_cap) if raw_cap is not None else 50
         actions: list[dict[str, str]] = []
 
         if negative_wall["alert_level"] == "danger" or mode == "DEFENSIVE_FREEZE":

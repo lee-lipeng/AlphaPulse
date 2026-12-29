@@ -129,6 +129,26 @@ class SectorLinkageEngineRadarMixin:
                 65.0 if pct_now > 0.5 else (35.0 if pct_now < -0.5 else 50.0)
             )
             avg_ret3 = round(sum(ret3_vals) / len(ret3_vals), 2) if ret3_vals else 0.0
+            # 当板块未匹配成分股微结构或均值为 0 且分时序列已采样多帧时，按近 2~5 分钟板块自身涨幅差兜底 3m 涨速
+            if avg_ret3 == 0.0 and len(hist) >= 2:
+                now_min = dt_now.hour * 60 + dt_now.minute
+                best_ref_pct: float | None = None
+                best_gap = 999
+                for h_row in reversed(hist[:-1]):
+                    tk = str(h_row.get("tick_time") or "")[:5]
+                    if len(tk) == 5 and ":" in tk:
+                        try:
+                            hm = int(tk[:2]) * 60 + int(tk[3:5])
+                        except ValueError:
+                            continue
+                        diff_m = now_min - hm
+                        if 2 <= diff_m <= 6 and abs(diff_m - 3) < best_gap:
+                            best_gap = abs(diff_m - 3)
+                            best_ref_pct = float(h_row.get("avg_pct") or 0.0)
+                if best_ref_pct is None:
+                    ref_idx = max(0, len(hist) - 3)
+                    best_ref_pct = float(hist[ref_idx].get("avg_pct") or 0.0)
+                avg_ret3 = round(pct_now - best_ref_pct, 2)
             amt_share = round(sec_amt / total_mkt_amt * 100.0, 2) if sec_amt > 0 else 0.0
 
             attack_score = round(

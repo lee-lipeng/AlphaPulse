@@ -278,6 +278,9 @@ class _TdxMultiHostPool:
                 asyncio.create_task(_Tdx2026Connection.connect_and_auth(nm, ip, pt, timeout=2.2))
                 for nm, ip, pt in pair
             ]
+            # 外层取消时确保竞速建连任务异常被消费，避免刷屏 Task exception was never retrieved
+            for t in tasks:
+                t.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
             winner: _Tdx2026Connection | None = None
             extras: list[_Tdx2026Connection] = []
             pending = set(tasks)

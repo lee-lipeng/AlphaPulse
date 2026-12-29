@@ -149,7 +149,22 @@ export function mountPrices(model: ReturnType<typeof useChartModel>) {
               flowBySlot.set(hh, pt.cum_net_wan);
             }
           }
-          if (flowBySlot.size >= 2) {
+          // 逐笔接口仅返回最新 50 笔：只有当覆盖跨度 >= 30 分钟且 >= 10 个不同分钟槽位时才绘累计净流虚线，
+          // 避免尾盘/活跃股最后 10 分钟逐笔在 241 分钟宽画布末端被纵轴拉伸成垂直断崖线
+          let firstFlowIdx = -1;
+          let lastFlowIdx = -1;
+          for (let i = 0; i < safeBars.length && i < CANONICAL_1M_HHMM.length; i++) {
+            if (flowBySlot.has(CANONICAL_1M_HHMM[i])) {
+              if (firstFlowIdx === -1) firstFlowIdx = i;
+              lastFlowIdx = i;
+            }
+          }
+          const minSpanSlots = Math.min(30, Math.max(8, Math.floor(safeBars.length * 0.25)));
+          if (
+            flowBySlot.size >= 10 &&
+            firstFlowIdx >= 0 &&
+            lastFlowIdx - firstFlowIdx >= minSpanSlots
+          ) {
             const flowSeries = mainChart.addLineSeries({
               priceScaleId: "left",
               color: palette.ma20,
@@ -161,11 +176,11 @@ export function mountPrices(model: ReturnType<typeof useChartModel>) {
             });
             mainChart.priceScale("left").applyOptions({
               visible: false,
-              scaleMargins: { top: 0.18, bottom: 0.18 },
+              scaleMargins: { top: 0.24, bottom: 0.16 },
             });
             let carryFlow: number | null = null;
             const flowData: Array<{ time: Time; value?: number }> = [];
-            for (let i = 0; i < safeBars.length && i < CANONICAL_1M_HHMM.length; i++) {
+            for (let i = firstFlowIdx; i <= lastFlowIdx && i < safeBars.length; i++) {
               const hh = CANONICAL_1M_HHMM[i];
               const v = flowBySlot.get(hh);
               if (v !== undefined) carryFlow = v;
@@ -173,7 +188,7 @@ export function mountPrices(model: ReturnType<typeof useChartModel>) {
                 flowData.push({ time: allTimeline[i], value: carryFlow });
               }
             }
-            if (flowData.length >= 2) {
+            if (flowData.length >= 10) {
               flowSeries.setData(flowData as Array<{ time: Time; value: number }>);
             }
           }
@@ -181,25 +196,38 @@ export function mountPrices(model: ReturnType<typeof useChartModel>) {
 
         if (largeOrderTicks && largeOrderTicks.length > 0) {
           const minYuan = largeOrderMinWan * 10_000;
-          // 按分钟聚合最大主动买/卖单，避免同一分钟内多个气球重叠遮挡
+          const hhmmToIdx = new Map<string, number>();
+          for (let i = 0; i < CANONICAL_1M_HHMM.length; i++) {
+            hhmmToIdx.set(CANONICAL_1M_HHMM[i], i);
+          }
+          // 按分钟聚合最大主动买/卖单，并对相邻 <= 4 分钟的同向气球执行极大值去重，彻底消除气球标签堆叠遮挡
           const bestBySlot = new Map<
             string,
-            { side: "B" | "S"; amount: number; time: Time }
+            { side: "B" | "S"; amount: number; time: Time; slotIdx: number }
           >();
           for (const tk of largeOrderTicks) {
             if (tk.amount < minYuan || (tk.side !== "B" && tk.side !== "S")) continue;
             const hh = String(tk.time || "").slice(0, 5);
             const slotTime = hhmmToTime.get(hh);
-            if (!slotTime) continue;
+            const slotIdx = hhmmToIdx.get(hh);
+            if (!slotTime || slotIdx === undefined) continue;
             const slotKey = `${hh}|${tk.side}`;
             const prev = bestBySlot.get(slotKey);
             if (!prev || tk.amount > prev.amount) {
-              bestBySlot.set(slotKey, { side: tk.side, amount: tk.amount, time: slotTime });
+              bestBySlot.set(slotKey, { side: tk.side, amount: tk.amount, time: slotTime, slotIdx });
             }
           }
-          const topBalloons = Array.from(bestBySlot.values())
-            .sort((a, b) => b.amount - a.amount)
-            .slice(0, 18);
+          const sortedCands = Array.from(bestBySlot.values()).sort((a, b) => b.amount - a.amount);
+          const pickedBySide: Record<"B" | "S", number[]> = { B: [], S: [] };
+          const topBalloons: typeof sortedCands = [];
+          for (const cand of sortedCands) {
+            if (topBalloons.length >= 8) break;
+            if (pickedBySide[cand.side].some((idx) => Math.abs(idx - cand.slotIdx) <= 4)) {
+              continue;
+            }
+            pickedBySide[cand.side].push(cand.slotIdx);
+            topBalloons.push(cand);
+          }
           for (const b of topBalloons) {
             const wan = Math.round(b.amount / 10_000);
             mainMarkers.push({

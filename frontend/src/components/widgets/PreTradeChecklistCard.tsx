@@ -15,6 +15,7 @@ interface Props {
   stopLoss?: number;
   targetPrice?: number;
   plannedAmount?: number;
+  enabled?: boolean;
 }
 
 export function PreTradeChecklistCard({
@@ -23,6 +24,7 @@ export function PreTradeChecklistCard({
   stopLoss,
   targetPrice,
   plannedAmount,
+  enabled = true,
 }: Props) {
   const [nonce, setNonce] = useState(0);
 
@@ -39,6 +41,7 @@ export function PreTradeChecklistCard({
         },
         { signal }
       ),
+    enabled: enabled && Boolean(symbol),
     placeholderData: keepPreviousData,
     staleTime: 25_000,
     retry: 0,

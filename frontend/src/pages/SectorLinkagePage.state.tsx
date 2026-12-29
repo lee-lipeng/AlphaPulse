@@ -133,10 +133,15 @@ function SectorRaceChart({
             interval: 0,
             formatter: (val: string, idx: number) => {
               if (allTimes.length > 20) {
-                if (val === "09:30" || val === "10:30" || val === "11:30" || val === "14:00" || val === "15:00") {
+                const lastIdx = allTimes.length - 1;
+                if (idx === 0 || idx === lastIdx) return val;
+                if (
+                  (val === "10:30" || val === "11:30" || val === "14:00" || val === "15:00") &&
+                  idx >= 16 &&
+                  lastIdx - idx >= 18
+                ) {
                   return val;
                 }
-                if (idx === allTimes.length - 1) return val;
                 return "";
               }
               return val;

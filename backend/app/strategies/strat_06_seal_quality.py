@@ -65,17 +65,30 @@ class Strat06SealQuality(BaseIntradayStrategy):
             dev10 = float(reg.get("dev_10d_pct") or 0.0)
             high_reg_risk = dev10 >= 82.0
 
+            # 统一对齐有效封单额、封成比与封流比，杜绝封单额取自涨停池而封流比仍沿用微结构旧值导致的量级割裂
+            seal_amt = max(m.seal_amount, float(lu_meta.get("seal_amount") or 0.0))
+            eff_seal_to_amt = m.seal_to_amount_pct
+            if seal_amt > 0 and q.amount > 0:
+                eff_seal_to_amt = max(eff_seal_to_amt, round(seal_amt / q.amount * 100.0, 2))
+            eff_seal_to_circ = m.seal_to_circ_pct
+            lu_circ_pct = float(lu_meta.get("seal_to_circ_pct") or 0.0)
+            if lu_circ_pct > eff_seal_to_circ:
+                eff_seal_to_circ = round(lu_circ_pct, 2)
+            raw_cmv = float(q.circ_mv or lu_meta.get("circ_mv") or 0.0)
+            cmv_yuan = raw_cmv * 1e8 if 0 < raw_cmv < 1e7 else raw_cmv
+            if seal_amt > 0 and cmv_yuan > 0:
+                eff_seal_to_circ = max(eff_seal_to_circ, round(seal_amt / cmv_yuan * 100.0, 2))
+
             # 子模块 B：已封死涨停标的防炸撤单雷达（仅具备真实五档盘口时启用封单骤降预警）
             if m.is_at_limit_up and getattr(m, "has_orderbook", True):
-                seal_amt = max(m.seal_amount, float(lu_meta.get("seal_amount") or 0.0))
-                thin_seal = (0 < seal_amt < 18_000_000.0) or (0 < m.seal_to_circ_pct < 0.4)
+                thin_seal = (0 < seal_amt < 18_000_000.0) or (0 < eff_seal_to_circ < 0.4)
                 rapid_decay = m.seal_delta_1m_pct <= seal_decay_alert_pct
                 if thin_seal or rapid_decay:
                     severity = "critical" if rapid_decay else "warning"
                     alert_msg = (
                         f"封单急剧衰减 {m.seal_delta_1m_pct:+.1f}% · 防炸板撤单"
                         if rapid_decay
-                        else f"封单偏薄（{seal_amt / 1e4:.0f}万 / 封流比 {m.seal_to_circ_pct:.2f}%）· 警惕开板"
+                        else f"封单偏薄（{seal_amt / 1e4:.0f}万 / 封流比 {eff_seal_to_circ:.2f}%）· 警惕开板"
                     )
                     decay_alerts.append(
                         {
@@ -84,8 +97,8 @@ class Strat06SealQuality(BaseIntradayStrategy):
                             "theme": th,
                             "price": q.price,
                             "seal_amount": round(seal_amt, 2),
-                            "seal_to_amount_pct": m.seal_to_amount_pct,
-                            "seal_to_circ_pct": m.seal_to_circ_pct,
+                            "seal_to_amount_pct": eff_seal_to_amt,
+                            "seal_to_circ_pct": eff_seal_to_circ,
                             "seal_delta_1m_pct": m.seal_delta_1m_pct,
                             "severity": severity,
                             "alert_label": alert_msg,
@@ -109,8 +122,8 @@ class Strat06SealQuality(BaseIntradayStrategy):
                 s_time = 62.0
             else:
                 s_time = 100.0 if fst <= "09:40:00" else (82.0 if fst <= "10:15:00" else (62.0 if fst <= "13:30:00" else 42.0))
-            s_amt = min(100.0, (m.seal_to_amount_pct / 25.0) * 100.0) if m.is_at_limit_up else min(85.0, m.vol_burst_3m * 30.0)
-            s_circ = min(100.0, (m.seal_to_circ_pct / 2.0) * 100.0) if m.is_at_limit_up else 65.0
+            s_amt = min(100.0, (eff_seal_to_amt / 25.0) * 100.0) if m.is_at_limit_up else min(85.0, m.vol_burst_3m * 30.0)
+            s_circ = min(100.0, (eff_seal_to_circ / 2.0) * 100.0) if m.is_at_limit_up else 65.0
             s_theme = min(100.0, theme_lu_counts.get(th, 1) * 25.0)
             s_reg = 100.0 if dev10 < 60.0 else (60.0 if dev10 < 82.0 else 10.0)
             score = s_time * 0.25 + s_amt * 0.25 + s_circ * 0.20 + s_theme * 0.20 + s_reg * 0.10
@@ -120,7 +133,7 @@ class Strat06SealQuality(BaseIntradayStrategy):
             sub_tag = "高危监管压制·慎接力" if high_reg_risk else ("放量冲板" if is_attacking else "高质量封板/回封")
             stop_px = round(m.vwap * 0.985, 2)
             reasons = [
-                f"封单质量评分 {score:.1f}（封成比 {m.seal_to_amount_pct:.1f}% · 封流比 {m.seal_to_circ_pct:.2f}% · 题材共振 {theme_lu_counts.get(th, 1)} 家）",
+                f"封单质量评分 {score:.1f}（封成比 {eff_seal_to_amt:.1f}% · 封流比 {eff_seal_to_circ:.2f}% · 题材共振 {theme_lu_counts.get(th, 1)} 家）",
                 f"首封 {fst}，距涨停 {dist_to_lu_pct:.2f}% / 1m 封单变化 {m.seal_delta_1m_pct:+.1f}%",
             ]
             if high_reg_risk:

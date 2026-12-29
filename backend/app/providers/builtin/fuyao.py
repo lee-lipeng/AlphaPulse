@@ -241,6 +241,8 @@ class FuyaoProvider(
                 self._inflight.pop(cache_key, None)
 
         task = asyncio.create_task(_run())
+        # 外层 wait_for 取消 shield 包装后，后台单飞任务异常须被显式消费，避免刷屏 Task exception was never retrieved
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         self._inflight[cache_key] = task
         return await asyncio.shield(task)
 

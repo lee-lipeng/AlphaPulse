@@ -8,7 +8,7 @@ import { ViewportLazyMount } from "./TechnicalPage.shared";
 import type { useTechnicalWorkspaceState } from "./TechnicalPage.state";
 
 export function renderOrderBook(state: NonNullable<ReturnType<typeof useTechnicalWorkspaceState>>) {
-  const {  tapeTab, setTapeTab, debouncedChecklistParams, sizerResult, ticksQuery, data,
+  const {  tapeTab, setTapeTab, debouncedChecklistParams, tradePlanQuery, sizerResult, ticksQuery, data,
     fundamentals, currentSymbol, q, priceDigits, bias20, atr14, asksReversed, bids, maxObVol,
     isAtLimitUp, sealAmountYuan, sealToAmountPct, sealToCircPct,
     sizerEditedRef, setSizerEntry, resetSizerResult,
@@ -362,10 +362,14 @@ export function renderOrderBook(state: NonNullable<ReturnType<typeof useTechnica
             </div>
           )}
 
-          {/* 买前 6 项反冲动风控体检（400ms 防抖输入，杜绝键入风暴与切股串价） */}
+          {/* 买前 6 项反冲动风控体检（等待交易作战卡与防抖价位对齐后再触发，杜绝重复请求与盈亏比口径错位） */}
           {data && (
             <PreTradeChecklistCard
               symbol={currentSymbol}
+              enabled={
+                debouncedChecklistParams.symbol === currentSymbol &&
+                !tradePlanQuery.isLoading
+              }
               entryPrice={
                 debouncedChecklistParams.symbol === currentSymbol
                   ? debouncedChecklistParams.entry

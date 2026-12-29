@@ -315,9 +315,9 @@ export function OverviewPage() {
                   {portfolio.total_exposure_pct.toFixed(1)}%
                 </strong>
                 <span className="text-faint">
-                  (情绪建议上限 {portfolio.regime_cap_pct.toFixed(0)}%)
+                  (风控建议上限 {portfolio.regime_cap_pct.toFixed(0)}%)
                 </span>
-                <Tooltip content="根据当日短线情绪温度自动动态校准建议最高总仓位上限；超配超过 5% 将触发风控红灯提醒。" />
+                <Tooltip content="同步融合大盘红绿灯总闸门（硬封顶）与短线情绪温度动态校准建议最高总仓位上限；超配超过 5% 将触发风控红灯提醒。" />
               </span>
               <span className="num text-xs text-muted">
                 浮动盈亏{" "}

@@ -464,9 +464,11 @@ async def enrich_portfolio_payload(container: AppContainer, pf: dict[str, Any]) 
 
 
 async def query_enriched_portfolio(container: AppContainer) -> dict[str, Any]:
-    """获取包含实时盈亏、移动止盈教练、情绪仓位体检与隐性赛道集中度的完整模拟持仓账本。"""
+    """获取包含实时盈亏、移动止盈教练、情绪与总闸门仓位体检及隐性赛道集中度的完整模拟持仓账本。"""
     sent_score: float | None = None
     sent_stage = ""
+    gate_cap_pct: float | None = None
+    gate_mode = ""
     try:
         cached_sent = await container.cache.get("short_term:sentiment_ladder")
         if cached_sent and isinstance(cached_sent, dict):
@@ -475,7 +477,21 @@ async def query_enriched_portfolio(container: AppContainer) -> dict[str, Any]:
             sent_stage = str(s.get("stage") or "")
     except Exception:  # noqa: BLE001
         pass
+    try:
+        cached_intraday = await container.cache.get("intraday:overview:v2:ALL:1")
+        if not cached_intraday:
+            cached_intraday = await container.cache.get("intraday:gate:last")
+        if isinstance(cached_intraday, dict):
+            gate = cached_intraday.get("gate") or {}
+            if gate.get("position_cap_pct") is not None:
+                gate_cap_pct = float(gate["position_cap_pct"])
+            gate_mode = str(gate.get("mode") or "")
+    except Exception:  # noqa: BLE001
+        pass
     pf = await container.risk_engine.get_portfolio_overview(
-        sentiment_score=sent_score, sentiment_stage=sent_stage
+        sentiment_score=sent_score,
+        sentiment_stage=sent_stage,
+        gate_cap_pct=gate_cap_pct,
+        gate_mode=gate_mode,
     )
     return await enrich_portfolio_payload(container, pf)

@@ -140,19 +140,18 @@ class TencentQuoteProvider(BaseDataProvider):
             ask_sum = 0.0
             unmatched_bid_lots: float | None = None
             unmatched_ask_lots: float | None = None
+            # 腾讯科创板(688/689)成交量/内外盘(parts[6..8])以股计，但五档买卖挂单量(parts[9..28])已按手(100股)返回，不得再除以 100
             if len(parts) > 28 and not norm.is_index:
                 for i in range(5):
                     bp = _to_float(parts[9 + i * 2])
-                    bv_raw = _to_float(parts[10 + i * 2])
-                    bv = round(bv_raw / 100.0, 2) if (is_star and bv_raw > 0) else bv_raw
+                    bv = _to_float(parts[10 + i * 2])
                     if bp > 0:
                         bids.append(OrderBookLevel(price=bp, volume_lots=bv))
                         bid_sum += bv
                     elif i == 1 and bv > 0 and raw_price <= 0:
                         unmatched_bid_lots = bv
                     ap = _to_float(parts[19 + i * 2])
-                    av_raw = _to_float(parts[20 + i * 2])
-                    av = round(av_raw / 100.0, 2) if (is_star and av_raw > 0) else av_raw
+                    av = _to_float(parts[20 + i * 2])
                     if ap > 0:
                         asks.append(OrderBookLevel(price=ap, volume_lots=av))
                         ask_sum += av

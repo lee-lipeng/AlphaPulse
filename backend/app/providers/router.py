@@ -554,8 +554,8 @@ class DataRouter:
                 DataCapability.SPOT_QUOTE,
                 lambda provider: scan.load(provider, codes),
                 validator=scan.covered,
-                timeout_sec=12.0 if required_session else 6.0,
-                hedge_after_sec=1.5,
+                timeout_sec=12.0 if required_session else 10.0,
+                hedge_after_sec=1.8,
                 eligible=scan.supports_request,
             )
         except AllProvidersFailedError:
@@ -644,6 +644,7 @@ class DataRouter:
                 self._daily_inflight.pop(dedup_key, None)
 
         task = asyncio.create_task(_do_daily())
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         self._daily_inflight[dedup_key] = task
         return await asyncio.shield(task)
 
@@ -788,6 +789,7 @@ class DataRouter:
                 self._period_inflight.pop(cache_key, None)
 
         task = asyncio.create_task(_do_period())
+        task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
         self._period_inflight[cache_key] = task
         rows_out, src_out = await asyncio.shield(task)
         return list(rows_out), src_out

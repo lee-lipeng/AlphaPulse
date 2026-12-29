@@ -156,8 +156,11 @@ export function LiveAlertsBell() {
         <div
           role="dialog"
           aria-label="盘中实时告警中心"
-          style={{ zIndex: "var(--z-dropdown)" }}
-          className="overlay-surface animate-overlay-in absolute right-0 top-10 w-[356px] overflow-hidden"
+          style={{
+            zIndex: "var(--z-dropdown)",
+            background: "color-mix(in srgb, var(--color-overlay) 96%, transparent)",
+          }}
+          className="overlay-surface animate-overlay-in absolute right-0 top-10 w-[356px] overflow-hidden shadow-2xl"
         >
           <div className="flex items-center justify-between border-b border-line bg-surface/60 px-3 py-2">
             <span className="text-xs font-semibold text-fg-strong">

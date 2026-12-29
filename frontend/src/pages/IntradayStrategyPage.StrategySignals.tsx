@@ -114,7 +114,7 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
                 </span>
               </div>
               <div className="overflow-x-auto">
-                <table className="dt">
+                <table className="dt [&_th]:px-2 [&_td]:px-2">
                   <thead>
                     <tr>
                       <th>首触 / 标的</th>
@@ -147,7 +147,7 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
                         direction={sortDir}
                         onToggle={toggleSort}
                       />
-                      <th className="text-right">硬止损 / 盈亏比</th>
+                      <th className="whitespace-nowrap text-right">硬止损 / 盈亏比</th>
                       <SortableTh
                         label="置信分"
                         field="confidence"
@@ -155,7 +155,7 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
                         direction={sortDir}
                         onToggle={toggleSort}
                       />
-                      <th className="sticky right-0 z-10 border-l border-line bg-panel text-right">
+                      <th className="whitespace-nowrap border-l border-line bg-panel text-right 2xl:sticky 2xl:right-0 2xl:z-10">
                         风控联动
                       </th>
                     </tr>
@@ -321,7 +321,7 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
                               </MicroBar>
                             </td>
                             <td
-                              className="sticky right-0 z-10 border-l border-line whitespace-nowrap bg-panel text-right group-hover:bg-raised"
+                              className="border-l border-line whitespace-nowrap bg-panel text-right group-hover:bg-raised 2xl:sticky 2xl:right-0 2xl:z-10"
                               onClick={(e) => e.stopPropagation()}
                             >
                               <div className="inline-flex items-center justify-end gap-1">

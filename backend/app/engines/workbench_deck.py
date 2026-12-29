@@ -254,12 +254,12 @@ async def _build_command_deck_core(
             "flat_count": breadth_res.get("flat_count"),
             "median_pct_chg": breadth_res.get("median_pct_chg"),
             "total_amount_yi": breadth_res.get("total_amount_yi"),
-            "limit_up_count": breadth_res.get("limit_up_count")
-            if breadth_res.get("limit_up_count") is not None
-            else sent_temp.get("limit_up_count"),
-            "limit_down_count": breadth_res.get("limit_down_count")
-            if breadth_res.get("limit_down_count") is not None
-            else sent_temp.get("limit_down_count"),
+            "limit_up_count": sent_temp.get("limit_up_count")
+            if sent_temp.get("limit_up_count") is not None
+            else breadth_res.get("limit_up_count"),
+            "limit_down_count": sent_temp.get("limit_down_count")
+            if sent_temp.get("limit_down_count") is not None
+            else breadth_res.get("limit_down_count"),
             "max_board": sent_temp.get("max_continuous_board")
             if sent_temp.get("max_continuous_board") is not None
             else sent_temp.get("max_board"),

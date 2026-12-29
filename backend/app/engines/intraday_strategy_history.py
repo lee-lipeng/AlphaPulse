@@ -415,6 +415,7 @@ class IntradayStrategyEngineHistoryMixin:
         dt: datetime,
         broken_pool: list[dict[str, Any]] | None = None,
         limit_down_pool: list[dict[str, Any]] | None = None,
+        stock_flow_map: dict[str, float] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """构建主线题材五维共振矩阵，并识别当日龙头封死的 Top 1~3 最强进攻主线。"""
         theme_lu: dict[str, list[dict[str, Any]]] = {}
@@ -445,16 +446,34 @@ class IntradayStrategyEngineHistoryMixin:
             if dt_base:
                 dt_by_theme[dt_base] = dt_by_theme.get(dt_base, 0) + 1
 
-        # 构建题材 -> 全部活跃成分股列表
+        # 构建题材 -> 全部活跃成分股列表（与 theme_lu 保持同一 normalize_theme_name 归一化口径）
         theme_members: dict[str, list[QuoteSnapshot]] = {}
+        seen_member: dict[str, set[str]] = {}
         for sym, q in eligible_quotes.items():
-            th_set: list[str] = list(concept_map.get(sym) or [])
-            ind = ind_map.get(sym)
-            if ind and ind not in th_set:
-                th_set.append(ind)
+            th_set: list[str] = []
+            for raw_t in (concept_map.get(sym) or []):
+                nt = normalize_theme_name(raw_t)
+                if nt and nt not in th_set:
+                    th_set.append(nt)
+            raw_ind = ind_map.get(sym)
+            if raw_ind:
+                n_ind = normalize_theme_name(raw_ind)
+                if n_ind and n_ind not in th_set:
+                    th_set.append(n_ind)
             for th in th_set:
                 if th in theme_lu:
-                    theme_members.setdefault(th, []).append(q)
+                    bucket_seen = seen_member.setdefault(th, set())
+                    if sym not in bucket_seen:
+                        bucket_seen.add(sym)
+                        theme_members.setdefault(th, []).append(q)
+        # 确保每个题材涨停池内标的也在成员集合中，防概念映射延迟导致 20cm 先锋/净流漏统计
+        for th, lu_items in theme_lu.items():
+            bucket_seen = seen_member.setdefault(th, set())
+            for item in lu_items:
+                sym = item["symbol"]
+                if sym not in bucket_seen and sym in eligible_quotes:
+                    bucket_seen.add(sym)
+                    theme_members.setdefault(th, []).append(eligible_quotes[sym])
 
         min_lu_required = 2 if dt.time() < time(9, 40) else 3
         matrix: list[dict[str, Any]] = []
@@ -511,6 +530,17 @@ class IntradayStrategyEngineHistoryMixin:
                     "name": p20.name,
                     "pct_chg": round(p20.pct_chg, 2),
                 }
+            elif normalize_symbol(leader_sym).board in (MarketBoard.CHINEXT, MarketBoard.STAR):
+                # 当该题材唯一/最强 20cm 标的本身即空间龙头时（如奇安信-U 20cm涨停），直接展示为 20cm 先锋避免显示「—」
+                lq_20 = eligible_quotes.get(leader_sym)
+                pioneer_20cm = {
+                    "symbol": leader_sym,
+                    "name": str(front_leader.get("name") or (lq_20.name if lq_20 else leader_sym)),
+                    "pct_chg": round(
+                        float(lq_20.pct_chg if lq_20 is not None else (front_leader.get("pct_chg") or 20.0)),
+                        2,
+                    ),
+                }
 
             cap_core = None
             cands_cap = [
@@ -532,6 +562,12 @@ class IntradayStrategyEngineHistoryMixin:
                 }
 
             net_flow = sector_flow_map.get(th, 0.0)
+            if net_flow == 0.0 and stock_flow_map:
+                # 细分概念缺少独立板块净流时，按该题材真实成分股主力净流加总（严禁虚构）
+                mem_syms = {q.symbol for q in members} | {it["symbol"] for it in lu_items}
+                agg_flow = sum(stock_flow_map[s] for s in mem_syms if s in stock_flow_map)
+                if agg_flow != 0.0:
+                    net_flow = round(agg_flow, 2)
             # DATA-FIX-07：对数平滑热度曲线（上限 98.0），拉开主线梯度，彻底消除 Top8 全部封顶 100 的饱和失真
             raw_heat = (
                 22.0 * math.log1p(len(lu_items))

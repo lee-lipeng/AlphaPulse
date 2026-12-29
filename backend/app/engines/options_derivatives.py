@@ -230,22 +230,29 @@ class OptionsDerivativesEngine(
             return []
 
     async def _fetch_qvix_map(self) -> dict[str, list[dict[str, Any]]]:
-        """抓取 optbbs 全品种日线 QVIX 波动率指数（SWR 单飞 + 长效缓存，杜绝 3.3s 重复阻塞）。"""
+        """抓取 optbbs 全品种日线 QVIX 波动率指数（SWR 单飞 + 失败冷却，杜绝重复阻塞衍生品融合）。"""
+        empty_map: dict[str, list[dict[str, Any]]] = {k: [] for k in ETF_OPTION_UNDERLYINGS}
+        if await self._cache.get("options:qvix_fail_cooldown"):
+            stale = await self._cache.get_stale("options:qvix_map_v1")
+            return stale if isinstance(stale, dict) else empty_map
         ttl = 1800.0 if trading_calendar.is_market_live() else 7200.0
-        return await self._cache.get_or_swr(
+        res = await self._cache.get_or_swr(
             "options:qvix_map_v1",
             self._fetch_qvix_map_core,
             ttl_seconds=ttl,
             stale_ttl_seconds=86400.0,
             validator=lambda d: isinstance(d, dict) and any(bool(v) for v in d.values()),
         )
+        if not (isinstance(res, dict) and any(bool(v) for v in res.values())):
+            await self._cache.set("options:qvix_fail_cooldown", True, ttl_seconds=120.0)
+        return res
 
     async def _fetch_qvix_map_core(self) -> dict[str, list[dict[str, Any]]]:
         result: dict[str, list[dict[str, Any]]] = {k: [] for k in ETF_OPTION_UNDERLYINGS}
         try:
             resp = await self._client.get(
                 "http://1.optbbs.com/d/csv/d/k.csv",
-                timeout=httpx.Timeout(3.5, connect=1.8),
+                timeout=httpx.Timeout(2.2, connect=1.2),
             )
             if resp.status_code != 200:
                 return result

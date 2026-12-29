@@ -215,10 +215,43 @@ class IntradayStrategyEngineOverviewMixin:
         reg_by_sym: dict[str, dict[str, Any]] = {
             r["symbol"]: r for r in (sent_pack.get("regulatory_watch") or [])
         }
-        sector_flow_map: dict[str, float] = {
-            normalize_theme_name(str(s.get("theme") or "")): float(s.get("main_net_inflow") or 0.0)
-            for s in (anom.get("sector_flows") or [])
-        }
+        # 融合「短线板块双口径概念+行业资金流缓存」与「盘中异动资金流」，避免细分概念题材主力净流落空
+        sector_flow_map: dict[str, float] = {}
+        stock_flow_map: dict[str, float] = {}
+        dual_cached = (
+            await self._cache.get("linkage:dual_sector_flows")
+            or await self._cache.get("linkage:dual_sector_flows:em_sticky")
+        )
+        if isinstance(dual_cached, tuple) and len(dual_cached) >= 2:
+            for ds in (dual_cached[0] or []):
+                k = normalize_theme_name(str(ds.get("theme") or ""))
+                val = float(ds.get("main_net_inflow") or 0.0)
+                if k and val != 0.0 and k not in sector_flow_map:
+                    sector_flow_map[k] = val
+            if isinstance(dual_cached[1], dict):
+                for sym_k, sf_obj in dual_cached[1].items():
+                    v = float((sf_obj or {}).get("main_net_inflow") or 0.0)
+                    if v != 0.0:
+                        stock_flow_map[str(sym_k)] = v
+        for s in (anom.get("sector_flows") or []):
+            k = normalize_theme_name(str(s.get("theme") or ""))
+            val = float(s.get("main_net_inflow") or 0.0)
+            if k and (val != 0.0 or k not in sector_flow_map):
+                sector_flow_map[k] = val
+        for bucket_key in ("inflow_top", "outflow_top", "divergences"):
+            for item in (anom.get(bucket_key) or []):
+                sym_k = str(item.get("symbol") or "")
+                val = float(item.get("main_net_inflow") or 0.0)
+                if sym_k and val != 0.0 and sym_k not in stock_flow_map:
+                    stock_flow_map[sym_k] = val
+        # 补充热缓存的完整全市场个股主力净流（如已抓取），用于细分概念成分股聚合真实主力净流
+        raw_cap_bundle = await self._cache.get("short_term:real_capital_flows")
+        if isinstance(raw_cap_bundle, tuple) and len(raw_cap_bundle) >= 3:
+            for item in (*(raw_cap_bundle[1] or []), *(raw_cap_bundle[2] or [])):
+                sym_k = str(item.get("symbol") or "")
+                val = float(item.get("main_net_inflow") or 0.0)
+                if sym_k and val != 0.0 and sym_k not in stock_flow_map:
+                    stock_flow_map[sym_k] = val
 
         # 统一批量准备高频候选日线上下文（单次 DuckDB 窗口查询，绝不循环逐票拉外网）
         pre_cand_syms = _daily_context_symbols(
@@ -240,6 +273,7 @@ class IntradayStrategyEngineOverviewMixin:
             concept_map=concept_map,
             daily_ctx=daily_ctx,
             sector_flow_map=sector_flow_map,
+            stock_flow_map=stock_flow_map,
             dt=dt,
         )
 

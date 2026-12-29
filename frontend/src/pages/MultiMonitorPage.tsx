@@ -184,7 +184,11 @@ export function MultiMonitorPage() {
               (q?.name && q.name !== slot.symbol ? q.name : "") ||
               slot.name ||
               slot.symbol;
-            const livePrice = q?.price ?? pos?.market_price ?? 0;
+            const livePrice =
+              q?.price ??
+              (curve?.price != null && curve.price > 0 ? curve.price : undefined) ??
+              pos?.market_price ??
+              0;
             const livePct = q?.pct_chg ?? curve?.pct_chg ?? null;
             const pctCls = trendClass(livePct);
             const bid1 = q?.bids?.[0];

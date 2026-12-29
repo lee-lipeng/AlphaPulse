@@ -34,6 +34,7 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
   const capitalEditedRef = useRef(false);
   const sizerEditedRef = useRef(false);
   const lastHydratedSymbolRef = useRef<string>("");
+  const lastHydratedPlanSymbolRef = useRef<string>("");
 
   const [alertAbove, setAlertAbove] = useState("");
   const [alertBelow, setAlertBelow] = useState("");
@@ -153,22 +154,33 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
     return () => window.clearTimeout(timer);
   }, [currentSymbol, sizerEntry, sizerStop, sizerTarget]);
 
-  // 新标的首次加载完成后：记录最近访问、回填以损定仓默认参数，15s 轮询不重复覆写
+  // 新标的首次加载完成后：记录最近访问、回填以损定仓默认参数；当 tradePlan 随后返回时若用户尚未手改则自动对齐止损/目标位，杜绝盈亏比前后矛盾
   useEffect(() => {
     if (!data || klineQuery.isPlaceholderData) return;
-    if (lastHydratedSymbolRef.current === data.symbol) return;
-    lastHydratedSymbolRef.current = data.symbol;
-    recordSecurity({ symbol: data.symbol, name: data.name, board: data.board });
-    if (sizerEditedRef.current) return;
+    const isNewSym = lastHydratedSymbolRef.current !== data.symbol;
+    const matchedPlan =
+      tradePlanQuery.data && tradePlanQuery.data.symbol === data.symbol
+        ? tradePlanQuery.data
+        : null;
+    const needsPlanSync =
+      Boolean(matchedPlan) &&
+      lastHydratedPlanSymbolRef.current !== data.symbol &&
+      !sizerEditedRef.current;
 
-    const px =
+    if (isNewSym) {
+      lastHydratedSymbolRef.current = data.symbol;
+      lastHydratedPlanSymbolRef.current = "";
+      recordSecurity({ symbol: data.symbol, name: data.name, board: data.board });
+    }
+    if ((!isNewSym && !needsPlanSync) || sizerEditedRef.current) return;
+
+    const klinePx =
       data.quote?.price || (data.bars.length > 0 ? data.bars[data.bars.length - 1].close : 0);
+    // 与「买卖价位参考」使用同一快照的 current_price/止损/目标位，杜绝盘中跳价造成 0.01 盈亏比偏差
+    const px =
+      matchedPlan && matchedPlan.current_price > 0 ? matchedPlan.current_price : klinePx;
     if (px > 0) {
       const digits = priceDigitsOf(data.symbol, data.board);
-      const matchedPlan =
-        tradePlanQuery.data && tradePlanQuery.data.symbol === data.symbol
-          ? tradePlanQuery.data
-          : null;
       const atrArr = data.indicators.atr14 || [];
       const lastAtr = atrArr.length > 0 ? atrArr[atrArr.length - 1] : null;
       const autoStop =
@@ -183,6 +195,9 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
           : data.levels?.resistance_60d && data.levels.resistance_60d > px * 1.03
             ? data.levels.resistance_60d
             : px * 1.12;
+      if (matchedPlan) {
+        lastHydratedPlanSymbolRef.current = data.symbol;
+      }
       setSizerEntry(px.toFixed(digits));
       setSizerStop(autoStop.toFixed(digits));
       setSizerTarget(autoTarget.toFixed(digits));

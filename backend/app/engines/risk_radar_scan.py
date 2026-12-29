@@ -486,7 +486,11 @@ class RiskRadarEngineScanMixin:
         return await self.get_portfolio_overview()
 
     async def get_portfolio_overview(
-        self, sentiment_score: float | None = None, sentiment_stage: str = ""
+        self,
+        sentiment_score: float | None = None,
+        sentiment_stage: str = "",
+        gate_cap_pct: float | None = None,
+        gate_mode: str = "",
     ) -> dict[str, Any]:
         """获取本地模拟持仓实时盈亏、行业暴露集中度与止损/情绪纪律体检（OPT-18）。"""
         total_capital = await self.get_total_capital()
@@ -591,7 +595,7 @@ class RiskRadarEngineScanMixin:
         total_pnl = round(total_mv - total_cost, 2)
         total_pnl_pct = round(total_pnl / total_capital * 100.0, 2) if total_capital > 0 else 0.0
 
-        # 情绪周期仓位上限对齐检测
+        # 情绪周期与大盘红绿灯总闸门仓位上限联动封顶（总闸门为硬风控天花板）
         if sentiment_score is not None:
             if sentiment_score < 30:
                 regime_cap = 20.0
@@ -604,8 +608,23 @@ class RiskRadarEngineScanMixin:
         else:
             regime_cap = 70.0
 
+        capped_by_gate = False
+        if gate_cap_pct is not None:
+            g_cap = max(0.0, min(100.0, float(gate_cap_pct)))
+            if g_cap < regime_cap:
+                regime_cap = g_cap
+                capped_by_gate = True
+
         if exposure_pct > regime_cap + 5.0:
-            stage_label = sentiment_stage or "当前大盘情绪"
+            if capped_by_gate:
+                gate_cn = {
+                    "DEFENSIVE_FREEZE": "退潮防守局总闸门",
+                    "STRUCTURAL_DIVERGENCE": "结构分歧局总闸门",
+                    "OFFENSIVE": "主升进攻局总闸门",
+                }.get(gate_mode, "大盘红绿灯总闸门")
+                stage_label = gate_cn
+            else:
+                stage_label = sentiment_stage or "当前大盘情绪"
             discipline_warnings.append(
                 f"逆周期重仓警示：实持仓位 {exposure_pct:.1f}% 超出【{stage_label}】建议风控上限（{regime_cap:.0f}%）"
             )

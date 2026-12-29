@@ -175,12 +175,36 @@ const FALLBACK_TOKENS: ChartTokens = {
   fontSans: "Inter, PingFang SC, Microsoft YaHei, sans-serif",
 };
 
+/**
+ * 将现代 CSS Color 4 空格/斜杠写法（如 `rgb(255 255 255 / 0.135)`）归一化为逗号分隔 `rgba(...)`，
+ * 兼容 lightweight-charts 等不支持斜杠语法的 Canvas 颜色解析器。
+ */
+export function normalizeCanvasColor(raw: string): string {
+  const clean = raw.trim();
+  const slashMatch = clean.match(
+    /^rgba?\(\s*(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s*(?:\/\s*(\d+(?:\.\d+)?)(%?)\s*)?\)$/i
+  );
+  if (!slashMatch) return clean;
+  const r = Math.round(Number(slashMatch[1]));
+  const g = Math.round(Number(slashMatch[2]));
+  const b = Math.round(Number(slashMatch[3]));
+  if (slashMatch[4] === undefined) {
+    return `rgb(${r}, ${g}, ${b})`;
+  }
+  const rawAlpha = Number(slashMatch[4]);
+  const alpha = slashMatch[5] === "%" ? rawAlpha / 100 : rawAlpha;
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(alpha) ? alpha : 1));
+  return `rgba(${r}, ${g}, ${b}, ${Number(clamped.toFixed(4))})`;
+}
+
 export function getChartTokens(): ChartTokens {
   if (typeof window === "undefined") return FALLBACK_TOKENS;
   const root = document.documentElement;
   const isLight = root.dataset.theme === "daylight-ivory";
   const s = window.getComputedStyle(root);
-  const pick = (name: string, fb: string) => s.getPropertyValue(name).trim() || fb;
+  const pick = (name: string, fb: string) =>
+    normalizeCanvasColor(s.getPropertyValue(name).trim() || fb);
+  const pickRaw = (name: string, fb: string) => s.getPropertyValue(name).trim() || fb;
   return {
     isLight,
     canvas: pick("--color-canvas", FALLBACK_TOKENS.canvas),
@@ -200,7 +224,7 @@ export function getChartTokens(): ChartTokens {
     danger: pick("--color-danger", FALLBACK_TOKENS.danger),
     up: pick("--color-up", FALLBACK_TOKENS.up),
     down: pick("--color-down", FALLBACK_TOKENS.down),
-    fontMono: pick("--font-mono", FALLBACK_TOKENS.fontMono),
-    fontSans: pick("--font-sans", FALLBACK_TOKENS.fontSans),
+    fontMono: pickRaw("--font-mono", FALLBACK_TOKENS.fontMono),
+    fontSans: pickRaw("--font-sans", FALLBACK_TOKENS.fontSans),
   };
 }
