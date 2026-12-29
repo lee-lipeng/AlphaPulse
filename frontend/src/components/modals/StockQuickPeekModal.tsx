@@ -121,7 +121,7 @@ export function StockQuickPeekModal() {
         await api.addWatchlist({
           symbol,
           name: displayName,
-          group_name: "核心观察",
+          group_name: "自选股",
         });
         await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
         toast.ok(`已将 ${displayName} (${symbol}) 加入自选`);
@@ -377,7 +377,7 @@ export function StockQuickPeekModal() {
               size="sm"
               loading={addingWatch}
               onClick={() => void handleToggleWatchlist()}
-              title={existingWatchItem ? `当前分组：${existingWatchItem.group_name}（点击移出自选）` : "加入核心观察自选组"}
+              title={existingWatchItem ? `当前分组：${existingWatchItem.group_name}（点击移出自选）` : "加入「自选股」分组"}
             >
               <Star
                 className={`h-3 w-3 ${existingWatchItem ? "fill-accent text-accent" : "text-accent"}`}

@@ -65,6 +65,13 @@ class IntradayStrategyEngineHistoryMixin:
 
         timeline: list[dict[str, Any]] = []
         for r in rows:
+            # 过滤旧版未加窗口校验前落库的越窗 STRAT-03 记录，保证回放口径与 09:50–14:00 窗口严格一致
+            if (
+                r.strategy_id == "strat_03_vwap_pullback"
+                and r.triggered_at
+                and (r.triggered_at < "09:50:00" or r.triggered_at > "14:00:59")
+            ):
+                continue
             q = quote_map.get(r.symbol)
             trig_px = float(r.trigger_price or 0.0)
             lake_hit = lake_close_by_sym.get(r.symbol)

@@ -63,6 +63,8 @@ class Strat04FirstYinRebound(BaseIntradayStrategy):
                 continue
 
             stop_px = round(min(m.vwap, d["ma10"]), 2)
+            if q.price > 0 and stop_px >= q.price:
+                stop_px = round(q.price * 0.985, 2)
             conf = 76.0 + min(22.0, m.ret_3m * 3.0 + m.vol_burst_3m * 3.5 + hist_boards * 2.0)
             if m.dist_vwap_pct > max_dist_vwap_pct:
                 observe_candidate(samples, q, m, ind_map.get(q.symbol, ""), conf)

@@ -281,8 +281,21 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
                               <div className="text-2xs text-faint">均 {formatPrice(sig.vwap, digits)}</div>
                             </td>
                             <td className="num whitespace-nowrap text-right">
-                              <div className={trendClass(sig.ret_3m)}>{formatPct(sig.ret_3m)}</div>
-                              <div className="text-2xs text-faint">{sig.vol_burst_3m.toFixed(1)}x 量</div>
+                              {data?.replay_mode && sig.ret_3m === 0 && sig.vol_burst_3m <= 0 ? (
+                                <span
+                                  className="text-faint"
+                                  title="盘后历史回放不保留盘中实时 3 分钟脉冲涨速与量比"
+                                >
+                                  —
+                                </span>
+                              ) : (
+                                <>
+                                  <div className={trendClass(sig.ret_3m)}>{formatPct(sig.ret_3m)}</div>
+                                  <div className="text-2xs text-faint">
+                                    {sig.vol_burst_3m > 0 ? `${sig.vol_burst_3m.toFixed(1)}x 量` : "—"}
+                                  </div>
+                                </>
+                              )}
                             </td>
                             <td className="num whitespace-nowrap text-right">
                               <div className="text-fg">

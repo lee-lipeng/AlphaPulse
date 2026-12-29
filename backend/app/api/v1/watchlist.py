@@ -6,7 +6,7 @@ import base64
 import csv
 import io
 import re
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse
@@ -27,7 +27,13 @@ from app.engines.short_term import UNIVERSE_NAME_MAP
 from app.schemas import watchlist as responses
 from app.storage.db import to_pinyin_abbr
 from app.storage.models import Security, WatchlistItem
-from app.tools.facade import query_watchlist
+from app.tools.facade import (
+    DEFAULT_WATCHLIST_GROUP,
+    compose_watchlist_groups,
+    load_custom_watchlist_groups,
+    query_watchlist,
+    save_custom_watchlist_groups,
+)
 
 _ETF_NAME_MAP: dict[str, str] = {sym: name for sym, name, _ in MAINSTREAM_ETFS}
 
@@ -39,10 +45,189 @@ class WatchlistAddRequest(BaseModel):
 
     symbol: str = Field(..., description="证券代码（支持 600519 / sh600519 / 600519.SH）")
     name: str = ""
-    group_name: str = "核心观察"
+    group_name: str = DEFAULT_WATCHLIST_GROUP
     note: str = ""
     alert_above: float | None = None
     alert_below: float | None = None
+
+
+class WatchlistGroupCreateRequest(BaseModel):
+    """创建自定义静态自选分组请求体。"""
+
+    name: str = Field(..., min_length=1, max_length=24, description="新分组名称")
+
+
+class WatchlistGroupRenameRequest(BaseModel):
+    """重命名自定义静态自选分组请求体。"""
+
+    new_name: str = Field(..., min_length=1, max_length=24, description="重命名后的分组名称")
+
+
+async def _ensure_custom_group_persisted(sess: Any, group_name: str) -> None:
+    clean = group_name.strip()[:24]
+    if not clean or clean in (DEFAULT_WATCHLIST_GROUP, "ALL", "全部"):
+        return
+    existing = await load_custom_watchlist_groups(sess)
+    if clean not in existing:
+        await save_custom_watchlist_groups(sess, [*existing, clean])
+
+
+async def _all_watchlist_groups(sess: Any) -> list[str]:
+    custom_groups = await load_custom_watchlist_groups(sess)
+    item_groups = [
+        str(g)
+        for g in (await sess.execute(select(WatchlistItem.group_name).distinct())).scalars().all()
+        if g
+    ]
+    return compose_watchlist_groups(custom_groups, item_groups)
+
+
+@router.get("/groups", response_model=responses.WatchlistGroupsResponse, response_model_exclude_unset=True)
+async def list_watchlist_groups() -> dict[str, Any]:
+    """获取当前全部静态自选分组列表（始终以默认「自选股」打头）。"""
+    c = get_container()
+    async with c.db.read_session() as sess:
+        groups = await _all_watchlist_groups(sess)
+    return {"default_group": DEFAULT_WATCHLIST_GROUP, "groups": groups}
+
+
+@router.post("/groups", response_model=responses.CreateWatchlistGroupResponse, response_model_exclude_unset=True)
+async def create_watchlist_group(req: WatchlistGroupCreateRequest) -> dict[str, Any]:
+    """新建自定义静态自选分组（允许空分组持久化保存）。"""
+    clean = req.name.strip()[:24]
+    if not clean or clean in ("ALL", "全部"):
+        raise HTTPException(status_code=400, detail="分组名称不能为空或使用保留词「全部」")
+    if clean == DEFAULT_WATCHLIST_GROUP:
+        raise HTTPException(status_code=409, detail=f"默认分组「{DEFAULT_WATCHLIST_GROUP}」已存在")
+
+    c = get_container()
+    async with c.db.session() as sess:
+        all_groups = await _all_watchlist_groups(sess)
+        if clean in all_groups:
+            raise HTTPException(status_code=409, detail=f"分组「{clean}」已存在")
+        custom_groups = await load_custom_watchlist_groups(sess)
+        await save_custom_watchlist_groups(sess, [*custom_groups, clean])
+        groups = await _all_watchlist_groups(sess)
+    return {"created": True, "name": clean, "groups": groups}
+
+
+@router.patch(
+    "/groups/{group_name}",
+    response_model=responses.RenameWatchlistGroupResponse,
+    response_model_exclude_unset=True,
+)
+async def rename_watchlist_group(group_name: str, req: WatchlistGroupRenameRequest) -> dict[str, Any]:
+    """重命名自定义静态自选分组，并同步更新组内标的归属。"""
+    old_clean = group_name.strip()
+    new_clean = req.new_name.strip()[:24]
+    if old_clean == DEFAULT_WATCHLIST_GROUP:
+        raise HTTPException(status_code=400, detail=f"默认分组「{DEFAULT_WATCHLIST_GROUP}」不可重命名")
+    if not new_clean or new_clean in ("ALL", "全部"):
+        raise HTTPException(status_code=400, detail="新分组名称不能为空或使用保留词「全部」")
+    if new_clean == old_clean:
+        c = get_container()
+        async with c.db.read_session() as sess:
+            groups = await _all_watchlist_groups(sess)
+        return {"renamed": True, "old_name": old_clean, "new_name": new_clean, "groups": groups}
+
+    c = get_container()
+    async with c.db.session() as sess:
+        all_groups = await _all_watchlist_groups(sess)
+        if old_clean not in all_groups:
+            raise HTTPException(status_code=404, detail=f"未找到分组「{old_clean}」")
+        if new_clean in all_groups:
+            raise HTTPException(status_code=409, detail=f"分组「{new_clean}」已存在")
+
+        existing_target_syms = {
+            str(s)
+            for s in (
+                await sess.execute(
+                    select(WatchlistItem.symbol).where(WatchlistItem.group_name == new_clean)
+                )
+            ).scalars().all()
+        }
+        old_rows = (
+            await sess.execute(select(WatchlistItem).where(WatchlistItem.group_name == old_clean))
+        ).scalars().all()
+        for row in old_rows:
+            if row.symbol in existing_target_syms:
+                await sess.execute(delete(WatchlistItem).where(WatchlistItem.id == row.id))
+            else:
+                row.group_name = new_clean
+                existing_target_syms.add(row.symbol)
+
+        custom_groups = await load_custom_watchlist_groups(sess)
+        updated_custom = [new_clean if g == old_clean else g for g in custom_groups]
+        if new_clean not in updated_custom and new_clean != DEFAULT_WATCHLIST_GROUP:
+            updated_custom.append(new_clean)
+        await save_custom_watchlist_groups(sess, updated_custom)
+        groups = await _all_watchlist_groups(sess)
+    return {"renamed": True, "old_name": old_clean, "new_name": new_clean, "groups": groups}
+
+
+@router.delete(
+    "/groups/{group_name}",
+    response_model=responses.DeleteWatchlistGroupResponse,
+    response_model_exclude_unset=True,
+)
+async def delete_watchlist_group(
+    group_name: str,
+    mode: Literal["move_to_default", "delete_items"] = Query(
+        default="move_to_default",
+        description="删除分组时组内标的的处理方式：move_to_default(默认，归入自选股) / delete_items(一并移除)",
+    ),
+) -> dict[str, Any]:
+    """删除自定义静态自选分组（禁止删除默认「自选股」分组）。"""
+    target = group_name.strip()
+    if not target or target == DEFAULT_WATCHLIST_GROUP:
+        raise HTTPException(status_code=400, detail=f"默认分组「{DEFAULT_WATCHLIST_GROUP}」不可删除")
+
+    c = get_container()
+    moved_count = 0
+    deleted_items_count = 0
+    async with c.db.session() as sess:
+        all_groups = await _all_watchlist_groups(sess)
+        if target not in all_groups:
+            raise HTTPException(status_code=404, detail=f"未找到分组「{target}」")
+
+        rows = (
+            await sess.execute(select(WatchlistItem).where(WatchlistItem.group_name == target))
+        ).scalars().all()
+        if mode == "delete_items":
+            if rows:
+                res = await sess.execute(delete(WatchlistItem).where(WatchlistItem.group_name == target))
+                deleted_items_count = int(res.rowcount or 0)
+        else:
+            default_syms = {
+                str(s)
+                for s in (
+                    await sess.execute(
+                        select(WatchlistItem.symbol).where(
+                            WatchlistItem.group_name == DEFAULT_WATCHLIST_GROUP
+                        )
+                    )
+                ).scalars().all()
+            }
+            for row in rows:
+                if row.symbol in default_syms:
+                    await sess.execute(delete(WatchlistItem).where(WatchlistItem.id == row.id))
+                    deleted_items_count += 1
+                else:
+                    row.group_name = DEFAULT_WATCHLIST_GROUP
+                    default_syms.add(row.symbol)
+                    moved_count += 1
+
+        custom_groups = await load_custom_watchlist_groups(sess)
+        await save_custom_watchlist_groups(sess, [g for g in custom_groups if g != target])
+        groups = await _all_watchlist_groups(sess)
+
+    return {
+        "deleted": True,
+        "group_name": target,
+        "moved_count": moved_count,
+        "deleted_items_count": deleted_items_count,
+        "groups": groups,
+    }
 
 
 @router.get("", response_model=responses.ListWatchlistResponse, response_model_exclude_unset=True)
@@ -60,7 +245,7 @@ async def add_watchlist_item(req: WatchlistAddRequest) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    clean_group = req.group_name.strip() or "核心观察"
+    clean_group = req.group_name.strip() or DEFAULT_WATCHLIST_GROUP
     sec_name = req.name.strip()
     async with c.db.read_session() as sess:
         exists = await sess.scalar(
@@ -137,6 +322,7 @@ async def add_watchlist_item(req: WatchlistAddRequest) -> dict[str, Any]:
             alert_below=req.alert_below,
         )
         sess.add(item)
+        await _ensure_custom_group_persisted(sess, clean_group)
         await sess.flush()
         return {"id": item.id, "symbol": item.symbol, "name": item.name, "group_name": item.group_name}
 
@@ -266,7 +452,7 @@ async def update_watchlist_item(item_id: int, req: WatchlistItemPatch) -> dict[s
         if item is None:
             raise HTTPException(status_code=404, detail="未找到该自选记录")
         if req.group_name is not None:
-            new_grp = req.group_name.strip() or "核心观察"
+            new_grp = req.group_name.strip() or DEFAULT_WATCHLIST_GROUP
             if new_grp != item.group_name:
                 dup = await sess.scalar(
                     select(WatchlistItem).where(
@@ -278,6 +464,7 @@ async def update_watchlist_item(item_id: int, req: WatchlistItemPatch) -> dict[s
                 if dup is not None:
                     raise HTTPException(status_code=409, detail=f"{item.symbol} 已在分组 [{new_grp}] 中")
                 item.group_name = new_grp
+                await _ensure_custom_group_persisted(sess, new_grp)
         if req.note is not None:
             item.note = req.note.strip()[:255]
         if req.sort_order is not None:
@@ -326,7 +513,7 @@ class WatchlistImportRequest(BaseModel):
 
     raw_text: str | None = Field(default=None, description="待导入文本内容")
     content_base64: str | None = Field(default=None, description="上传文件 Base64 内容")
-    group_name: str = Field(default="导入自选", max_length=32)
+    group_name: str = Field(default=DEFAULT_WATCHLIST_GROUP, max_length=32)
 
 
 def parse_watchlist_import_text(raw_text: str) -> list[str]:
@@ -432,12 +619,13 @@ async def import_watchlist_batch(req: WatchlistImportRequest) -> dict[str, Any]:
     if not symbols:
         raise HTTPException(status_code=400, detail="未能从导入内容中识别出有效 A 股/ETF/可转债代码")
 
-    group_name = req.group_name.strip() or "导入自选"
+    group_name = req.group_name.strip() or DEFAULT_WATCHLIST_GROUP
     c = get_container()
     added: list[dict[str, str]] = []
     skipped = 0
 
     async with c.db.session() as sess:
+        await _ensure_custom_group_persisted(sess, group_name)
         existing_syms = set(
             (
                 await sess.execute(

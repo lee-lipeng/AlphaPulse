@@ -36,18 +36,28 @@ class TradeAdvisorEngineExitMixin:
         trailing_trigger_pct: float = 15.0,
         atr_stop_multiplier: float = 2.0,
         trailing_drawdown_pct: float = 5.0,
+        default_stop_loss_pct: float = -6.0,
+        as_of_date: str | None = None,
     ) -> dict[str, Any]:
-        """单只持仓四维卖点与移动止盈锁确定性评估（纯函数，便于单测全覆盖）。"""
+        """单只持仓四维卖点、初始硬止损建议与移动止盈锁确定性评估（纯函数，便于单测全覆盖）。"""
         sym = pos["symbol"]
         board = normalize_symbol(sym).board
         digits = 3 if board == MarketBoard.ETF else 2
         avg_cost = float(pos.get("avg_cost") or 0.0)
         mkt_px = float(quote.price) if (quote and quote.price > 0) else float(pos.get("market_price") or avg_cost)
         pnl_pct = round((mkt_px / avg_cost - 1.0) * 100.0, 2) if avg_cost > 0 else 0.0
-        opened_at = str(pos.get("opened_at") or "")
+        opened_at = str(pos.get("opened_at") or "").strip()[:10]
 
-        # 从历史日线提取建仓以来最高价、MA5、BIAS5 与 ATR14
-        peak_px = max(avg_cost, mkt_px, float(quote.high) if (quote and quote.high > 0) else mkt_px)
+        # 确定评估基准日，用于严格区分建仓当日与建仓次日，杜绝建仓当日买入前盘中高点的前视偏差
+        ref_today = (as_of_date or "").strip()[:10]
+        if not ref_today and quote is not None and getattr(quote, "updated_at", None) is not None:
+            try:
+                ref_today = quote.updated_at.strftime("%Y-%m-%d")
+            except Exception:  # noqa: BLE001
+                ref_today = ""
+
+        # 建仓以来峰值基线：默认仅锚定成本与现价，避免无建仓时间精确到分钟时误把买前高点当浮盈
+        peak_px = max(avg_cost, mkt_px)
         atr14 = mkt_px * 0.03 if mkt_px > 0 else 0.1
         bias5 = 0.0
         ma5 = mkt_px
@@ -58,6 +68,10 @@ class TradeAdvisorEngineExitMixin:
             closes = np.asarray([float(r["close"]) for r in rows], dtype=np.float64)
             highs = np.asarray([float(r["high"]) for r in rows], dtype=np.float64)
             lows = np.asarray([float(r["low"]) for r in rows], dtype=np.float64)
+            if not ref_today:
+                last_td = str(rows[-1].get("trade_date") or "").strip()[:10]
+                if last_td:
+                    ref_today = last_td
             if len(closes) >= 5:
                 ma5 = float(np.mean(closes[-5:]))
                 if ma5 > 0:
@@ -66,10 +80,23 @@ class TradeAdvisorEngineExitMixin:
                 atr_arr = TechnicalEngine._calc_atr(highs, lows, closes, min(14, len(closes) - 1))
                 if len(atr_arr) > 0 and not np.isnan(float(atr_arr[-1])):
                     atr14 = float(atr_arr[-1])
-            for r in rows:
-                td = str(r.get("trade_date") or "")[:10]
-                if not opened_at or td >= opened_at:
-                    peak_px = max(peak_px, float(r.get("high") or 0.0))
+            # 仅当存在明确建仓日时才回溯持仓期日线峰值：
+            # - 建仓次日及之后（td > opened_at）完整持有全天，计入 high；
+            # - 建仓当日（td == opened_at 且已收盘）仅参考 close，禁止使用当日盘中 high 防止低吸被早盘高点误判浮盈。
+            if opened_at:
+                for r in rows:
+                    td = str(r.get("trade_date") or "").strip()[:10]
+                    if not td or td < opened_at:
+                        continue
+                    if td > opened_at:
+                        peak_px = max(peak_px, float(r.get("high") or 0.0))
+                    elif not ref_today or td < ref_today:
+                        peak_px = max(peak_px, float(r.get("close") or 0.0))
+
+        # 实时 quote.high 仅在已过建仓日（或无日线样本的纯快照场景）才计入持仓峰值，防止当日低吸被早盘高点误触发
+        if quote and quote.high > 0:
+            if (opened_at and ref_today and ref_today > opened_at) or (not opened_at and df is None):
+                peak_px = max(peak_px, float(quote.high))
 
         if quote and quote.high > 0 and quote.low > 0 and quote.high > quote.low:
             body_top = max(quote.open if quote.open > 0 else mkt_px, mkt_px)
@@ -79,26 +106,40 @@ class TradeAdvisorEngineExitMixin:
 
         max_pnl_pct = round((peak_px / avg_cost - 1.0) * 100.0, 2) if avg_cost > 0 else pnl_pct
 
-        # 计算移动保本止盈锁 & ATR 追踪止盈线（ADVICE-02 规则 3，接入 PolicyRegistry 动态参数）
+        # 计算初始硬止损建议（严格低于成本线）以及移动保本止盈锁 / 追踪止盈线（ADVICE-02 规则 3）
         trail_trig_pct = float(trailing_trigger_pct)
         breakeven_trig_pct = max(4.0, round(trail_trig_pct * 0.47, 1))
         atr_mult_trail = float(atr_stop_multiplier)
+
+        suggested_stop_loss: float | None = None
+        if avg_cost > 0:
+            pct_floor = avg_cost * (1.0 + max(-10.0, min(-3.0, float(default_stop_loss_pct))) / 100.0)
+            atr_floor = avg_cost - atr_mult_trail * atr14
+            raw_init_stop = max(pct_floor, atr_floor)
+            raw_init_stop = min(raw_init_stop, avg_cost * 0.97)
+            if raw_init_stop > 0:
+                suggested_stop_loss = round(raw_init_stop, digits)
+
         breakeven_stop = round(avg_cost * 1.012, digits) if avg_cost > 0 else None
         trailing_stop: float | None = None
         stop_mode = "initial"
         stop_mode_label = "初始预设止损"
-        recommended_stop: float | None = pos.get("stop_loss")
+        user_stop = float(pos["stop_loss"]) if (pos.get("stop_loss") is not None and float(pos["stop_loss"]) > 0) else None
+        recommended_stop: float | None = user_stop
 
         if max_pnl_pct >= trail_trig_pct and avg_cost > 0:
             dd_stop = peak_px * (1.0 - max(2.0, float(trailing_drawdown_pct)) / 100.0)
             atr_stop = peak_px - atr_mult_trail * atr14
             trailing_stop = round(max(avg_cost * 1.012, atr_stop, dd_stop), digits)
-            recommended_stop = trailing_stop
+            recommended_stop = max(user_stop or 0.0, trailing_stop)
             stop_mode = "trailing_atr"
-            stop_mode_label = f"ATR移动追踪止盈（曾浮盈+{max_pnl_pct:.1f}%）"
+            if dd_stop >= atr_stop and dd_stop > avg_cost * 1.012:
+                stop_mode_label = f"高点回撤移动止盈（峰值 ¥{peak_px:.{digits}f}，曾浮盈+{max_pnl_pct:.1f}%）"
+            else:
+                stop_mode_label = f"ATR移动追踪止盈（峰值 ¥{peak_px:.{digits}f}，曾浮盈+{max_pnl_pct:.1f}%）"
         elif max_pnl_pct >= breakeven_trig_pct and breakeven_stop is not None:
             trailing_stop = breakeven_stop
-            recommended_stop = max(recommended_stop or 0.0, breakeven_stop)
+            recommended_stop = max(user_stop or 0.0, breakeven_stop)
             stop_mode = "breakeven_lock"
             stop_mode_label = f"移动保本微利锁（成本×1.012，曾浮盈+{max_pnl_pct:.1f}%）"
 
@@ -137,13 +178,15 @@ class TradeAdvisorEngineExitMixin:
             )
 
         # 维度 3：硬止损 / 移动保本 / 追踪止盈线触发
-        if recommended_stop is not None and mkt_px > 0 and mkt_px <= recommended_stop:
+        stop_breached = bool(recommended_stop is not None and mkt_px > 0 and mkt_px <= recommended_stop)
+        if stop_breached and recommended_stop is not None:
+            line_kind = "预设硬止损线" if stop_mode == "initial" else "动态止盈保护线"
             alerts.append(
                 {
                     "dimension": "trailing_stop_hit",
                     "priority": "P0",
                     "label": f"触及{stop_mode_label}",
-                    "detail": f"现价 ¥{mkt_px:.{digits}f} 已跌破动态保护线 ¥{recommended_stop:.{digits}f}，执行锁定利润/风控离场",
+                    "detail": f"现价 ¥{mkt_px:.{digits}f} 已跌破{line_kind} ¥{recommended_stop:.{digits}f}，执行锁定利润/风控离场",
                 }
             )
 
@@ -160,13 +203,13 @@ class TradeAdvisorEngineExitMixin:
                     "detail": f"BIAS5 达 +{bias5:.1f}%（≥+{bias_thresh:.0f}% 过热阈值）{extra}，建议高抛兑现 1/2 锁定利润，余仓沿 MA5(¥{ma5:.{digits}f}) 格局持有",
                 }
             )
-        elif stop_mode in ("breakeven_lock", "trailing_atr"):
+        elif stop_mode in ("breakeven_lock", "trailing_atr") and not stop_breached and recommended_stop is not None:
             alerts.append(
                 {
                     "dimension": "stop_raised",
                     "priority": "P2",
                     "label": f"已激活{stop_mode_label}",
-                    "detail": f"建议将止损保护上移至 ¥{recommended_stop:.{digits}f}，严防大幅浮盈坐过山车倒亏出局",
+                    "detail": f"建议将动态止盈保护上移至 ¥{recommended_stop:.{digits}f}，严防大幅浮盈坐过山车倒亏出局",
                 }
             )
 
@@ -184,6 +227,7 @@ class TradeAdvisorEngineExitMixin:
             "stop_mode": stop_mode,
             "stop_mode_label": stop_mode_label,
             "recommended_stop": recommended_stop,
+            "suggested_stop_loss": suggested_stop_loss,
             "priority": top_priority,
             "alerts": alerts,
         }

@@ -84,10 +84,12 @@ export function NewsCatalystPage() {
               >
                 <div className="text-xs text-faint">当前视图去重资讯</div>
                 <div className="num mt-1 flex items-baseline gap-2 whitespace-nowrap">
-                  <span className="text-lg font-semibold text-fg-strong">{stats.total} 条</span>
-                  {stats.matched != null && stats.matched !== stats.total && (
-                    <span className="text-2xs text-accent">命中 {stats.matched}</span>
-                  )}
+                  <span className="text-lg font-semibold text-fg-strong">
+                    {processedNews.totalDeduped} 条
+                  </span>
+                  <span className="text-2xs text-faint">
+                    原始 {stats.matched ?? stats.total}
+                  </span>
                 </div>
               </button>
 

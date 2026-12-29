@@ -261,7 +261,7 @@ export function useMultiMonitorState() {
   const watchGroups = useMemo(() => {
     const map = new Map<string, MonitorSlot[]>();
     for (const w of watchQuery.data?.items || []) {
-      const grp = w.group_name || "默认";
+      const grp = w.group_name || "自选股";
       const list = map.get(grp) || [];
       list.push({ symbol: w.symbol.toUpperCase(), name: w.name || w.symbol });
       map.set(grp, list);

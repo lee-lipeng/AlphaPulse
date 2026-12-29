@@ -85,7 +85,7 @@ export function renderPortfolioRisk(state: NonNullable<ReturnType<typeof useOver
                     四维卖点与移动保本止盈教练（Exit Coach）
                   </span>
                   <span className="text-2xs text-faint">
-                    +7% 激活保本微利锁 · +15% 激活 2×ATR 追踪止盈
+                    建仓次日起统计真实浮盈 · 达标自动激活保本微利锁 / 移动追踪止盈
                   </span>
                 </div>
                 <div className="grid grid-cols-1 gap-2 @[760px]/main:grid-cols-2">
@@ -261,7 +261,7 @@ export function renderPortfolioRisk(state: NonNullable<ReturnType<typeof useOver
                     <th className="text-right">成本 / 现价</th>
                     <th className="text-right">浮动盈亏</th>
                     <th className="text-right">仓位占比</th>
-                    <th className="text-right">预设止损位</th>
+                    <th className="text-right">止损 / 保护位</th>
                     <th className="w-16 text-right">操作</th>
                   </tr>
                 </thead>
@@ -348,17 +348,37 @@ export function renderPortfolioRisk(state: NonNullable<ReturnType<typeof useOver
                           ) : (
                             (() => {
                               const ec = portfolio.exit_coach?.find((x) => x.symbol === pos.symbol);
-                              const effStop = ec?.recommended_stop ?? pos.stop_loss;
-                              const isDynamic = ec && ec.stop_mode !== "initial";
-                              const canSyncCoach =
-                                isDynamic &&
-                                ec?.recommended_stop != null &&
-                                ec.recommended_stop !== pos.stop_loss;
+                              const isDynamic = Boolean(ec && ec.stop_mode !== "initial");
+                              const effStop = isDynamic
+                                ? (ec?.recommended_stop ?? pos.stop_loss)
+                                : pos.stop_loss;
+                              const suggestedInit =
+                                !isDynamic && pos.stop_loss == null
+                                  ? (ec?.suggested_stop_loss ?? null)
+                                  : null;
                               const effBreached = effStop != null && livePx > 0 && livePx <= effStop;
+                              const prefixLabel = isDynamic
+                                ? ec?.stop_mode === "trailing_atr"
+                                  ? "移盈"
+                                  : "保本"
+                                : "损";
+                              const syncTarget = isDynamic
+                                ? ec?.recommended_stop != null &&
+                                  ec.recommended_stop !== pos.stop_loss &&
+                                  livePx > 0 &&
+                                  ec.recommended_stop < livePx
+                                  ? ec.recommended_stop
+                                  : null
+                                : suggestedInit != null &&
+                                    livePx > 0 &&
+                                    suggestedInit < livePx &&
+                                    suggestedInit < pos.avg_cost
+                                  ? suggestedInit
+                                  : null;
                               return (
                                 <div className="space-y-0.5">
                                   <div>
-                                    {effStop ? (
+                                    {effStop != null ? (
                                       <span
                                         className={
                                           effBreached
@@ -367,16 +387,17 @@ export function renderPortfolioRisk(state: NonNullable<ReturnType<typeof useOver
                                               ? "font-medium text-accent"
                                               : "text-muted"
                                         }
-                                        title={ec?.stop_mode_label || "预设止损位"}
+                                        title={ec?.stop_mode_label || "预设硬止损位"}
                                       >
-                                        损 {effStop.toFixed(digits)}
-                                        {effBreached
-                                          ? " (破)"
-                                          : isDynamic
-                                            ? ec.stop_mode === "trailing_atr"
-                                              ? " (ATR)"
-                                              : " (保本)"
-                                            : ""}
+                                        {prefixLabel} {effStop.toFixed(digits)}
+                                        {effBreached ? " (破)" : ""}
+                                      </span>
+                                    ) : suggestedInit != null ? (
+                                      <span
+                                        className="text-faint"
+                                        title={`尚未设置硬止损；按当前风控模型建议成本线下硬止损 ¥${suggestedInit.toFixed(digits)}`}
+                                      >
+                                        未设 · 建议 {suggestedInit.toFixed(digits)}
                                       </span>
                                     ) : (
                                       <span className="text-faint">损 —</span>
@@ -392,27 +413,39 @@ export function renderPortfolioRisk(state: NonNullable<ReturnType<typeof useOver
                                       type="button"
                                       onClick={() => {
                                         setEditingPosSym(pos.symbol);
-                                        setEditPosStop(pos.stop_loss != null ? String(pos.stop_loss) : "");
-                                        setEditPosTarget(pos.target_price != null ? String(pos.target_price) : "");
+                                        setEditPosStop(
+                                          pos.stop_loss != null
+                                            ? String(pos.stop_loss)
+                                            : suggestedInit != null
+                                              ? String(suggestedInit)
+                                              : ""
+                                        );
+                                        setEditPosTarget(
+                                          pos.target_price != null ? String(pos.target_price) : ""
+                                        );
                                       }}
                                       className="rounded border border-line px-1 py-0.2 text-2xs text-muted hover:border-accent hover:text-accent"
                                     >
                                       改损/盈
                                     </button>
-                                    {canSyncCoach && ec?.recommended_stop != null && (
+                                    {syncTarget != null && (
                                       <button
                                         type="button"
                                         onClick={() =>
                                           void handlePatchPositionInline(
                                             pos.symbol,
-                                            ec.recommended_stop!,
+                                            syncTarget,
                                             pos.target_price ?? null
                                           )
                                         }
                                         className="rounded border border-accent/60 bg-accent-deep/60 px-1 py-0.2 text-2xs text-accent hover:bg-accent-deep"
-                                        title={`一键将止损同步为教练推荐位 ¥${ec.recommended_stop.toFixed(digits)}`}
+                                        title={
+                                          isDynamic
+                                            ? `一键将保护位同步为动态止盈位 ¥${syncTarget.toFixed(digits)}`
+                                            : `一键将硬止损设为建议位 ¥${syncTarget.toFixed(digits)}（低于成本线）`
+                                        }
                                       >
-                                        应用推荐
+                                        {isDynamic ? "应用移盈" : "应用建议"}
                                       </button>
                                     )}
                                   </div>

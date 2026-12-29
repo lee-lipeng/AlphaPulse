@@ -4,11 +4,12 @@
  * - 画廊卡片视图采用 Fey Atelier 玻璃微卡排布，完整支持 Space 极速预览、右键快捷菜单与一键复制代码。
  */
 
-import type { ChangeEvent, RefObject } from "react";
-import { Bell, BookmarkPlus, Check, Copy, LayoutGrid, LayoutList, Search, Trash2, Upload, X, Zap } from "lucide-react";
-import { QuickAlertPopover } from "../components/widgets/QuickAlertPopover";
+import { useState, type ChangeEvent, type RefObject } from "react";
+import { Bell, BookmarkPlus, Check, Copy, LayoutGrid, LayoutList, Plus, Search, Trash2, Upload, X, Zap } from "lucide-react";
+import { DEFAULT_WATCHLIST_GROUP, QuickAlertPopover } from "../components/widgets/QuickAlertPopover";
 import {
   Button,
+  ConfirmPopover,
   Input,
   Kbd,
   QuickSymActions,
@@ -36,6 +37,8 @@ export function WatchlistFilterBar({
   setWatchSearch,
   watchViewMode,
   setWatchViewMode,
+  onCreateGroup,
+  onDeleteGroup,
 }: {
   totalCount: number;
   watchGroups: Array<[string, number]>;
@@ -46,35 +49,156 @@ export function WatchlistFilterBar({
   setWatchSearch: (v: string) => void;
   watchViewMode: "table" | "gallery";
   setWatchViewMode: (m: "table" | "gallery") => void;
+  onCreateGroup?: (name: string) => Promise<void>;
+  onDeleteGroup?: (name: string) => Promise<void>;
 }) {
+  const [creatingGroup, setCreatingGroup] = useState(false);
+  const [newGroupName, setNewGroupName] = useState("");
+  const [submittingGroup, setSubmittingGroup] = useState(false);
+
+  const showAllTab = watchGroups.length > 1 || dynamicGroups.length > 0;
+
+  const submitCreateGroup = async () => {
+    const trimmed = newGroupName.trim();
+    if (!trimmed || !onCreateGroup || submittingGroup) return;
+    setSubmittingGroup(true);
+    try {
+      await onCreateGroup(trimmed);
+      setNewGroupName("");
+      setCreatingGroup(false);
+    } catch {
+      // 错误提示已在父级 toast 展示，保留输入框方便修正重提交
+    } finally {
+      setSubmittingGroup(false);
+    }
+  };
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-surface/40 px-3 py-1.5 text-2xs">
       <div className="flex flex-wrap items-center gap-1">
-        <button
-          type="button"
-          onClick={() => setWatchGroupFilter("ALL")}
-          className={`rounded-xs border px-2 py-0.5 transition-colors ${
-            watchGroupFilter === "ALL"
-              ? "border-accent bg-accent-deep font-medium text-accent-strong"
-              : "border-transparent text-muted hover:text-fg"
-          }`}
-        >
-          全部 ({totalCount})
-        </button>
-        {watchGroups.map(([grp, cnt]) => (
+        {showAllTab && (
           <button
-            key={grp}
             type="button"
-            onClick={() => setWatchGroupFilter(grp)}
+            onClick={() => setWatchGroupFilter("ALL")}
             className={`rounded-xs border px-2 py-0.5 transition-colors ${
-              watchGroupFilter === grp
+              watchGroupFilter === "ALL"
                 ? "border-accent bg-accent-deep font-medium text-accent-strong"
                 : "border-transparent text-muted hover:text-fg"
             }`}
           >
-            {grp} ({cnt})
+            全部 ({totalCount})
           </button>
-        ))}
+        )}
+        {watchGroups.map(([grp, cnt]) => {
+          const isDefault = grp === DEFAULT_WATCHLIST_GROUP;
+          const isActive = showAllTab
+            ? watchGroupFilter === grp
+            : watchGroupFilter === "ALL" || watchGroupFilter === grp;
+          const canDelete = !isDefault && Boolean(onDeleteGroup);
+          return (
+            <div
+              key={grp}
+              className={`inline-flex items-center rounded-xs border transition-colors ${
+                isActive
+                  ? "border-accent bg-accent-deep font-medium text-accent-strong"
+                  : "border-transparent text-muted hover:text-fg"
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => setWatchGroupFilter(grp)}
+                className={`py-0.5 ${canDelete ? "pl-2 pr-1" : "px-2"}`}
+              >
+                {grp} ({cnt})
+              </button>
+              {canDelete && onDeleteGroup && (
+                <ConfirmPopover
+                  align="left"
+                  title={`删除自选分组「${grp}」？`}
+                  description={
+                    cnt > 0
+                      ? `删除后，该分组内的 ${cnt} 只标的将自动归入「${DEFAULT_WATCHLIST_GROUP}」，不会丢失自选记录。`
+                      : `确认删除空分组「${grp}」？`
+                  }
+                  confirmLabel="确认删除"
+                  onConfirm={() => onDeleteGroup(grp)}
+                >
+                  {(triggerProps) => (
+                    <button
+                      type="button"
+                      {...triggerProps}
+                      aria-label={`删除分组 ${grp}`}
+                      title={`删除分组「${grp}」`}
+                      className="mr-0.5 inline-flex h-4 w-4 items-center justify-center rounded-xs text-faint transition-colors hover:bg-danger/15 hover:text-danger"
+                    >
+                      <X className="h-2.5 w-2.5" />
+                    </button>
+                  )}
+                </ConfirmPopover>
+              )}
+            </div>
+          );
+        })}
+
+        {onCreateGroup &&
+          (creatingGroup ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void submitCreateGroup();
+              }}
+              className="inline-flex items-center gap-1"
+            >
+              <input
+                type="text"
+                autoFocus
+                maxLength={24}
+                value={newGroupName}
+                disabled={submittingGroup}
+                onChange={(e) => setNewGroupName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setCreatingGroup(false);
+                    setNewGroupName("");
+                  }
+                }}
+                placeholder="输入分组名…"
+                aria-label="新自选分组名称"
+                className="h-5 w-24 rounded-xs border border-accent bg-canvas px-1.5 text-2xs text-fg outline-none placeholder:text-faint"
+              />
+              <button
+                type="submit"
+                disabled={submittingGroup || !newGroupName.trim()}
+                aria-label="确认创建分组"
+                className="inline-flex h-5 items-center rounded-xs border border-accent/60 bg-accent-soft px-1.5 text-2xs font-medium text-accent-strong transition-colors hover:bg-accent-deep disabled:opacity-50"
+              >
+                <Check className="h-2.5 w-2.5" />
+              </button>
+              <button
+                type="button"
+                disabled={submittingGroup}
+                onClick={() => {
+                  setCreatingGroup(false);
+                  setNewGroupName("");
+                }}
+                aria-label="取消新建分组"
+                className="inline-flex h-5 w-5 items-center justify-center rounded-xs border border-line text-faint hover:text-fg-strong"
+              >
+                <X className="h-2.5 w-2.5" />
+              </button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setCreatingGroup(true)}
+              className="inline-flex items-center gap-0.5 rounded-xs border border-dashed border-line-strong px-1.5 py-0.5 text-muted transition-colors hover:border-accent hover:text-accent"
+              title="新建自定义自选分组"
+            >
+              <Plus className="h-2.5 w-2.5" />
+              <span>新建分组</span>
+            </button>
+          ))}
 
         {dynamicGroups.length > 0 && (
           <>
@@ -324,7 +448,7 @@ export function WatchlistGalleryGrid({
                       <Copy className="h-2.5 w-2.5 opacity-0 transition-opacity group-hover:opacity-80" />
                     </button>
                     <span className="rounded-full bg-surface px-1.5 text-2xs text-muted">
-                      {row.group_name || "核心观察"}
+                      {row.group_name || DEFAULT_WATCHLIST_GROUP}
                     </span>
                   </div>
                 </div>

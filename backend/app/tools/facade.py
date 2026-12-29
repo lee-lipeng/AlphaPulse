@@ -8,7 +8,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime
+import json
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -23,10 +24,7 @@ from app.core.symbol import (
     normalize_symbol,
 )
 from app.providers.router import AllProvidersFailedError
-from app.storage.models import WatchlistItem
-
-if TYPE_CHECKING:
-    from app.container import AppContainer
+from app.storage.models import SystemSetting, WatchlistItem
 
 from .price_queries import _compute_multi_period_resonance as _compute_multi_period_resonance
 from .price_queries import query_intraday_ticks as query_intraday_ticks
@@ -42,6 +40,73 @@ from .security_search import _security_full_pinyin as _security_full_pinyin
 from .security_search import query_core_indices as query_core_indices
 from .security_search import query_search_securities as query_search_securities
 from .security_search import resolve_symbol_or_name as resolve_symbol_or_name
+
+if TYPE_CHECKING:
+    from app.container import AppContainer
+
+DEFAULT_WATCHLIST_GROUP = "自选股"
+WATCHLIST_GROUPS_SETTING_KEY = "watchlist_custom_groups"
+
+
+async def load_custom_watchlist_groups(sess: Any) -> list[str]:
+    """读取用户自定义的静态自选分组名称清单（不含默认「自选股」）。"""
+    row = await sess.get(SystemSetting, WATCHLIST_GROUPS_SETTING_KEY)
+    if not row or not row.value:
+        return []
+    try:
+        parsed = json.loads(row.value)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = {DEFAULT_WATCHLIST_GROUP}
+    for item in parsed:
+        name = str(item or "").strip()
+        if not name or name in ("ALL", "全部") or name in seen:
+            continue
+        seen.add(name)
+        out.append(name[:24])
+    return out
+
+
+async def save_custom_watchlist_groups(sess: Any, groups: list[str]) -> list[str]:
+    """持久化用户自定义自选分组列表（自动去重并排除默认组与保留词）。"""
+    cleaned: list[str] = []
+    seen: set[str] = {DEFAULT_WATCHLIST_GROUP}
+    for item in groups:
+        name = str(item or "").strip()[:24]
+        if not name or name in ("ALL", "全部") or name in seen:
+            continue
+        seen.add(name)
+        cleaned.append(name)
+    payload = json.dumps(cleaned, ensure_ascii=False)
+    row = await sess.get(SystemSetting, WATCHLIST_GROUPS_SETTING_KEY)
+    if row is None:
+        sess.add(
+            SystemSetting(
+                key=WATCHLIST_GROUPS_SETTING_KEY,
+                value=payload,
+                updated_at=datetime.now(UTC),
+            )
+        )
+    else:
+        row.value = payload
+        row.updated_at = datetime.now(UTC)
+    return cleaned
+
+
+def compose_watchlist_groups(custom_groups: list[str], item_groups: list[str]) -> list[str]:
+    """合并输出有序自选分组列表：始终以默认「自选股」打头，其次用户自定义组，再补齐已有标的分属组。"""
+    ordered: list[str] = [DEFAULT_WATCHLIST_GROUP]
+    seen: set[str] = {DEFAULT_WATCHLIST_GROUP}
+    for name in (*custom_groups, *item_groups):
+        clean = str(name or "").strip()
+        if not clean or clean in ("ALL", "全部") or clean in seen:
+            continue
+        seen.add(clean)
+        ordered.append(clean)
+    return ordered
 
 
 def recent_quarterly_report_periods(
@@ -390,14 +455,21 @@ async def _load_fuyao_fundamentals(
 
 
 async def query_watchlist(container: AppContainer, group_name: str = "") -> dict[str, Any]:
-    """获取自选股列表并自动聚合最新实时盘口快照。"""
+    """获取自选股列表、分组清单并自动聚合最新实时盘口快照。"""
     async with container.db.session() as sess:
+        custom_groups = await load_custom_watchlist_groups(sess)
+        all_item_groups = [
+            str(g)
+            for g in (await sess.execute(select(WatchlistItem.group_name).distinct())).scalars().all()
+            if g
+        ]
         stmt = select(WatchlistItem).order_by(
             WatchlistItem.group_name, WatchlistItem.sort_order, WatchlistItem.id
         )
         if group_name.strip():
             stmt = stmt.where(WatchlistItem.group_name == group_name.strip())
         rows = (await sess.execute(stmt)).scalars().all()
+    groups = compose_watchlist_groups(custom_groups, all_item_groups)
 
     symbols = list({r.symbol for r in rows})
     quote_map: dict[str, dict[str, Any]] = {}
@@ -435,7 +507,7 @@ async def query_watchlist(container: AppContainer, group_name: str = "") -> dict
                 "quote": q,
             }
         )
-    return {"quote_source": quote_source, "items": items}
+    return {"quote_source": quote_source, "items": items, "groups": groups}
 
 
 async def enrich_portfolio_payload(container: AppContainer, pf: dict[str, Any]) -> dict[str, Any]:
@@ -481,6 +553,14 @@ async def query_enriched_portfolio(container: AppContainer) -> dict[str, Any]:
         cached_intraday = await container.cache.get("intraday:overview:v2:ALL:1")
         if not cached_intraday:
             cached_intraday = await container.cache.get("intraday:gate:last")
+        if not cached_intraday:
+            intraday_eng = getattr(container, "intraday_strategy_engine", None)
+            if intraday_eng is not None and callable(getattr(intraday_eng, "get_overview", None)):
+                # 冷启动缓存未预热时主动复用单飞锁计算实时总闸门，避免首页持仓卡回退默认 70% 与顶部总闸门冲突
+                cached_intraday = await asyncio.wait_for(
+                    intraday_eng.get_overview(exclude_st=True),
+                    timeout=6.0,
+                )
         if isinstance(cached_intraday, dict):
             gate = cached_intraday.get("gate") or {}
             if gate.get("position_cap_pct") is not None:

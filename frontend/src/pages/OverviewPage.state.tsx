@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
-import { SHORT_TERM_GROUPS } from "../components/widgets/QuickAlertPopover";
+import { DEFAULT_WATCHLIST_GROUP } from "../components/widgets/QuickAlertPopover";
 import { useTableSort } from "../components/ui/primitives";
 import { preferSocketQuote, useMarketConnection, useMarketSocket } from "../hooks/useMarketSocket";
 import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
@@ -298,22 +298,28 @@ export function useOverviewPageState() {
 
   const watchGroups = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const g of SHORT_TERM_GROUPS) counts.set(g, 0);
+    const ordered = watchlistQuery.data?.groups?.length
+      ? watchlistQuery.data.groups
+      : [DEFAULT_WATCHLIST_GROUP];
+    for (const g of ordered) {
+      if (g && g !== "ALL" && g !== "全部") counts.set(g, 0);
+    }
+    if (!counts.has(DEFAULT_WATCHLIST_GROUP)) {
+      counts.set(DEFAULT_WATCHLIST_GROUP, 0);
+    }
     for (const w of liveWatchlist) {
-      const grp = w.group_name || "核心观察";
+      const grp = w.group_name || DEFAULT_WATCHLIST_GROUP;
       counts.set(grp, (counts.get(grp) || 0) + 1);
     }
-    return Array.from(counts.entries()).filter(
-      ([g, c]) => c > 0 || (SHORT_TERM_GROUPS as readonly string[]).includes(g)
-    );
-  }, [liveWatchlist]);
+    return Array.from(counts.entries());
+  }, [liveWatchlist, watchlistQuery.data?.groups]);
 
   const filteredWatchlist = useMemo<Array<WatchlistEntry | DynamicWatchlistItem>>(() => {
     const base: Array<WatchlistEntry | DynamicWatchlistItem> = activeDynamicGroup
       ? liveDynamicItems
       : watchGroupFilter === "ALL"
         ? liveWatchlist
-        : liveWatchlist.filter((w) => (w.group_name || "核心观察") === watchGroupFilter);
+        : liveWatchlist.filter((w) => (w.group_name || DEFAULT_WATCHLIST_GROUP) === watchGroupFilter);
     const q = watchSearch.trim().toLowerCase();
     if (!q) return base;
     return base.filter(
@@ -441,6 +447,37 @@ export function useOverviewPageState() {
     }
   };
 
+  const handleCreateWatchlistGroup = async (rawName: string) => {
+    const name = rawName.trim();
+    if (!name) return;
+    try {
+      const res = await api.createWatchlistGroup(name);
+      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      setWatchGroupFilter(res.name);
+      toast.ok(`已新建自选分组「${res.name}」`);
+    } catch (err) {
+      toast.error((err as Error).message || "新建分组失败");
+      throw err;
+    }
+  };
+
+  const handleDeleteWatchlistGroup = async (groupName: string) => {
+    try {
+      const res = await api.deleteWatchlistGroup(groupName, "move_to_default");
+      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      if (watchGroupFilter === groupName) {
+        setWatchGroupFilter("ALL");
+      }
+      toast.ok(
+        res.moved_count > 0
+          ? `已删除分组「${groupName}」，组内 ${res.moved_count} 只标的已自动归入「${DEFAULT_WATCHLIST_GROUP}」`
+          : `已删除分组「${groupName}」`
+      );
+    } catch (err) {
+      toast.error((err as Error).message || "删除分组失败");
+    }
+  };
+
   const handleBatchImportWatchlist = async (payload: {
     raw_text?: string;
     content_base64?: string;
@@ -448,7 +485,9 @@ export function useOverviewPageState() {
     setImportingWatch(true);
     try {
       const targetGroup =
-        watchGroupFilter === "ALL" || activeDynamicGroup ? "核心观察" : watchGroupFilter;
+        watchGroupFilter === "ALL" || activeDynamicGroup
+          ? DEFAULT_WATCHLIST_GROUP
+          : watchGroupFilter;
       const res = await api.importWatchlistBatch({ ...payload, group_name: targetGroup });
       await watchlistQuery.refetch();
       toast.ok(
@@ -623,6 +662,7 @@ export function useOverviewPageState() {
     indices, watchlist, breadthDist, macro, portfolio, ws, liveIndices, liveWatchlist, watchGroups,
     sortedRows, sortKey, sortDir, toggleSort, maxAmount, maxBucketCount, posValidation, refreshAll,
     handleRefreshDynamicGroup, handleChangeDynamicScope, handleDeleteDynamicGroup,
+    handleCreateWatchlistGroup, handleDeleteWatchlistGroup,
     handlePinDynamicStock, handleBatchImportWatchlist,
     handleWatchFileChange, handleDeleteWatchlist, handleTriggerEodSync, handleSavePosition,
     handlePatchPositionInline, handleDeletePosition, handleSaveCapital, anyFetching,

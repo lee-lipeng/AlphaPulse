@@ -468,13 +468,22 @@ async def get_review_calendar(
                 }
             )
     if not insights:
-        insights.append(
-            {
-                "level": "info",
-                "title": "记录首笔交易流水即可激活个人纪律体检",
-                "detail": "支持券商交割单 CSV 一键导入或在个股决策舱点击「采纳为交易计划」自动沉淀记录。",
-            }
-        )
+        if execs:
+            insights.append(
+                {
+                    "level": "info",
+                    "title": f"已记录 {len(execs)} 笔交易流水，暂无已平仓闭环样本",
+                    "detail": "当前持仓尚未卖出结转；完成首笔卖出闭环后将自动激活胜率、盈亏比与交易习惯诊断。",
+                }
+            )
+        else:
+            insights.append(
+                {
+                    "level": "info",
+                    "title": "记录首笔交易流水即可激活个人纪律体检",
+                    "detail": "支持券商交割单 CSV 一键导入或在个股决策舱点击「采纳为交易计划」自动沉淀记录。",
+                }
+            )
 
     return {
         "year": yr,

@@ -588,6 +588,15 @@ class IntradayStrategyEngineFiltersMixin:
             self._signal_first_price = {}
             first_px_map = self._signal_first_price
         cur_px = round(q.price, 3)
+        safe_stop = round(stop_loss_price, 3) if stop_loss_price is not None else None
+        # 多头开仓策略（非持仓做 T 信号）硬止损必须严格低于现价，防止边界贴价导致 0%/负风险距离
+        if (
+            strategy_id != "strat_07_holding_t0"
+            and safe_stop is not None
+            and cur_px > 0
+            and (safe_stop <= 0 or safe_stop >= cur_px)
+        ):
+            safe_stop = round(cur_px * 0.985, 3)
         trig_px = first_px_map.setdefault((td_str, strategy_id, q.symbol), cur_px)
         is_live_now = trading_calendar.is_trading_day(dt.date()) and time(9, 25) <= dt.time() <= time(15, 0)
         post_pnl = (
@@ -617,7 +626,7 @@ class IntradayStrategyEngineFiltersMixin:
             "confidence_score": round(max(10.0, min(99.0, confidence_score)), 1),
             "linked_leader": linked_leader,
             "entry_zone": entry_zone,
-            "stop_loss_price": round(stop_loss_price, 3) if stop_loss_price is not None else None,
+            "stop_loss_price": safe_stop,
             "stop_rule": stop_rule,
             "risk_level": risk_level,
             "reasons": reasons,

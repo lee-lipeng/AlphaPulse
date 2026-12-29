@@ -74,6 +74,7 @@ export interface PortfolioExitCoachItem {
   stop_mode: "initial" | "breakeven_lock" | "trailing_atr";
   stop_mode_label: string;
   recommended_stop: number | null;
+  suggested_stop_loss?: number | null;
   priority: "P0" | "P1" | "P2" | "HOLD";
   alerts: PortfolioExitCoachAlert[];
 }

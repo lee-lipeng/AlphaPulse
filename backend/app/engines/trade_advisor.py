@@ -352,8 +352,18 @@ class TradeAdvisorEngine(
         pullback_low = round(min(max(min(low_anchors), price * 0.91), price * 0.995), digits)
         pullback_high = round(min(max(max(low_anchors), pullback_low * 1.005), price * 1.008), digits)
 
-        # 1b. 右侧突破确认位：近 20 日压力位 / 90%筹码上沿
-        raw_breakout = max(res20, float(cost_90[1]) if len(cost_90) == 2 else res20)
+        # 1b. 右侧突破确认位：优先锚定近 20 日压力位；仅当 90% 筹码上沿处于合理近波段区间时纳入，
+        # 防止深跌股把数月前高位套牢筹码上沿（如 +170%）误当作本轮右侧突破触发位
+        chip_upper = float(cost_90[1]) if len(cost_90) == 2 else 0.0
+        use_chip_upper = (
+            chip_upper > 0
+            and (price <= 0 or chip_upper <= price * 1.35)
+            and (res20 <= 0 or chip_upper <= res20 * 1.25)
+        )
+        raw_breakout = max(res20, chip_upper) if use_chip_upper else res20
+        if price > 0 and raw_breakout > price * 1.35:
+            near_caps = [x for x in (ma20, peak_price, price + 2.5 * atr14) if x > price * 1.02]
+            raw_breakout = min(raw_breakout, max(near_caps) if near_caps else price * 1.15)
         breakout_px = round(max(raw_breakout, price * 1.015), digits)
         breakout_vol_req = 1.6 if board != MarketBoard.ETF else 1.3
 
@@ -553,10 +563,13 @@ class TradeAdvisorEngine(
 
         results: list[dict[str, Any]] = []
         adv_pol = self._policy.get_policy("advisor.trade_plan") if getattr(self, "_policy", None) is not None else None
+        adv_typed = typed_policy(adv_pol, TradeAdvisorPolicy)
         trail_trig_pct = float(adv_pol.trailing_trigger_pct if adv_pol is not None else 15.0)
-        trail_dd_pct = float(typed_policy(adv_pol, TradeAdvisorPolicy).trailing_drawdown_pct)
+        trail_dd_pct = float(adv_typed.trailing_drawdown_pct)
+        default_sl_pct = float(adv_typed.default_stop_loss_pct)
         tlr_pol = self._policy.get_policy("trend.left_right") if getattr(self, "_policy", None) is not None else None
         atr_mult_trail = float(tlr_pol.right_atr_stop_mult if tlr_pol is not None else 2.0)
+        as_of_day = dt.date().isoformat()
         for pos in positions:
             sym = pos["symbol"]
             q = quote_map.get(sym)
@@ -571,6 +584,8 @@ class TradeAdvisorEngine(
                 trailing_trigger_pct=trail_trig_pct,
                 atr_stop_multiplier=atr_mult_trail,
                 trailing_drawdown_pct=trail_dd_pct,
+                default_stop_loss_pct=default_sl_pct,
+                as_of_date=as_of_day,
             )
             results.append(coach)
 
@@ -632,5 +647,5 @@ def _t1_entry_window(im_basis, now_t, session):
 
     if im_basis is not None and float(im_basis) <= -8.0:
         t1_level = "high"
-        t1_note += f"；叠加 IM 期指贴水 {float(im_basis):.1f}%（对冲情绪偏空），中小盘隔夜溢价承压"
+        t1_note += f"；叠加 IM 期指年化贴水 {float(im_basis):.1f}%（对冲情绪偏空），中小盘隔夜溢价承压"
     return t1_level, t1_note

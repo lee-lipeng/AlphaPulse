@@ -7,7 +7,7 @@ from typing import Any
 from app.core.calendar import CN_TZ
 from app.core.policy_bindings import typed_policy
 from app.core.policy_models import TradeAdvisorPolicy
-from app.core.symbol import CORE_INDICES, normalize_symbol
+from app.core.symbol import CORE_INDICES, MarketBoard, normalize_symbol
 
 
 class TradeAdvisorEngineChecklistMixin:
@@ -71,7 +71,19 @@ class TradeAdvisorEngineChecklistMixin:
             cached_intraday = await _safe(self._cache.get("intraday:gate:last"), 1.0)
 
         price = float(entry_price or plan.get("current_price") or plan.get("price") or 0.0)
-        stop = float(stop_loss or plan.get("stop_loss_price") or 0.0)
+        plan_price = float(plan.get("current_price") or plan.get("price") or 0.0)
+        plan_stop = float(plan.get("stop_loss_price") or 0.0)
+        if stop_loss is not None and float(stop_loss) > 0:
+            stop = float(stop_loss)
+        elif plan_stop > 0 and (price <= 0 or plan_stop < price):
+            stop = plan_stop
+        elif price > 0:
+            # 用户自定义了更低的低吸计划入场价且未手填止损时，按作战卡原止损比例（保底 -5%）基于计划入场价重算，防止止损 >= 入场价
+            ratio = (plan_stop / plan_price) if (plan_price > 0 and 0 < plan_stop < plan_price) else 0.95
+            ratio = max(0.90, min(0.98, ratio))
+            stop = round(price * ratio, 3 if norm.board == MarketBoard.ETF else 2)
+        else:
+            stop = 0.0
         target = float(target_price or plan.get("target_price_1") or plan.get("target_price") or 0.0)
 
         analysis = (

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import event, select, text
+from sqlalchemy import delete, event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.core.symbol import CORE_INDICES, normalize_symbol
-from app.storage.models import Base, Security, WatchlistItem
+from app.storage.models import Base, Security, SystemSetting, WatchlistItem
 
 # 首次冷启动预置代表性标的与宽基 ETF，保证离线/首次打开即可搜索与体验
 _SEED_SECURITIES: list[tuple[str, str, str]] = [
@@ -291,7 +292,40 @@ class DatabaseManager:
                         WatchlistItem(
                             symbol=sym,
                             name=name,
-                            group_name="核心观察",
+                            group_name="自选股",
                             sort_order=idx,
                         )
                     )
+
+            # 一次性幂等迁移：将历史默认分组「核心观察 / 默认自选」平滑归并至「自选股」
+            mig_key = "watchlist_default_group_migrated_v1"
+            migrated = await sess.get(SystemSetting, mig_key)
+            if migrated is None:
+                existing_default_syms = {
+                    str(s)
+                    for s in (
+                        await sess.execute(
+                            select(WatchlistItem.symbol).where(WatchlistItem.group_name == "自选股")
+                        )
+                    ).scalars().all()
+                }
+                legacy_rows = (
+                    await sess.execute(
+                        select(WatchlistItem).where(
+                            WatchlistItem.group_name.in_(("核心观察", "默认自选"))
+                        )
+                    )
+                ).scalars().all()
+                for row in legacy_rows:
+                    if row.symbol in existing_default_syms:
+                        await sess.execute(delete(WatchlistItem).where(WatchlistItem.id == row.id))
+                    else:
+                        row.group_name = "自选股"
+                        existing_default_syms.add(row.symbol)
+                sess.add(
+                    SystemSetting(
+                        key=mig_key,
+                        value="1",
+                        updated_at=datetime.now(UTC),
+                    )
+                )

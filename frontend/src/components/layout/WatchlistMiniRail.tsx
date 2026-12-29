@@ -16,7 +16,7 @@ import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/for
 import { useQuickPeek } from "../../stores/quickPeek";
 import { IntradaySparkline } from "../charts/IntradaySparkline";
 import { WatchlistAddForm } from "../widgets/WatchlistAddForm";
-import { QuickAlertPopover } from "../widgets/QuickAlertPopover";
+import { DEFAULT_WATCHLIST_GROUP, QuickAlertPopover } from "../widgets/QuickAlertPopover";
 import { RedlineSandboxModal } from "../widgets/RedlineSandboxModal";
 import { Segmented, TickCell } from "../ui/primitives";
 import { InlineT0Calculator } from "./WatchlistMiniRail.InlineT0Calculator";
@@ -130,11 +130,18 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
 
   const watchGroups = useMemo(() => {
     const set = new Set<string>();
+    const ordered = watchQuery.data?.groups?.length
+      ? watchQuery.data.groups
+      : [DEFAULT_WATCHLIST_GROUP];
+    ordered.forEach((g) => {
+      if (g && g !== "ALL" && g !== "全部") set.add(g);
+    });
+    if (!set.has(DEFAULT_WATCHLIST_GROUP)) set.add(DEFAULT_WATCHLIST_GROUP);
     watchItems.forEach((w) => {
-      if (w.group_name) set.add(w.group_name);
+      set.add(w.group_name || DEFAULT_WATCHLIST_GROUP);
     });
     return Array.from(set);
-  }, [watchItems]);
+  }, [watchItems, watchQuery.data?.groups]);
 
   const filteredWatchItems = useMemo(() => {
     const base = activeDynamicGroup
@@ -222,7 +229,9 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
       {tab === "watch" && (
         <div className="space-y-1.5 border-b border-line px-2.5 py-2">
           <WatchlistAddForm
-            groupName={groupFilter === "ALL" || activeDynamicGroup ? "核心观察" : groupFilter}
+            groupName={
+              groupFilter === "ALL" || activeDynamicGroup ? DEFAULT_WATCHLIST_GROUP : groupFilter
+            }
             compact
           />
           <div className="flex items-center justify-between gap-1 text-2xs">
@@ -372,7 +381,7 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
                       <span className="truncate text-xs font-medium text-fg-strong">
                         {w.name || w.symbol}
                       </span>
-                      {w.group_name && w.group_name !== "默认" && (
+                      {w.group_name && w.group_name !== DEFAULT_WATCHLIST_GROUP && (
                         <span className="shrink-0 rounded-xs border border-line px-1 text-2xs text-faint">
                           {w.group_name}
                         </span>

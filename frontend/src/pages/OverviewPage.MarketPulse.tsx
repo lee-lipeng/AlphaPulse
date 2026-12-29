@@ -1,7 +1,7 @@
 import { Bell, BookmarkPlus, Check, Copy, Download, ExternalLink, RefreshCw, Trash2, Upload, Zap } from "lucide-react";
 import { IndexOverviewChart } from "../components/charts/IndexOverviewChart";
 import { WatchlistAddForm } from "../components/widgets/WatchlistAddForm";
-import { QuickAlertPopover } from "../components/widgets/QuickAlertPopover";
+import { DEFAULT_WATCHLIST_GROUP, QuickAlertPopover } from "../components/widgets/QuickAlertPopover";
 import { WatchlistFilterBar, WatchlistGalleryGrid, WatchlistImportPanel } from "./OverviewPage.WatchGallery";
 import {
   BreadthSpectrum,
@@ -56,7 +56,8 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
     refreshingDynId, pinningSym, breadthQuery, watchlist, breadthDist, portfolio, liveIndices,
     liveWatchlist, watchGroups, sortedRows, sortKey, sortDir, toggleSort, maxAmount, maxBucketCount,
     handleRefreshDynamicGroup, handleChangeDynamicScope, handleDeleteDynamicGroup,
-    handlePinDynamicStock, handleBatchImportWatchlist, handleWatchFileChange, handleDeleteWatchlist,
+    handlePinDynamicStock, handleCreateWatchlistGroup, handleDeleteWatchlistGroup,
+    handleBatchImportWatchlist, handleWatchFileChange, handleDeleteWatchlist,
   } = state;
   return (<>
 
@@ -168,7 +169,9 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             <div className="flex flex-wrap items-center gap-1.5">
               <WatchlistAddForm
                 groupName={
-                  watchGroupFilter === "ALL" || activeDynamicGroup ? "核心观察" : watchGroupFilter
+                  watchGroupFilter === "ALL" || activeDynamicGroup
+                    ? DEFAULT_WATCHLIST_GROUP
+                    : watchGroupFilter
                 }
               />
               <Button
@@ -210,7 +213,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             </div>
           </div>
 
-          {/* 超短线自选分组 Tab + 动态策略分组 + 行内筛选 + 列表/画廊视图切换 */}
+          {/* 自选分组 Tab（支持新建/删除自定义分组）+ 动态策略分组 + 行内筛选 + 列表/画廊视图切换 */}
           <WatchlistFilterBar
             totalCount={liveWatchlist.length}
             watchGroups={watchGroups}
@@ -221,6 +224,8 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             setWatchSearch={setWatchSearch}
             watchViewMode={watchViewMode}
             setWatchViewMode={setWatchViewMode}
+            onCreateGroup={handleCreateWatchlistGroup}
+            onDeleteGroup={handleDeleteWatchlistGroup}
           />
 
           {/* 动态策略自选分组单行紧凑控制条（约 32px 高，不额外占用纵向空间） */}
@@ -494,7 +499,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                                     </>
                                   ) : (
                                     <span className="rounded-full bg-surface px-1.5 py-0.2 text-2xs text-muted">
-                                      {row.group_name || "核心观察"}
+                                      {row.group_name || DEFAULT_WATCHLIST_GROUP}
                                     </span>
                                   )}
                                   {hasAlert && (

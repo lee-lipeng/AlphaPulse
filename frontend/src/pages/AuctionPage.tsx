@@ -190,11 +190,17 @@ export function AuctionPage() {
                 options={[
                   {
                     value: "volume_burst",
-                    label: `竞价爆量榜 (${data?.tabs.volume_burst.length ?? 0})`,
+                    label:
+                      bm && bm.burst_count > (data?.tabs.volume_burst.length ?? 0)
+                        ? `竞价爆量榜 (前${data?.tabs.volume_burst.length ?? 0}/共${bm.burst_count})`
+                        : `竞价爆量榜 (${data?.tabs.volume_burst.length ?? 0})`,
                   },
                   {
                     value: "weak_to_strong",
-                    label: `弱转强 (${data?.tabs.weak_to_strong.length ?? 0})`,
+                    label:
+                      bm && bm.weak_to_strong_count > (data?.tabs.weak_to_strong.length ?? 0)
+                        ? `弱转强 (前${data?.tabs.weak_to_strong.length ?? 0}/共${bm.weak_to_strong_count})`
+                        : `弱转强 (${data?.tabs.weak_to_strong.length ?? 0})`,
                   },
                   {
                     value: "rush_buy",
@@ -202,7 +208,10 @@ export function AuctionPage() {
                   },
                   {
                     value: "nuclear_drop",
-                    label: `核按钮风险 (${data?.tabs.nuclear_drop.length ?? 0})`,
+                    label:
+                      bm && bm.nuclear_count > (data?.tabs.nuclear_drop.length ?? 0)
+                        ? `核按钮风险 (前${data?.tabs.nuclear_drop.length ?? 0}/共${bm.nuclear_count})`
+                        : `核按钮风险 (${data?.tabs.nuclear_drop.length ?? 0})`,
                   },
                 ]}
               />

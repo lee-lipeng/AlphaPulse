@@ -4,16 +4,16 @@
  * - 预设 +3% / +5% / -3% / 涨停 / 跌停 快捷填充按钮，零跳转完成盘中决策落库。
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { useQueryClient } from "@tanstack/react-query";
-import { Bell, Check, ClipboardPlus, Radar } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Bell, Check, ClipboardPlus, Plus, Radar } from "lucide-react";
 import { api } from "../../lib/api";
 import { priceDigitsOf } from "../../lib/format";
 import { toast } from "../../stores/toast";
 import { useMarketSocketStore } from "../../stores/marketSocket";
 
-export const SHORT_TERM_GROUPS = ["核心龙头", "梯队备选", "昨日持仓", "观察排雷", "核心观察"] as const;
+export const DEFAULT_WATCHLIST_GROUP = "自选股";
 
 interface QuickAlertPopoverProps {
   symbol: string;
@@ -35,7 +35,7 @@ export function QuickAlertPopover({
   price,
   theme = "",
   watchlistId,
-  initialGroup = "核心龙头",
+  initialGroup = DEFAULT_WATCHLIST_GROUP,
   initialNote = "",
   initialAbove = null,
   initialBelow = null,
@@ -48,7 +48,9 @@ export function QuickAlertPopover({
   const digits = priceDigitsOf(symbol);
 
   const [open, setOpen] = useState(false);
-  const [group, setGroup] = useState(initialGroup || "核心龙头");
+  const [group, setGroup] = useState(initialGroup || DEFAULT_WATCHLIST_GROUP);
+  const [addingGroup, setAddingGroup] = useState(false);
+  const [newGroupInput, setNewGroupInput] = useState("");
   const [above, setAbove] = useState(initialAbove != null ? String(initialAbove) : "");
   const [below, setBelow] = useState(initialBelow != null ? String(initialBelow) : "");
   const [note, setNote] = useState(initialNote || "");
@@ -56,6 +58,29 @@ export function QuickAlertPopover({
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
+
+  const wlQuery = useQuery({
+    queryKey: ["watchlist"],
+    queryFn: ({ signal }) => api.getWatchlist({ signal }),
+    enabled: open,
+    staleTime: 30_000,
+  });
+
+  const availableGroups = useMemo(() => {
+    const ordered: string[] = [DEFAULT_WATCHLIST_GROUP];
+    const seen = new Set<string>([DEFAULT_WATCHLIST_GROUP]);
+    const push = (g?: string | null) => {
+      const clean = (g || "").trim();
+      if (!clean || clean === "ALL" || clean === "全部" || seen.has(clean)) return;
+      seen.add(clean);
+      ordered.push(clean);
+    };
+    for (const g of wlQuery.data?.groups || []) push(g);
+    for (const it of wlQuery.data?.items || []) push(it.group_name);
+    push(initialGroup);
+    push(group);
+    return ordered;
+  }, [wlQuery.data?.groups, wlQuery.data?.items, initialGroup, group]);
 
   const updatePos = useCallback(() => {
     const el = boxRef.current;
@@ -73,7 +98,9 @@ export function QuickAlertPopover({
 
   useEffect(() => {
     if (!open) return;
-    setGroup(initialGroup || "核心龙头");
+    setGroup(initialGroup || DEFAULT_WATCHLIST_GROUP);
+    setAddingGroup(false);
+    setNewGroupInput("");
     setAbove(initialAbove != null ? String(initialAbove) : "");
     setBelow(initialBelow != null ? String(initialBelow) : "");
     setNote(initialNote || "");
@@ -177,7 +204,7 @@ export function QuickAlertPopover({
         symbol,
         name: name || socketQuote?.name || symbol,
         theme,
-        role: group === "核心龙头" ? "核心前排" : "备选观察",
+        role: "备选观察",
         entry_price: above.trim() ? Number(above) : livePrice > 0 ? Number(livePrice.toFixed(digits)) : null,
         stop_loss: below.trim() ? Number(below) : livePrice > 0 ? Number((livePrice * 0.95).toFixed(digits)) : null,
         entry_trigger: note.trim() || "竞价达标/分时承接介入",
@@ -268,8 +295,8 @@ export function QuickAlertPopover({
           </div>
 
           <div className="space-y-1.5 text-2xs">
-            <div className="flex flex-wrap gap-1">
-              {SHORT_TERM_GROUPS.map((g) => (
+            <div className="flex flex-wrap items-center gap-1">
+              {availableGroups.map((g) => (
                 <button
                   key={g}
                   type="button"
@@ -283,6 +310,59 @@ export function QuickAlertPopover({
                   {g}
                 </button>
               ))}
+              {addingGroup ? (
+                <span className="inline-flex items-center gap-1">
+                  <input
+                    type="text"
+                    maxLength={24}
+                    autoFocus
+                    value={newGroupInput}
+                    onChange={(e) => setNewGroupInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const clean = newGroupInput.trim();
+                        if (clean && clean !== "全部" && clean !== "ALL") {
+                          setGroup(clean);
+                          setAddingGroup(false);
+                          setNewGroupInput("");
+                        }
+                      } else if (e.key === "Escape") {
+                        e.stopPropagation();
+                        setAddingGroup(false);
+                        setNewGroupInput("");
+                      }
+                    }}
+                    placeholder="新分组名"
+                    className="w-20 rounded-xs border border-accent bg-canvas px-1.5 py-0.5 text-2xs text-fg outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = newGroupInput.trim();
+                      if (clean && clean !== "全部" && clean !== "ALL") {
+                        setGroup(clean);
+                      }
+                      setAddingGroup(false);
+                      setNewGroupInput("");
+                    }}
+                    className="rounded-xs border border-accent bg-accent-deep px-1.5 py-0.5 text-2xs text-accent-strong"
+                  >
+                    定
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setAddingGroup(true)}
+                  className="inline-flex items-center gap-0.5 rounded-xs border border-dashed border-line-strong px-1.5 py-0.5 text-2xs text-muted hover:border-accent hover:text-accent"
+                  title="新建自选分组"
+                >
+                  <Plus className="h-2.5 w-2.5" />
+                  新分组
+                </button>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-2 pt-1">

@@ -24,6 +24,65 @@ from app.storage.models import PortfolioPosition, WatchlistItem
 from .automation_common import _alert_timestamp_is_fresh
 
 
+def _compute_position_atr_stop(
+    *,
+    avg_cost: float,
+    opened_at: str,
+    quote_price: float,
+    quote_high: float,
+    df_bar: Any,
+    atr_mult: float,
+    today_str: str,
+    trailing_trigger_pct: float = 8.0,
+) -> tuple[float | None, bool]:
+    """计算未设硬止损持仓的 ATR 参考止损/移动止盈位。
+
+    约束：
+    - 严格按 `opened_at` 过滤持仓期峰值（建仓当日仅参考收盘价，建仓次日起才计入日内高点），
+      避免把建仓前 20 日历史高点或买入前早盘高点误算为追踪基准；
+    - 建仓后浮盈未达标时，锚定 `avg_cost` 计算硬止损并约束严格低于成本线；
+    - 仅当建仓后真实浮盈达到 `trailing_trigger_pct` 后，才启用高于成本线的移动止盈保护位。
+    """
+    if df_bar is None or df_bar.is_empty() or len(df_bar) < 6:
+        return None, False
+    h_arr = np.asarray([float(x) for x in df_bar["high"].to_list()], dtype=np.float64)
+    l_arr = np.asarray([float(x) for x in df_bar["low"].to_list()], dtype=np.float64)
+    c_arr = np.asarray([float(x) for x in df_bar["close"].to_list()], dtype=np.float64)
+    atr_arr = TechnicalEngine._calc_atr(h_arr, l_arr, c_arr, min(14, max(2, len(c_arr) - 1)))
+    valid_atr = [float(v) for v in atr_arr if not np.isnan(v)]
+    if not valid_atr:
+        return None, False
+    atr14 = valid_atr[-1]
+    if atr14 <= 0:
+        return None, False
+
+    clean_open = opened_at.strip()[:10]
+    peak_since_open = max(avg_cost, quote_price) if avg_cost > 0 else quote_price
+    if clean_open:
+        for r in df_bar.to_dicts():
+            td = str(r.get("trade_date") or "").strip()[:10]
+            if not td or td < clean_open:
+                continue
+            if td > clean_open:
+                peak_since_open = max(peak_since_open, float(r.get("high") or 0.0))
+            elif not today_str or td < today_str:
+                peak_since_open = max(peak_since_open, float(r.get("close") or 0.0))
+        if today_str and today_str > clean_open and quote_high > 0:
+            peak_since_open = max(peak_since_open, quote_high)
+
+    if avg_cost > 0:
+        max_pnl_pct = (peak_since_open / avg_cost - 1.0) * 100.0
+        if max_pnl_pct >= trailing_trigger_pct:
+            trail_stop = max(avg_cost * 1.012, peak_since_open - atr_mult * atr14)
+            return round(trail_stop, 3), True
+        raw_cost_stop = avg_cost - atr_mult * atr14
+        bounded_stop = max(avg_cost * 0.88, min(avg_cost * 0.97, raw_cost_stop))
+        return (round(bounded_stop, 3) if bounded_stop > 0 else None), False
+
+    fallback = quote_price - atr_mult * atr14
+    return (round(fallback, 3) if fallback > 0 else None), False
+
+
 class AutomationAlertEngineIntradayMixin:
     async def _run_intraday_alerts_impl(
         self, force: bool, now: datetime | None, include_price_alerts: bool
@@ -117,6 +176,7 @@ class AutomationAlertEngineIntradayMixin:
             except Exception:  # noqa: BLE001
                 bars_by_sym = {}
 
+        today_cn_str = dt_cn.date().isoformat()
         for pos in pf_all:
             if pos.shares <= 0:
                 continue
@@ -125,18 +185,15 @@ class AutomationAlertEngineIntradayMixin:
                 continue
 
             hard_stop = float(pos.stop_loss) if pos.stop_loss is not None and pos.stop_loss > 0 else None
-            atr_stop: float | None = None
-            df_bar = bars_by_sym.get(pos.symbol)
-            if df_bar is not None and not df_bar.is_empty() and len(df_bar) >= 6:
-                h_arr = np.asarray([float(x) for x in df_bar["high"].to_list()], dtype=np.float64)
-                l_arr = np.asarray([float(x) for x in df_bar["low"].to_list()], dtype=np.float64)
-                c_arr = np.asarray([float(x) for x in df_bar["close"].to_list()], dtype=np.float64)
-                atr_arr = TechnicalEngine._calc_atr(h_arr, l_arr, c_arr, min(14, max(2, len(c_arr) - 1)))
-                valid_atr = [float(v) for v in atr_arr if not np.isnan(v)]
-                if valid_atr:
-                    atr14 = valid_atr[-1]
-                    ref_high = max(float(np.max(h_arr[-20:])), float(pos.avg_cost or 0.0), float(q.high or 0.0))
-                    atr_stop = round(ref_high - atr_mult * atr14, 3)
+            atr_stop, atr_is_trailing = _compute_position_atr_stop(
+                avg_cost=float(pos.avg_cost or 0.0),
+                opened_at=str(getattr(pos, "opened_at", "") or ""),
+                quote_price=float(q.price),
+                quote_high=float(q.high or 0.0),
+                df_bar=bars_by_sym.get(pos.symbol),
+                atr_mult=atr_mult,
+                today_str=today_cn_str,
+            )
 
             breach_reason = ""
             stop_ref = 0.0
@@ -144,7 +201,8 @@ class AutomationAlertEngineIntradayMixin:
                 breach_reason = f"跌破硬止损价 ¥{hard_stop:.2f}"
                 stop_ref = hard_stop
             elif hard_stop is None and atr_stop is not None and atr_stop > 0 and q.price <= atr_stop:
-                breach_reason = f"跌破 {atr_mult:g}×ATR14 追踪止损位 ¥{atr_stop:.2f}"
+                mode_txt = "移动止盈保护位" if atr_is_trailing else "成本锚定止损位"
+                breach_reason = f"跌破 {atr_mult:g}×ATR14 {mode_txt} ¥{atr_stop:.2f}"
                 stop_ref = atr_stop
 
             if breach_reason and await self._check_and_mark_rule_cooldown(

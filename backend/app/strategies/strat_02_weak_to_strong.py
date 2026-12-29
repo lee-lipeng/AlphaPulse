@@ -92,6 +92,8 @@ class Strat02WeakToStrong(BaseIntradayStrategy):
                 sub_tag = "开盘承接已确认"
                 conf = 80.0 + min(18.0, float(auc_ratio) * 1.0 + max(0.0, m.ret_3m) * 2.0)
                 stop_px = round(q.low if q.low > 0 else floor_px, 2)
+                if q.price > 0 and stop_px >= q.price:
+                    stop_px = round(q.price * 0.985, 2)
                 reasons = [
                     f"昨日分歧 + 今日 09:25 竞价爆量（占昨量 {float(auc_ratio):.1f}%，开盘 {open_pct:+.2f}%）",
                     f"开盘承接确认：最低价 {q.low:.2f} 守住强支撑且现价站稳开盘价与 VWAP (¥{m.vwap:.2f})",

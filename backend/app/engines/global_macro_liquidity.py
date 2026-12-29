@@ -87,18 +87,22 @@ class GlobalMacroEngineLiquidityMixin:
             plumbing_flags.append(f"常备回购工具 SRF 用量升至 {srf_b:.1f}B，货币市场资金偏紧")
             plumbing_level = "critical" if plumbing_level == "critical" else "elevated"
 
-        # G5 央行资产负债表/广义流动性扩散追踪（Fed / ECB / BoJ / PBoC / BoE）
-        cb_pulses: list[dict[str, Any]] = []
-        expanding_cnt = 0
-        tracked_cnt = 0
-        for sid, label, steps, unit_lbl in (
+        # G5 央行资产负债表扩散追踪（Fed / ECB / BoJ / PBoC / BoE）；
+        # 若 BIS 中国央行总资产缺失，方以中国 M2 同比作为中国流动性代理，避免中国被重复计入 2 次导致 1/6
+        cb_specs: list[tuple[str, str, int, str]] = [
             ("US_FED_ASSETS", "美联储总资产", 13, "十亿美元"),
             ("EU_ECB_ASSETS", "欧洲央行总资产", 13, "十亿欧元"),
             ("JP_BOJ_ASSETS", "日本央行总资产", 3, "万亿日元"),
             ("CN_PBOC_ASSETS", "中国央行总资产 (BIS)", 3, "十亿美元"),
             ("GB_BOE_ASSETS", "英国央行总资产 (BIS)", 3, "十亿美元"),
-            ("CN_M2_YOY", "中国 M2 同比", 3, "%"),
-        ):
+        ]
+        if _latest_val(s_map.get("CN_PBOC_ASSETS", []))[0] is None:
+            cb_specs.append(("CN_M2_YOY", "中国 M2 同比（代理）", 3, "%"))
+
+        cb_pulses: list[dict[str, Any]] = []
+        expanding_cnt = 0
+        tracked_cnt = 0
+        for sid, label, steps, unit_lbl in cb_specs:
             seq = s_map.get(sid, [])
             val, dt = _latest_val(seq)
             if val is None:
@@ -185,6 +189,7 @@ class GlobalMacroEngineLiquidityMixin:
         else:
             regime, signal = "unavailable", "待同步流动性数据"
 
+        latest_net_row = net_liq_series[-1] if net_liq_series else None
         return {
             "regime": regime,
             "signal": signal,
@@ -193,16 +198,17 @@ class GlobalMacroEngineLiquidityMixin:
                 "as_of": net_as_of,
                 "fed_assets_source": str(l_map["US_FED_ASSETS"]["source"]) if "US_FED_ASSETS" in l_map else "",
                 "net_liquidity_b": net_latest,
-                "fed_assets_b": net_liq_series[-1]["fed_assets_b"] if net_liq_series else None,
+                "fed_assets_b": latest_net_row["fed_assets_b"] if latest_net_row else None,
+                # 与 net_liquidity_b 严格同日对齐（as_of 日），保证卡片内 Fed - TGA - RRP == Net Liquidity 恒成立
                 "tga_b": (
-                    round(float(l_map["US_TGA_BALANCE"]["value"]), 2)
-                    if "US_TGA_BALANCE" in l_map
-                    else (net_liq_series[-1]["tga_b"] if net_liq_series else None)
+                    latest_net_row["tga_b"]
+                    if latest_net_row is not None
+                    else (round(float(l_map["US_TGA_BALANCE"]["value"]), 2) if "US_TGA_BALANCE" in l_map else None)
                 ),
                 "rrp_b": (
-                    round(float(l_map["US_ON_RRP"]["value"]), 2)
-                    if "US_ON_RRP" in l_map
-                    else (net_liq_series[-1]["rrp_b"] if net_liq_series else None)
+                    latest_net_row["rrp_b"]
+                    if latest_net_row is not None
+                    else (round(float(l_map["US_ON_RRP"]["value"]), 2) if "US_ON_RRP" in l_map else None)
                 ),
                 "bank_reserves_b": round(reserves_b, 2) if reserves_b is not None else None,
                 "bank_reserves_date": reserves_dt,

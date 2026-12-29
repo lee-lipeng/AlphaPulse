@@ -255,20 +255,49 @@ async def test_w2_02_and_w2_09_notify_secrets_automation_and_watchlist(
             assert job_personal is not None and "hour='8'" in str(job_personal.trigger) and "minute='50'" in str(job_personal.trigger)
             assert job_review is not None and "hour='16'" in str(job_review.trigger) and "minute='10'" in str(job_review.trigger)
 
-            # --- 3. W2-09: POST /api/v1/watchlist 分组名 strip() 判重 ---
+            # --- 3. W2-09: POST /api/v1/watchlist 分组名 strip() 判重 & 自定义分组增删 ---
             r_w1 = await client.post(
                 "/api/v1/watchlist",
-                json={"symbol": "601899.SH", "name": "紫金矿业", "group_name": "核心观察"},
+                json={"symbol": "601899.SH", "name": "紫金矿业", "group_name": "自选股"},
             )
             assert r_w1.status_code == 200
 
-            for dup_group in ("", "   ", "  核心观察  "):
+            for dup_group in ("", "   ", "  自选股  "):
                 r_dup = await client.post(
                     "/api/v1/watchlist",
                     json={"symbol": "601899.SH", "name": "紫金矿业", "group_name": dup_group},
                 )
                 assert r_dup.status_code == 409
-                assert "601899.SH 已在分组 [核心观察] 中" in r_dup.json()["detail"]
+                assert "601899.SH 已在分组 [自选股] 中" in r_dup.json()["detail"]
+
+            # 自定义自选分组创建、放入标的、删除后标的自动归入默认「自选股」且默认分组不可删除
+            r_grp_new = await client.post("/api/v1/watchlist/groups", json={"name": "AI算力"})
+            assert r_grp_new.status_code == 200
+            assert "AI算力" in r_grp_new.json()["groups"]
+            assert r_grp_new.json()["groups"][0] == "自选股"
+
+            r_grp_item = await client.post(
+                "/api/v1/watchlist",
+                json={"symbol": "300502.SZ", "name": "新易盛", "group_name": "AI算力"},
+            )
+            assert r_grp_item.status_code == 200
+
+            r_del_default = await client.delete("/api/v1/watchlist/groups/自选股")
+            assert r_del_default.status_code == 400
+
+            r_del_custom = await client.delete("/api/v1/watchlist/groups/AI算力")
+            assert r_del_custom.status_code == 200
+            del_body = r_del_custom.json()
+            assert del_body["moved_count"] == 1
+            assert "AI算力" not in del_body["groups"]
+
+            r_wl_after = await client.get("/api/v1/watchlist")
+            assert r_wl_after.status_code == 200
+            wl_after = r_wl_after.json()
+            assert any(
+                it["symbol"] == "300502.SZ" and it["group_name"] == "自选股"
+                for it in wl_after["items"]
+            )
 
             # --- 4. W2-07: SSE 路由遇到 NaN/Inf 时输出合法 JSON 帧 ---
             async def _nan_debate_stream(**kwargs: Any) -> AsyncIterator[dict[str, Any]]:

@@ -46,7 +46,7 @@ class WatchlistItem(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     symbol: Mapped[str] = mapped_column(String(16), index=True)
     name: Mapped[str] = mapped_column(String(64), default="")
-    group_name: Mapped[str] = mapped_column(String(32), default="默认自选", index=True)
+    group_name: Mapped[str] = mapped_column(String(32), default="自选股", index=True)
     note: Mapped[str] = mapped_column(String(255), default="")
     alert_above: Mapped[float | None] = mapped_column(Float, nullable=True)
     alert_below: Mapped[float | None] = mapped_column(Float, nullable=True)

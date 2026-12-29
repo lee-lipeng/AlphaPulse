@@ -188,7 +188,7 @@ export function StockContextMenu() {
     {
       id: "watchlist",
       label: matchedWatch ? "移出自选观察" : "加入自选观察",
-      hint: matchedWatch ? matchedWatch.group_name : "核心观察",
+      hint: matchedWatch ? matchedWatch.group_name : "自选股",
       icon: Star,
       run: () => {
         if (matchedWatch) {
@@ -204,7 +204,7 @@ export function StockContextMenu() {
             .addWatchlist({
               symbol: target.symbol,
               name: displayName,
-              group_name: "核心观察",
+              group_name: "自选股",
             })
             .then(() => {
               void queryClient.invalidateQueries({ queryKey: ["watchlist"] });

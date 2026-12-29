@@ -396,7 +396,7 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
           await api.addWatchlist({
             symbol: sym,
             name: card.name,
-            group_name: p.group_name ? String(p.group_name) : "核心龙头",
+            group_name: p.group_name ? String(p.group_name) : "自选股",
             note: p.note ? String(p.note) : "",
             alert_above: p.alert_above != null ? Number(p.alert_above) : null,
             alert_below: p.alert_below != null ? Number(p.alert_below) : null,

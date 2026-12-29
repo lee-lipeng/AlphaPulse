@@ -92,7 +92,39 @@ export const marketApi = {
 
   // === 自选监控池 ===
   getWatchlist: (opts?: RequestOptions) =>
-    requestJson<{ quote_source: string; items: WatchlistEntry[] }>("/api/v1/watchlist", opts),
+    requestJson<{ quote_source: string; items: WatchlistEntry[]; groups?: string[] }>(
+      "/api/v1/watchlist",
+      opts
+    ),
+
+  createWatchlistGroup: (name: string) =>
+    requestJson<{ created: boolean; name: string; groups: string[] }>("/api/v1/watchlist/groups", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    }),
+
+  renameWatchlistGroup: (oldName: string, newName: string) =>
+    requestJson<{ renamed: boolean; old_name: string; new_name: string; groups: string[] }>(
+      `/api/v1/watchlist/groups/${encodeURIComponent(oldName)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ new_name: newName }),
+      }
+    ),
+
+  deleteWatchlistGroup: (
+    groupName: string,
+    mode: "move_to_default" | "delete_items" = "move_to_default"
+  ) =>
+    requestJson<{
+      deleted: boolean;
+      group_name: string;
+      moved_count: number;
+      deleted_items_count: number;
+      groups: string[];
+    }>(`/api/v1/watchlist/groups/${encodeURIComponent(groupName)}?mode=${mode}`, {
+      method: "DELETE",
+    }),
 
   addWatchlist: (payload: {
     symbol: string;

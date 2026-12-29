@@ -8,6 +8,33 @@ from app.schemas.response import ResponsePayload
 class ListWatchlistResponse(ResponsePayload):
     quote_source: str | None = None
     items: list[dict[str, Any]]
+    groups: list[str] | None = None
+
+
+class WatchlistGroupsResponse(ResponsePayload):
+    default_group: str
+    groups: list[str]
+
+
+class CreateWatchlistGroupResponse(ResponsePayload):
+    created: bool
+    name: str
+    groups: list[str]
+
+
+class RenameWatchlistGroupResponse(ResponsePayload):
+    renamed: bool
+    old_name: str
+    new_name: str
+    groups: list[str]
+
+
+class DeleteWatchlistGroupResponse(ResponsePayload):
+    deleted: bool
+    group_name: str
+    moved_count: int
+    deleted_items_count: int
+    groups: list[str]
 
 
 class AddWatchlistItemResponse(ResponsePayload):

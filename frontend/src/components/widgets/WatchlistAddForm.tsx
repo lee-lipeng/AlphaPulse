@@ -39,7 +39,7 @@ export function WatchlistAddForm({
       setSymbol("");
       setSelectedItem(null);
       await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
-      toast.ok("已将 " + res.name + " (" + res.symbol + ") 加入自选观察");
+      toast.ok(`已将 ${res.name} (${res.symbol}) 加入自选「${groupName}」`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "添加自选失败");
     } finally {

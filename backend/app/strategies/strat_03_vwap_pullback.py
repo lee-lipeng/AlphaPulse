@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, time
 from typing import Any
 
 from app.core.calendar import trading_calendar
@@ -41,7 +41,10 @@ class Strat03VwapPullback(BaseIntradayStrategy):
         daily_ctx: dict[str, dict[str, Any]],
         vwap_min_above_ratio: float = 0.75,
     ) -> list[dict[str, Any]]:
-        """STRAT-03：强势股盘中分时均价线（VWAP）首次缩量回踩承接低吸（接线 PolicyRegistry 并适配 20cm/30cm）。"""
+        """STRAT-03：强势股盘中分时均价线（VWAP）首次缩量回踩承接低吸（严格遵守 09:50–14:00 有效窗口，接线 PolicyRegistry 并适配 20cm/30cm）。"""
+        is_live_session = trading_calendar.is_market_live(dt)
+        if is_live_session and not (time(9, 50) <= dt.time() <= time(14, 0)):
+            return []
         pre_hits: list[tuple[QuoteSnapshot, StockMicroMetrics, dict[str, Any]]] = []
         for sym, q in eligible_quotes.items():
             m = micro_map.get(sym)
@@ -75,7 +78,6 @@ class Strat03VwapPullback(BaseIntradayStrategy):
             return []
 
         # 仅在盘中连续交易时段对初筛入围 <= 10 只标的按需拉取 1m 分时做缩量回踩精检（休市直走环形微结构零外网等待）
-        is_live_session = trading_calendar.is_market_live(dt)
         sem = asyncio.Semaphore(5)
 
         async def _verify_1m_shrink(sym: str, vwap_val: float) -> tuple[bool, str]:

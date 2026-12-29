@@ -391,10 +391,10 @@ async def get_portfolio_exit_coach() -> dict[str, Any]:
 
 @router.post("/portfolio", response_model=responses.UpsertSimulatedPositionResponse, response_model_exclude_unset=True)
 async def upsert_simulated_position(req: PortfolioPositionRequest) -> dict[str, Any]:
-    """新增或更新一笔本地模拟持仓（同步返回最新止盈教练与集中度诊断）。"""
+    """新增或更新一笔本地模拟持仓（同步返回含总闸门上限、止盈教练与集中度诊断的完整账本）。"""
     c = get_container()
     try:
-        pf = await c.risk_engine.upsert_position(
+        await c.risk_engine.upsert_position(
             raw_symbol=req.symbol,
             shares=req.shares,
             avg_cost=req.avg_cost,
@@ -403,7 +403,7 @@ async def upsert_simulated_position(req: PortfolioPositionRequest) -> dict[str, 
             theme=req.theme,
             thesis=req.thesis,
         )
-        return await _enrich_portfolio_payload(c, pf)
+        return await query_enriched_portfolio(c)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -413,7 +413,7 @@ async def patch_simulated_position(symbol: str, req: PortfolioPositionPatchReque
     """盘中行内局部更新持仓止损价/止盈目标位/股数/备注（绝不静默清空未传入字段）。"""
     c = get_container()
     try:
-        pf = await c.risk_engine.patch_position(
+        await c.risk_engine.patch_position(
             symbol,
             shares=req.shares,
             avg_cost=req.avg_cost,
@@ -424,7 +424,7 @@ async def patch_simulated_position(symbol: str, req: PortfolioPositionPatchReque
             theme=req.theme,
             thesis=req.thesis,
         )
-        return await _enrich_portfolio_payload(c, pf)
+        return await query_enriched_portfolio(c)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -434,8 +434,8 @@ async def delete_simulated_position(symbol: str) -> dict[str, Any]:
     """删除指定本地模拟持仓记录。"""
     c = get_container()
     try:
-        pf = await c.risk_engine.delete_position(symbol)
-        return await _enrich_portfolio_payload(c, pf)
+        await c.risk_engine.delete_position(symbol)
+        return await query_enriched_portfolio(c)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -446,8 +446,7 @@ async def update_portfolio_capital(req: PortfolioCapitalRequest) -> dict[str, An
     c = get_container()
     try:
         await c.risk_engine.set_total_capital(req.total_capital)
-        pf = await c.risk_engine.get_portfolio_overview()
-        return await _enrich_portfolio_payload(c, pf)
+        return await query_enriched_portfolio(c)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

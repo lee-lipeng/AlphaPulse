@@ -255,7 +255,7 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
       await api.addWatchlist({
         symbol: activeSym,
         name: activeName,
-        group_name: "核心观察",
+        group_name: "自选股",
       });
       await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
       toast.ok(`已将 ${activeName} (${activeSym}) 加入自选观察`);
@@ -368,7 +368,7 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
         await api.addWatchlist({
           symbol: data.symbol,
           name: data.name,
-          group_name: "核心龙头",
+          group_name: "自选股",
           alert_above: nextAbove,
           alert_below: nextBelow,
         });
@@ -407,7 +407,7 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
         await api.addWatchlist({
           symbol: data.symbol,
           name: data.name,
-          group_name: "核心观察",
+          group_name: "自选股",
           alert_above: aboveVal,
           alert_below: belowVal,
         });

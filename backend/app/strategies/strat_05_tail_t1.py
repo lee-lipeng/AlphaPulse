@@ -85,6 +85,8 @@ class Strat05TailT1(BaseIntradayStrategy):
                 continue
 
             stop_px = round(min(m.vwap * 0.985, d["ma5"]), 2)
+            if q.price > 0 and stop_px >= q.price:
+                stop_px = round(q.price * 0.985, 2)
             conf = 76.0 + min(22.0, m.above_vwap_ratio * 14.0 + (2.5 - max(0.0, m.ret_5m)) * 3.0)
             if m.dist_vwap_pct > max_dist_vwap_pct or m.above_vwap_ratio < tail_min_above_vwap_ratio or m.ret_5m > tail_max_ret_5m:
                 observe_candidate(samples, q, m, ind_map.get(q.symbol, ""), conf)

@@ -267,9 +267,16 @@ class TrendAndSidesEngineAnalysisMixin:
         # 基于 ATR14 自动测算右侧止损、目标位与盈亏比（接入 PolicyRegistry right_atr_stop_mult）
         right_atr_mult = float(tlr_pol.right_atr_stop_mult if tlr_pol is not None else 2.0)
         stop_loss = round(max(win20_low * 0.99, close - right_atr_mult * atr14), 3 if is_etf else 2)
-        if stop_loss >= close:
+        if stop_loss <= 0 or stop_loss >= close:
             stop_loss = round(close * 0.94, 3 if is_etf else 2)
-        target_price = round(max(win60_high * 1.05, close + 3.2 * atr14), 3 if is_etf else 2)
+        # 目标位锚定 ATR 波段空间；仅在 60 日高点距现价处于合理波段区间（<= 现价 × 1.45）时引用 win60_high × 1.05，
+        # 避免深跌空头股把数月前高位套牢前高当作短中期目标、虚增 20:1 以上理论盈亏比
+        atr_target = close + 3.2 * atr14
+        if close > 0 and win60_high <= close * 1.45:
+            target_price = round(max(win60_high * 1.05, atr_target), 3 if is_etf else 2)
+        else:
+            near_target = min(win20_high, close * 1.35) if win20_high > close else atr_target
+            target_price = round(max(atr_target, near_target), 3 if is_etf else 2)
         risk = max(0.001, close - stop_loss)
         reward = max(0.0, target_price - close)
         rr_ratio = round(reward / risk, 2)

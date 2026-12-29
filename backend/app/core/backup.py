@@ -264,7 +264,7 @@ async def restore_encrypted_backup(
         for row in data.get("watchlist_items") or []:
             if not isinstance(row, dict) or not row.get("symbol"):
                 continue
-            key = (str(row["symbol"]), str(row.get("group_name") or "核心观察"))
+            key = (str(row["symbol"]), str(row.get("group_name") or "自选股"))
             if key in existing_wl:
                 continue
             sess.add(
