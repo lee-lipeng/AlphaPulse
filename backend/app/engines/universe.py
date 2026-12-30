@@ -25,6 +25,7 @@ from app.providers.router import DataRouter
 from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
+from app.storage.listings import eligible_clause
 from app.storage.models import Security
 
 from .universe_breadth import MarketUniverseEngineBreadthMixin
@@ -67,30 +68,21 @@ class MarketUniverseEngine(
 
     async def get_equity_directory(self, exclude_bse: bool = False) -> list[Security]:
         """获取全市场 A 股股票目录；若库内仅为冷启动种子（<500只），自动异步补齐 5300+ 目录。"""
-        async with self._db.read_session() as sess:
-            rows = (
-                await sess.execute(select(Security).where(Security.is_index.is_(False)))
-            ).scalars().all()
+        async def load_equities() -> list[Security]:
+            stmt = select(Security).where(Security.is_index.is_(False), Security.board != MarketBoard.ETF.value,
+                                          eligible_clause(Security.symbol, trading_calendar.today_cn()))
+            async with self._db.read_session() as sess:
+                return list((await sess.scalars(stmt)).all())
 
-        equities = [r for r in rows if r.board != MarketBoard.ETF.value]
+        equities = await load_equities()
         if len(equities) < 500 and time.monotonic() >= self._dir_retry_after:
             async with self._dir_lock:
-                async with self._db.read_session() as sess:
-                    rows = (
-                        await sess.execute(select(Security).where(Security.is_index.is_(False)))
-                    ).scalars().all()
-                equities = [r for r in rows if r.board != MarketBoard.ETF.value]
+                equities = await load_equities()
                 if len(equities) < 500 and time.monotonic() >= self._dir_retry_after:
                     try:
                         await self._market_sync.sync_security_directory()
                         self._dir_retry_after = 0.0
-                        async with self._db.read_session() as sess:
-                            rows = (
-                                await sess.execute(
-                                    select(Security).where(Security.is_index.is_(False))
-                                )
-                            ).scalars().all()
-                        equities = [r for r in rows if r.board != MarketBoard.ETF.value]
+                        equities = await load_equities()
                     except Exception as exc:  # noqa: BLE001
                         self._dir_retry_after = time.monotonic() + 60.0
                         logger.warning(f"自动补齐全市场证券目录暂未成功，保留已有种子目录: {exc}")

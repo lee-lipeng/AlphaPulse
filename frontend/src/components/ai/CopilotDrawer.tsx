@@ -6,6 +6,7 @@
  * - 左边缘支持拖拽调节宽度（最大宽度限制为页面宽度的 1/3，自动持久化）。
  */
 
+import { portfolioArchiveLabel } from "../../lib/portfolioArchive";
 import { useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -814,6 +815,7 @@ export function CopilotDrawer(
                   <div className="mt-2.5 space-y-2">
                     {entry.savedStrategies.map((st) => {
                       const bt = st.backtest_summary;
+                      const archiveLabel = bt && portfolioArchiveLabel(bt);
                       return (
                         <div
                           key={st.strategy_id}
@@ -846,6 +848,7 @@ export function CopilotDrawer(
                           )}
                           {bt && bt.total_return_pct != null && (
                             <div className="num mt-1.5 flex flex-wrap items-center gap-2.5 rounded-xs border border-line bg-canvas px-2 py-1 text-2xs">
+                              {archiveLabel && <span className="basis-full text-fg">{archiveLabel}</span>}
                               <span className={`font-semibold ${trendClass(bt.total_return_pct)}`}>
                                 回测收益 {formatPct(bt.total_return_pct)}
                               </span>

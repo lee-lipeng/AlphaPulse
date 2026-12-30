@@ -98,6 +98,10 @@ class PortfolioBacktestEngineValidationMixin:
                         initial_capital=initial_capital,
                         slippage_bps=slippage_bps,
                     )
+                    if is_res["status"] != "ok":
+                        return {k: is_res[k] for k in ("as_of", "strategy_name", "status", "message")} | {
+                            "folds": [], "oos_equity_curve": [],
+                        }
                     sm = is_res["summary"]
                     sh = sm["sharpe_ratio"] if sm["sharpe_ratio"] is not None else 0.0
                     score = sh * 10.0 + sm["total_return_pct"] * 0.5
@@ -119,6 +123,10 @@ class PortfolioBacktestEngineValidationMixin:
                     initial_capital=initial_capital,
                     slippage_bps=slippage_bps,
                 )
+                if oos_res["status"] != "ok":
+                    return {k: oos_res[k] for k in ("as_of", "strategy_name", "status", "message")} | {
+                        "folds": [], "oos_equity_curve": [],
+                    }
                 oos_sm = oos_res["summary"]
 
                 base_nav = compounded_nav

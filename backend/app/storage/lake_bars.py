@@ -34,6 +34,31 @@ class MarketDataLakeBarsMixin:
         except (KeyError, ValueError, TypeError, OverflowError):
             return False
 
+    def upsert_execution_bars(self, rows: list[dict[str, Any]], *, source: str) -> int:
+        """Store only explicitly unadjusted OHLC plus a published exchange reference.
+
+        Callers must attest the price basis, session status and source (not qfq,
+        a computed previous close, or a historical snapshot with no timestamp).
+        Reject a malformed batch instead of silently creating a coverage hole.
+        """
+        if not source.strip():
+            raise ValueError("原始行情缺少数据来源")
+        values = []
+        for row in rows:
+            reference = float(row["reference"])
+            if (
+                not self.valid_daily_bar(row) or not math.isfinite(reference) or reference <= 0
+                or not isinstance(row["suspended"], bool)
+            ):
+                raise ValueError("无效的原始日线、前收参考或停牌状态")
+            values.append((row["symbol"], row["trade_date"], *(float(row[k]) for k in
+                           ("open", "high", "low", "close")), reference, row["suspended"], source))
+        return self._bulk_upsert_tx(
+            "daily_execution_bars",
+            ["symbol", "trade_date", "open", "high", "low", "close", "reference", "suspended", "source"],
+            values,
+        ) if values else 0
+
     def get_qfq_verified_through(self, symbol: str) -> date | None:
         with self._lock:
             row = self.conn.execute(

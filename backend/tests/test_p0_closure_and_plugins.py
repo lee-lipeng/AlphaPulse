@@ -16,6 +16,7 @@ from typing import Any
 
 import polars as pl
 import pytest
+from execution_fixtures import seed_synthetic_raw
 
 from app.ai.agents import (
     MultiAgentResearchService,
@@ -99,6 +100,8 @@ def _seed_bars(
                 "adj_factor": adj,
             }
         )
+    if not is_index:
+        seed_synthetic_raw(lake, rows)
     lake.upsert_daily_bars(rows, is_index=is_index)
     return rows
 

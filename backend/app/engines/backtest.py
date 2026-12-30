@@ -13,10 +13,12 @@ from bisect import bisect_right
 from typing import Any
 
 from app.core.calendar import trading_calendar
-from app.core.config_center import TradingCostConfig
+from app.core.config_center import TradingCostConfig, runtime_config_center
 from app.core.plugin_manager import PluginCategory
+from app.engines.execution_prices import execution_series, observed_session_timeline
 from app.engines.screener import BUILTIN_STRATEGIES, ScreenerEngine
 from app.storage.lake import MarketDataLake
+from app.storage.listings import load_periods, restrict_history
 from app.strategies.base import BaseStrategy
 
 from .backtest_simulation import PortfolioBacktestEngineSimulationMixin, _lookup_panel_valuation
@@ -33,15 +35,23 @@ class PortfolioBacktestEngine(
         self._lake = lake
         self._screener = screener
 
+    async def _listing_periods(self, symbols: list[str]):
+        db = getattr(self._screener, "_db", None)
+        if db is None:
+            return {}  # 离线仅有 K 线的调用没有上市状态证据
+        async with db.read_session() as sess:
+            return await load_periods(sess, symbols)
+
     async def compare_signal_portfolios(
         self, champion: list[dict[str, Any]], candidate: list[dict[str, Any]], cost: TradingCostConfig,
     ) -> dict[str, Any]:
         """同一行情窗口对照撮合。使用信号次日开盘入场，不能代替盘中逐笔成交验证。"""
         from app.engines.signal_portfolio import compare_portfolios
 
+        periods = await self._listing_periods(sorted({row["symbol"] for row in [*champion, *candidate]}))
         return await self._lake.run_read_async(
             compare_portfolios, self._lake, self._simulate_slice, champion, candidate, cost,
-            trading_calendar.latest_completed_trading_day(),
+            trading_calendar.latest_completed_trading_day(), periods,
         )
 
     async def _prepare_context(
@@ -136,7 +146,7 @@ class PortfolioBacktestEngine(
             asyncio.to_thread(
                 self._lake.get_daily_bars_batch,
                 selected_syms,
-                limit_per_symbol=sim_days + 130,
+                limit_per_symbol=sim_days + 130, include_execution=True,
             ),
             asyncio.to_thread(
                 self._lake.get_daily_bars,
@@ -147,6 +157,8 @@ class PortfolioBacktestEngine(
             asyncio.to_thread(self._lake.get_valuations_history_batch, selected_syms),
             asyncio.to_thread(self._lake.get_capital_flows_history_batch, selected_syms),
         )
+
+        listing_periods = await self._listing_periods(selected_syms)
 
         def _build_panel() -> dict[str, Any]:
             bench_close_map, bench_gate_allow, bench_regime_map, bench_ret20_map = (
@@ -163,12 +175,19 @@ class PortfolioBacktestEngine(
             stock_series: dict[str, dict[str, Any]] = {}
             all_dates_set: set[str] = set()
             for sym, df in bars_map.items():
+                try:
+                    df, listing_end = restrict_history(df, listing_periods.get(sym, ()))
+                except ValueError as exc:
+                    return {"ok": False, "strategy_id": strategy_id, "strategy_name": strategy_name,
+                            "strategy_source": strategy_source, "message": str(exc)}
                 if df.is_empty() or len(df) < 80:
                     continue
                 dates = [str(d) for d in df["trade_date"].to_list()]
                 stock_series[sym] = {
                     "dates": dates,
+                    "execution": execution_series(df),
                     "date_idx": {d: i for i, d in enumerate(dates)},
+                    "listing_end": listing_end,
                     "opens": [float(x) for x in df["open"].to_list()],
                     "price_scales": ScreenerEngine.historical_price_scales(df),
                     "highs": [float(x) for x in df["high"].to_list()],
@@ -184,7 +203,22 @@ class PortfolioBacktestEngine(
                 }
                 all_dates_set.update(dates)
 
-            timeline = sorted(all_dates_set)[-sim_days:]
+            timeline = (
+                observed_session_timeline(
+                    all_dates_set, bench_close_map, min(all_dates_set),
+                    max(max(all_dates_set), max(bench_close_map, default="")),
+                )[-sim_days:]
+                if all_dates_set else []
+            )
+            missing_sessions = [d for d in timeline if d not in all_dates_set]
+            if missing_sessions:
+                return {
+                    "ok": False,
+                    "strategy_id": strategy_id or "custom_dsl",
+                    "strategy_name": strategy_name,
+                    "strategy_source": strategy_source,
+                    "message": f"{missing_sessions[0]}：已确认交易日但全部入选标的缺少指标行情，无法可靠地生成信号及进行次日撮合。",
+                }
             if len(timeline) < 15:
                 return {
                     "ok": False,
@@ -261,6 +295,7 @@ class PortfolioBacktestEngine(
                 "sim_days": sim_days,
                 "timeline": timeline,
                 "stock_series": stock_series,
+                "costs": getattr(self._screener, "_runtime_config", runtime_config_center).current.trading_cost.model_copy(),
                 "bench_close_map": bench_close_map,
                 "bench_regime_map": bench_regime_map,
                 "bench_gate_allow": bench_gate_allow,

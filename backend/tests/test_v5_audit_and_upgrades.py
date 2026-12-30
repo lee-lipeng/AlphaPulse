@@ -20,6 +20,7 @@ from typing import Any
 
 import polars as pl
 import pytest
+from execution_fixtures import seed_synthetic_raw
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
@@ -82,6 +83,8 @@ def _seed_bars(
                 "adj_factor": 1.0,
             }
         )
+    if not is_index:
+        seed_synthetic_raw(lake, rows)
     lake.upsert_daily_bars(rows, is_index=is_index)
     return rows
 

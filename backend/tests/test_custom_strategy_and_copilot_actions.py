@@ -589,3 +589,22 @@ async def test_dynamic_strategy_watchlist_groups_http_and_ai_tool(
             assert any(s["strategy_id"] == sid for s in listed_strats["strategies"])
     finally:
         await container.shutdown()
+
+
+def test_portfolio_archive_records_returned_cost_basis_without_upgrading_legacy_data():
+    from app.tools.builtin_strategy_actions import _compact_backtest_snapshot
+
+    basis = {
+        "signal_price_basis": "adjusted",
+        "execution_price_basis": "unadjusted_with_session_reference",
+        "corporate_action_basis": "no_entitlement_ledger_reject_observed_discontinuities",
+        "cost_basis": "configured_constant_rates_not_historical_tax_schedule",
+        "commission_rate": 0.00025, "stamp_tax_rate": 0.001,
+        "min_commission_yuan": 5, "slippage_bps": 0,
+    }
+    source = {"status": "ok", "summary": {"total_return_pct": 2.5}, "as_of": "2026-12-30"}
+    new = _compact_backtest_snapshot({**source, "params": basis})
+    assert new is not None and all(new[k] == v for k, v in basis.items())
+    old = _compact_backtest_snapshot(source)
+    assert old is not None and not basis.keys() & old.keys() and old["total_return_pct"] == 2.5
+    assert _compact_backtest_snapshot({**source, "status": "insufficient_data"}) is None

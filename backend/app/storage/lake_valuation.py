@@ -117,23 +117,30 @@ class MarketDataLakeValuationMixin:
         }
 
     def get_daily_bars_batch(
-        self, symbols: list[str], limit_per_symbol: int = 260
+        self, symbols: list[str], limit_per_symbol: int = 260, *, include_execution: bool = False
     ) -> dict[str, pl.DataFrame]:
         """利用 DuckDB 窗口函数单次查询批量拉取多标的近 N 日前复权日线（全市场宽度秒级计算）。"""
         if not symbols:
             return {}
         unique_syms = list(dict.fromkeys(symbols))
+        # Ordinary screens do not pay for a raw-price join. No legacy migration:
+        # most old rows with adj_factor=1 are already provider-adjusted.
+        raw_fields = ", ".join(f"r.{c} AS raw_{c}" for c in (
+            "open", "high", "low", "close", "reference", "suspended"
+        ))
+        projection = f"sub.*, {raw_fields}" if include_execution else "sub.*"
+        join = "LEFT JOIN daily_execution_bars r USING (symbol, trade_date)" if include_execution else ""
         with self._lock:
             # 统一使用 DuckDB 原生 UNNEST(?) 集合下推过滤，避免拼接海量占位符或 >400 标的时误扫全市场 5300+ 表
             cur = self.conn.execute(
-                """
-                SELECT symbol, trade_date, open, high, low, close, volume, amount, pct_chg, turnover_rate, adj_factor
+                f"""
+                SELECT {projection}
                 FROM (
                     SELECT * FROM daily_bars
                     WHERE symbol IN (SELECT UNNEST(?))
                     QUALIFY ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) <= ?
-                ) sub
-                ORDER BY symbol ASC, trade_date ASC
+                ) sub {join}
+                ORDER BY sub.symbol ASC, sub.trade_date ASC
                 """,
                 [unique_syms, limit_per_symbol],
             )

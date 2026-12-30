@@ -17,6 +17,7 @@ else:
     pl = lazy_module("polars")
 from app.core.symbol import calc_limit_prices
 from app.engines.short_term import ACTIVE_UNIVERSE, UNIVERSE_NAME_MAP, UNIVERSE_THEME_MAP
+from app.storage.listings import INACTIVE_STATES, eligible_clause, listing_state, load_periods
 from app.storage.models import Security, WatchlistItem
 from app.strategies.base import BaseStrategy
 
@@ -87,9 +88,7 @@ class ScreenerEngineScoringMixin:
             quotes, source = quotes_tuple
             qmap = {q.symbol: q for q in quotes}
 
-        raw_snaps = await asyncio.to_thread(
-            self._scan_factor_rows, universe, dfs, qmap, exclude_st
-        )
+        raw_snaps = await self._scan_current_rows(universe, dfs, qmap, exclude_st)
         snaps = [snap for *_, snap in raw_snaps]
         bench_ret_20d = 0.0
         if not bench_df.is_empty() and len(bench_df) >= 21:
@@ -409,13 +408,19 @@ class ScreenerEngineScoringMixin:
             for idx, rank in ScreenerEngine._average_rank_scores(items, rps=True).items():
                 snaps[idx][key_rps] = rank
 
+    async def _scan_current_rows(self, universe, dfs, qmap, exclude_st):
+        async with self._db.read_session() as sess:
+            periods = await load_periods(sess, [s for s, _, _ in universe])
+        return await asyncio.to_thread(self._scan_factor_rows, universe, dfs, qmap, exclude_st, periods)
+
     async def _resolve_universe(
         self, scope: str, exclude_st: bool = True, exclude_bse: bool = False
     ) -> list[tuple[str, str, str]]:
         """解析选股股票池：core（核心龙头）/ watchlist（自选池）/ lake（DuckDB 全市场已落湖池，上限放开至 5500）。"""
+        day = trading_calendar.today_cn()
         if scope == "watchlist":
             async with self._db.session() as sess:
-                rows = (await sess.execute(select(WatchlistItem))).scalars().all()
+                rows = (await sess.scalars(select(WatchlistItem).where(eligible_clause(WatchlistItem.symbol, day)))).all()
             seen: set[str] = set()
             out: list[tuple[str, str, str]] = []
             for r in rows:
@@ -439,9 +444,12 @@ class ScreenerEngineScoringMixin:
                     if lake_syms
                     else []
                 )
+                periods = await load_periods(sess, lake_syms)
             sec_map = {s.symbol: s for s in sec_rows}
             out_lake: list[tuple[str, str, str]] = []
             for sym in lake_syms:
+                if listing_state(periods.get(sym, ()), day) in INACTIVE_STATES:
+                    continue
                 if exclude_bse and sym.endswith(".BJ"):
                     continue
                 sec = sec_map.get(sym)
@@ -455,9 +463,13 @@ class ScreenerEngineScoringMixin:
                     or UNIVERSE_THEME_MAP.get(sym, "全市场池")
                 )
                 out_lake.append((sym, name, theme))
-            return out_lake or list(ACTIVE_UNIVERSE)
+            if lake_syms:
+                return out_lake  # 有湖数据但过滤后为空，不能换成另一个股票池。
 
-        return list(ACTIVE_UNIVERSE)
+        async with self._db.read_session() as sess:
+            periods = await load_periods(sess, [row[0] for row in ACTIVE_UNIVERSE])
+        return [row for row in ACTIVE_UNIVERSE
+                if listing_state(periods.get(row[0], ()), day) not in INACTIVE_STATES]
 
     # =========================================================================
     # DSL 求值与 OPT-17 A 股真实 T+1 摩擦成本回测

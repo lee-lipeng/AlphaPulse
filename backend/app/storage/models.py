@@ -6,9 +6,9 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, Date, DateTime, Float, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -35,6 +35,18 @@ class Security(Base):
     is_st: Mapped[bool] = mapped_column(Boolean, default=False)
     is_index: Mapped[bool] = mapped_column(Boolean, default=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+
+
+class SecurityListingPeriod(Base):
+    """交易所确认的上市区间；独立表兼容已有目录、自选与离线数据。"""
+
+    __tablename__ = "security_listing_periods"
+
+    symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
+    listed_on: Mapped[date] = mapped_column(Date, primary_key=True)
+    ended_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    observed_on: Mapped[date] = mapped_column(Date)
+    source: Mapped[str] = mapped_column(String(32))
 
 
 class WatchlistItem(Base):

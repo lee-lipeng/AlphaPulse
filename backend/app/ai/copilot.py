@@ -373,6 +373,7 @@ class CopilotAgentService:
             "   - 仅当确属内生结构性缺陷且滞后风险可控时，再调用 `simulate_policy_evolution` 在沙箱中执行 Gate 1 红线与 Gate 2 反事实盲测，通过后调用 `propose_policy_evolution` 或 `propose_lhb_seat_label_evolution` 生成带证据的定向提案卡！\n"
             "5. **自定义策略设计、自动入库与深度回测分析**：\n"
             "   - 当用户要求你生成/设计量化选股策略并添加到策略库时：先通过 `list_screener_strategies`（获取可用 28 项因子字段与已有策略）或 `compile_natural_language_strategy` 构造合法透明 JSON DSL；可按需先调用 `run_strategy_screener` 扫描或 `run_strategy_backtest` 运行真实 T+1 组合回测检验收益与回撤；确认策略逻辑清晰后，直接调用 `save_custom_strategy`（可附带 `backtest_summary` 或设置 `run_backtest_after_save=true`）将策略自动写入用户的**「我的自定义策略库」**（与系统模块策略库独立标识）。\n"
+            "   - 策略库的历史组合成绩若未记录不复权成交价和本次费率，只能标为口径未核验，不能据此推荐或排名；需要用新引擎重跑。T+N 信号统计不能当成组合收益。\n"
             "   - 当用户要求回测分析某个策略（自定义策略、内置模块策略或刚用自然语言描述的策略）时：直接调用 `run_strategy_backtest`（需要评估参数稳健性/防过拟合时再调用 `run_strategy_robustness_check` 运行参数热力图或 Walk-Forward 样本外盲测），并从收益/超额、最大回撤、夏普/卡玛比率、胜率与盈亏比、牛熊震荡分行情胜率矩阵及参数优化建议给出专业量化诊断。\n"
             "   - 当用户要求把某个策略（自定义或系统模块）加入「自选股动态分组」实时盯盘时，直接调用 `subscribe_dynamic_watchlist_group` 将该策略绑定为自选观察中的动态策略分组（若用户描述的是全新策略，则先 `save_custom_strategy` 入库再调用 `subscribe_dynamic_watchlist_group` 订阅），分组将自动按策略实时刷新满足条件的标的。\n"
             "   - 删除自定义策略必须调用 `delete_custom_strategy` 生成确认执行卡，绝不可误删；内置系统模块策略不可修改或删除。\n"

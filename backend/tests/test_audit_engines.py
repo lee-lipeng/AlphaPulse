@@ -33,6 +33,7 @@ from typing import Any
 import pandas as pd
 import polars as pl
 import pytest
+from execution_fixtures import synthetic_execution
 from sqlalchemy import select
 
 from app.core.calendar import CN_TZ, MarketSession, trading_calendar
@@ -451,6 +452,7 @@ def test_w1_07_backtest_no_lookahead_on_market_gate_and_val() -> None:
             "highs": highs,
             "lows": lows,
             "closes": closes,
+            "execution": synthetic_execution(dates, opens, highs, lows, closes),
             "vols": [1e6] * 15,
         }
     }

@@ -49,7 +49,10 @@ async def test_overview_isolates_failure_and_bad_data():
 def test_replay_executes_comparable_portfolios():
     days = [date(2026, 1, 5) + timedelta(days=i) for i in range(5)]
     bars = pl.DataFrame({"trade_date": days, **{k: [10.] * 5 for k in ("open","high","low","close")}})
-    lake = SimpleNamespace(get_daily_bars_batch=lambda symbols, **kw: {s: bars for s in symbols})
+    bars = bars.with_columns(*(pl.col(k).alias("raw_" + k) for k in ("open", "high", "low", "close")),
+                             pl.lit(10.).alias("raw_reference"), pl.lit(False).alias("raw_suspended"))
+    lake = SimpleNamespace(get_daily_bars_batch=lambda symbols, **kw: {s: bars for s in symbols},
+                           get_daily_bars=lambda *args, **kw: pl.DataFrame())
     simulate = PortfolioBacktestEngine(lake, None)._simulate_slice
     rows = [{"trade_date": days[0].isoformat(), "symbol": f"60000{i}.SH", "replayed_confidence": 80}
             for i in range(3)]

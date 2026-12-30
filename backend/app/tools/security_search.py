@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from datetime import date
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
@@ -23,6 +24,7 @@ from app.core.symbol import (
 )
 from app.engines.market_sync import MAINSTREAM_ETFS
 from app.providers.router import AllProvidersFailedError
+from app.storage.listings import INACTIVE_STATES, eligible_clause, listing_state, load_periods
 from app.storage.models import Security
 
 if TYPE_CHECKING:
@@ -258,9 +260,11 @@ def _match_full_pinyin(candidates: list[Security], query: str) -> list[Security]
 
 
 async def query_search_securities(
-    container: AppContainer, q: str = "", limit: int = 20
+    container: AppContainer, q: str = "", limit: int = 20, *,
+    as_of: date | None = None, include_inactive: bool = False,
 ) -> dict[str, Any]:
     """全局证券检索：代码、中文简称、拼音首字母和全拼。"""
+    day = as_of or trading_calendar.today_cn()
     keyword = q.strip()
     lim = max(1, min(int(limit), 50))
     pinyin_query = re.sub(r"[\s'-]+", "", keyword.lower())
@@ -268,6 +272,8 @@ async def query_search_securities(
     candidates: list[Security] = []
     async with container.db.read_session() as sess:
         ordered = select(Security).order_by(Security.is_index.desc(), Security.code.asc())
+        if not include_inactive:
+            ordered = ordered.where(eligible_clause(Security.symbol, day))
         stmt = ordered
         if keyword:
             stmt = stmt.where(
@@ -289,6 +295,9 @@ async def query_search_securities(
     if candidates:
         full_matches = await asyncio.to_thread(_match_full_pinyin, candidates, pinyin_query)
         rows = list({row.symbol: row for row in [*rows, *full_matches]}.values())[:lim]
+    async with container.db.read_session() as sess:
+        periods = await load_periods(sess, [r.symbol for r in rows])
+    states = {r.symbol: listing_state(periods.get(r.symbol, ()), day) for r in rows}
 
     return {
         "query": keyword,
@@ -298,11 +307,12 @@ async def query_search_securities(
                 "code": r.code,
                 "name": r.name,
                 "pinyin_abbr": r.pinyin_abbr,
+                "listing_status": states[r.symbol],
                 "exchange": r.exchange,
                 "board": r.board,
                 "industry": r.industry,
                 "is_index": r.is_index,
             }
-            for r in rows
+            for r in rows if include_inactive or states[r.symbol] not in INACTIVE_STATES
         ],
     }

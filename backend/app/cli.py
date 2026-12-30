@@ -54,6 +54,11 @@ def _run_mcp_stdio_cli(argv: list[str]) -> None:
 
 def main() -> None:
     """启动 AlphaPulse 后端服务或 MCP stdio 桥接器。"""
+    if len(sys.argv) >= 2 and sys.argv[1] == "backfill-execution":
+        from app.engines.execution_history import main as backfill_execution
+
+        backfill_execution(sys.argv[2:])
+        return
     if len(sys.argv) >= 2 and sys.argv[1] == "mcp-stdio":
         _run_mcp_stdio_cli(sys.argv[2:])
         return

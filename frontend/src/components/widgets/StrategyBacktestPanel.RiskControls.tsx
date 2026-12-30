@@ -1,3 +1,4 @@
+import { makePortfolioSnapshot, portfolioArchiveLabel } from "../../lib/portfolioArchive";
 import { BookmarkPlus, Bot, Grid3X3, Pin, Play, Save, ShieldCheck } from "lucide-react";
 import { formatPct, trendClass } from "../../lib/format";
 import { toast } from "../../stores/toast";
@@ -54,6 +55,7 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
     sA,
   } = state;
   const archivedBt = activeStrategy?.backtest_summary;
+  const archiveLabel = archivedBt && portfolioArchiveLabel(archivedBt);
   return (<>
         {/* 共享基础风控参数栏（使用容器查询响应式折行，AI 抽屉展开时零挤压重叠） */}
         {labTab !== "factor_ic" && (
@@ -204,6 +206,7 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
                   </div>
                   {archivedBt && archivedBt.total_return_pct != null ? (
                     <div className="num text-2xs text-muted">
+                      {archiveLabel && <div className="text-fg">{archiveLabel}</div>}
                       策略库已归档参考成绩：
                       <span className={`font-semibold ${trendClass(archivedBt.total_return_pct)}`}>
                         {archivedBt.kind === "t_plus_n" ? "T+5 " : "收益 "}
@@ -312,19 +315,7 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
                               description: activeStrategy.description,
                               origin: activeStrategy.origin,
                               nlPrompt: activeStrategy.nl_prompt,
-                              backtestSummary: {
-                                kind: "portfolio",
-                                as_of: result.as_of,
-                                days: result.params?.days ?? (Number(days) || 180),
-                                total_return_pct: s.total_return_pct,
-                                annualized_return_pct: s.annualized_return_pct,
-                                excess_return_pct: s.excess_return_pct,
-                                max_drawdown_pct: s.max_drawdown_pct,
-                                sharpe_ratio: s.sharpe_ratio,
-                                win_rate_pct: s.win_rate_pct,
-                                profit_loss_ratio: s.profit_loss_ratio,
-                                total_trades: s.total_trades,
-                              },
+                              backtestSummary: makePortfolioSnapshot(result, Number(days) || 180),
                             })
                           }
                         >
@@ -368,19 +359,7 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
                                   `经 ${result.params?.days ?? days} 日组合回测验证（收益 ${formatPct(s.total_return_pct)} / 胜率 ${s.win_rate_pct.toFixed(1)}% / 回撤 ${s.max_drawdown_pct.toFixed(1)}%）`,
                                 origin: activeStrategy ? "manual" : draftOrigin,
                                 nlPrompt: draftNlPrompt || undefined,
-                                backtestSummary: {
-                                  kind: "portfolio",
-                                  as_of: result.as_of,
-                                  days: result.params?.days ?? (Number(days) || 180),
-                                  total_return_pct: s.total_return_pct,
-                                  annualized_return_pct: s.annualized_return_pct,
-                                  excess_return_pct: s.excess_return_pct,
-                                  max_drawdown_pct: s.max_drawdown_pct,
-                                  sharpe_ratio: s.sharpe_ratio,
-                                  win_rate_pct: s.win_rate_pct,
-                                  profit_loss_ratio: s.profit_loss_ratio,
-                                  total_trades: s.total_trades,
-                                },
+                                backtestSummary: makePortfolioSnapshot(result, Number(days) || 180),
                               })
                             }
                           >

@@ -32,10 +32,12 @@ from app.core.symbol import (
     normalize_symbol,
 )
 from app.providers.base import SecurityInfo
+from app.providers.exchange_listings import fetch_exchange_listings
 from app.providers.router import AllProvidersFailedError, DataRouter
 from app.storage.cache import MemoryTTLCache, hot_cache
 from app.storage.db import DatabaseManager, to_pinyin_abbr
 from app.storage.lake import MarketDataLake
+from app.storage.listings import merge_periods
 from app.storage.models import Security
 
 # FIX-08：主流场内宽基/行业/债券/商品 ETF 基础目录种子（与全市场 A 股同步入库，杜绝 ETF 搜索/自选无中文名）
@@ -102,7 +104,27 @@ class MarketSyncService:
 
     async def sync_security_directory(self) -> dict[str, object]:
         """同步全市场 A 股与主流场内 ETF 代码、名称与拼音首字母缩写至 SQLite（FIX-08）。"""
-        items, source = await self._router.fetch_security_list()
+        return await self._cache.singleflight(f"security-directory:sync:{id(self)}", self._sync_directory)
+
+    async def _sync_directory(self) -> dict[str, object]:
+        catalog, lifecycle = await asyncio.gather(
+            self._router.fetch_security_list(), fetch_exchange_listings(), return_exceptions=True
+        )
+        for result in (catalog, lifecycle):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+        if isinstance(lifecycle, Exception):
+            listing_facts, listing_sources = [], {"exchange_listings": {"status": "unavailable", "accepted": 0}}
+            logger.warning("交易所上市区间未刷新，保留既有记录: {}", type(lifecycle).__name__)
+        else:
+            listing_facts, listing_sources = lifecycle
+        if isinstance(catalog, Exception):
+            # 目录失败时老目录仍可通过权威终止记录纠正；仍如实向调用方报告目录故障。
+            async with self._db.session() as sess:
+                await merge_periods(sess, listing_facts)
+            await self._cache.invalidate_prefix("universe:")
+            raise catalog
+        items, source = catalog
         merged_items: list[SecurityInfo] = list(items)
         seen_syms = {it.symbol for it in merged_items}
 
@@ -166,8 +188,10 @@ class MarketSyncService:
                     )
             if new_records:
                 sess.add_all(new_records)
+            await merge_periods(sess, listing_facts)
+        await self._cache.invalidate_prefix("universe:")
         logger.info(f"全市场证券与场内 ETF 目录同步完成: {len(merged_items)} 条 [source={source}]")
-        return {"synced": len(merged_items), "source": source}
+        return {"synced": len(merged_items), "source": source, "listing_sources": listing_sources}
 
     async def ensure_daily_bars(
         self,

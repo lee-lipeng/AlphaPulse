@@ -79,6 +79,19 @@ class TradingCalendar:
         if trade_days:
             self._exact_trade_days = set(trade_days)
 
+    def known_trade_days(self, start: date, end: date) -> set[date]:
+        """Return only positive session evidence, not weekdays guessed by the fallback."""
+        return {d for d in (self._exact_trade_days or ()) if start <= d <= end}
+
+    def known_closed_day(self, day: date) -> bool:
+        """Return negative session evidence; absence from an out-of-range calendar is unknown."""
+        exact = self._exact_trade_days
+        if exact and day in exact:
+            return False
+        if day.weekday() >= 5 or day in self._holidays:
+            return True
+        return bool(exact and min(exact) <= day <= max(exact))
+
     @staticmethod
     def today_cn(now: datetime | None = None) -> date:
         """返回北京时间（Asia/Shanghai）当日日期，避免 UTC 容器早间跨日错位。"""

@@ -25,6 +25,7 @@ async def run_lake_async[T](lake: Any, fn: Callable[..., T], *args: Any, **kwarg
 _ALLOWED_LAKE_TABLES: frozenset[str] = frozenset(
     {
         "daily_bars",
+        "daily_execution_bars",
         "daily_qfq_verified",
         "index_daily_bars",
         "sentiment_daily",

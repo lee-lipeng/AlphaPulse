@@ -41,6 +41,7 @@ from app.providers.router import DataRouter
 from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
+from app.storage.listings import ListingFact, current_episode
 from app.storage.models import CustomStrategy
 from app.strategies.base import BaseStrategy
 
@@ -396,9 +397,7 @@ class ScreenerEngine(
             quotes, source = quotes_tuple
             qmap = {q.symbol: q for q in quotes}
 
-        raw_snaps = await asyncio.to_thread(
-            self._scan_factor_rows, universe, dfs, qmap, exclude_st
-        )
+        raw_snaps = await self._scan_current_rows(universe, dfs, qmap, exclude_st)
 
         # V4 批量注入相对沪深300的 20 日超额收益（RS）与本地 5 日主力净流入
         bench_ret_20d = 0.0
@@ -441,9 +440,12 @@ class ScreenerEngine(
         dfs: list[pl.DataFrame],
         qmap: dict[str, Any],
         exclude_st: bool,
+        periods: dict[str, list[ListingFact]] | None = None,
     ) -> list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]]:
+        day = trading_calendar.today_cn()
         raw_snaps: list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]] = []
         for (sym, name, theme), df in zip(universe, dfs, strict=False):
+            df = current_episode(df, (periods or {}).get(sym, ()), day)
             if df.is_empty() or len(df) < 25:
                 continue
             spot = qmap.get(sym)

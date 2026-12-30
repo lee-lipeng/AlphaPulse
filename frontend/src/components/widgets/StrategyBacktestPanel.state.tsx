@@ -368,7 +368,7 @@ export function useStrategyBacktestPanelState({
     onError: (err: Error) => toast.error(err.message || "单因子 IC 检验失败"),
   });
 
-  const s = result?.summary;
+  const s = result?.status === "ok" ? result.summary : null;
   const sA = baselineA?.summary;
   return {
     strategyId,

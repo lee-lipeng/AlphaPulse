@@ -59,6 +59,7 @@ class TogglePluginResponse(ResponsePayload):
 
 
 class TriggerSecuritySyncResponse(ResponsePayload):
+    listing_sources: dict[str, dict[str, Any]] | None = None
     synced: int | float | None = None
     source: str | None = None
 

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from execution_fixtures import seed_synthetic_raw
 from sqlalchemy import select
 
 from app.core.backup import (
@@ -94,6 +95,7 @@ async def test_backtest_heatmap_walk_forward_and_indicator_exit(tmp_path: Path) 
                     "adjust_type": "qfq",
                 }
             )
+    seed_synthetic_raw(lake, bar_rows)
     lake.upsert_daily_bars(bar_rows)
     lake.upsert_daily_bars(bench_rows, is_index=True)
 

@@ -1,3 +1,4 @@
+import type { PortfolioExecutionBasis } from "./marketMacroIndicators";
 import type { OptionWallItem, CffexInstitutionsSummary, CffexBrokerPositionItem } from "./marketIntraday";
 
 export interface StockMarginDailyItem {
@@ -415,7 +416,7 @@ export interface StrategyBacktestResponse {
   strategy_source?: "builtin" | "plugin" | "custom" | "custom_dsl" | string;
   status: "ok" | "insufficient_data" | string;
   message?: string;
-  params?: {
+  params?: PortfolioExecutionBasis & {
     days: number;
     universe_tested: number;
     valuation_covered_symbols?: number;

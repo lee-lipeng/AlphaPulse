@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { Button, ConfirmPopover, Input, Panel, Segmented, Select } from "../components/ui/primitives";
 import { MultiFactorPanel } from "../components/widgets/MultiFactorPanel";
+import { portfolioArchiveLabel } from "../lib/portfolioArchive";
 import { formatPct, trendClass } from "../lib/format";
 import type { DslRule, StrategyDefinition } from "../types/market";
 import { CUSTOM_CATEGORIES, NL_EXAMPLES, OPS } from "./ScreenerPage.state";
@@ -294,6 +295,7 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
                   {customStrategies.map((s) => {
                     const selected = s.strategy_id === activeId;
                     const bt = s.backtest_summary;
+                    const archiveLabel = bt && portfolioArchiveLabel(bt);
                     return (
                       <div
                         key={s.strategy_id}
@@ -338,6 +340,9 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
                           </div>
                         </div>
                         <p className="mt-1 line-clamp-1 text-2xs text-muted">{s.description}</p>
+                        {archiveLabel && bt?.total_return_pct != null && (
+                          <p className="mt-1 text-2xs text-fg">{archiveLabel}</p>
+                        )}
                         <div className="mt-1.5 flex items-center justify-between gap-1.5 border-t border-line/60 pt-1.5 text-2xs">
                           {bt && bt.total_return_pct != null ? (
                             <span className="num truncate text-faint">

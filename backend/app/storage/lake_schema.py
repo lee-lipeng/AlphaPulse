@@ -31,6 +31,12 @@ class MarketDataLakeSchemaMixin:
             )
             self._conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS daily_execution_bars (
+                    symbol VARCHAR NOT NULL, trade_date DATE NOT NULL,
+                    open DOUBLE NOT NULL, high DOUBLE NOT NULL, low DOUBLE NOT NULL, close DOUBLE NOT NULL,
+                    reference DOUBLE NOT NULL, suspended BOOLEAN NOT NULL, source VARCHAR NOT NULL,
+                    PRIMARY KEY (symbol, trade_date)
+                );
                 CREATE TABLE IF NOT EXISTS daily_qfq_verified (
                     symbol           VARCHAR PRIMARY KEY,
                     last_verified    DATE NOT NULL

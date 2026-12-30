@@ -1,3 +1,4 @@
+import type { StrategyBacktestSnapshot } from "./marketMacroIndicators";
 import type { IntradayGateStatus, IntradayRegimeMode } from "./marketIntraday";
 import type { LhbSeatProfile, HighRecognitionWatchItem } from "./marketSectorReplay";
 
@@ -576,15 +577,7 @@ export interface CopilotSavedStrategyCardData {
   origin_label?: string;
   nl_prompt?: string;
   readable_rules?: string;
-  backtest_summary?: {
-    total_return_pct?: number | null;
-    excess_return_pct?: number | null;
-    max_drawdown_pct?: number | null;
-    sharpe_ratio?: number | null;
-    win_rate_pct?: number | null;
-    total_trades?: number | null;
-    days?: number | null;
-  } | null;
+  backtest_summary?: StrategyBacktestSnapshot | null;
   updated?: boolean;
 }
 

@@ -36,6 +36,11 @@ def _compact_backtest_snapshot(bt: dict[str, Any]) -> dict[str, Any] | None:
     params = bt.get("params") or {}
     return {
         "kind": "portfolio",
+        # Copy the recorded assumptions; never assign the current engine's defaults to an older result.
+        **{k: params[k] for k in (
+            "signal_price_basis", "execution_price_basis", "corporate_action_basis", "cost_basis",
+            "commission_rate", "min_commission_yuan", "stamp_tax_rate", "slippage_bps",
+        ) if params.get(k) is not None},
         "as_of": bt.get("as_of") or datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "days": params.get("days"),
         "total_return_pct": sm.get("total_return_pct"),

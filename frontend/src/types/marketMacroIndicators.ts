@@ -595,7 +595,18 @@ export interface StrategyDsl {
   rules: DslRule[];
 }
 
-export interface StrategyBacktestSnapshot {
+export interface PortfolioExecutionBasis {
+  signal_price_basis?: string;
+  execution_price_basis?: string;
+  corporate_action_basis?: string;
+  cost_basis?: string;
+  stamp_tax_rate?: number;
+  commission_rate?: number;
+  min_commission_yuan?: number;
+  slippage_bps?: number;
+}
+
+export interface StrategyBacktestSnapshot extends PortfolioExecutionBasis {
   kind?: "portfolio" | "t_plus_n";
   as_of?: string;
   days?: number;

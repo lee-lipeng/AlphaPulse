@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from datetime import date
+from typing import Annotated, Any
 
 from fastapi import APIRouter, HTTPException, Query
 from loguru import logger
@@ -132,12 +133,15 @@ async def get_batch_quotes(
 async def search_securities(
     q: str = Query("", description="支持代码、中文名称或拼音首字母或全拼，如 gzmt / guizhoumaotai / 600519 / 茅台"),
     limit: int = Query(20, ge=1, le=50),
+    as_of: Annotated[date | None, Query(description="按指定日期的上市区间搜索；简称取本地目录")] = None,
+    include_inactive: bool = Query(False, description="包括已终止上市等历史代码"),
 ) -> dict[str, Any]:
     """全局极速证券搜索接口（服务于 Ctrl+K 命令面板与自选添加）。"""
     c = get_container()
     # 只合并同时在途的相同检索，资料同步完成后不复用旧结果。
     res = await c.cache.singleflight(
-        f"market:search:{limit}:{q.strip()}", lambda: query_search_securities(c, q=q, limit=limit)
+        f"market:search:{as_of}:{include_inactive}:{limit}:{q.strip()}",
+        lambda: query_search_securities(c, q=q, limit=limit, as_of=as_of, include_inactive=include_inactive),
     )
     return {"items": res["items"]}
 

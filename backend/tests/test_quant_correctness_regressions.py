@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import polars as pl
 import pytest
+from execution_fixtures import synthetic_execution
 from sqlalchemy import select
 
 from app.ai.agents import DISCLAIMER, MultiAgentResearchService
@@ -88,6 +89,7 @@ def test_historical_rank_and_valuation_as_of() -> None:
 def backtest_panel(frame: pl.DataFrame, signals: list[int]) -> dict:
     days = frame["trade_date"].to_list()
     series = {key + "s": frame[key].to_list() for key in ("open", "close", "high", "low")}
+    series["execution"] = synthetic_execution(days, series["opens"], series["highs"], series["lows"], series["closes"])
     series["date_idx"] = dict(zip(days, range(len(days)), strict=True))
     return {
         "ok": True, "strategy_id": "fixture", "strategy_name": "fixture", "strategy_source": "fixture",

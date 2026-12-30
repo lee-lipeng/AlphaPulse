@@ -23,6 +23,7 @@ from typing import Any
 
 import polars as pl
 import pytest
+from execution_fixtures import seed_synthetic_raw
 
 from app.core.calendar import CN_TZ
 from app.core.plugin_manager import PluginManager
@@ -636,6 +637,7 @@ async def test_portfolio_backtest_engine_t1_and_lake_health(tmp_path: Path) -> N
                     "small_net": -15_000_000.0,
                 }
             )
+        seed_synthetic_raw(lake, all_bars)
         lake.upsert_daily_bars(all_bars)
         lake.upsert_capital_flows(cap_rows)
 

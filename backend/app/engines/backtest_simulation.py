@@ -12,6 +12,7 @@ from typing import Any
 from app.core.calendar import CN_TZ
 from app.core.config_center import TradingCostConfig
 from app.core.symbol import MarketBoard, normalize_symbol
+from app.engines.execution_prices import first_unconfirmed_session
 from app.engines.screener import ScreenerEngine
 
 
@@ -90,6 +91,15 @@ class PortfolioBacktestEngineSimulationMixin:
         bench_base = bench_close_map.get(timeline[0]) if timeline else None
         rejected_open_limit = 0
 
+        def unavailable(symbol: str, day: str, reason: str) -> dict[str, Any]:
+            return {
+                "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                "strategy_name": ctx["strategy_name"], "status": "insufficient_data",
+                "message": f"{symbol} {day}：{reason}；未计算可成交收益。",
+                "summary": None, "equity_curve": [], "trades": [], "regime_breakdown": [],
+                "multi_regime_breakdown": {"breadth": [], "sentiment": [], "global_vix": []},
+            }
+
         for t_i, td in enumerate(timeline):
             prev_td = timeline[t_i - 1] if t_i > 0 else None
             regime_today = bench_regime_map.get(td, "震荡结构")
@@ -111,20 +121,42 @@ class PortfolioBacktestEngineSimulationMixin:
             entry_sent_regime = sent_regime_map.get(ref_d, "")
             entry_vix_regime = vix_regime_map.get(ref_d, "")
 
+            # Do not turn an unobserved weekday into a holiday. On an unexplained
+            # gap, the next opening order might already have filled on that date
+            # (or the held security might have hit an exit or a corporate action).
+            active_entry = pending_buys and open_gate_ok and len(positions) < max_pos
+            if prev_td is not None and (positions or active_entry):
+                gap = first_unconfirmed_session(prev_td, td)
+                if gap is not None:
+                    sym = next(iter(positions)) if positions else pending_buys[0][0]
+                    return unavailable(sym, gap, "日历覆盖不足，无法确认下一交易日")
+            # Validate only positions already held and today's proposed entries.
+            # Never discard a signal because of a *future* dividend or coverage gap.
+            for sym, pos in positions.items():
+                sd = stock_series[sym]
+                if sd.get("listing_end") and td >= sd["listing_end"]:
+                    return unavailable(sym, td, "持仓跨越已确认的终止上市日，缺少退市处置或清算记录")
+                bar = sd.get("execution", {}).get(td)
+                if bar is None:
+                    return unavailable(sym, td, "持仓日缺少不复权日线、交易状态或交易所前收参考")
+                idx = sd["date_idx"].get(td)
+                scales = sd.get("price_scales")
+                factor_changed = (
+                    scales is not None and idx is not None and idx > 0
+                    and not math.isclose(scales[idx], scales[idx - 1], rel_tol=1e-9)
+                )
+                if factor_changed or abs(bar.reference - pos["last_px"]) > 1e-6:
+                    return unavailable(sym, td, "持仓跨越除权除息或行情不连续，缺少已核实的股数和现金权益")
+                if not bar.suspended and td not in sd["date_idx"]:
+                    return unavailable(sym, td, "持仓日缺少指标行情")
+
             if pending_buys and open_gate_ok and len(positions) < max_pos:
                 slots = max_pos - len(positions)
                 # 早盘开盘估值严禁使用当日收盘价或末日未来价（停牌沿用最近已知收盘价 last_px，无前视偏差）
                 cur_equity = cash
                 for s, p in positions.items():
-                    sd_p = stock_series.get(s)
-                    if sd_p is not None:
-                        idx_p = sd_p["date_idx"].get(td)
-                        if idx_p is not None and idx_p > 0:
-                            val_px = sd_p["opens"][idx_p] or sd_p["closes"][idx_p - 1]
-                        else:
-                            val_px = p.get("last_px", p["entry_px"])
-                    else:
-                        val_px = p.get("last_px", p["entry_px"])
+                    bar = stock_series[s]["execution"][td]
+                    val_px = p["last_px"] if bar.suspended else bar.open
                     cur_equity += p["shares"] * val_px
                 per_slot_budget = cur_equity / max_pos
                 for sym, _score in pending_buys:
@@ -133,13 +165,17 @@ class PortfolioBacktestEngineSimulationMixin:
                     if sym in positions or sym not in stock_series:
                         continue
                     sd = stock_series[sym]
+                    if sd.get("listing_end") and td >= sd["listing_end"]:
+                        continue
                     idx = sd["date_idx"].get(td)
-                    if idx is None or idx < 1:
+                    bar = sd.get("execution", {}).get(td)
+                    if bar is None:
+                        return unavailable(sym, td, "缺少不复权成交价、交易状态或交易所前收参考，请用 alphapulse backfill-execution 补录")
+                    if bar.suspended:
                         continue
-                    open_px = sd["opens"][idx]
-                    prev_c = sd["closes"][idx - 1]
-                    if open_px <= 0 or prev_c <= 0:
-                        continue
+                    if idx is None:
+                        return unavailable(sym, td, "交易日缺少指标行情")
+                    open_px, prev_c = bar.open, bar.reference
                     val_info = (
                         _lookup_val_as_of(sym, prev_td)
                         if prev_td is not None
@@ -147,18 +183,20 @@ class PortfolioBacktestEngineSimulationMixin:
                     )
                     is_st_flag = bool(val_info.get("is_st")) if val_info else False
                     st_name = "ST" if is_st_flag else ""
-                    scales = sd.get("price_scales")
-                    up_lim, _ = ScreenerEngine.historical_limit_prices(prev_c, sym, st_name, td, scales[idx] if scales else 1.0)
+                    up_lim, _ = ScreenerEngine.historical_limit_prices(prev_c, sym, st_name, td, 1.0)
                     # Cannot infer the opening queue from the future low of the session.
                     if up_lim > 0 and open_px >= up_lim - 1e-8:
                         rejected_open_limit += 1
                         continue
                     buy_px = min(up_lim, open_px * (1.0 + slip)) if up_lim > 0 else open_px * (1.0 + slip)
                     budget = min(cash * 0.98, per_slot_budget)
-                    lots = int(budget / (buy_px * 100.0))
-                    if lots < 1:
+                    affordable = int(budget / buy_px)
+                    if normalize_symbol(sym).board == MarketBoard.STAR:
+                        qty = affordable if affordable >= 200 else 0
+                    else:
+                        qty = affordable // 100 * 100
+                    if not qty:
                         continue
-                    qty = lots * 100
                     amt = buy_px * qty
                     fee = max(costs.min_commission_yuan, amt * costs.commission_rate)
                     if cash < amt + fee:
@@ -169,8 +207,8 @@ class PortfolioBacktestEngineSimulationMixin:
                         "entry_px": (amt + fee) / qty,
                         "entry_date": td,
                         "hold_days": 0,
-                        "peak_px": max(buy_px, sd["highs"][idx]),
-                        "last_px": sd["closes"][idx],
+                        "peak_px": max(buy_px, bar.high),
+                        "last_px": bar.close,
                         "entry_regime": entry_regime,
                         "entry_breadth_regime": entry_breadth_regime,
                         "entry_sent_regime": entry_sent_regime,
@@ -229,12 +267,7 @@ class PortfolioBacktestEngineSimulationMixin:
                     if sym not in positions
                 ][: max_pos * 2]
 
-            mv = 0.0
-            for sym, pos in positions.items():
-                sd = stock_series[sym]
-                idx = sd["date_idx"].get(td)
-                px = sd["closes"][idx] if idx is not None else pos.get("last_px", pos["entry_px"])
-                mv += pos["shares"] * px
+            mv = sum(pos["shares"] * pos["last_px"] for pos in positions.values())
             eq = cash + mv
             if eq > peak_eq:
                 peak_eq = eq
@@ -319,6 +352,15 @@ class PortfolioBacktestEngineSimulationMixin:
                 "cross_sectional_rps": True,
                 "universe_basis": "分层抽样当前本地覆盖池，不代表点时上市股票全量与退市历史。",
                 "board_aware_limits": True,
+                "signal_price_basis": "adjusted",
+                "execution_price_basis": "unadjusted_with_session_reference",
+                "corporate_action_basis": "no_entitlement_ledger_reject_observed_discontinuities",
+                "session_basis": "union_of_observed_security_benchmark_and_loaded_exact_calendar_days",
+                "cost_basis": "configured_constant_rates_not_historical_tax_schedule",
+                "stamp_tax_rate": costs.stamp_tax_rate,
+                "commission_rate": costs.commission_rate,
+                "min_commission_yuan": costs.min_commission_yuan,
+                "slippage_bps": slippage_bps,
                 "max_positions": max_pos,
                 "stop_loss_pct": exit_policy.stop_pct,
                 "trailing_trigger_pct": exit_policy.trail_trig,
@@ -367,25 +409,22 @@ class PortfolioBacktestEngineSimulationMixin:
             if not sd:
                 continue
             idx = sd["date_idx"].get(td)
-            if idx is None:
+            bar = sd["execution"][td]
+            if bar.suspended or idx is None:
                 continue
             pos["hold_days"] += 1
-            hi, lo, cl = sd["highs"][idx], sd["lows"][idx], sd["closes"][idx]
+            hi, lo, cl = bar.high, bar.low, bar.close
             pos["last_px"] = cl
             # 先基于截至昨日的已知峰值检查移动止盈，避免当日 high 先更新再被当日 low 触发的日内顺序前视偏差
             prev_peak = pos["peak_px"]
             pos["peak_px"] = max(prev_peak, hi)
             if pos["hold_days"] <= 1:
                 continue
-            prev_c = sd["closes"][idx - 1] if idx > 0 else cl
             current_val = lookup_val_as_of(sym, prev_td) if prev_td else None
             is_st = current_val.get("is_st") if current_val is not None else pos.get("is_st")
             st_name = "ST" if is_st else ""
-            scales = sd.get("price_scales")
-            _, down_lim = ScreenerEngine.historical_limit_prices(
-                prev_c, sym, st_name, td, scales[idx] if scales else 1.0
-            )
-            open_px = sd["opens"][idx]
+            _, down_lim = ScreenerEngine.historical_limit_prices(bar.reference, sym, st_name, td, 1.0)
+            open_px = bar.open
             exit_reason = pos.get("pending_exit")
             if exit_reason and open_px > down_lim + 1e-8:
                 to_close.append((sym, open_px, down_lim, exit_reason))
@@ -537,6 +576,10 @@ class PortfolioBacktestEngineSimulationMixin:
                         initial_capital=initial_capital,
                         slippage_bps=slippage_bps,
                     )
+                    if res["status"] != "ok":
+                        return {k: res[k] for k in ("as_of", "strategy_name", "status", "message")} | {
+                            "stop_loss_values": [], "hold_days_values": [], "cells": [],
+                        }
                     sm = res["summary"]
                     cells.append(
                         {
