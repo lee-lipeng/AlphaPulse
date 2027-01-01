@@ -10,6 +10,7 @@ import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell, Check, ClipboardCheck, Plus, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
+import { refreshWatchlistAfterWrite } from "../../lib/queryClient";
 import { useRefreshPolicy } from "../../hooks/useRefreshPolicy";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { toast } from "../../stores/toast";
@@ -144,7 +145,7 @@ export function BattlePlanSheet({
         record_journal: false,
       });
       toast.ok(`已将 ${item.name} 买点/止损同步至盘中自选预警`);
-      queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      refreshWatchlistAfterWrite(queryClient);
     } catch (err) {
       toast.error((err as Error).message || "同步预警失败");
     }

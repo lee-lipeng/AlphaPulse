@@ -9,6 +9,7 @@ import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell, Check, ClipboardPlus, Plus, Radar } from "lucide-react";
 import { api } from "../../lib/api";
+import { refreshWatchlistAfterWrite } from "../../lib/queryClient";
 import { priceDigitsOf } from "../../lib/format";
 import { toast } from "../../stores/toast";
 import { useMarketSocketStore } from "../../stores/marketSocket";
@@ -182,7 +183,7 @@ export function QuickAlertPopover({
         }
       }
       toast.ok(`已保存 ${name || symbol} 预警与分组 [${group}]`);
-      queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      refreshWatchlistAfterWrite(queryClient);
       onSaved?.();
       setOpen(false);
     } catch (err) {

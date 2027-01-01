@@ -2,6 +2,7 @@ import { DataTable } from "../components/ui/DataTable";
 import { Download, Zap } from "lucide-react";
 import { Button, MicroBar, QuickSymActions, SortableTh, interactiveRowProps } from "../components/ui/primitives";
 import { api } from "../lib/api";
+import { refreshWatchlistAfterWrite } from "../lib/queryClient";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../lib/format";
 import { toast } from "../stores/toast";
 import type { useScreenerPageState } from "./ScreenerPage.state";
@@ -72,7 +73,7 @@ export function renderScreeningResults(state: NonNullable<ReturnType<typeof useS
                       });
                       ok += 1;
                     }
-                    await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+                    await refreshWatchlistAfterWrite(queryClient);
                     toast.ok(
                       `已为勾选的 ${ok} 只标的批量设预警（上破+3% / 下穿-5%）并加入「策略精选」`
                     );
@@ -105,7 +106,7 @@ export function renderScreeningResults(state: NonNullable<ReturnType<typeof useS
                       });
                       ok += 1;
                     }
-                    await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+                    await refreshWatchlistAfterWrite(queryClient);
                     toast.ok(`已批量加入勾选的 ${ok} 只标的至「策略精选」`);
                     setSelectedSyms(new Set());
                   } catch (err) {
@@ -152,7 +153,7 @@ export function renderScreeningResults(state: NonNullable<ReturnType<typeof useS
                   // ignore duplicates
                 }
               }
-              await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+              await refreshWatchlistAfterWrite(queryClient);
               toast.ok(`已批量加入 ${ok} 只命中股至「策略精选」自选组`);
             }}
             title="将当前命中列表前 20 只一键加入自选分组「策略精选」"

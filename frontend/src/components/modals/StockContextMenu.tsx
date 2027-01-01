@@ -19,6 +19,7 @@ import {
   Star,
 } from "lucide-react";
 import { api } from "../../lib/api";
+import { refreshWatchlistAfterWrite } from "../../lib/queryClient";
 import { useCopilotContext } from "../../stores/copilotContext";
 import { useLinkageDrawer } from "../../stores/linkageDrawer";
 import { useOverlayDismiss } from "../../stores/overlayStack";
@@ -195,7 +196,7 @@ export function StockContextMenu() {
           void api
             .deleteWatchlist(matchedWatch.id)
             .then(() => {
-              void queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+              void refreshWatchlistAfterWrite(queryClient);
               toast.ok(`已将 ${displayName} (${target.symbol}) 移出自选`);
             })
             .catch((err: Error) => toast.error(err.message || "移出自选失败"));
@@ -207,7 +208,7 @@ export function StockContextMenu() {
               group_name: "自选股",
             })
             .then(() => {
-              void queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+              void refreshWatchlistAfterWrite(queryClient);
               toast.ok(`已将 ${displayName} (${target.symbol}) 加入自选观察`);
             })
             .catch((err: Error) => toast.error(err.message || "加入自选失败"));

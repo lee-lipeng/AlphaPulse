@@ -3,6 +3,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTableSort } from "../components/ui/primitives";
 import { api } from "../lib/api";
+import { refreshWatchlistAfterWrite } from "../lib/queryClient";
 import { queryKeys } from "../lib/queryKeys";
 import { useCopilotContext } from "../stores/copilotContext";
 import { toast } from "../stores/toast";
@@ -340,7 +341,7 @@ export function useScreenerPageState() {
   const handleAddToWatchlist = async (symbol: string, name: string) => {
     try {
       await api.addWatchlist({ symbol, name, group_name: "策略精选" });
-      void queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      void refreshWatchlistAfterWrite(queryClient);
       toast.ok(`已将 ${name} (${symbol}) 加入自选分组「策略精选」`);
     } catch (err) {
       toast.error((err as Error).message || "加入自选失败");

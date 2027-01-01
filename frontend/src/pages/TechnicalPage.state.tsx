@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { preferSocketQuote, useMarketConnection, useQuote } from "../hooks/useMarketSocket";
 import { api } from "../lib/api";
+import { refreshWatchlistAfterWrite } from "../lib/queryClient";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../lib/format";
 import { validatePriceAlertInput, validateSizerInput } from "../lib/validation";
 import { useRecents } from "../stores/recents";
@@ -258,7 +259,7 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
         name: activeName,
         group_name: "自选股",
       });
-      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      await refreshWatchlistAfterWrite(queryClient);
       toast.ok(`已将 ${activeName} (${activeSym}) 加入自选观察`);
     } catch (err) {
       toast.error((err as Error).message || "加入自选失败");
@@ -374,7 +375,7 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
           alert_below: nextBelow,
         });
       }
-      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      await refreshWatchlistAfterWrite(queryClient);
       toast.ok(`已将图上价位 ${rounded} 设为${kind === "alert_above" ? "上破预警" : "下穿预警"}`);
     } catch (err) {
       toast.error((err as Error).message || "图上设预警失败");
@@ -413,7 +414,7 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
           alert_below: belowVal,
         });
       }
-      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      await refreshWatchlistAfterWrite(queryClient);
       if (check.warning) {
         toast.warn(`预警已保存（上破 ${aboveVal ?? "—"} / 下穿 ${belowVal ?? "—"}）`, {
           detail: check.warning,
@@ -523,7 +524,7 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
         record_journal: true,
       });
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["watchlist"] }),
+        refreshWatchlistAfterWrite(queryClient),
         queryClient.invalidateQueries({ queryKey: ["portfolio"] }),
         queryClient.invalidateQueries({ queryKey: ["command-deck"] }),
         queryClient.invalidateQueries({ queryKey: ["review-calendar"] }),

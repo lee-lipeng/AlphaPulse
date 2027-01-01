@@ -9,7 +9,7 @@ import { useMarketBreadth } from "../hooks/useMarketBreadth";
 import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
 import { api } from "../lib/api";
 import { jobSubmission, JobTerminatedError } from "../lib/apiClient";
-import { refreshActivePage } from "../lib/queryClient";
+import { refreshActivePage, refreshWatchlistAfterWrite } from "../lib/queryClient";
 import { readFileAsBase64 } from "../lib/exportDoc";
 import { validatePositionInput } from "../lib/validation";
 import { scheduleUndoable, toast } from "../stores/toast";
@@ -453,7 +453,7 @@ export function useOverviewPageState() {
         group_name: "策略精选",
         note: row.note ? `[${row.group_name}] ${row.note}` : `来自策略动态组：${row.group_name}`,
       });
-      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      await refreshWatchlistAfterWrite(queryClient);
       toast.ok(`已将 ${row.name} (${row.symbol}) 固定加入静态自选「策略精选」`);
     } catch (err) {
       toast.error((err as Error).message || "固定加入自选失败");
@@ -467,7 +467,7 @@ export function useOverviewPageState() {
     if (!name) return;
     try {
       const res = await api.createWatchlistGroup(name);
-      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      await refreshWatchlistAfterWrite(queryClient);
       setWatchGroupFilter(res.name);
       toast.ok(`已新建自选分组「${res.name}」`);
     } catch (err) {
@@ -479,7 +479,7 @@ export function useOverviewPageState() {
   const handleDeleteWatchlistGroup = async (groupName: string) => {
     try {
       const res = await api.deleteWatchlistGroup(groupName, "move_to_default");
-      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      await refreshWatchlistAfterWrite(queryClient);
       if (watchGroupFilter === groupName) {
         setWatchGroupFilter("ALL");
       }
@@ -504,7 +504,7 @@ export function useOverviewPageState() {
           ? DEFAULT_WATCHLIST_GROUP
           : watchGroupFilter;
       const res = await api.importWatchlistBatch({ ...payload, group_name: targetGroup });
-      await watchlistQuery.refetch();
+      await refreshWatchlistAfterWrite(queryClient);
       toast.ok(
         `自选导入完成：识别 ${res.parsed_count} 只，新增 ${res.added_count} 只（跳过重复 ${res.skipped_count}）`
       );

@@ -9,6 +9,7 @@ import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Compass, Copy, ExternalLink, Loader2, Radar, ShieldAlert, Sparkles, Star, X } from "lucide-react";
 import { api } from "../../lib/api";
+import { refreshWatchlistAfterWrite } from "../../lib/queryClient";
 import { boardLabel, formatAmount, formatPct, formatQuoteAmount, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { useCopilotContext } from "../../stores/copilotContext";
 import { useLinkageDrawer } from "../../stores/linkageDrawer";
@@ -115,7 +116,7 @@ export function StockQuickPeekModal() {
     try {
       if (existingWatchItem) {
         await api.deleteWatchlist(existingWatchItem.id);
-        await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+        await refreshWatchlistAfterWrite(queryClient);
         toast.ok(`已将 ${displayName} (${symbol}) 移出自选`);
       } else {
         await api.addWatchlist({
@@ -123,7 +124,7 @@ export function StockQuickPeekModal() {
           name: displayName,
           group_name: "自选股",
         });
-        await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+        await refreshWatchlistAfterWrite(queryClient);
         toast.ok(`已将 ${displayName} (${symbol}) 加入自选`);
       }
     } catch (err) {

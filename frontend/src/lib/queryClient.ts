@@ -41,6 +41,13 @@ export const queryClient = new QueryClient({
   },
 });
 
+/** 自选写入成功后先取消旧读取。首次加载没有缓存时，单独失效会复用写入前的请求。 */
+export async function refreshWatchlistAfterWrite(client: QueryClient) {
+  const scope = { queryKey: ["watchlist"] };
+  await client.cancelQueries(scope);
+  return client.invalidateQueries(scope);
+}
+
 let refreshing: { route: string; task: Promise<void> } | undefined;
 
 /** 工具栏和快捷键共享当前页面的一轮读取。慢请求未完成时重复刷新不会取消请求或重发快查询。 */

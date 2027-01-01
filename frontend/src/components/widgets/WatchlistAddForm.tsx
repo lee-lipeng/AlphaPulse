@@ -2,6 +2,7 @@ import { useRef, useState, type FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import { api } from "../../lib/api";
+import { refreshWatchlistAfterWrite } from "../../lib/queryClient";
 import { toast } from "../../stores/toast";
 import type { SecuritySearchItem } from "../../types/market";
 import { Button, SecuritySearchInput, type SecuritySearchResolution } from "../ui/primitives";
@@ -38,7 +39,7 @@ export function WatchlistAddForm({
       });
       setSymbol("");
       setSelectedItem(null);
-      await queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      await refreshWatchlistAfterWrite(queryClient);
       toast.ok(`已将 ${res.name} (${res.symbol}) 加入自选「${groupName}」`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "添加自选失败");

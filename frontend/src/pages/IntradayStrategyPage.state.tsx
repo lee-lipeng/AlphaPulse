@@ -4,6 +4,7 @@ import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-quer
 import { useTableSort } from "../components/ui/primitives";
 import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
 import { api } from "../lib/api";
+import { refreshWatchlistAfterWrite } from "../lib/queryClient";
 import { priceDigitsOf } from "../lib/format";
 import { validateSizerInput } from "../lib/validation";
 import { useLinkageDrawer } from "../stores/linkageDrawer";
@@ -297,7 +298,7 @@ export function useIntradayStrategyPageState() {
       });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["portfolio"] }),
-        queryClient.invalidateQueries({ queryKey: ["watchlist"] }),
+        refreshWatchlistAfterWrite(queryClient),
         queryClient.invalidateQueries({ queryKey: ["intraday-overview"] }),
       ]);
       toast.ok(

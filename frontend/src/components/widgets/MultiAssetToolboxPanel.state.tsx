@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
+import { refreshWatchlistAfterWrite } from "../../lib/queryClient";
 import { toast } from "../../stores/toast";
 
 interface EtfRotationItem {
@@ -133,7 +134,7 @@ export function useMultiAssetToolboxPanelState() {
     setAddingSym(sym);
     try {
       await api.addWatchlist({ symbol: sym, name: labelName, group_name: groupName });
-      void queryClient.invalidateQueries({ queryKey: ["watchlist"] });
+      void refreshWatchlistAfterWrite(queryClient);
       toast.ok(`已将 ${labelName} (${sym}) 加入自选分组「${groupName}」`);
     } catch (err) {
       toast.info((err as Error).message || "该标的可能已在自选中");

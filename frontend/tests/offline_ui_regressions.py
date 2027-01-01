@@ -734,6 +734,56 @@ async def mobile(b):
         await p.close()
 
 
+async def watchlist_first_write(b):
+    """首屏快照晚于分组写入返回时，新分组应立即出现且不被旧快照覆盖。"""
+    started, release = asyncio.Event(), asyncio.Event()
+    group = "首屏新分组"
+    groups = ["自选股"]
+
+    class WatchlistQA(QA):
+        async def req(self, route):
+            path = urlparse(route.request.url).path
+            if path.endswith("/overview/personal"):
+                snapshot = {"quote_source": "QA", "items": [], "groups": groups.copy()}
+                started.set()
+                await release.wait()
+                return await route.fulfill(json={
+                    "watchlist": snapshot, "errors": [], "portfolio": {"positions": []},
+                    "logs": {"items": []}, "plan": {"items": []},
+                })
+            if path.endswith("/operations/watchlist_create_group"):
+                groups.append(route.request.post_data_json["name"])
+                return await route.fulfill(json={"created": True, "name": groups[-1], "groups": groups})
+            if path.endswith("/watchlist"):
+                return await route.fulfill(json={"quote_source": "QA", "items": [], "groups": groups})
+            if path.endswith("/system/health"):
+                return await route.fulfill(json={
+                    "status": "ok", "session": "closed", "is_market_live": False, "providers": [], "lake_stats": {},
+                })
+            return await super().req(route)
+
+    mock = WatchlistQA()
+    page = await mock.setup(b, "/")
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await page.get_by_role("button", name="新建分组", exact=True).click()
+        await page.get_by_label("新自选分组名称").fill(group)
+        await page.get_by_role("button", name="确认创建分组", exact=True).click()
+        tab = page.get_by_role("button", name=f"{group} (0)", exact=True)
+        await expect(tab).to_be_visible(timeout=4000)
+        async with page.expect_response(lambda r: urlparse(r.url).path.endswith("/overview/personal")) as pending:
+            release.set()
+        stale = await (await pending.value).json()
+        assert group not in stale["watchlist"]["groups"]
+        await page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        await expect(tab).to_be_visible()
+        assert groups == ["自选股", group]
+        assert not mock.errors, mock.errors
+    finally:
+        release.set()
+        await page.close()
+
+
 async def watchlist_search(b):
     class SearchQA(QA):
         async def req(self, route):
@@ -1746,7 +1796,7 @@ async def operation_resume(b):
     await p.close()
 
 
-TESTS = (dynamic_submission, extension_catalog, operation_center, operation_resume, assistant_operations, assistant_reference_refresh, workspaces, factor_picker, plugin_rescan, virtual_screener, job_retry_identity, overview_budget, desktop_deferred_home, review, missing_review, switch, sizer, socket, intraday_ticks, settings, eod_receipt, desktop_updater, mobile, watchlist_search, legacy_routes, live_alerts_detail)
+TESTS = (dynamic_submission, extension_catalog, operation_center, operation_resume, assistant_operations, assistant_reference_refresh, workspaces, factor_picker, plugin_rescan, virtual_screener, job_retry_identity, overview_budget, desktop_deferred_home, review, missing_review, switch, sizer, socket, intraday_ticks, settings, eod_receipt, desktop_updater, mobile, watchlist_first_write, watchlist_search, legacy_routes, live_alerts_detail)
 
 
 async def run():
