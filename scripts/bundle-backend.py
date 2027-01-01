@@ -455,7 +455,6 @@ def _smoke_test_runtime(python_exe: Path, runtime_dir: Path) -> None:
                 "PYTHONDONTWRITEBYTECODE": "1",
                 "PYTHONUTF8": "1",
                 "LITELLM_LOCAL_MODEL_COST_MAP": "True",
-                "ALPHAPULSE_ENV": "test",
                 "ALPHAPULSE_AUTO_SYNC_ENABLED": "false",
                 "ALPHAPULSE_V1_HOME_DIR": tmp_home,
                 "ALPHAPULSE_V1_DATA_DIR": str(Path(tmp_home) / "data"),
@@ -491,6 +490,7 @@ app_file = pathlib.Path(app.__file__).resolve()
 assert app_file.is_relative_to(runtime_root), f"app 未从独立运行时加载: {app_file}"
 
 settings = get_settings()
+assert settings.env == "production" and not settings.debug, "内置后端默认应隐藏服务端异常明细"
 assert settings.bundled_plugins_dir is not None and settings.bundled_plugins_dir.is_dir(), "缺少内置官方插件目录"
 pm = PluginManager()
 loaded = pm.discover_external_plugins(settings.plugins_dir, fallback_roots=(settings.bundled_plugins_dir,))

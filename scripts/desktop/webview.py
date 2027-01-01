@@ -10,6 +10,8 @@ import time
 from contextlib import closing, contextmanager, suppress
 from http.client import HTTPException
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 from urllib.parse import quote, urlsplit
 from urllib.request import urlopen
 
@@ -183,12 +185,19 @@ def open_form(page: Page):
 
 
 def saved_days(profile: Path) -> int:
-    # 只在宿主退出后读取隔离库，避免误把前端缓存的值当作落库结果。
+    # 即使 mode=ro 也可能创建 WAL 辅助文件。管理员测试进程不能在普通用户的库旁留下这些文件。
     database = profile / "data" / "alphapulse-v1.db"
-    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-        row = db.execute(
-            "SELECT value FROM system_settings WHERE key = ?", ("evolution_adaptation",)
-        ).fetchone()
+    with TemporaryDirectory() as directory:
+        snapshot = Path(directory) / database.name
+        copyfile(database, snapshot)
+        # 仅在宿主和后端退出后复制，保留已提交但尚未合并到主文件的事务。
+        wal = database.with_name(database.name + "-wal")
+        if wal.exists():
+            copyfile(wal, snapshot.with_name(wal.name))
+        with closing(sqlite3.connect(snapshot.as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute(
+                "SELECT value FROM system_settings WHERE key = ?", ("evolution_adaptation",)
+            ).fetchone()
     if not row:
         raise RuntimeError("未找到保存的自适应参数")
     return json.loads(row[0])["lookback_days"]

@@ -59,7 +59,8 @@ class Settings(BaseSettings):
 
     app_name: str = "AlphaPulse"
     app_version: str = __version__
-    env: str = "development"
+    # 独立安装默认隐藏服务端异常明细，避免桌面提示直接展示 SQL 和业务参数。
+    env: str = "development" if _IS_SOURCE_CHECKOUT else "production"
     debug: bool = False
     enable_docs: bool = True
 
