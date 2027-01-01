@@ -10,13 +10,14 @@ import time
 from contextlib import closing, contextmanager, suppress
 from http.client import HTTPException
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import urlopen
 
 from playwright.sync_api import Error, Page, expect, sync_playwright
 
 TAURI_URL = re.compile(r"^https?://tauri\.localhost(?:/|$)")
 API = "/api/v1"
+GROUP = "桌面交互验收"
 
 
 def listening(port: int) -> bool:
@@ -143,6 +144,35 @@ def desktop(playwright, exe: Path, version: str, evidence: Path, record, stage: 
     record(f"{stage}_clean_exit")
 
 
+def watchlist_group(page: Page, endpoint: str, *, create: bool):
+    """从首页创建空分组，重启后仅清理本次在隔离库创建的分组。"""
+    button = page.get_by_role("button", name=f"{GROUP} (0)", exact=True)
+    if create:
+        page.get_by_role("button", name="新建分组", exact=True).click()
+        page.get_by_label("新自选分组名称").fill(GROUP)
+        path = "/operations/watchlist_create_group"
+        action = "确认创建分组"
+    else:
+        expect(button).to_be_visible(timeout=30_000)
+        page.get_by_role("button", name=f"删除分组 {GROUP}", exact=True).click()
+        path = "/watchlist/groups/" + quote(GROUP)
+        action = "确认删除"
+    with page.expect_response(
+        lambda r: (
+            r.url.split("?")[0] == endpoint + API + path
+            and r.request.method == ("POST" if create else "DELETE")
+        )
+    ) as captured:
+        page.get_by_role("button", name=action, exact=True).click()
+    response = captured.value
+    if not response.ok:
+        raise RuntimeError(f"分组操作失败，HTTP {response.status}")
+    result = response.json()
+    if not result["created" if create else "deleted"] or (GROUP in result["groups"]) != create:
+        raise RuntimeError("分组变更与接口响应不一致")
+    expect(button).to_have_count(1 if create else 0, timeout=30_000)
+
+
 def open_form(page: Page):
     page.locator('a[href="/review"]:visible').first.click()
     page.get_by_role("tab", name="AI 自进化中心").click()
@@ -169,6 +199,8 @@ def exercise(exe: Path, version: str, evidence: Path, record):
         with desktop(playwright, exe, version, evidence, record, "first") as (page, endpoint):
             settings = page.get_by_role("button", name="系统与集成中心", exact=True)
             expect(settings).to_be_visible(timeout=45_000)
+            watchlist_group(page, endpoint, create=True)
+            record("watchlist_group_created")
             page.screenshot(path=evidence / "01-home.png")
             settings.click()
             panel = page.locator("#desktop-update")
@@ -212,6 +244,8 @@ def exercise(exe: Path, version: str, evidence: Path, record):
         record("sqlite_lookback_days", after)
 
         with desktop(playwright, exe, version, evidence, record, "restart") as (page, endpoint):
+            watchlist_group(page, endpoint, create=False)
+            record("watchlist_group_restored_and_removed")
             url = endpoint + API + "/evolution/overview"
             # 私有查询必须由页面会话发起。独立的无会话请求应被拒绝。
             if page.request.get(url).status != 403:
