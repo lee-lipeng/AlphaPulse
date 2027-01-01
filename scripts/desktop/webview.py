@@ -4,9 +4,10 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import time
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -50,13 +51,6 @@ def connect(playwright, process, port: int) -> Page:
     page.wait_for_url(TAURI_URL, wait_until="domcontentloaded", timeout=40_000)
     page.set_default_timeout(30_000)
     return page
-
-
-def read_api(page: Page, url: str):
-    response = page.request.get(url, timeout=40_000)
-    if response.status != 200:
-        raise RuntimeError(f"读取 {url} 失败，HTTP {response.status}")
-    return response.json()
 
 
 def wait_for_backend(page: Page) -> str:
@@ -108,7 +102,9 @@ def desktop(playwright, exe: Path, version: str, evidence: Path, record, stage: 
         page.on("pageerror", lambda error: errors.append(str(error)[:300]))
         record(f"{stage}_origin", page.evaluate("location.origin"))
         endpoint = wait_for_backend(page)
-        health = read_api(page, endpoint + API + "/system/health")
+        response = page.request.get(endpoint + API + "/system/health")
+        expect(response).to_be_ok()
+        health = response.json()
         if (health["app"], health["status"], health["version"]) != ("AlphaPulse", "ok", version):
             raise RuntimeError("后端健康状态或版本不正确")
         record(f"{stage}_ready_seconds", round(time.monotonic() - start, 2))
@@ -156,6 +152,18 @@ def open_form(page: Page):
     return form
 
 
+def saved_days(profile: Path) -> int:
+    # 只在宿主退出后读取隔离库，避免误把前端缓存的值当作落库结果。
+    database = profile / "data" / "alphapulse-v1.db"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute(
+            "SELECT value FROM system_settings WHERE key = ?", ("evolution_adaptation",)
+        ).fetchone()
+    if not row:
+        raise RuntimeError("未找到保存的自适应参数")
+    return json.loads(row[0])["lookback_days"]
+
+
 def exercise(exe: Path, version: str, evidence: Path, record):
     with sync_playwright() as playwright:
         with desktop(playwright, exe, version, evidence, record, "first") as (page, endpoint):
@@ -199,11 +207,27 @@ def exercise(exe: Path, version: str, evidence: Path, record):
             expect(form).to_have_count(0, timeout=60_000)
             record("saved_lookback_days", f"{before} → {after}")
 
+        if saved_days(evidence.parent / "profile") != after:
+            raise RuntimeError("退出后业务库中的参数与页面提交结果不一致")
+        record("sqlite_lookback_days", after)
+
         with desktop(playwright, exe, version, evidence, record, "restart") as (page, endpoint):
-            form = open_form(page)
+            url = endpoint + API + "/evolution/overview"
+            # 私有查询必须由页面会话发起。独立的无会话请求应被拒绝。
+            if page.request.get(url).status != 403:
+                raise RuntimeError("未携带页面会话的请求未被正确拒绝")
+            record("anonymous_overview_status", 403)
+            with page.expect_response(
+                lambda r: r.url.split("?")[0] == url and r.request.method == "GET",
+                timeout=60_000,
+            ) as captured:
+                form = open_form(page)
             days = form.get_by_label(window_label)
             expect(days).to_have_value(str(after))
-            overview = read_api(page, endpoint + API + "/evolution/overview")
+            response = captured.value
+            if response.status != 200 or response.from_service_worker:
+                raise RuntimeError(f"工作台未收到有效后端答复，HTTP {response.status}")
+            overview = response.json()
             if overview["governance"]["adaptation"]["lookback_days"] != after:
                 raise RuntimeError("重启后后端回读不一致")
             days.scroll_into_view_if_needed()
