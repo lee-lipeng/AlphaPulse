@@ -1,4 +1,4 @@
-"""在独立的 GitHub Windows 运行器上验收正式发布的安装包，无需构建源码。"""
+"""在独立的 GitHub Windows 运行器上验收发布附件或同一工作流构建的候选包。"""
 
 import argparse
 import hashlib
@@ -11,6 +11,54 @@ from pathlib import Path
 
 SUFFIXES = {"nsis": "x64-setup.exe", "msi": "x64_zh-CN.msi"}
 CHECKSUMS = "SHA256SUMS.txt"
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def check_package(folder: Path, name: str, version: str, release: dict | None = None) -> None:
+    package = folder / name
+    digest = sha256(package)
+    if release is not None:
+        assets = {asset["name"]: asset for asset in release["assets"]}
+        for filename, actual in ((CHECKSUMS, sha256(folder / CHECKSUMS)), (name, digest)):
+            asset = assets[filename]
+            if (
+                asset["state"] != "uploaded"
+                or (folder / filename).stat().st_size != asset["size"]
+                or asset["digest"] != f"sha256:{actual}"
+            ):
+                raise ValueError(f"GitHub 附件大小或摘要不符 {filename}")
+    checks = (folder / CHECKSUMS).read_text(encoding="utf-8-sig").splitlines()
+    hashes = [line.split()[0] for line in checks if line.split()[1:] == [name]]
+    if hashes != [digest]:
+        raise ValueError("校验文件中需有且仅有一条匹配安装包的 SHA-256")
+    report = {
+        "source": "release" if release is not None else "build",
+        "version": version,
+        "package": name,
+        "sha256": digest,
+        "bytes": package.stat().st_size,
+        "workflow_commit": os.environ["GITHUB_SHA"],
+    }
+    if release is not None:
+        report.update(release=release["tag_name"], release_id=release["id"])
+    print(f"Verified {name} {digest}")
+    (folder / "evidence" / "release.json").write_text(
+        json.dumps(report, indent=2), encoding="utf-8"
+    )
+
+
+def candidate(folder: Path, kind: str) -> None:
+    if sha256(folder / CHECKSUMS) != os.environ["CHECKSUM_DIGEST"].lower():
+        raise ValueError("候选包校验清单与构建任务输出不符")
+    config = Path(__file__).resolve().parents[2] / "desktop" / "src-tauri" / "tauri.conf.json"
+    version = json.loads(config.read_bytes())["version"]
+    name = f"AlphaPulse_{version}_{SUFFIXES[kind]}"
+    (folder / kind / name).rename(folder / name)
+    check_package(folder, name, version)
 
 
 def download(folder: Path, kind: str, tag: str) -> None:
@@ -30,7 +78,6 @@ def download(folder: Path, kind: str, tag: str) -> None:
     ):
         raise ValueError("所选版本不是已发布的正式版")
     name = f"AlphaPulse_{version[1:]}_{SUFFIXES[kind]}"
-    assets = {a["name"]: a for a in release["assets"]}
     subprocess.run(
         [
             "gh",
@@ -50,37 +97,7 @@ def download(folder: Path, kind: str, tag: str) -> None:
         timeout=300,
     )
 
-    def check_asset(filename):
-        asset = assets[filename]
-        path = folder / filename
-        with path.open("rb") as f:
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
-        if (
-            asset["state"] != "uploaded"
-            or path.stat().st_size != asset["size"]
-            or asset["digest"] != f"sha256:{digest}"
-        ):
-            raise ValueError(f"GitHub 附件大小或摘要不符 {filename}")
-        return digest
-
-    check_asset(CHECKSUMS)
-    digest = check_asset(name)
-    checks = (folder / CHECKSUMS).read_text(encoding="utf-8-sig").splitlines()
-    hashes = [line.split()[0] for line in checks if line.split()[1:] == [name]]
-    if hashes != [digest]:
-        raise ValueError("校验文件中需有且仅有一条匹配安装包的 SHA-256")
-    report = {
-        "release": version,
-        "release_id": release["id"],
-        "package": name,
-        "sha256": digest,
-        "bytes": assets[name]["size"],
-        "workflow_commit": os.environ["GITHUB_SHA"],
-    }
-    print(f"Verified {name} {digest}")
-    (folder / "evidence" / "release.json").write_text(
-        json.dumps(report, indent=2), encoding="utf-8"
-    )
+    check_package(folder, name, version[1:], release)
 
 
 def registered_versions() -> set[str]:
@@ -128,7 +145,7 @@ def verify(folder: Path, kind: str) -> None:
 
     evidence = folder / "evidence"
     release = json.loads((evidence / "release.json").read_bytes())
-    version = release["release"][1:]
+    version = release["version"]
     package = folder / f"AlphaPulse_{version}_{SUFFIXES[kind]}"
     if not package.is_file() or package.name != release["package"]:
         raise RuntimeError("安装包与校验记录不匹配")
@@ -182,15 +199,18 @@ def verify(folder: Path, kind: str) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["download", "verify"])
+    parser.add_argument("action", choices=["download", "candidate", "verify"])
     parser.add_argument("kind", choices=list(SUFFIXES))
     args = parser.parse_args()
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_OS") != "Windows":
         raise SystemExit("仅支持 GitHub Actions 全新 Windows 运行器")
     folder = Path(os.environ["RUNNER_TEMP"]) / "desktop-release"
-    if args.action == "download":
+    if args.action != "verify":
         (folder / "evidence").mkdir(parents=True)
+    if args.action == "download":
         download(folder, args.kind, os.getenv("RELEASE_TAG", "").strip())
+    elif args.action == "candidate":
+        candidate(folder, args.kind)
     else:
         verify(folder, args.kind)
 

@@ -18,14 +18,14 @@ foreach ($cmd in @("uv", "npm", "cargo")) {
 Write-Host "[AlphaPulse Desktop] 1/4 校验并同步后端依赖..." -ForegroundColor Cyan
 Push-Location "$RepoRoot\backend"
 try {
-    uv sync
+    uv sync --locked
     if ($LASTEXITCODE -ne 0) { throw "后端 uv sync 失败（退出码 $LASTEXITCODE）" }
 } finally {
     Pop-Location
 }
 
 Write-Host "[AlphaPulse Desktop] 2/4 组装全量独立后端运行时（内嵌 CPython 3.12 + 生产依赖 + 官方插件）..." -ForegroundColor Cyan
-$BundleArgs = @("run", "--project", "$RepoRoot\backend", "python", "$RepoRoot\scripts\bundle-backend.py")
+$BundleArgs = @("run", "--locked", "--project", "$RepoRoot\backend", "python", "$RepoRoot\scripts\bundle-backend.py")
 if ($ForceBackendBundle) {
     $BundleArgs += "--force"
 }
@@ -61,4 +61,12 @@ try {
     Pop-Location
 }
 
-Write-Host "[AlphaPulse Desktop] 全量一体打包完成！安装包位于：desktop\src-tauri\target\release\bundle\" -ForegroundColor Green
+$BundleDir = Join-Path $RepoRoot 'desktop\src-tauri\target\release\bundle'
+$Version = (Get-Content -LiteralPath "$RepoRoot\desktop\src-tauri\tauri.conf.json" -Raw | ConvertFrom-Json).version
+# 只对本次构建的两个目标生成校验清单，避免把同目录的历史产物带进发布包。
+$Checksums = foreach ($File in @("nsis\AlphaPulse_${Version}_x64-setup.exe", "msi\AlphaPulse_${Version}_x64_zh-CN.msi")) {
+    $Hash = Get-FileHash -LiteralPath (Join-Path $BundleDir $File) -Algorithm SHA256
+    "$($Hash.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($Hash.Path))"
+}
+[IO.File]::WriteAllText((Join-Path $BundleDir 'SHA256SUMS.txt'), ($Checksums -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+Write-Host "[AlphaPulse Desktop] 已生成安装包和校验清单 $BundleDir" -ForegroundColor Green

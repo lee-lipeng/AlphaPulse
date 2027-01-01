@@ -9,14 +9,61 @@ on:
         description: 发布标签，留空验证 Latest
         type: string
         required: false
+      build:
+        description: 从当前提交构建并验收，勾选时请将发布标签留空
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
+  package:
+    if: inputs.build
+    runs-on: windows-2025
+    timeout-minutes: 60
+    outputs:
+      artifact: windows-installers-${{ github.run_attempt }}
+      checksum: ${{ steps.bundle.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: frontend/.node-version
+      - name: Build Windows installers from this commit
+        id: bundle
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          PYTHONUTF8: "1"
+        run: |
+          if ($env:RELEASE_TAG) { throw 'Choose a source build or a release tag, not both' }
+          uv python install 3.12
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare managed Python' }
+          .\scripts\build-desktop.ps1
+          $hash = Get-FileHash -LiteralPath desktop/src-tauri/target/release/bundle/SHA256SUMS.txt
+          "checksum=$($hash.Hash)" >> $env:GITHUB_OUTPUT
+      - name: Keep the exact installers used in acceptance
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installers-${{ github.run_attempt }}
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/AlphaPulse_*.exe
+            desktop/src-tauri/target/release/bundle/msi/AlphaPulse_*.msi
+            desktop/src-tauri/target/release/bundle/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
   installed:
     name: ${{ matrix.os }} · ${{ matrix.package }} · WebView2
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    needs: package
+    if: >-
+      !cancelled() &&
+      (inputs.build && needs.package.result == 'success' ||
+       !inputs.build && needs.package.result == 'skipped' && !github.event.release.prerelease)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
@@ -32,10 +79,22 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
       - name: Download and verify the published installer
+        if: ${{ !inputs.build }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: uv run --no-project --python 3.12 python scripts/desktop/installer.py download ${{ matrix.package }}
+      - name: Download the installers built in this run
+        if: inputs.build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.package.outputs.artifact }}
+          path: ${{ runner.temp }}/desktop-release
+      - name: Verify the candidate before installation
+        if: inputs.build
+        env:
+          CHECKSUM_DIGEST: ${{ needs.package.outputs.checksum }}
+        run: uv run --no-project --python 3.12 python scripts/desktop/installer.py candidate ${{ matrix.package }}
       - name: Prepare standard desktop user context
         shell: pwsh
         run: |
