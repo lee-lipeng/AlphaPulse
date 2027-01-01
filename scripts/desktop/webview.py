@@ -5,7 +5,6 @@ import os
 import re
 import socket
 import subprocess
-import sys
 import time
 from contextlib import contextmanager, suppress
 from http.client import HTTPException
@@ -80,9 +79,9 @@ def desktop(playwright, exe: Path, version: str, evidence: Path, record, stage: 
         ),
     )
     start = time.monotonic()
-    process = subprocess.Popen(
-        [sys.executable, Path(__file__).with_name("launch.py"), exe], env=env
-    )
+    launcher = env.pop("DESKTOP_LAUNCHER", "")
+    prefix = [launcher, "--integrity", "Medium", "--wait", "--direct"] if launcher else []
+    process = subprocess.Popen([*prefix, exe], cwd=exe.parent, env=env)
     page = None
     errors = []
     try:

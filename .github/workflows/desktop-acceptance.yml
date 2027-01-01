@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 正式版标签，留空验证 Latest
+        description: 发布标签，留空验证 Latest
         type: string
         required: false
 
@@ -15,15 +15,16 @@ permissions:
 
 jobs:
   installed:
-    name: Installed ${{ matrix.package }} · WebView2
+    name: ${{ matrix.os }} · ${{ matrix.package }} · WebView2
     if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
-    runs-on: windows-2025
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
       PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
+        os: [windows-2022, windows-2025]
         package: [nsis, msi]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -35,6 +36,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: uv run --no-project --python 3.12 python scripts/desktop/installer.py download ${{ matrix.package }}
+      - name: Prepare standard desktop user context
+        if: matrix.os == 'windows-2025'
+        shell: pwsh
+        run: |
+          # 新的 WebView2 不接受管理员进程提供的调试参数。只对桌面程序降低权限。
+          $archive = Join-Path $env:RUNNER_TEMP 'gsudo.portable.zip'
+          Invoke-WebRequest -Uri 'https://github.com/gerardog/gsudo/releases/download/v2.6.1/gsudo.portable.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '21130bf178d7b9891207f00bff56f05b6b363ce9cec7b2d084e45fb12ee51f44') { throw 'Unexpected portable tool digest' }
+          $folder = Join-Path $env:RUNNER_TEMP 'gsudo'
+          Expand-Archive -LiteralPath $archive -DestinationPath $folder
+          "DESKTOP_LAUNCHER=$folder\x64\gsudo.exe" >> $env:GITHUB_ENV
       - name: Install, interact with the packaged WebView2, restart and uninstall
         run: >-
           uv run --no-project --python 3.12 --with playwright==1.62.0
@@ -43,7 +55,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: desktop-${{ matrix.package }}-${{ github.run_attempt }}
+          name: desktop-${{ matrix.os }}-${{ matrix.package }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/desktop-release/evidence/
           if-no-files-found: warn
           retention-days: 14
