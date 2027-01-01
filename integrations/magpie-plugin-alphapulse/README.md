@@ -1,22 +1,15 @@
-# magpie-plugin-alphapulse
+# 通过 Magpie 使用模型
 
-AlphaPulse 官方 **Magpie (`yetone/magpie`)** 生态 Agent 插件。
+AlphaPulse 可在设置页连接 Magpie 网关，也可由 Magpie 的 Agent 插件写入模型配置。两种方式任选一种。
 
-安装本插件后，您可以直接使用 Magpie 充当 AlphaPulse 的统一本地 LLM 网关，享受：
-- 多大模型供应商与订阅账号统一池化、轮换与故障转移（Failover）；
-- 在 Magpie 菜单栏 / 托盘 / WebUI 一键热切换 AlphaPulse 底层模型，**无需重启 AlphaPulse 后端**；
-- 本地隐私脱敏（Masking）与网关中间件（熔断、思考标签清洗等）。
+## 在 AlphaPulse 中连接
 
-## 工作原理
+先启动 Magpie。在「系统与集成中心 → 终端外观、AI 与数据湖」的模型设置中选择「Magpie 本地网关」，点击「探测并切入 Magpie」。默认网关为 `http://127.0.0.1:3425`，可通过 `ALPHAPULSE_MAGPIE_DEFAULT_URL` 指定。
 
-1. 本插件将 Magpie 的本地网关地址（默认 `http://127.0.0.1:3425/v1`）、鉴权 Key 与当前选定模型自动写入 `~/.alphapulse-v1/llm-v1.json`。
-2. AlphaPulse 后端实时监听 `~/.alphapulse-v1/llm-v1.json` 文件变更，热重载 LiteLLM 客户端路由配置。
-3. 所有请求均携带 `User-Agent: alphapulse/<version> litellm`，便于 Magpie 识别流量与统计用量。
+确认可用模型列表后，选择模型并测试连接。访问模型可能产生服务费用。容器内的 `127.0.0.1` 指向容器自身，请检查后端能否访问目标网关。
 
-## 使用方式
+## 在 Magpie 中管理
 
-### 方式一：通过 Magpie 加载本地插件目录
-将本目录 `integrations/magpie-plugin-alphapulse` 添加到 Magpie 插件目录，重启或刷新 Magpie 插件列表，在 Agents 页面启用 **AlphaPulse** 并选择目标模型或路由组即可。
+将本目录作为本地插件加载到 Magpie，启用 AlphaPulse 并选择模型。插件的 [agent.js](agent.js) 提供网关地址、API 密钥和模型名映射，默认配置文件为 `~/.alphapulse-v1/llm-v1.json`。
 
-### 方式二：在 AlphaPulse Web 看板一键探测接入
-即使尚未加载本插件，您也可以直接在 AlphaPulse Web 看板的「系统设置 → AI 模型设置」页面切换到「Magpie 本地网关」并点击 **“探测并切入 Magpie”**，系统将自动探测 `http://127.0.0.1:3425/v1/models` 并切换至 Magpie 网关模式。
+如果自定义了 [AlphaPulse 配置目录](../../docs/DEPLOYMENT.md#数据目录)，请确认双方使用同一份配置。配置文件可能含有访问凭据，不要提交到仓库或附在问题报告中。

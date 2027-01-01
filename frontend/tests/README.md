@@ -1,31 +1,57 @@
-# 前端离线回归
+# 页面与桌面验证
 
-在 `frontend` 中执行：
+| 需要确认 | 运行入口 | 实际覆盖 |
+| --- | --- | --- |
+| 页面状态、错误提示、请求参数 | [离线浏览器回归](offline_ui_regressions.py) | 生产构建的前端页面，HTTP 和行情推送使用测试数据 |
+| 审批、队列和策略设置 | [助手联测](operation_stack.py) · [策略联测](evolution_stack.py) | 浏览器、后端接口和隔离数据库，模型返回与部分行情使用测试数据 |
+| 用户下载的安装包 | [Windows 桌面验收](../../.github/workflows/desktop-acceptance.yml) | 已安装程序、内嵌 WebView2、受管后端、真实读写及卸载 |
+
+## 桌面安装包验收
+
+在 [Windows desktop acceptance](https://github.com/lee-lipeng/AlphaPulse/actions/workflows/desktop-acceptance.yml) 选择 **Run workflow** 和 `main`，按目标选择一种方式。
+
+- **测试当前提交**　勾选构建选项，标签留空。GitHub 构建一次，两种安装包和清单保存在 `windows-installers-*`，保留 7 天。工作流不发布附件。
+- **复验发布附件**　不勾选构建选项。标签留空取 Latest，也可以填写已有标签。发布带完整附件的 Release 时自动运行此模式。
+
+```sh
+gh workflow run desktop-acceptance.yml --ref main -f build=true
+gh workflow run desktop-acceptance.yml --ref main -f build=false
+gh run list --workflow desktop-acceptance.yml --limit 5
+```
+
+在 Windows Server 2022 和 2025 的独立运行器上分别静默安装 NSIS 和 MSI。四个任务使用同一次构建或同一发布页的安装包。
+
+1. [安装脚本](../../scripts/desktop/installer.py)核对 `SHA256SUMS.txt`，并比对构建任务输出的清单摘要或 GitHub 发布附件的大小与摘要。首次启动前检查 Windows 注册项、内置运行时和归档清理。
+2. [页面脚本](../../scripts/desktop/webview.py)连接桌面应用的 WebView2。确认本地后端由当前宿主管理，检查设置页的桌面版本。
+3. 在首页创建自选分组。在「AI 自进化中心」验证无效输入被拦截，再提交有效参数。彻底退出后以只读方式检查隔离 SQLite 数据库。
+4. 重启后核对分组与参数，删除测试空分组。比对页面收到的实际响应和输入框显示值，并验证无会话请求被拒绝。
+5. 检查退出后端口已释放，卸载后安装目录和卸载注册项均已清除。
+
+在运行详情的 **Artifacts** 下载对应系统和安装器的记录。每份包含安装包摘要 `release.json`、检查结果 `results.json` 和页面截图，保留 14 天。中途失败时只提供已生成的文件。排查时先区分安装、宿主启动、后端就绪和页面断言。
+
+测试使用运行器内的独立目录，关闭自动补数。桌面进程按普通应用权限运行，调试端口只绑定本机。测试不验证安装向导中的手动选择、覆盖升级、外部模型回答或实时行情准确性。
+
+## 本地回归
+
+以下命令在 `frontend/` 下执行，使用仓库指定的 Node.js、Python 3.12 和 uv。
 
 ```sh
 npm ci
+node --test tests/portfolio_archive.test.mjs tests/operation_contract.test.mjs
 npm run build
-python -m pip install playwright
-python -m playwright install chromium
-python tests/offline_ui_regressions.py
+uvx --python 3.12 --from playwright==1.62.0 playwright install chromium
+uv run --no-project --python 3.12 --with playwright==1.62.0 python tests/offline_ui_regressions.py
 ```
 
-可附上用例名仅运行部分测试，例如 `python tests/offline_ui_regressions.py switch sizer`，也可用 `CHROME_PATH` 指定现有 Chromium。脚本会加载生产构建产物，拦截 HTTP 和 WebSocket，使用构造数据验证页面和请求载荷，不需启动后端、连接实盘、提供密钥或配置推送通道。
+可设置 `CHROME_PATH` 复用已有 Chromium。只跑部分用例时，在脚本名后追加用例名，如 `switch sizer`。CI 的完整命令见 [Verify](../../.github/workflows/verify.yml)。
 
-当前包含 26 项离线回归用例，覆盖 `dynamic_submission`、`extension_catalog`、`operation_center`、`operation_resume`、`assistant_operations`、`assistant_reference_refresh`、`workspaces`、`factor_picker`、`plugin_rescan`、`virtual_screener`、`job_retry_identity`、`overview_budget`、`desktop_deferred_home`、`review`、`missing_review`、`switch`、`sizer`、`socket`、`intraday_ticks`、`settings`、`eod_receipt`、`desktop_updater`、`mobile`、`watchlist_search`、`legacy_routes` 和 `live_alerts_detail`。旧路由用例校验 16 条跳转、查询参数保留和工作台选中状态。
+## 前后端联测
 
-`workspaces` 检查十个工作台在 1280 和 1440 宽度下的主容器与文档溢出，并切换盯盘窄边栏。`virtual_screener` 从 202 回执轮询到 500 行离线结果，检查可见行数量、方向键和末行滚动。`overview_budget` 统计首页正常响应场景的初次请求，故障重试另计。还会切换 ST 口径，在初次情绪补取缺项后立即连点刷新并按 R，检查在途请求合并、筛选不回退，以及驾驶舱与涨跌样本的新引用。`desktop_deferred_home` 模拟桌面服务延迟就绪和自选查询超时，检查单项重试、断线时的宿主状态以及重连后的分组刷新。可在脚本文件名后添加上述测试名选跑。
-
-`job_retry_identity` 检查连接中断后复用提交编号、明确失败后使用新编号。`dynamic_submission` 验证保存与后续扫描回执分离，`operation_resume` 验证同一标签页重载后恢复任务。`extension_catalog` 核对 REST 与 MCP 目录的边界，`assistant_reference_refresh` 覆盖同值、部分更新和没有引用的响应。`overview_budget` 还会切换 ST 筛选，核对首页、行情条和交给助手的引用，并断言切换期间不会将旧样本放在新口径下。
-
-## 助手与后台作业联测
-
-在已具备后端依赖和 Playwright 的 Python 环境中，构建前端后从 frontend 目录运行 `python tests/operation_stack.py`。测试在临时目录创建独立 V1 数据库，在本机随机端口启动 HTTP 服务，退出后自动关闭。Chrome 使用真实的同源 SSE、草案、确认与作业接口。模型返回、行情采集和无关页面请求采用测试数据。
-
-脚本先创建一个自选分组草案，再通过 search 和 invoke 提交日线补齐草案。浏览器修改分组名称，分别确认两项操作，验证确认前没有写入、确认后只写入修改后的组名、采集仅执行一次，最后从任务中心查看作业结果。
-
-归档口径与手写 HTTP 入口检查使用项目指定的 Node 24。
+在已构建前端的同一目录中执行。脚本创建临时业务库，在随机环回端口启动服务，退出时关闭。
 
 ```sh
-node --test tests/portfolio_archive.test.mjs tests/operation_contract.test.mjs
+uv run --project ../backend --locked --python 3.12 --with playwright==1.62.0 python tests/operation_stack.py
+uv run --project ../backend --locked --python 3.12 --with playwright==1.62.0 python tests/evolution_stack.py
 ```
+
+助手联测覆盖修改草案、确认、后台执行和结果查询。策略联测覆盖参数限幅、冷启动回读、策略名单与审批状态。使用真实模型时另见[真实服务验收](../../docs/AI_OPERATIONS.md#真实服务验收)。
