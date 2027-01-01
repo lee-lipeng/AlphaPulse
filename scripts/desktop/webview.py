@@ -1,0 +1,172 @@
+"""用 Playwright 连接已安装应用的 WebView2，不启动浏览器或开发服务器。"""
+
+import os
+import re
+import socket
+import subprocess
+import time
+from contextlib import contextmanager, suppress
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import Error, Page, expect, sync_playwright
+
+TAURI_URL = re.compile(r"^https?://tauri\.localhost(?:/|$)")
+API = "/api/v1"
+
+
+def listening(port: int) -> bool:
+    with socket.socket() as sock:
+        sock.settimeout(0.3)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def connect(playwright, process, port: int) -> Page:
+    deadline = time.monotonic() + 60
+    while not listening(port):
+        if process.poll() is not None:
+            raise RuntimeError(f"桌面进程提前退出 {process.returncode}")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("未发现 WebView2 调试端口")
+        time.sleep(0.2)
+    browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=30_000)
+    context = browser.contexts[0]
+    page = context.pages[0] if context.pages else context.wait_for_event("page")
+    page.wait_for_url(TAURI_URL, wait_until="domcontentloaded", timeout=40_000)
+    page.set_default_timeout(30_000)
+    return page
+
+
+def read_api(page: Page, url: str):
+    response = page.request.get(url, timeout=40_000)
+    if response.status != 200:
+        raise RuntimeError(f"读取 {url} 失败，HTTP {response.status}")
+    return response.json()
+
+
+@contextmanager
+def desktop(playwright, exe: Path, version: str, evidence: Path, record, stage: str):
+    home = evidence.parent / "profile"
+    home.mkdir(exist_ok=True)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ALPHAPULSE_")}
+    env.update(
+        ALPHAPULSE_V1_HOME_DIR=str(home),
+        ALPHAPULSE_V1_DATA_DIR=str(home / "data"),
+        ALPHAPULSE_V1_PLUGINS_DIR=str(home / "plugins"),
+        ALPHAPULSE_AUTO_SYNC_ENABLED="false",
+        WEBVIEW2_USER_DATA_FOLDER=str(evidence.parent / "webview"),
+        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
+            f"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1 "
+            "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding"
+        ),
+    )
+    start = time.monotonic()
+    process = subprocess.Popen([exe], cwd=exe.parent, env=env)
+    page = None
+    errors = []
+    try:
+        page = connect(playwright, process, port)
+        page.on("pageerror", lambda error: errors.append(str(error)[:300]))
+        record(f"{stage}_origin", page.evaluate("location.origin"))
+        page.wait_for_function(
+            """async () => {
+                const status = await window.__TAURI_INTERNALS__.invoke("backend_status");
+                return status.alive && status.managed && status.bundled && status.phase === "ready";
+            }""",
+            polling=500,
+            timeout=90_000,
+        )
+        status = page.evaluate("window.__TAURI_INTERNALS__.invoke('backend_status')")
+        endpoint = status["endpoint"]
+        address = urlsplit(endpoint)
+        if address.scheme != "http" or address.hostname != "127.0.0.1" or not address.port:
+            raise RuntimeError("本地后端地址不符合桌面契约")
+        health = read_api(page, endpoint + API + "/system/health")
+        if (health["app"], health["status"], health["version"]) != ("AlphaPulse", "ok", version):
+            raise RuntimeError("后端健康状态或版本不正确")
+        record(f"{stage}_ready_seconds", round(time.monotonic() - start, 2))
+        yield page, endpoint
+        if errors:
+            raise AssertionError(f"WebView2 脚本异常 {errors[:3]}")
+    except Exception:
+        if page and not page.is_closed():
+            with suppress(Error):
+                page.screenshot(path=evidence / f"{stage}-failed.png", timeout=6_000)
+        raise
+    finally:
+        if page and process.poll() is None:
+            # 标题栏关闭仅隐藏到托盘，必须调用原生退出命令才能验证托管进程回收。
+            with suppress(Error):
+                page.evaluate("() => { void window.__TAURI_INTERNALS__.invoke('quit_app'); }")
+            if process.wait(timeout=45) != 0:
+                raise RuntimeError("桌面进程未正常退出")
+    if listening(address.port):
+        raise RuntimeError("退出后本地后端仍在监听")
+    record(f"{stage}_clean_exit")
+
+
+def open_form(page: Page):
+    page.locator('a[href="/review"]:visible').first.click()
+    page.get_by_role("tab", name="AI 自进化中心").click()
+    page.get_by_role("button", name="自适应设置").click(timeout=60_000)
+    form = page.locator("#evolution-settings")
+    expect(form).to_be_visible()
+    return form
+
+
+def exercise(exe: Path, version: str, evidence: Path, record):
+    with sync_playwright() as playwright:
+        with desktop(playwright, exe, version, evidence, record, "first") as (page, endpoint):
+            settings = page.get_by_role("button", name="系统与集成中心", exact=True)
+            expect(settings).to_be_visible(timeout=45_000)
+            page.screenshot(path=evidence / "01-home.png")
+            settings.click()
+            panel = page.locator("#desktop-update")
+            expect(panel).to_contain_text(f"当前版本 v{version}", timeout=30_000)
+            panel.scroll_into_view_if_needed()
+            page.screenshot(path=evidence / "02-desktop-version.png")
+            record("desktop_version", version)
+
+            form = open_form(page)
+            save = form.get_by_role("button", name="保存参数")
+            expect(save).to_be_disabled()
+            window_label = "反馈窗口（交易日）"
+            days = form.get_by_label(window_label)
+            before = int(days.input_value())
+            after = 21 if before != 21 else 22
+            form.get_by_label("忽略涨跌幅（%）").fill("0.9")
+            form.get_by_label("达到修正上限的涨跌幅（%）").fill("1")
+            expect(save).to_be_disabled()
+            expect(form.get_by_role("status")).to_contain_text("至少高 0.5")
+            save.scroll_into_view_if_needed()
+            page.screenshot(path=evidence / "03-invalid.png")
+            record("invalid_change_blocked")
+            form.get_by_role("button", name="填入自适应默认值").click()
+            expect(save).to_be_disabled()
+            days.fill(str(after))
+            expect(save).to_be_enabled()
+            with page.expect_response(
+                lambda r: (
+                    r.url == endpoint + API + "/evolution/governance" and r.request.method == "PUT"
+                )
+            ) as captured:
+                save.click()
+            response = captured.value
+            if response.status != 200 or response.json()["adaptation"]["lookback_days"] != after:
+                raise RuntimeError(f"实际保存接口未确认新值，HTTP {response.status}")
+            expect(form).to_have_count(0, timeout=60_000)
+            record("saved_lookback_days", f"{before} → {after}")
+
+        with desktop(playwright, exe, version, evidence, record, "restart") as (page, endpoint):
+            form = open_form(page)
+            days = form.get_by_label(window_label)
+            expect(days).to_have_value(str(after))
+            overview = read_api(page, endpoint + API + "/evolution/overview")
+            if overview["governance"]["adaptation"]["lookback_days"] != after:
+                raise RuntimeError("重启后后端回读不一致")
+            days.scroll_into_view_if_needed()
+            page.screenshot(path=evidence / "04-restarted.png")
+            record("restored_lookback_days", after)
