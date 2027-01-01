@@ -4,6 +4,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -27,6 +28,17 @@ def connect(playwright, process, port: int) -> Page:
         if process.poll() is not None:
             raise RuntimeError(f"桌面进程提前退出 {process.returncode}")
         if time.monotonic() >= deadline:
+            subprocess.run(
+                [
+                    "pwsh",
+                    "-NoProfile",
+                    "-Command",
+                    "Get-Process alphapulse-desktop,msedgewebview2,python -ErrorAction SilentlyContinue | "
+                    "Select-Object Id,Name,MainWindowTitle,ProductVersion | Format-Table -AutoSize",
+                ],
+                check=False,
+                timeout=12,
+            )
             raise TimeoutError("未发现 WebView2 调试端口")
         time.sleep(0.2)
     browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=30_000)
@@ -64,7 +76,9 @@ def desktop(playwright, exe: Path, version: str, evidence: Path, record, stage: 
         ),
     )
     start = time.monotonic()
-    process = subprocess.Popen([exe], cwd=exe.parent, env=env)
+    process = subprocess.Popen(
+        [sys.executable, Path(__file__).with_name("launch.py"), exe], env=env
+    )
     page = None
     errors = []
     try:
