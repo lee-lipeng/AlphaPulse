@@ -1,5 +1,6 @@
 """用 Playwright 连接已安装应用的 WebView2，不启动浏览器或开发服务器。"""
 
+import json
 import os
 import re
 import socket
@@ -7,8 +8,10 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager, suppress
+from http.client import HTTPException
 from pathlib import Path
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 from playwright.sync_api import Error, Page, expect, sync_playwright
 
@@ -23,25 +26,26 @@ def listening(port: int) -> bool:
 
 
 def connect(playwright, process, port: int) -> Page:
+    # WebView2 在首个页面创建前就会监听端口，等到应用页面出现后再接入。
+    url = f"http://127.0.0.1:{port}"
     deadline = time.monotonic() + 60
-    while not listening(port):
+    last_targets = None
+    while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"桌面进程提前退出 {process.returncode}")
-        if time.monotonic() >= deadline:
-            subprocess.run(
-                [
-                    "pwsh",
-                    "-NoProfile",
-                    "-Command",
-                    "Get-Process alphapulse-desktop,msedgewebview2,python -ErrorAction SilentlyContinue | "
-                    "Select-Object Id,Name,MainWindowTitle,ProductVersion | Format-Table -AutoSize",
-                ],
-                check=False,
-                timeout=12,
-            )
-            raise TimeoutError("未发现 WebView2 调试端口")
-        time.sleep(0.2)
-    browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=30_000)
+        with suppress(OSError, HTTPException, json.JSONDecodeError):
+            with urlopen(url + "/json/list", timeout=1) as response:
+                targets = json.load(response)
+            origins = [(target["type"], urlsplit(target["url"]).hostname) for target in targets]
+            if origins != last_targets:
+                print(f"WebView2 targets {origins}", flush=True)
+                last_targets = origins
+            if any(TAURI_URL.match(target["url"]) for target in targets):
+                break
+        time.sleep(0.3)
+    else:
+        raise TimeoutError("未发现 AlphaPulse 的 WebView2 页面")
+    browser = playwright.chromium.connect_over_cdp(url, no_defaults=True, timeout=30_000)
     context = browser.contexts[0]
     page = context.pages[0] if context.pages else context.wait_for_event("page")
     page.wait_for_url(TAURI_URL, wait_until="domcontentloaded", timeout=40_000)
@@ -72,7 +76,7 @@ def desktop(playwright, exe: Path, version: str, evidence: Path, record, stage: 
         WEBVIEW2_USER_DATA_FOLDER=str(evidence.parent / "webview"),
         WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=(
             f"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1 "
-            "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding"
+            "--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-gpu"
         ),
     )
     start = time.monotonic()
@@ -106,6 +110,21 @@ def desktop(playwright, exe: Path, version: str, evidence: Path, record, stage: 
         if errors:
             raise AssertionError(f"WebView2 脚本异常 {errors[:3]}")
     except Exception:
+        print(
+            f"Desktop exit code {process.poll()}, backend log present {(home / 'logs/backend.log').exists()}",
+            flush=True,
+        )
+        subprocess.run(
+            [
+                "pwsh",
+                "-NoProfile",
+                "-Command",
+                "Get-Process alphapulse-desktop,msedgewebview2,python -ErrorAction SilentlyContinue | "
+                "Select-Object Id,Name,MainWindowTitle,ProductVersion | Format-Table -AutoSize",
+            ],
+            check=False,
+            timeout=12,
+        )
         if page and not page.is_closed():
             with suppress(Error):
                 page.screenshot(path=evidence / f"{stage}-failed.png", timeout=6_000)
