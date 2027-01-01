@@ -37,7 +37,6 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: uv run --no-project --python 3.12 python scripts/desktop/installer.py download ${{ matrix.package }}
       - name: Prepare standard desktop user context
-        if: matrix.os == 'windows-2025'
         shell: pwsh
         run: |
           # 新的 WebView2 不接受管理员进程提供的调试参数。只对桌面程序降低权限。

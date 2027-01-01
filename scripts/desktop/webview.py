@@ -59,6 +59,24 @@ def read_api(page: Page, url: str):
     return response.json()
 
 
+def wait_for_backend(page: Page) -> str:
+    # IPC 调用异步返回，必须逐次检查解析后的状态，不能以页面加载完成代替后端就绪。
+    deadline = time.monotonic() + 90
+    while True:
+        status = page.evaluate("window.__TAURI_INTERNALS__.invoke('backend_status')")
+        if status["alive"] and status["phase"] == "ready":
+            if not status["managed"] or not status["bundled"]:
+                raise RuntimeError("桌面未使用自身托管的内置后端")
+            endpoint = status["endpoint"]
+            address = urlsplit(endpoint)
+            if address.scheme != "http" or address.hostname != "127.0.0.1" or not address.port:
+                raise RuntimeError("本地后端地址不符合桌面契约")
+            return endpoint
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"内置后端未就绪，最后阶段 {status['phase']}")
+        time.sleep(0.5)
+
+
 @contextmanager
 def desktop(playwright, exe: Path, version: str, evidence: Path, record, stage: str):
     home = evidence.parent / "profile"
@@ -79,28 +97,17 @@ def desktop(playwright, exe: Path, version: str, evidence: Path, record, stage: 
         ),
     )
     start = time.monotonic()
-    launcher = env.pop("DESKTOP_LAUNCHER", "")
-    prefix = [launcher, "--integrity", "Medium", "--wait", "--direct"] if launcher else []
-    process = subprocess.Popen([*prefix, exe], cwd=exe.parent, env=env)
+    launcher = env.pop("DESKTOP_LAUNCHER")
+    process = subprocess.Popen(
+        [launcher, "--integrity", "Medium", "--wait", "--direct", exe], cwd=exe.parent, env=env
+    )
     page = None
     errors = []
     try:
         page = connect(playwright, process, port)
         page.on("pageerror", lambda error: errors.append(str(error)[:300]))
         record(f"{stage}_origin", page.evaluate("location.origin"))
-        page.wait_for_function(
-            """async () => {
-                const status = await window.__TAURI_INTERNALS__.invoke("backend_status");
-                return status.alive && status.managed && status.bundled && status.phase === "ready";
-            }""",
-            polling=500,
-            timeout=90_000,
-        )
-        status = page.evaluate("window.__TAURI_INTERNALS__.invoke('backend_status')")
-        endpoint = status["endpoint"]
-        address = urlsplit(endpoint)
-        if address.scheme != "http" or address.hostname != "127.0.0.1" or not address.port:
-            raise RuntimeError("本地后端地址不符合桌面契约")
+        endpoint = wait_for_backend(page)
         health = read_api(page, endpoint + API + "/system/health")
         if (health["app"], health["status"], health["version"]) != ("AlphaPulse", "ok", version):
             raise RuntimeError("后端健康状态或版本不正确")
@@ -135,7 +142,7 @@ def desktop(playwright, exe: Path, version: str, evidence: Path, record, stage: 
                 page.evaluate("() => { void window.__TAURI_INTERNALS__.invoke('quit_app'); }")
             if process.wait(timeout=45) != 0:
                 raise RuntimeError("桌面进程未正常退出")
-    if listening(address.port):
+    if listening(urlsplit(endpoint).port):
         raise RuntimeError("退出后本地后端仍在监听")
     record(f"{stage}_clean_exit")
 
