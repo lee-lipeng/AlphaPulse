@@ -40,6 +40,9 @@ REGIME_LABELS: dict[str, str] = {
 
 AutonomyLevel = Literal["lv1_advisory", "lv2_guarded_semi", "lv3_bounded_auto"]
 
+HOLDING_T0_STRATEGY = "strat_07_holding_t0"
+LEADER_MAX_DIST_VWAP_PCT = 3.8
+
 DEFAULT_INTRADAY_STRATEGY_IDS: tuple[str, ...] = (
     "strat_01_leader_arb",
     "strat_02_weak_to_strong",
@@ -47,12 +50,12 @@ DEFAULT_INTRADAY_STRATEGY_IDS: tuple[str, ...] = (
     "strat_04_first_yin_rebound",
     "strat_05_tail_t1",
     "strat_06_seal_quality",
-    "strat_07_holding_t0",
+    HOLDING_T0_STRATEGY,
 )
 
 
 # =============================================================================
-# 1. 八大可演化策略域强类型 Schema（内嵌 L0 物理边界与不变量守卫）
+# 1. 可演化策略域强类型 Schema（内嵌 L0 物理边界与不变量守卫）
 # =============================================================================
 class MarketCycleRegimePolicy(BaseModel):
     """域 1：顺指数同周期识别阈值与周期级顺势风格决策配置。"""
@@ -64,6 +67,12 @@ class MarketCycleRegimePolicy(BaseModel):
     fan_volume_ratio_max: float = Field(default=0.96, ge=0.75, le=1.15, description="判定缩量电风扇轮动的量能比上限")
     bear_breadth_ma20_max: float = Field(default=32.0, ge=15.0, le=45.0, description="判定退潮防守的 MA20 市场宽度上限(%)")
     trend_breadth_ma60_min: float = Field(default=52.0, ge=38.0, le=72.0, description="判定指数趋势牛的 MA60 宽度下限(%)")
+    hysteresis_points: float = Field(3.5, ge=0, le=5, description="原周期退出缓冲分，降低日间反复切换")
+    bear_sentiment_max: float = Field(34, ge=20, le=45, description="情绪退潮分数上限，须同时满足高炸板率")
+    bear_broken_rate_min: float = Field(40, ge=32, le=60, description="情绪退潮触发炸板率下限(%)")
+    hot_index_score_min: float = Field(48, ge=40, le=65, description="情绪主升所需指数趋势分")
+    hot_min_boards: int = Field(4, ge=2, le=8, description="情绪主升连板高度，满足量能条件时可替代")
+    hot_volume_ratio_min: float = Field(1.02, ge=0.9, le=1.5, description="连板高度不足时所需量能比")
     # 顺指数仓位与风格倍率（按周期差异化）
     regime_position_multiplier: float = Field(default=1.0, ge=0.15, le=1.15, description="当前周期顺指数仓位调节系数")
     preferred_style: str = Field(default="balanced", description="当前周期顺势主攻风格标签")
@@ -80,7 +89,13 @@ class MarketCycleRegimePolicy(BaseModel):
     def _check_invariants(self) -> MarketCycleRegimePolicy:
         if self.bull_index_score_min - self.bear_index_score_max < 12.0:
             raise ValueError("L0红线：多空周期判定带间距必须 ≥ 12 分，避免状态频繁抖动")
+        if self.bear_broken_rate_min <= self.hot_broken_rate_max:
+            raise ValueError("退潮炸板率下限须高于情绪主升炸板率上限")
         return self
+
+
+# 先用全局阈值识别周期，再读该周期的风格。局部槽无法反向参与自身识别。
+REGIME_STYLE_FIELDS = frozenset({"regime_position_multiplier", "preferred_style", "preferred_strategies"})
 
 
 class IntradayRegimeGatePolicy(BaseModel):
@@ -112,6 +127,9 @@ class IntradayRegimeGatePolicy(BaseModel):
         return self
 
 
+COOLED_CONFIDENCE_CEILING = 62.0
+
+
 class IntradayStrategyMatrixPolicy(BaseModel):
     """域 3：七大盘中实战策略置信度倍率（快环 MWU）、冷却开关与微结构门槛。"""
 
@@ -123,7 +141,13 @@ class IntradayStrategyMatrixPolicy(BaseModel):
         default_factory=list,
         description="因近期显著逆风进入自动保护性冷却观察的策略 ID 列表",
     )
-    max_dist_vwap_pct: float = Field(default=3.8, ge=1.8, le=4.8, description="非打板策略最大追高偏离VWAP(%) · L0≤4.8%")
+    cooled_confidence_cap: float = Field(
+        COOLED_CONFIDENCE_CEILING, ge=48, le=COOLED_CONFIDENCE_CEILING, multiple_of=0.1,
+        description="冷却策略最终置信度上限，低于展示门槛时仅保留候选观察（持仓做 T 除外）",
+    )
+    max_dist_vwap_pct: float = Field(
+        default=3.8, ge=1.8, le=4.8, description="策略 01、02、04、05 最大追高偏离 VWAP (%)，01 最多 3.8%"
+    )
     tail_min_above_vwap_ratio: float = Field(default=0.80, ge=0.62, le=0.92, description="尾盘T+1策略全天站稳VWAP时长下限")
     tail_max_ret_5m: float = Field(default=2.5, ge=1.2, le=3.5, description="尾盘防偷袭 5m 最大涨速(%)")
     w2s_min_open_pct: float = Field(default=1.5, ge=0.5, le=3.5, description="真弱转强竞价高开下限(%)")
@@ -264,14 +288,18 @@ class TradeAdvisorPolicy(BaseModel):
         return self
 
 
+_TECH_MIN, _TECH_MAX = 0.10, 0.35
+_RISK_MIN, _RISK_MAX = 0.20, 0.40
+
+
 class AiDebateTextPolicy(BaseModel):
     """域 8：多智能体对抗辩论权重、Text-Policy 反思审校准则与周期协同提示。"""
 
-    w_technical: float = Field(default=0.22, ge=0.10, le=0.35, description="技术结构分析师权重")
+    w_technical: float = Field(default=0.22, ge=_TECH_MIN, le=_TECH_MAX, description="技术结构分析师权重")
     w_capital_lhb: float = Field(default=0.24, ge=0.10, le=0.38, description="资金流与龙虎榜席位分析师权重")
     w_fundamental: float = Field(default=0.16, ge=0.06, le=0.32, description="基本面与估值分析师权重")
     w_macro_cycle: float = Field(default=0.14, ge=0.06, le=0.30, description="宏观与指数周期分析师权重")
-    w_bear_risk_audit: float = Field(default=0.24, ge=0.20, le=0.40, description="空头风控与证伪审计权重 · L0≥0.20")
+    w_bear_risk_audit: float = Field(default=0.24, ge=_RISK_MIN, le=_RISK_MAX, description="空头风控与证伪审计权重 · L0≥0.20")
     regime_playbook_hint: str = Field(
         default="优先核验当前个股是否与大盘指数周期及主线资金方向一致，严禁逆势无逻辑追高。",
         max_length=500,
@@ -286,6 +314,12 @@ class AiDebateTextPolicy(BaseModel):
         description="由历史研报 T+5 误判与复盘错题自动演化沉淀的结构化审校准则（Text-Policy）",
     )
 
+    def bounded_risk_shift(self, requested: float) -> float:
+        """技术和风控同额反向调整，两端始终保留在各自的合法区间。"""
+        lower = max(_RISK_MIN - self.w_bear_risk_audit, self.w_technical - _TECH_MAX)
+        upper = min(_RISK_MAX - self.w_bear_risk_audit, self.w_technical - _TECH_MIN)
+        return max(lower, min(upper, requested))
+
     @model_validator(mode="after")
     def _check_invariants(self) -> AiDebateTextPolicy:
         w_sum = (
@@ -297,7 +331,7 @@ class AiDebateTextPolicy(BaseModel):
         )
         if abs(w_sum - 1.0) > 0.03:
             raise ValueError(f"L0红线：多智能体辩论五角色权重和必须接近 1.0（当前 {w_sum:.3f}）")
-        if self.w_bear_risk_audit < 0.20:
+        if self.w_bear_risk_audit < _RISK_MIN:
             raise ValueError("L0红线：空头风控与证伪审计权重不可低于 0.20")
         return self
 

@@ -28,7 +28,6 @@ from app.engines.options_derivatives import (
 )
 from app.main import create_app
 from app.storage.lake import MarketDataLake
-from app.tools.registry import PAGE_TOOL_MAPPING
 
 
 def test_parse_sse_and_szse_daily_stats() -> None:
@@ -499,14 +498,14 @@ async def test_options_api_and_tools_registered(
 
     try:
         # 1. 验证 AI 工具与页面映射注册
-        assert "options" in PAGE_TOOL_MAPPING
-        assert container.tool_registry.get_definition("get_options_market_overview") is not None
-        assert container.tool_registry.get_definition("get_cffex_institution_positions") is not None
-        assert container.tool_registry.get_definition("get_stock_options_fusion") is not None
+        assert container.tool_registry.list_definitions(category="options")
+        assert container.tool_registry.get_definition("options_overview") is not None
+        assert container.tool_registry.get_definition("options_cffex_institutions") is not None
+        assert container.tool_registry.get_definition("options_stock_derivatives_fusion") is not None
 
         # 2. 验证 REST API
         app = create_app()
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             r_ov = await client.get("/api/v1/options/overview?underlying=510300.SH&cffex_var=IF")
             assert r_ov.status_code == 200
             ov = r_ov.json()
@@ -526,7 +525,7 @@ async def test_options_api_and_tools_registered(
 
         # 3. 验证通过工具注册表执行
         tool_res = await container.tool_registry.execute(
-            "get_stock_options_fusion", {"symbol": "600519.SH"}
+            "options_stock_derivatives_fusion", {"symbol": "600519.SH"}
         )
         assert tool_res.ok is True
         assert tool_res.data["symbol"] == "600519.SH"

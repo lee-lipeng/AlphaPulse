@@ -107,6 +107,8 @@ class ShortTermEngine(
         self._cap_flow_lock = asyncio.Lock()
         self._nb_macro_lock = asyncio.Lock()
         self._review_write_lock = asyncio.Lock()
+        self._pool_write_lock = asyncio.Lock()
+        self._verified_pool_day = ""
 
     def _get_fuyao_rest(self) -> Any | None:
         """获取可用的扶摇直连 REST 适配器（尊重单测禁用 `_fuyao_mcp = None` 的隔离约定）。"""

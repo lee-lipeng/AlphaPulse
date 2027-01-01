@@ -3,11 +3,14 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from app.operations.scope import lake_write
+
 
 class MarketDataLakeIntradayMixin:
     # =========================================================================
     # 短线情绪周期与盘中联动分时升级：时序落湖与极速查询接口
     # =========================================================================
+    @lake_write
     def upsert_intraday_sector_timeline(self, rows: list[dict[str, Any]]) -> int:
         """批量写入盘中板块强弱与资金流分时轨迹点。"""
         if not rows:
@@ -113,6 +116,7 @@ class MarketDataLakeIntradayMixin:
             for r in rows
         ]
 
+    @lake_write
     def upsert_intraday_sentiment_timeline(self, rows: list[dict[str, Any]]) -> int:
         """批量写入盘中情绪微观分时曲线切片。"""
         if not rows:
@@ -196,6 +200,7 @@ class MarketDataLakeIntradayMixin:
             for r in rows
         ]
 
+    @lake_write
     def upsert_intraday_focus_bars(self, rows: list[dict[str, Any]]) -> int:
         """批量归档当日核心梯队/龙头/中军/异动股 1m 分时数据（供盘后卡位共振回放）。"""
         if not rows:
@@ -212,6 +217,7 @@ class MarketDataLakeIntradayMixin:
             "amount",
             "vwap",
             "pct_chg",
+            "prev_close",
         ]
         params: list[tuple[Any, ...]] = []
         for r in rows:
@@ -236,9 +242,24 @@ class MarketDataLakeIntradayMixin:
                     float(r.get("amount") or 0.0),
                     vwap_v,
                     float(r.get("pct_chg") or 0.0),
+                    float(r["prev_close"]) if r.get("prev_close") else None,
                 )
             )
         return self._bulk_upsert_tx("intraday_focus_bars_1m", cols, params)
+
+    def list_unfinished_focus_symbols(self, trade_date: str, limit: int) -> list[str]:
+        """找回盘中入选但收盘时已退出热门池的标的，以免历史回放停留在半日。"""
+        with self.read_cursor() as conn:
+            rows = conn.execute(
+                """
+                SELECT symbol FROM intraday_focus_bars_1m
+                WHERE trade_date = ?
+                GROUP BY symbol HAVING max(hhmm) < '15:00'
+                ORDER BY symbol LIMIT ?
+                """,
+                [trade_date, limit],
+            ).fetchall()
+        return [row[0] for row in rows]
 
     def get_intraday_focus_bars(
         self, trade_date: str, symbols: list[str]
@@ -252,7 +273,7 @@ class MarketDataLakeIntradayMixin:
         with self._lock:
             rows = self.conn.execute(
                 f"""
-                SELECT symbol, hhmm, open, high, low, close, volume, amount, vwap, pct_chg
+                SELECT symbol, hhmm, open, high, low, close, volume, amount, vwap, pct_chg, prev_close
                 FROM intraday_focus_bars_1m
                 WHERE trade_date = ? AND symbol IN ({ph})
                 ORDER BY symbol ASC, hhmm ASC
@@ -273,6 +294,7 @@ class MarketDataLakeIntradayMixin:
                     "amount": round(float(r[7] or 0.0), 2),
                     "vwap": round(float(r[8]), 4) if r[8] is not None else None,
                     "pct_chg": round(float(r[9] or 0.0), 2),
+                    "prev_close": float(r[10]) if r[10] else None,
                 }
             )
         return out
@@ -292,6 +314,7 @@ class MarketDataLakeIntradayMixin:
             ).fetchall()
         return [str(r[0]) for r in rows if r and r[0] is not None]
 
+    @lake_write
     def upsert_hot_rank_daily(self, rows: list[dict[str, Any]]) -> int:
         """批量写入全网个股人气榜与排名跃升快照。"""
         if not rows:
@@ -364,6 +387,7 @@ class MarketDataLakeIntradayMixin:
             for r in rows
         ]
 
+    @lake_write
     def upsert_stock_gene_snapshot(self, rows: list[dict[str, Any]]) -> int:
         """批量写入全市场历史涨停股性基因宽表。"""
         if not rows:

@@ -20,7 +20,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { GITHUB_RELEASES_URL, isTauriRuntime } from "../../lib/env";
+import { APP_VERSION, GITHUB_RELEASES_URL, isTauriRuntime } from "../../lib/env";
 import { useDesktopUpdater } from "../../stores/desktopUpdater";
 import { MarkdownLite } from "../ui/MarkdownLite";
 import {
@@ -79,7 +79,7 @@ export function DesktopUpdatePanel() {
 
   if (!isDesktop) return null;
 
-  const currentVersion = status?.current_version || "2.2.1";
+  const currentVersion = status?.current_version || APP_VERSION;
   const releasesUrl = status?.releases_url || GITHUB_RELEASES_URL;
   const autoEnabled = Boolean(status?.config.auto_update_enabled);
   const skippedVersion = status?.config.skipped_version || null;

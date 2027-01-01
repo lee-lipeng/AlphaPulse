@@ -6,18 +6,21 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 
 from app.container import get_container
 from app.core.crypto import SecretCipher
 from app.core.net_guard import validate_outbound_url
+from app.domains import changes
+from app.domains.fields import NOTIFICATION_COLUMNS, READ_COLUMNS
 from app.notifiers.base import BaseNotifier, MetricItem, NotificationPayload, NotifyPriority
+from app.operations import QueryRouter
 from app.schemas import notify as responses
 from app.storage.models import NotifyChannel, NotifyLog
 
-router = APIRouter(prefix="/notify", tags=["社交推送中心"])
+router = QueryRouter(prefix="/notify", tags=["社交推送中心"])
 
 # 需做前端脱敏掩码展示的基础敏感字段（并与各推送插件声明的 secret_fields 合并）
 _SENSITIVE_FIELDS: frozenset[str] = frozenset(
@@ -64,9 +67,14 @@ def _mask_channel_config(raw: dict[str, Any], secret_fields: set[str] | None = N
     return out
 
 
-@router.get("/types", response_model=responses.ListChannelTypesResponse, response_model_exclude_unset=True)
+@router.query(
+    "/types",
+    columns=NOTIFICATION_COLUMNS,
+    response_model=responses.ListChannelTypesResponse,
+    response_model_exclude_unset=True,
+)
 async def list_channel_types() -> dict[str, Any]:
-    """返回全部已注册的社交推送插件类型（飞书排在首位）。"""
+    """列出当前支持的消息推送渠道及类型。"""
     c = get_container()
     return {"items": c.notifier_dispatcher.list_supported_channel_types()}
 
@@ -229,13 +237,40 @@ async def test_channel(channel_id: int) -> dict[str, Any]:
     return result
 
 
-@router.get("/logs", response_model=responses.ListNotifyLogsResponse, response_model_exclude_unset=True)
+def _parse_notify_log_detail(raw: str | None) -> dict[str, Any]:
+    """安全解析推送日志中归档的完整告警结构化详情，兼容旧记录空值。"""
+    parsed: dict[str, Any] = {}
+    if raw:
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                parsed = obj
+        except json.JSONDecodeError:
+            parsed = {}
+    metrics = parsed.get("metrics")
+    tags = parsed.get("tags")
+    return {
+        "summary": str(parsed.get("summary") or ""),
+        "markdown_body": str(parsed.get("markdown_body") or ""),
+        "metrics": metrics if isinstance(metrics, list) else [],
+        "tags": tags if isinstance(tags, list) else [],
+        "action_url": str(parsed.get("action_url") or ""),
+        "action_label": str(parsed.get("action_label") or ""),
+    }
+
+
+@router.query(
+    "/logs",
+    columns=NOTIFICATION_COLUMNS,
+    response_model=responses.ListNotifyLogsResponse,
+    response_model_exclude_unset=True,
+)
 async def list_notify_logs(
     limit: int = Query(50, ge=1, le=200),
     page: int = Query(1, ge=1, le=1000000),
     page_size: int | None = Query(None, ge=1, le=200),
 ) -> dict[str, Any]:
-    """查询最近推送审计日志。"""
+    """查询最近推送审计日志（含归档的完整告警正文与结构化指标）。"""
     c = get_container()
     async with c.db.read_session() as sess:
         size = page_size or limit
@@ -243,9 +278,10 @@ async def list_notify_logs(
         rows = (await sess.scalars(
             select(NotifyLog).order_by(NotifyLog.id.desc()).offset((page - 1) * size).limit(size)
         )).all()
-    return {
-        "pagination": {"page": page, "page_size": size, "total": total, "has_more": page * size < total},
-        "items": [
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        detail = _parse_notify_log_detail(getattr(r, "detail_json", ""))
+        items.append(
             {
                 "id": r.id,
                 "channel_name": r.channel_name,
@@ -256,9 +292,12 @@ async def list_notify_logs(
                 "status": r.status,
                 "error_message": r.error_message,
                 "created_at": r.created_at.isoformat(),
+                **detail,
             }
-            for r in rows
-        ]
+        )
+    return {
+        "pagination": {"page": page, "page_size": size, "total": total, "has_more": page * size < total},
+        "items": items,
     }
 
 
@@ -295,7 +334,12 @@ class AlertRuleUpsertRequest(BaseModel):
     note: str = Field(default="", max_length=600)
 
 
-@router.get("/automation", response_model=responses.GetAutomationStatusResponse, response_model_exclude_unset=True)
+@router.query(
+    "/automation",
+    columns=NOTIFICATION_COLUMNS,
+    response_model=responses.GetAutomationStatusResponse,
+    response_model_exclude_unset=True,
+)
 async def get_automation_status() -> dict[str, Any]:
     """获取定时自动推送任务状态、开关配置与当前生效的自选股价格预警列表。"""
     return await get_container().automation_engine.get_status()
@@ -317,18 +361,30 @@ async def update_automation_config(req: AutomationConfigPatch) -> dict[str, Any]
     return {"saved": True, "config": cfg}
 
 
-@router.get("/alert-rules", response_model=responses.ListAlertRulesResponse, response_model_exclude_unset=True)
+@router.query(
+    "/alert-rules",
+    columns=READ_COLUMNS,
+    response_model=responses.ListAlertRulesResponse,
+    response_model_exclude_unset=True,
+)
 async def list_alert_rules() -> dict[str, Any]:
     """查询全部复合结构与衍生品预警规则（含 10 类全局内置规则与自定义标的规则）。"""
     items = await get_container().automation_engine.list_alert_rules()
     return {"items": items, "count": len(items)}
 
 
-@router.post("/alert-rules", response_model=responses.UpsertAlertRuleResponse, response_model_exclude_unset=True)
+@router.command(
+    "/alert-rules",
+    method="POST",
+    preview=changes.alert_rule,
+    invalidates=["notify-alert-rules", "notify-automation"],
+    response_model=responses.UpsertAlertRuleResponse,
+    response_model_exclude_unset=True,
+)
 async def upsert_alert_rule(req: AlertRuleUpsertRequest) -> dict[str, Any]:
     """保存/修改/启停复合结构预警规则阈值与冷却期。"""
     try:
-        item = await get_container().automation_engine.upsert_alert_rule(**req.model_dump())
+        item = await get_container().automation_engine.upsert_alert_rule(**req.model_dump(exclude_unset=True))
         return {"saved": True, "rule": item}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -343,7 +399,12 @@ async def delete_alert_rule(rule_id: int) -> dict[str, Any]:
     return {"deleted": True, "id": rule_id}
 
 
-@router.get("/personal-brief", response_model=responses.PreviewPersonalBriefResponse, response_model_exclude_unset=True)
+@router.query(
+    "/personal-brief",
+    columns=READ_COLUMNS,
+    response_model=responses.PreviewPersonalBriefResponse,
+    response_model_exclude_unset=True,
+)
 async def preview_personal_brief() -> dict[str, Any]:
     """实时预览个人专属自选+持仓战术作战简报（不触发外部推送）。"""
     return await get_container().automation_engine.run_personal_brief(push=False, force=True)

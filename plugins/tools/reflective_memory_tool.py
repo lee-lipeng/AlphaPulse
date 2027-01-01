@@ -6,10 +6,35 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+from typing import Any
+
+from pydantic import BaseModel, Field
 
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
+from app.operations import Input
 from app.tools.base import BaseDataTool
+
+
+class Request(Input):
+    symbol: str = Field("", max_length=32, description="证券代码或简称")
+    theme: str = Field("", max_length=64, description="交易题材")
+    market_stage: str = Field("", max_length=64, description="市场阶段")
+    strategy_tag: str = Field("", max_length=64, description="策略标签")
+
+
+class MatchedTradeStats(BaseModel):
+    sample_count: int
+    win_rate_pct: float | None
+    avg_pnl_pct: float | None
+
+
+class Result(BaseModel):
+    """只向助手投影统计和状态，流水金额、日志和复盘原文保留在本机。"""
+
+    has_memory: bool
+    status: str
+    matched_trade_stats: MatchedTradeStats
+    lesson_count: int
 
 
 class ReflectiveMemoryTool(BaseDataTool):
@@ -20,60 +45,37 @@ class ReflectiveMemoryTool(BaseDataTool):
     category = "review"
     description = (
         "检索本地模拟交易流水、个人错题本与历史 AI 研报 T+5 回填记录，"
-        "返回同类标的/题材/大盘环境下的真实胜率、高频失血错题与防再犯教训。"
+        "返回同类情景的样本量、真实胜率、平均盈亏比例、风险状态和反思数量，不返回个人原文。"
     )
-    input_schema: ClassVar[dict[str, Any]] = {
-        "type": "object",
-        "properties": {
-            "symbol": {
-                "type": "string",
-                "default": "",
-                "description": "可选：证券代码或简称，检索该标的专属历史教训",
-            },
-            "theme": {
-                "type": "string",
-                "default": "",
-                "description": "可选：所属板块或题材名称（如 半导体、算力）",
-            },
-            "market_stage": {
-                "type": "string",
-                "default": "",
-                "description": "可选：大盘情绪或闸门阶段（如 分歧、退潮、主升）",
-            },
-            "strategy_tag": {
-                "type": "string",
-                "default": "",
-                "description": "可选：交易策略标签（如 弱转强、回踩低吸）",
-            },
-        },
-    }
+    input_model = Request
+    result_model = Result
     pages = ("technical", "agents", "review", "overview")
     tags = ("memory", "journal", "mistakes", "reflection", "plugin")
 
+    grants = ('reflection',)
+
     async def execute(self, container: Any, arguments: dict[str, Any]) -> dict[str, Any]:
-        from app.tools.facade import resolve_symbol_or_name
 
         mem_svc = getattr(container, "memory_service", None)
         if mem_svc is None:
-            from app.ai.memory import ReflectiveMemoryService
-
-            mem_svc = ReflectiveMemoryService(getattr(container, "db", None))
+            raise RuntimeError("当前环境未提供复盘查询权限")
 
         raw_sym = str(arguments.get("symbol") or "").strip()
         resolved = ""
         if raw_sym:
             try:
-                resolved, _ = await resolve_symbol_or_name(container, raw_sym)
+                resolved, _ = await container.resolve_symbol(raw_sym)
             except Exception:  # noqa: BLE001
                 resolved = raw_sym
 
-        return await mem_svc.recall_context(
+        context = await mem_svc.recall_context(
             symbol=resolved,
             theme=str(arguments.get("theme") or ""),
             market_stage=str(arguments.get("market_stage") or ""),
             strategy_tag=str(arguments.get("strategy_tag") or ""),
             max_lessons=6,
         )
+        return {**context, "lesson_count": len(context.get("lessons") or [])}
 
     def summarize(self, result: dict[str, Any]) -> str:
         stats = result.get("matched_trade_stats") or {}
@@ -82,9 +84,10 @@ class ReflectiveMemoryTool(BaseDataTool):
         warn = result.get("risk_bias_warning") or ""
         if warn:
             return warn
+        lesson_count = result.get("lesson_count", 0)
         if cnt > 0 and wr is not None:
-            return f"匹配历史交易 {cnt} 笔（胜率 {wr}%），召回 {len(result.get('lessons') or [])} 条教训"
-        return f"已召回 {len(result.get('lessons') or [])} 条历史反思记忆"
+            return f"匹配历史交易 {cnt} 笔（胜率 {wr}%），召回 {lesson_count} 条教训"
+        return f"已召回 {lesson_count} 条历史反思记忆"
 
 
 def register(manager: PluginManager) -> None:

@@ -2,12 +2,18 @@
  * AlphaPulse 核心前端领域类型定义（严格对齐 Python 3.12 后端 DTO）。
  */
 
+import type { OperationResults } from "../lib/operations.generated";
+
+type MarketQuote = OperationResults["market_batch_quotes"]["items"][number];
+
 export interface OrderBookLevel {
   price: number;
   volume_lots: number;
 }
 
-export interface QuoteSnapshot {
+export interface QuoteSnapshot extends Pick<MarketQuote,
+  "exchange_timestamp" | "turnover_scope" | "turnover_published_at" | "volume_step" | "amount_step" | "after_hours"
+> {
   symbol: string;
   name: string;
   price: number;
@@ -33,7 +39,6 @@ export interface QuoteSnapshot {
   sparkline?: number[];
   source: string;
   updated_at: string;
-  exchange_timestamp?: string | null;
 }
 
 export interface SecuritySearchItem {
@@ -97,6 +102,7 @@ export interface DynamicWatchlistItem extends WatchlistEntry {
 }
 
 export interface DynamicWatchlistGroupDetailResponse {
+  pending_job?: import("../lib/apiClient").JobTicket | null;
   group: DynamicWatchlistGroup;
   quote_source?: string;
   refreshed?: boolean;
@@ -104,15 +110,6 @@ export interface DynamicWatchlistGroupDetailResponse {
   items: DynamicWatchlistItem[];
 }
 
-export interface CopilotDynamicGroupSavedCardData extends DynamicWatchlistGroup {
-  top_items?: Array<{
-    symbol: string;
-    name: string;
-    price?: number | null;
-    pct_chg?: number | null;
-    score?: number | null;
-  }>;
-}
 
 export interface KlineBar {
   time: string;
@@ -185,37 +182,8 @@ export interface TechnicalDivergence {
   end_ind: number;
 }
 
-export interface IntradayTickItem {
-  time: string;
-  price: number;
-  volume_lots: number;
-  amount: number;
-  side: "B" | "S" | "N";
-  is_large: boolean;
-  is_super_large: boolean;
-  is_after_hours?: boolean;
-}
-
-export interface IntradayTicksResponse {
-  symbol: string;
-  source: string;
-  session: string;
-  items: IntradayTickItem[];
-  large_buy_amount: number;
-  large_sell_amount: number;
-  large_net_amount: number;
-  seal_history?: Array<{
-    time: string;
-    seal_amount: number;
-    is_sealed: boolean;
-    price: number;
-  }>;
-  large_flow_curve?: Array<{
-    time: string;
-    cum_net_wan: number;
-    is_big: boolean;
-  }>;
-}
+export type IntradayTicksResponse = OperationResults["market_intraday_ticks"];
+export type IntradayTickItem = IntradayTicksResponse["items"][number];
 
 export interface SupportResistanceLevels {
   support_20d: number;
@@ -341,6 +309,11 @@ export interface ProviderHealthItem {
   enabled: boolean;
   available: boolean;
   requires_api_key: boolean;
+  has_api_key?: boolean;
+  api_key_masked?: string;
+  api_key_placeholder?: string;
+  api_key_hint?: string;
+  daily_limited?: boolean;
   capabilities: string[];
   health: {
     state: "closed" | "open" | "half_open";
@@ -431,6 +404,12 @@ export interface NotifyChannelItem {
   updated_at: string;
 }
 
+export interface NotifyLogMetric {
+  label: string;
+  value: string;
+  trend?: string;
+}
+
 export interface NotifyLogItem {
   id: number;
   channel_name: string;
@@ -438,6 +417,12 @@ export interface NotifyLogItem {
   topic: string;
   priority: string;
   title: string;
+  summary?: string;
+  markdown_body?: string;
+  metrics?: NotifyLogMetric[];
+  tags?: string[];
+  action_url?: string;
+  action_label?: string;
   status: string;
   error_message: string;
   created_at: string;

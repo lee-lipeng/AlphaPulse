@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sys
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -94,11 +95,20 @@ class QA:
                 "trade_date": dt,
                 "user_note": self.notes[dt],
                 "is_historical_replay": dt == DT2,
-                "ai_summary": "",
+                "ai_summary": "已保存的完整复盘",
                 "next_day_watch_pool": [],
                 "journals": [],
                 "indices": [],
             }
+        elif path.endswith("/review/ai-stream"):
+            return await r.fulfill(
+                content_type="text/event-stream",
+                body=(
+                    ': ping\n\n'
+                    'data: {"type":"delta","content":"中断的部分复盘"}\n\n'
+                    'data: {"type":"error","message":"模型输出未完整结束"}\n\n'
+                ),
+            )
         elif path.endswith("/review/note"):
             obj = r.request.post_data_json
             self.notes[obj["trade_date"]] = obj["user_note"]
@@ -120,6 +130,12 @@ class QA:
                     {"id": "qwen", "name": "Qwen", "example_models": ["qwen/qwen-plus"]}
                 ],
             }
+        elif path.endswith("/market/equity-turnovers"):
+            assert q["symbols"] == [A] and method == "GET"
+            day = q.get("trade_date", [DT1])[0]
+            item = dict(symbol=A, trade_date=DT1, segment="after_hours", source="sina",
+                        amount=1607370.96, volume=71886, volume_step=1, amount_step=0.01)
+            d = {"trade_date": day, "items": [item] if day == DT1 else [], "note": "", "missing_symbols": []}
         elif "/market/kline/" in path:
             sym = path.split("/")[-1]
             if sym == B and self.gate:
@@ -170,11 +186,9 @@ class QA:
             d = {"name": "TEST_B", "actions": []}
         else:
             return await r.fulfill(status=503, json={"detail": "QA503"})
-        if r.request.headers.get("x-api-envelope") == "v2":
-            d = {"ok": True, "code": "OK", "data": d, "meta": {"request_id": "fixture"}}
         return await r.fulfill(json=d)
 
-    async def setup(self, b, path, width=1600):
+    async def setup(self, b, path, width=1600, *, init_script=None, clock=False):
         self.p = p = await b.new_page(
             viewport={"width": width, "height": 930},
             locale="zh-CN",
@@ -192,8 +206,12 @@ class QA:
             ),
         )
         self.p.set_default_timeout(9000)
+        if clock:
+            await p.clock.install()
         await p.route("**/*", self.req)
         await p.route_web_socket("**/*", lambda ws: setattr(self, "ws", ws))
+        if init_script:
+            await p.add_init_script(init_script)
         await p.goto(BASE + path)
         return p
 
@@ -223,6 +241,12 @@ async def review(b):
     note = p.get_by_role("textbox", name="个人复盘手记", exact=True)
     await expect(note).to_have_value("OLD_A")
     await note.fill("SAVED_A")
+    await p.get_by_role("button", name="生成复盘", exact=True).click()
+    await expect(p.get_by_text("模型输出未完整结束", exact=True)).to_be_visible()
+    await expect(p.get_by_text("已保存的完整复盘", exact=True)).to_be_visible()
+    await expect(p.get_by_text("中断的部分复盘", exact=True)).to_have_count(0)
+    await expect(note).to_have_value("SAVED_A")
+    assert not m.payloads("/review/note")
     await day.select_option(DT2)
     dialog = p.get_by_role("alertdialog")
     await expect(dialog).to_be_visible()
@@ -298,6 +322,39 @@ async def sizer(b):
     await p.close()
 
 
+async def intraday_ticks(b):
+    class TapeQA(QA):
+        async def req(self, route):
+            if urlparse(route.request.url).path == "/api/v1/market/ticks/" + A:
+                tick = dict(time="15:05:00", price=24.42, volume_lots=0, side="S", is_after_hours=True,
+                            amount=488 if reported else None, is_large=False if reported else None,
+                            is_super_large=False if reported else None)
+                amount = 0 if reported else None
+                return await route.fulfill(json=dict(
+                    symbol=A, source="tencent" if reported else "eastmoney", session="closed",
+                    trade_date=DT1 if reported else None, data_status="reported" if reported else "price_volume_only",
+                    note="分笔披露口径", items=[tick], large_buy_amount=amount, large_sell_amount=amount,
+                    large_net_amount=amount, large_flow_curve=[], seal_history=[],
+                ))
+            await super().req(route)
+
+    for reported in (True, False):
+        m = TapeQA()
+        p = await m.setup(b, "/technical/" + A)
+        await p.get_by_text("分笔成交", exact=True).click()
+        await expect(p.get_by_text("不足1手", exact=True)).to_be_visible()
+        await expect(p.get_by_text("15:05:00 后", exact=True)).to_be_visible()
+        if reported:
+            await expect(p.get_by_text(f"腾讯 · {DT1} · 分笔可能合并成交")).to_be_visible()
+            await expect(p.get_by_text("单条 ≥100万")).to_be_visible()
+        else:
+            await expect(p.get_by_text("东财 · 仅供参考，未披露交易日和成交额")).to_be_visible()
+            await expect(p.get_by_text("单条 ≥100万")).to_have_count(0)
+            await expect(p.get_by_text("大买", exact=False)).to_have_count(0)
+        assert not m.errors, m.errors
+        await p.close()
+
+
 async def socket(b):
     m = QA()
     p = await m.setup(b, "/technical/" + A)
@@ -306,6 +363,37 @@ async def socket(b):
     for px, vol in [(20, 1111), (20, 2222), (20.01, 3333)]:
         await m.send_quote(px, vol)
         await expect(bid).to_contain_text(str(vol))
+    # 价不变时也必须更新成交口径。较晚到达的竞价快照不能覆盖已核实的当日总额。
+    async def closing(scope, amount, stamp):
+        q = dict(quote(A, 20.01, 3333), exchange_timestamp=f"{DT1}T{stamp}+08:00",
+                 amount=amount, turnover_scope=scope)
+        if scope == "daily_total":
+            q["turnover_published_at"] = f"{DT1}T16:29:06+08:00"
+        m.ws.send(json.dumps({"type": "quotes", "items": [q], "session": "closed", "source": "QA"}))
+
+    await closing("auction_only", 13_718_140, "15:00:02")
+    await expect(p.get_by_text("竞价额 1371.8万", exact=True)).to_be_visible()
+    assert not any(path.endswith("/equity-turnovers") for path in m.requests)
+    toggle = p.get_by_role("button", name="查看盘后成交分项")
+    await toggle.click()
+    panel = p.get_by_role("region", name="盘后成交分项")
+    await expect(panel).to_contain_text("1,607,370.96 元")
+    await expect(panel).to_contain_text("71,886 股")
+    await expect(panel).to_contain_text("披露精度 1 股 / 0.01 元")
+    await expect(panel.get_by_text("无独立披露记录")).to_have_count(3)
+    await panel.get_by_label("成交分项交易日").fill(DT2)
+    await expect(panel).to_contain_text("该日暂无成交分项")
+    await expect(panel).not_to_contain_text("1,607,370.96")
+    await panel.get_by_role("button", name="最近收盘日").click()
+    await expect(panel).to_contain_text("1,607,370.96 元")
+    await toggle.click()
+    await expect(panel).to_have_count(0)
+    await closing("daily_total", 20_277_140, "15:00:02")
+    await expect(p.get_by_text("全天额 2027.7万", exact=True)).to_be_visible()
+    await closing("auction_only", 13_718_140, "15:01:00")
+    await p.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done())))")
+    await expect(p.get_by_text("全天额 2027.7万", exact=True)).to_be_visible()
+
     # Closing the socket must discard its quote and allow a newly fetched REST quote.
     await m.ws.close()
     m.px = 22
@@ -314,6 +402,54 @@ async def socket(b):
     await expect(p.get_by_text("20.01", exact=True)).to_have_count(0)
     await expect(p.get_by_text(re.compile(r"\d{2}:\d{2}:\d{2} 实时"))).to_have_count(0)
     assert not m.errors, m.errors
+    await p.close()
+
+
+async def extension_catalog(b):
+    """只有 REST 可用的扩展可用默认参数运行，切换到 MCP 后不应再显示该扩展。"""
+    class CatalogQA(QA):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        async def req(self, r):
+            path = urlparse(r.request.url).path
+            if path.endswith("/mcp/status"):
+                tool = {
+                    "name": "typed_example", "label": "回放样本查询", "category": "samples", "builtin": False,
+                    "description": "读取样本数量", "mcp_exposed": False, "read_only": True,
+                    "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "default": 20}}},
+                }
+                return await r.fulfill(json={
+                    "tools": [{**tool, "name": "macro_catalog", "label": "指标目录", "category": "macro",
+                               "builtin": True, "mcp_exposed": True}],
+                    "extension_tools": [tool], "extension_access": True, "auth_required": False,
+                    "rpc_endpoint": BASE + "/api/v1/mcp/rpc", "resources": [], "prompts": [],
+                })
+            if path.endswith("/extensions/typed_example/read"):
+                self.calls.append(r.request.post_data_json)
+                return await r.fulfill(json={"ok": True, "label": "回放样本查询", "duration_ms": 4, "data": {"total": 20}})
+            if path.endswith("/mcp/rpc"):
+                self.errors.append("只允许 REST 的扩展被误发到 MCP")
+            return await super().req(r)
+
+    mock = CatalogQA()
+    p = await mock.setup(b, "/settings?tab=openapi")
+    search = p.get_by_placeholder("筛选工具名或关键词…")
+    await search.fill("typed_example")
+    await expect(p.get_by_text("回放样本查询", exact=True)).to_be_visible()
+    await p.get_by_role("button", name="调参", exact=True).click()
+    await expect(p.get_by_role("button", name="执行 MCP RPC", exact=True)).to_have_count(0)
+    await p.get_by_role("button", name="执行 Open REST", exact=True).click()
+    await expect(p.get_by_text('"total": 20', exact=False).first).to_be_visible()
+    await p.keyboard.press("Escape")
+    await p.get_by_text("MCP RPC 试调", exact=True).click()
+    await expect(p.get_by_text("回放样本查询", exact=True)).to_have_count(0)
+    await search.fill("macro_catalog")
+    await p.get_by_role("button", name="调参", exact=True).click()
+    await expect(p.get_by_role("button", name="执行 MCP RPC", exact=True)).to_be_visible()
+    assert mock.calls == [{"arguments": {}}], mock.calls
+    assert not mock.errors, mock.errors
     await p.close()
 
 
@@ -332,6 +468,50 @@ async def settings(b):
     assert body["default_model"] == "qwen/qwen-plus" and "api_key" not in body["direct_providers"]["qwen"], body
     assert not m.errors, m.errors
     await p.close()
+
+
+async def eod_receipt(b):
+    """盘后作业回执要区分本次新增、保留已有和暂缓入库的日线。"""
+    ticket = {
+        "job_id": "close1", "operation": "system_trigger_lake_sync_eod", "created": 1800000000,
+        "title": "同步今日收盘快照", "invalidates": [], "status": "queued",
+    }
+    receipt = {
+        "source": "fixture", "trade_date": DT1, "persisted_bars": 1, "persisted_valuations": 5588,
+        "existing_bars": 5578, "corrected_turnovers": 38, "no_trade_count": 7, "invalid_bar_count": 0,
+        "no_trade_note": "行情中量额均未报正值，无法确认停牌。",
+        "rebased_count": 1, "rebased_symbols": ["601918.SH"],
+        "reference_mismatch_count": 2, "reference_mismatch_symbols": [A, B],
+    }
+
+    class CloseQA(QA):
+        async def req(self, r):
+            path = urlparse(r.request.url).path
+            if path.endswith("/system/lake-health"):
+                return await r.fulfill(json={
+                    "mature_symbols_120d": 5300, "total_symbols": 5587, "mature_ratio_pct": 94.9,
+                    "gaps": [], "tables": [],
+                })
+            if path.endswith("/system/lake-sync-eod"):
+                assert r.request.method == "POST" and r.request.headers.get("x-ap-session")
+                return await r.fulfill(status=202, json=ticket)
+            if path.endswith("/jobs/close1"):
+                ticket["status"] = "succeeded"
+                return await r.fulfill(json={**ticket, "result": {"ok": True, "result": receipt}})
+            if path.endswith("/jobs"):
+                return await r.fulfill(json={"items": [ticket]})
+            return await super().req(r)
+
+    mock = CloseQA()
+    page = await mock.setup(b, "/settings")
+    await page.get_by_text("数据源与本地数据", exact=True).click()
+    await page.get_by_role("button", name="同步今日收盘快照").click()
+    await expect(page.get_by_text(
+        f"{DT1} 新增 1 条日线，更新 5588 条估值快照，已有 5578 条日线，其中校准 38 条量额，完成分红复权核验 1 只，无成交 7 只，昨收基准待核验 2 只",
+        exact=True,
+    )).to_be_visible(timeout=10000)
+    assert not mock.errors, mock.errors
+    await page.close()
 
 
 async def desktop_updater(b):
@@ -687,8 +867,50 @@ async def workspaces(b):
         await p.close()
 
 
+async def job_retry_identity(b):
+    """回执丢失时重试沿用提交号，服务端确认失败后重试才生成新提交号。"""
+    submissions = []
+
+    class RetryQA(QA):
+        async def req(self, route):
+            if urlparse(route.request.url).path.endswith("/market/auto-sync-now"):
+                submissions.append(route.request.headers["x-ap-submission"])
+                if len(submissions) == 1:
+                    return await route.fulfill(status=503, json={"detail": "回执暂不可达"})
+                return await route.fulfill(status=202, json={
+                    "job_id": "sync", "operation": "market_trigger_auto_sync_now",
+                    "title": "同步", "status": "failed", "error": "同步任务已终止", "invalidates": [],
+                })
+            return await super().req(route)
+
+    mock = RetryQA()
+    page = await mock.setup(b, "/")
+    await page.get_by_text("自动补齐待更新", exact=True).first.click()
+    await expect(page.get_by_text("回执暂不可达", exact=True)).to_be_visible()
+    retry = page.get_by_role("button", name="重试", exact=True)
+    await retry.last.click()
+    await expect(page.get_by_text("同步任务已终止", exact=True).last).to_be_visible()
+    async with page.expect_request("**/market/auto-sync-now*"):
+        await retry.last.click()
+    assert len(submissions) == 3 and submissions[0] == submissions[1] != submissions[2], submissions
+    assert not mock.errors, mock.errors
+    await page.close()
+
+
 async def overview_budget(b):
     deck_ready = asyncio.Event()
+    manual_started = asyncio.Event()
+    manual_resume = asyncio.Event()
+    allow_inclusive = asyncio.Event()
+    scopes = []
+    references = []
+
+    def deck(max_board):
+        return {
+            "sentiment": {"exclude_st": True, "max_board": max_board}, "deck": {}, "indices": [],
+            "alerts": [], "top_signals": [], "portfolio_summary": {"stop_warnings": [], "position_ratio_pct": 0},
+            "watchlist_alerts": [],
+        }
 
     class OverviewQA(QA):
         async def req(self, r):
@@ -700,16 +922,45 @@ async def overview_budget(b):
                     "status": "ok", "session": "closed", "is_market_live": False, "providers": [],
                     "lake_stats": {"covered_symbols": 100, "daily_bar_rows": 1000, "index_bar_rows": 10},
                 })
+            if path.endswith("/command-deck"):
+                self.requests.append(path)
+                if self.requests.count(path) == 1:
+                    cold = deck(None)
+                    cold["sentiment"]["prev_zt_premium"] = 0.27
+                    return await r.fulfill(json=cold)
+                manual_started.set()
+                await manual_resume.wait()
+                return await r.fulfill(headers={"X-AP-Result": "deck-refreshed"}, json=deck(3))
             if path.endswith("/breadth-distribution"):
                 self.requests.append(path)
-                return await r.fulfill(json={
-                    "sample_count": 100, "up_count": 60, "flat_count": 5, "down_count": 35,
+                flag = parse_qs(urlparse(r.request.url).query)["exclude_st"][0]
+                filtered = flag == "true"
+                scopes.append(flag)
+                if not filtered:
+                    await allow_inclusive.wait()
+                return await r.fulfill(headers={"X-AP-Result": "breadth-" + flag}, json={
+                    "source": "tencent", "as_of": f"{DT1} 15:00:00", "data_status": "cached",
+                    "snapshot_count": 105, "exclude_st": filtered, "exclude_bse": False,
+                    "st_scope": "剔除 ST" if filtered else "含 ST",
+                    "excluded_st_count": 4 if filtered else 0, "excluded_bse_count": 0,
+                    "no_trade_note": "行情中量额均未报正值，无法确认停牌。",
+                    "no_trade_count": 1 if filtered else 2, "limit_pool_matched_count": 3,
+                    "invalid_quote_count": 0,
+                    "sample_count": 100 if filtered else 103, "up_count": 60 if filtered else 63,
+                    "flat_count": 5, "down_count": 35,
                     "total_amount_yi": 12000, "median_pct": 0.8, "buckets": [], "limit_up_count": 2,
                     "limit_down_count": 1, "broken_board_count": 0, "big_drawdown_count": 0,
-                    "yellow_white_scissors": {"yellow_line_pct": 1, "white_line_pct": 0.5,
-                                               "scissors_diff": 0.5, "structure_label": "样本"},
-                    "crowding": {"top5_pct_turnover_share": 12.5},
+                    "yellow_white_scissors": {"yellow_line_pct": 1, "white_line_pct": 0 if filtered else None,
+                                               "scissors_diff": 1 if filtered else None,
+                                               "structure_label": "样本" if filtered else "上证指数行情未核实，无法比较黄白线"},
+                    "crowding": {"top5_pct_turnover_share": 12.5 if filtered else None},
                 })
+            if path.endswith("/agents/copilot/stream"):
+                references.append(r.request.post_data_json["page_state"]["result_refs"])
+                events = [{"type": "meta", "run_id": "scope"}, {"type": "delta", "content": "口径已核对"},
+                          {"type": "done", "mode": "function_call"}]
+                return await r.fulfill(content_type="text/event-stream", body="".join(
+                    "data: " + json.dumps(e) + "\n\n" for e in events))
             if path.endswith("/indices"):
                 self.requests.append(path)
                 return await r.fulfill(json={"items": [], "indices": [], "buckets": []})
@@ -720,9 +971,25 @@ async def overview_budget(b):
                 self.requests.append(path)
                 if path.endswith("/personal"):
                     await deck_ready.wait()
-                data = {"macro": {"global_anchors":[],"mapping_hints":[]}, "global_macro": {"lake_stats":{"row_count":0}}, "sync": {"coverage":{},"latest_closed_day":DT1}} if path.endswith("market") else {
-                    "logs": {"items":[]}, "plan": {"items":[]}, "portfolio": {"positions":[]}, "watchlist": {"items":[]}, "deck": {"breadth":{"total_amount_yi":0}, "deck":{}, "indices":[], "alerts":[], "top_signals":[], "portfolio_summary":{"stop_warnings":[], "position_ratio_pct":0}, "watchlist_alerts":[]}}
-                return await r.fulfill(json={"ok":True, "code":"OK", "data":data, "meta":{"request_id":"fixture"}})
+                data = {
+                    "macro": {"global_anchors": [], "mapping_hints": []},
+                    "global_macro": {"lake_stats": {"row_count": 0}},
+                    "sync": {
+                        "latest_closed_day": DT1,
+                        "all_fresh": False,
+                        "state": "idle",
+                        "coverage": {
+                            "target_date": DT1, "indices_date": "", "missing_indices": ["000300.SH"],
+                            "daily_bars_full_date": DT1, "daily_bars_target_count": 100,
+                            "breadth_date": DT1, "sentiment_date": DT1, "etf_date": "",
+                            "options_date": "", "macro_date": "",
+                        },
+                    },
+                } if path.endswith("market") else {
+                    "logs": {"items": []}, "plan": {"items": []}, "portfolio": {"positions": []},
+                    "watchlist": {"items": []}, "deck": deck(None),
+                }
+                return await r.fulfill(json=data)
             return await super().req(r)
     m = OverviewQA()
     p = await m.setup(b, "/", width=1280)
@@ -732,12 +999,369 @@ async def overview_budget(b):
     finally:
         deck_ready.set()
     await expect(p.get_by_text("今日涨跌概况")).to_be_visible()
+    await expect(p.locator(f'button[title*="{DT1} 缺少指数：000300.SH"]')).to_be_visible()
     await p.wait_for_timeout(1700)
     assert m.requests.count("/api/v1/system/health") == 1
     assert m.requests.count("/api/v1/watchlist/dynamic-groups") == 1, m.requests
     assert len(m.requests) <= 6 and sum("/overview/" in path for path in m.requests) == 2, m.requests
+    scope = p.get_by_role("status", name="涨跌统计口径")
+    await expect(scope).to_have_attribute("title", "行情中量额均未报正值，无法确认停牌。")
+    await expect(scope).to_have_text("股票快照 105 只 · 剔除 ST 4 只 · 无成交 1 只 · 计入 100 只")
+    await expect(p.get_by_text(f"tencent · {DT1} 15:00:00", exact=True)).to_be_visible()
+    await expect(p.get_by_text("涨跌样本 100 只（剔除 ST）", exact=True)).to_be_visible()
+    await expect(p.locator('button[title*="涨跌家数（剔除 ST） 涨 60"]').first).to_be_attached()
+    toggle = p.get_by_role("checkbox", name="剔除 ST", exact=True)
+    try:
+        await toggle.uncheck()
+        await expect(scope).to_contain_text("正在获取股票快照")
+        await expect(p.get_by_text("涨 60 家", exact=True)).to_have_count(0)
+    finally:
+        allow_inclusive.set()
+    await expect(scope).to_have_text("股票快照 105 只 · 无成交 2 只 · 计入 103 只")
+    await expect(p.get_by_text("涨跌样本 103 只（含 ST）", exact=True)).to_be_visible()
+    await expect(p.get_by_text("上证指数行情未核实，无法比较黄白线", exact=True)).to_be_visible()
+    await expect(p.get_by_text("前5%拥挤度", exact=True).locator("../..")).to_contain_text("—")
+    await expect(p.get_by_text("涨 63 家", exact=True)).to_be_visible()
+    await expect(p.locator('button[title*="涨跌家数（含 ST） 涨 63"]').first).to_be_attached()
+    await expect(p.locator('button[title*="涨跌家数（剔除 ST）"]')).to_have_count(0)
+    composer = p.locator('textarea[placeholder*="可问任意"]')
+    if not await composer.is_visible():
+        await p.keyboard.press("Control+j")
+    await composer.fill("核对含 ST 的当前样本")
+    await composer.press("Enter")
+    await expect(p.get_by_text("口径已核对", exact=True)).to_be_visible()
+    assert references == [["breadth-false"]], references
+    assert scopes == ["true", "false"], scopes
+    await p.keyboard.press("Control+j")
+    await expect(composer).to_be_hidden()
+    # 首屏聚合和首次补取均无结果，休市时按钮与 R 仍能取回慢速情绪分项。
+    endpoint = "/api/v1/market/command-deck"
+    sentiment = p.locator('button[title*="短线情绪剔除 ST"]')
+    await expect(sentiment).to_contain_text("+0.27%", timeout=8000)
+    assert m.requests.count(endpoint) == 1
+    await expect(sentiment).to_contain_text("最高 —")
+    refresh = p.locator('button[title^="立即刷新当前页"]')
+    try:
+        await refresh.click()
+        try:
+            await asyncio.wait_for(manual_started.wait(), timeout=4)
+        except TimeoutError:
+            raise AssertionError((m.requests, m.errors)) from None
+        await refresh.click()
+        await p.keyboard.press("r")
+        await p.wait_for_timeout(180)
+        assert m.requests.count(endpoint) == 2
+        assert scopes == ["true", "false", "false"], scopes
+    finally:
+        manual_resume.set()
+    await expect(sentiment).to_contain_text("3板")
+    await expect(p.get_by_text("涨 63 家", exact=True)).to_be_visible()
+    await p.keyboard.press("Control+j")
+    await composer.fill("核对更新后的驾驶舱与涨跌样本")
+    await composer.press("Enter")
+    await expect(p.get_by_text("口径已核对", exact=True)).to_have_count(2)
+    assert set(references[-1]) == {"deck-refreshed", "breadth-false"}, references
+    assert not m.writes, m.writes
     assert not m.errors, m.errors
     await p.close()
+
+
+async def desktop_deferred_home(b):
+    """桌面端延迟启动、单项重试和带缓存的断线重连。"""
+    class DesktopHomeQA(QA):
+        async def req(self, r):
+            u = urlparse(r.request.url)
+            if u.netloc != "127.0.0.1:18000":
+                return await super().req(r)
+            headers = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "*"}
+            if r.request.method == "OPTIONS":
+                return await r.fulfill(status=204, headers=headers)
+            self.requests.append(u.path)
+            if u.path.endswith("/system/health"):
+                if self.fail:
+                    return await r.fulfill(status=503, headers=headers, json={"detail": "重启中"})
+                data = {
+                    "status": "ok", "session": "closed", "is_market_live": False,
+                    "providers": [], "lake_stats": {"covered_symbols": 10, "daily_bar_rows": 10},
+                }
+            elif u.path.endswith("/overview/personal"):
+                data = {
+                    "errors": ["watchlist"], "logs": {"items": []}, "plan": {"items": []},
+                    "portfolio": {"positions": []},
+                }
+            elif u.path.endswith("/watchlist"):
+                if self.requests.count(u.path) == 1:
+                    return await r.fulfill(status=408, headers=headers, json={"detail": "自选查询超时"})
+                data = {
+                    "quote_source": "unavailable", "groups": ["自选股"],
+                    "items": [{"id": 1, "symbol": A, "name": "TEST_A", "group_name": "自选股", "quote": None}],
+                }
+            elif u.path.endswith(("/overview/market", "/dynamic-groups", "/indices")):
+                data = {"items": []}
+            else:
+                return await r.fulfill(status=503, headers=headers, json={"detail": "QA503"})
+            return await r.fulfill(headers=headers, json=data)
+
+    mock = DesktopHomeQA()
+    page = await mock.setup(b, "/", clock=True, init_script="""
+        const started = Date.now;
+        window.__TAURI_INTERNALS__ = {
+          async invoke(cmd) {
+            if (cmd === "backend_status") {
+              if (window.restarting) return { alive: false, phase: "starting", message: "服务重启中" };
+              Date.now = () => started() + 10000;
+              return { alive: true, managed: true, bundled: true, phase: "ready" };
+            }
+            return null;
+          }
+        };
+    """)
+    try:
+        failed = page.get_by_role("alert").filter(has_text="自选查询超时")
+        await expect(failed).to_be_visible()
+        await expect(page.get_by_text("当前分组暂无自选标的", exact=False)).to_have_count(0)
+        await failed.get_by_role("button", name="重试加载").click()
+        await expect(page.get_by_text(A, exact=True).first).to_be_visible()
+        assert mock.requests.count("/api/v1/overview/personal") == 1, mock.requests
+        assert mock.requests.count("/api/v1/watchlist") == 2, mock.requests
+        # 健康查询有上次成功的缓存。再次失败时应重新探测宿主，恢复后主动刷新无轮询的分组。
+        groups = "/api/v1/watchlist/dynamic-groups"
+        initial = mock.requests.count(groups)
+        assert initial >= 1
+        mock.fail = True
+        await page.evaluate("window.restarting = true")
+        await page.clock.fast_forward(61_000)
+        banner = page.get_by_role("status").filter(has_text="服务重启中")
+        await expect(banner).to_be_visible()
+        mock.fail = False
+        await page.evaluate("window.restarting = false")
+        async with page.expect_response(lambda r: r.request.method == "GET" and r.url.endswith(groups)):
+            await page.clock.fast_forward(2_000)
+        await expect(banner).to_be_hidden()
+        assert mock.requests.count(groups) == initial + 1
+        assert not mock.errors, mock.errors
+    finally:
+        await page.close()
+
+
+async def dynamic_submission(b):
+    """入队拒绝不显示已保存，落库成功之后的扫描失败也不要求用户重复订阅。"""
+    class DynamicQA(QA):
+        posts = 0
+        details = 0
+        tracked = False
+
+        async def req(self, route):
+            url = urlparse(route.request.url)
+            path = url.path
+            strategy = {"strategy_id": "builtin_qa", "name": "量能测试", "source": "builtin",
+                        "category": "趋势", "description": "动态分组测试", "dsl": {"logic": "AND", "rules": []}}
+            group = {**strategy, "group_id": "dyn_qa", "strategy_name": "量能测试",
+                     "last_matched_count": 0, "last_refreshed_at": "", "universe_scope": "core"}
+            ticket = {"job_id": "retry-scan", "operation": "watchlist_refresh_dynamic_group", "title": "动态分组刷新",
+                      "created": 1800000000, "status": "queued", "invalidates": ["dynamic-watchlist-groups"]}
+            failed = {**ticket, "status": "failed", "error": "扫描行情源暂不可用"}
+            if path.endswith("/screener/strategies"):
+                return await route.fulfill(json={"strategies": [strategy]})
+            if path.endswith("/watchlist/dynamic-groups"):
+                if route.request.method == "POST":
+                    self.posts += 1
+                    assert route.request.post_data_json["strategy_id"] == "builtin_qa"
+                    if self.posts == 1:
+                        return await route.fulfill(status=429, json={"detail": "后台队列已满，请稍后提交"})
+                    return await route.fulfill(json={"group": group, "items": [], "pending_job": ticket})
+                return await route.fulfill(json={"items": [group] if self.posts >= 2 else []})
+            if path.endswith("/jobs/retry-scan"):
+                self.details += 1
+                return await route.fulfill(json=failed)
+            if path.endswith("/jobs"):
+                self.tracked |= "retry-scan" in parse_qs(url.query).get("tracked", [])
+                return await route.fulfill(json={"items": [failed] if self.tracked else []})
+            return await super().req(route)
+
+    mock = DynamicQA()
+    p = await mock.setup(b, "/screener", width=1440)
+    add = p.get_by_title("将此系统模块策略添加到自选动态分组实时跟踪")
+    await expect(add).to_be_attached(timeout=7000)
+    if await p.get_by_role("button", name="展开模块库").is_visible():
+        await p.get_by_role("button", name="展开模块库").click()
+    await add.press("Enter")
+    await expect(p.get_by_text("后台队列已满，请稍后提交", exact=False)).to_be_visible()
+    await expect(p.get_by_text("已保存动态分组", exact=False)).to_have_count(0)
+    await add.click()
+    await expect(p.get_by_text("已保存动态分组「量能测试」", exact=False)).to_be_visible()
+    await expect(p.get_by_text("扫描行情源暂不可用", exact=False)).to_be_visible()
+    await expect(p.get_by_text("当前命中 0 只", exact=False)).to_have_count(0)
+    assert mock.posts == 2 and mock.details == 0 and mock.tracked and not mock.errors, mock.errors
+    await p.close()
+
+
+async def factor_picker(b):
+    """按代码和分组搜索，取消不改变条件，两处编排器独立使用。"""
+    class PickerQA(QA):
+        async def req(self, route):
+            if "/research/backtest/" in urlparse(route.request.url).path:
+                return await route.fulfill(json={
+                    "status": "insufficient_data", "message": "离线验证请求参数",
+                    "strategy_name": "试算", "cells": [], "folds": [], "equity_curve": [],
+                    "trades": [], "oos_equity_curve": [],
+                })
+            if urlparse(route.request.url).path.endswith("/screener/strategies"):
+                return await route.fulfill(json={"strategies": [], "field_catalog": [
+                    {"field": "macd_hist", "label": "MACD 柱状值"},
+                    {"field": "boll_v2_buy", "label": "布林顶底 2.0 · B 点 (1/0)",
+                     "group": "布林顶底 2.0", "binary": True},
+                    {"field": "limit_up_streak", "label": "连续收盘涨停天数", "group": "涨停与连板"},
+                    {"field": "market_regime", "label": "大盘阶段", "group": "沪深 300 环境"},
+                    {"field": "is_main_board", "label": "沪深主板", "binary": True},
+                    {"field": "bar_count", "label": "日线根数"},
+                    {"field": "amount_ma20_yi", "label": "20日均成交额"},
+                ]})
+            return await super().req(route)
+
+    mock = PickerQA()
+    p = await mock.setup(b, "/screener", width=1440)
+    field = p.get_by_label("条件 3 因子字段", exact=True)
+    await expect(field.locator("optgroup")).to_have_count(4)
+    search = p.get_by_role("button", name="搜索条件 3 因子字段")
+    await search.click()
+    keyword = p.get_by_label("条件 3 因子字段关键词")
+    await keyword.fill("不存在")
+    await keyword.press("Escape")
+    await expect(field).to_have_value("macd_hist")
+    await search.click()
+    await keyword.fill("BOLL v2 buy")
+    await keyword.press("Enter")
+    await expect(field).to_have_value("boll_v2_buy")
+    await expect(p.get_by_label("条件 3 比较符")).to_have_value("==")
+    await expect(p.get_by_label("条件 3 阈值")).to_have_value("1")
+    await expect(p.get_by_text("B 点要求红柱增强", exact=False)).to_be_visible()
+    await field.select_option("market_regime")
+    await expect(p.get_by_label("条件 3 阈值")).to_have_value("0")
+    await p.get_by_text("历史策略回测", exact=True).click()
+    await expect(p.get_by_text("当前条件筛选震荡市", exact=False)).to_be_visible()
+    await p.get_by_text("条件与 AI 选股", exact=True).click()
+    threshold = p.get_by_label("条件 3 阈值")
+    await threshold.clear()
+    await expect(threshold).to_have_value("")
+    await threshold.press_sequentially("-1")
+    await expect(threshold).to_have_value("-1")
+    await p.get_by_text("历史策略回测", exact=True).click()
+    await expect(p.get_by_text("当前条件筛选弱市", exact=False)).to_be_visible()
+    await p.get_by_label("指标退出条件", exact=True).select_option("boll_v2_sell")
+    await expect(p.get_by_text("S 点在收盘确认", exact=False)).to_be_visible()
+    await p.get_by_text("多指标综合打分", exact=True).click()
+    await p.get_by_role("button", name="搜索因子字段").first.click()
+    await p.get_by_label("因子字段关键词", exact=True).fill("连板")
+    factor = p.get_by_label("因子字段", exact=True).first
+    await factor.select_option("limit_up_streak")
+    await expect(factor).to_have_value("limit_up_streak")
+    await p.get_by_text("条件与 AI 选股", exact=True).click()
+    await p.locator("summary").filter(has_text="历史研究案例").click()
+    study = p.get_by_label("选择历史研究案例")
+    load = p.get_by_role("button", name="载入条件到草稿")
+    await study.select_option("D10")
+    await expect(load).to_be_disabled()
+    # 研究清单会随成交模型重算。逐段核对页面与同次生成的证据，避免展示其他时段的警示。
+    cases = json.loads((Path(__file__).resolve().parents[1] / "src/lib/screenerStudy.json").read_text(encoding="utf-8"))
+    periods = {(item["id"], row["period"]): row for item in cases for row in item["periods"]}
+    async def check_period(case, key):
+        current = periods[case, key]
+        await expect(p.get_by_text(f"所选时段 {current['wins']}/{current['events']} 笔事件盈利", exact=False)).to_be_visible()
+        await expect(p.locator("details").filter(has_text="历史研究案例").locator("dd").nth(1)).to_have_text(
+            f"{current['eventWin']:.2f}%"
+        )
+
+    period = p.get_by_label("研究数据时段")
+    await check_period("D10", "pit_holdout")
+    await period.select_option("ths_recent")
+    await check_period("D10", "ths_recent")
+    await study.select_option("S_pull")
+    await expect(p.get_by_text("所选时段没有平仓事件", exact=False)).to_be_visible()
+    await period.select_option("pit_holdout")
+    await study.select_option("B_second")
+    await check_period("B_second", "pit_holdout")
+    await expect(load).to_be_enabled()
+    await load.click()
+    await expect(p.get_by_label("条件 4 因子字段", exact=True)).to_have_value("limit_up_streak")
+    await expect(p.get_by_label("条件 4 阈值", exact=True)).to_have_value("2")
+    await expect(p.get_by_label("自定义策略名称", exact=True)).to_have_value("短线 · 二连板")
+    await p.get_by_label("条件 4 阈值", exact=True).fill("5")
+    await load.click()
+    await expect(p.get_by_label("条件 4 阈值", exact=True)).to_have_value("2")
+    await p.get_by_text("历史策略回测", exact=True).click()
+    await p.get_by_label("开启全球 VIX 与情绪跨市场宏观闸门").click()
+    async with p.expect_request("**/backtest/run") as req:
+        await p.get_by_role("button", name="本地固定持有试算").click()
+    fixed = (await req.value).post_data_json
+    assert fixed["fixed_horizon_only"] and fixed["max_hold_days"] == 2 and fixed["max_positions"] == 10
+    assert not fixed["use_market_gate"] and not fixed["use_macro_vix_gate"]
+    for tab, endpoint, action in (
+        (None, "run", "运行回测"),
+        ("参数热力图", "heatmap", "扫描网格"),
+        ("Walk-Forward", "walk-forward", "样本外验证"),
+    ):
+        if tab:
+            await p.get_by_text(tab, exact=True).click()
+        async with p.expect_request("**/backtest/" + endpoint) as req:
+            await p.get_by_role("button", name=action, exact=True).click()
+        payload = (await req.value).post_data_json
+        assert payload["use_market_gate"] and payload["use_macro_vix_gate"]
+        assert not payload.get("fixed_horizon_only")
+    assert not mock.errors, mock.errors
+    await p.close()
+
+
+async def plugin_rescan(b):
+    """插件重复扫描不能带入旧草稿，切回条件后不沿用插件结果。"""
+    class PluginQA(QA):
+        async def req(self, route):
+            path = urlparse(route.request.url).path
+            if path.endswith("/screener/strategies"):
+                return await route.fulfill(json={
+                    "strategies": [
+                        {"strategy_id": "builtin_right_ma_bull", "source": "builtin", "name": "默认选股",
+                         "category": "测试", "description": "参考", "dsl": {"logic": "AND", "rules": [
+                             {"field": "macd_hist", "op": ">", "value": 0},
+                         ]}},
+                        {"strategy_id": "plugin_bb", "source": "plugin", "name": "测试策略插件",
+                         "category": "测试", "description": "插件扫描", "dsl": None},
+                    ],
+                    "field_catalog": [{"field": "macd_hist", "label": "MACD 柱状值"}],
+                })
+            if path.endswith("/screener/run"):
+                sid = route.request.post_data_json.get("strategy_id")
+                plugin = sid == "plugin_bb"
+                return await route.fulfill(json={
+                    "strategy_id": sid or "adhoc_dsl", "matches": [],
+                    "strategy_name": "测试策略插件" if plugin else "普通条件",
+                    "scanned_count": 33, "matched_count": 0, "as_of": DT1 if plugin else DT2,
+                })
+            return await super().req(route)
+
+    mock = PluginQA()
+    page = await mock.setup(b, "/screener", width=1440)
+    # 页面首次挂载会自动请求默认策略，先等它完成，再监听两次插件请求。
+    await expect(page.get_by_text(f"行情日 {DT2}", exact=True)).to_be_visible()
+    await page.get_by_label("条件 1 阈值", exact=True).fill("3")
+    await expect(page.get_by_text(f"行情日 {DT2}", exact=True)).to_have_count(0)
+    for button in (page.get_by_text("测试策略插件", exact=True).first,
+                   page.get_by_role("button", name="立即扫描", exact=True)):
+        async with page.expect_request("**/screener/run") as request:
+            await button.click()
+        body = (await request.value).post_data_json
+        assert body.get("strategy_id") == "plugin_bb" and not body.get("dsl")
+        await expect(page.get_by_text(f"行情日 {DT1}", exact=True)).to_be_visible()
+    await page.get_by_role("button", name="返回条件草稿", exact=True).click()
+    await expect(page.get_by_text(f"行情日 {DT1}", exact=True)).to_have_count(0)
+    await expect(page.get_by_label("条件 1 阈值", exact=True)).to_have_value("3")
+    async with page.expect_request("**/screener/run") as request:
+        await page.get_by_role("button", name="立即扫描", exact=True).click()
+    body = (await request.value).post_data_json
+    assert not body.get("strategy_id") and body["dsl"]["rules"][0]["value"] == 3
+    await expect(page.get_by_text(f"行情日 {DT2}", exact=True)).to_be_visible()
+    assert not mock.errors, mock.errors
+    await page.close()
 
 
 async def virtual_screener(b):
@@ -746,11 +1370,15 @@ async def virtual_screener(b):
             path = urlparse(route.request.url).path
             if path.endswith("/screener/strategies"):
                 return await route.fulfill(json={"strategies": []})
+            ticket = {"job_id": "scan", "operation": "research_run_screener", "status": "queued", "invalidates":["screener"],"title":"选股扫描"}
             if path.endswith("/screener/run"):
+                assert route.request.method == "POST" and route.request.headers["x-ap-submission"]
+                return await route.fulfill(status=202,json=ticket)
+            if path.endswith("/jobs/scan"):
                 rows = [{"symbol": f"{600000+i}.SH", "name": f"样本{i}", "price": 10, "pct_chg": 1, "reasons": [],
                              "volume_ratio": 1, "ret_20d": 1, "bias20": 1, "rsi14": 45, "score": 100-i/10} for i in range(500)]
-                return await route.fulfill(json={"matches": rows, "matched_count": 500, "scanned_count": 500,
-                                                     "strategy_name": "本地测试", "strategy_id": "test", "as_of": DT1})
+                return await route.fulfill(json={**ticket,"status":"succeeded","result":{"matches": rows, "matched_count": 500, "scanned_count": 500,
+                                                     "strategy_name": "本地测试", "strategy_id": "test", "as_of": DT1}})
             return await super().req(route)
     m = ScreenerQA()
     p = await m.setup(b, "/screener", width=1440)
@@ -760,9 +1388,10 @@ async def virtual_screener(b):
     async with p.expect_response(lambda r: urlparse(r.url).path.endswith("/screener/run"), timeout=20000) as scan:
         await p.get_by_role("button", name="按当前条件扫描").press("Enter")
     response = await scan.value
-    assert response.ok and len((await response.json())["matches"]) == 500
+    assert response.status == 202 and (await response.json())["job_id"] == "scan"
     table = p.locator("table[aria-rowcount='501']")
     await table.wait_for()
+    await expect(p.get_by_text(f"行情日 {DT1}", exact=True)).to_be_visible()
     assert 0 < await table.locator("tbody tr[aria-rowindex]").count() < 60
     first = table.locator("tr[aria-rowindex='2']")
     await first.focus()
@@ -774,7 +1403,350 @@ async def virtual_screener(b):
     await p.close()
 
 
-TESTS = (workspaces, virtual_screener, overview_budget, review, missing_review, switch, sizer, socket, settings, desktop_updater, mobile, watchlist_search, legacy_routes)
+async def live_alerts_detail(b):
+    cn_now = datetime.now(timezone(timedelta(hours=8))).replace(hour=10, minute=58, second=5, microsecond=0)
+    t1 = cn_now.astimezone(UTC).replace(tzinfo=None).isoformat(timespec="seconds")
+    t2 = (cn_now - timedelta(minutes=3)).astimezone(UTC).replace(tzinfo=None).isoformat(timespec="seconds")
+    t3 = (cn_now - timedelta(minutes=7)).astimezone(UTC).replace(tzinfo=None).isoformat(timespec="seconds")
+
+    class AlertsQA(QA):
+        async def req(self, route):
+            path = urlparse(route.request.url).path
+            if path.endswith("/notify/logs"):
+                return await route.fulfill(
+                    json={
+                        "items": [
+                            {
+                                "id": 103,
+                                "channel_name": "站内实时提醒",
+                                "channel_type": "in_app",
+                                "topic": "news.breaking_s",
+                                "priority": "P0",
+                                "title": "突发S级催化：期货盯盘神器专属文章（第一条极长标题测试截断后弹窗显示全文）",
+                                "summary": "第一条摘要内容预览……",
+                                "markdown_body": "- **来源**：财联社电报\n- **关联标的**：600519.SH\n\n### 第一条完整标题\n\n第一条完整未截断正文标记 ALPHA_FULL_BODY_1",
+                                "metrics": [
+                                    {"label": "来源", "value": "财联社电报", "trend": "warn"},
+                                    {"label": "题材", "value": "宏观利率", "trend": "up"},
+                                ],
+                                "tags": ["突发催化", "宏观利率"],
+                                "action_url": "http://localhost:5173/news",
+                                "action_label": "查看突发催化与联动前排",
+                                "status": "success",
+                                "error_message": "",
+                                "created_at": t1,
+                            },
+                            {
+                                "id": 102,
+                                "channel_name": "站内实时提醒",
+                                "channel_type": "in_app",
+                                "topic": "news.breaking_s",
+                                "priority": "P0",
+                                "title": "突发S级催化：期货盯盘神器专属文章（第二条同组折叠告警测试）",
+                                "summary": "第二条摘要内容预览……",
+                                "markdown_body": "第二条完整未截断正文标记 BETA_FULL_BODY_2",
+                                "metrics": [{"label": "来源", "value": "金十数据", "trend": "warn"}],
+                                "tags": ["突发催化"],
+                                "action_url": "http://localhost:5173/news",
+                                "action_label": "查看突发催化与联动前排",
+                                "status": "success",
+                                "error_message": "",
+                                "created_at": t2,
+                            },
+                            {
+                                "id": 101,
+                                "channel_name": "站内实时提醒",
+                                "channel_type": "in_app",
+                                "topic": "macro.black_swan",
+                                "priority": "P0",
+                                "title": "🌍 全球宏观黑天鹅预警：全链路跨市场系统性避险",
+                                "summary": "跨层系统性避险（红线：多维跨层复合红线）",
+                                "markdown_body": "**跨市场影响与应对**：建议收紧高 Beta 敞口 GAMMA_MACRO_BODY",
+                                "metrics": [{"label": "全球风险温度", "value": "82/100", "trend": "down"}],
+                                "tags": ["全球宏观", "黑天鹅预警"],
+                                "action_url": "http://localhost:5173/global-macro",
+                                "action_label": "打开全球宏观分析驾驶舱",
+                                "status": "success",
+                                "error_message": "",
+                                "created_at": t3,
+                            },
+                        ]
+                    }
+                )
+            return await super().req(route)
+
+    m = AlertsQA()
+    p = await m.setup(b, "/", width=1440)
+    bell = p.get_by_role("button", name="查看盘中实时预警通知")
+    await bell.click()
+    pop = p.get_by_role("dialog", name="盘中实时告警中心")
+    await expect(pop).to_be_visible()
+    await expect(pop.get_by_text("实时告警流 (3)")).to_be_visible()
+    await expect(pop.get_by_text("×2")).to_be_visible()
+
+    # 点击折叠告警项，弹出完整详情弹窗（且不被 TopBar 裁切）
+    await pop.get_by_role("button", name=re.compile("期货盯盘神器专属文章")).click()
+    modal = p.get_by_role("dialog", name="实时告警完整详情")
+    await expect(modal).to_be_visible()
+    box = await modal.bounding_box()
+    assert box is not None and box["height"] > 240, box
+    await expect(modal.get_by_text("ALPHA_FULL_BODY_1", exact=False)).to_be_visible()
+    await expect(modal.get_by_text("同组共 2 条")).to_be_visible()
+
+    # 切换至同组第 2 条告警
+    await modal.get_by_role("button", name=re.compile(r"^#2")).click()
+    await expect(modal.get_by_text("BETA_FULL_BODY_2", exact=False)).to_be_visible()
+
+    # Esc 关闭详情弹窗
+    await p.keyboard.press("Escape")
+    await expect(modal).to_be_hidden()
+
+    # 点击另一条宏观黑天鹅告警并通过底栏按钮跳转
+    await bell.click()
+    await pop.get_by_role("button", name=re.compile("全球宏观黑天鹅预警")).click()
+    await expect(modal).to_be_visible()
+    await expect(modal.get_by_text("GAMMA_MACRO_BODY", exact=False)).to_be_visible()
+    await modal.get_by_role("button", name="打开全球宏观分析驾驶舱").click()
+    await expect(modal).to_be_hidden()
+    await expect(p).to_have_url(re.compile(r"/macro\?tab=global"))
+    assert not m.errors, m.errors
+    await p.close()
+
+
+async def assistant_operations(b):
+    """覆盖指标历史、草案改参、确认与客户端刷新。"""
+    class OperationsQA(QA):
+        def __init__(self):
+            super().__init__()
+            self.decisions = []
+            self.card_reads = 0
+            self.session = ""
+            self.card = {"card_id": "draft1", "title": "调整自选证券价格预警", "status": "pending",
+                         "expires": 4102444800, "revision": 1, "invalidates": ["watchlist"],
+                         "changes": {"target": "成长组 · 600519.SH", "fields": {
+                             "alert_above": {"label": "预警上限", "before": None, "after": 11, "changed": True,
+                                             "editable": True, "kind": "number", "nullable": True},
+                             "note": {"label": "备注", "before": "原文", "after": "待清空", "changed": True,
+                                      "editable": True, "kind": "text", "nullable": False},
+                             "scope": {"label": "股票池", "before": "core", "after": "lake", "changed": True,
+                                       "editable": True, "kind": "text", "nullable": True, "allow_blank": False,
+                                       "choices": ["core", "watchlist", "lake"]},
+                             "symbol": {"label": "证券", "before": None, "after": A, "changed": True,
+                                        "editable": False, "kind": "text", "nullable": False},
+                         }}}
+
+        async def req(self, r):
+            path = urlparse(r.request.url).path
+            if path.endswith("/operations/macro_catalog"):
+                return await r.fulfill(json={"count": 1, "items": [{"series_id": "DEMO", "name": "样例指标"}]})
+            if path.endswith("/operations/macro_history"):
+                assert r.request.post_data_json == {"series_id": "DEMO", "limit": 100}
+                return await r.fulfill(json={"series_id": "DEMO", "name": "样例指标", "frequency": "daily",
+                    "unit": "%", "coverage": "partial", "sample_count": 1,
+                    "points": [{"obs_date": "2026-12-21", "release_date": "2026-12-23", "source": "样例来源", "value": 3.2}]})
+            if path.endswith("/agents/copilot/stream"):
+                self.session = r.request.headers["x-ap-session"]
+                events = [{"type": "meta", "run_id": "test"}, {"type": "delta", "content": "请核对差异"},
+                          {"type":"view.suggested","view":"review","expires":4102444800},{"type": "action.pending", "card_id": self.card["card_id"], "expires": self.card["expires"]}, {"type": "done", "mode": "function_call"}]
+                return await r.fulfill(content_type="text/event-stream", body="".join(
+                    "data: " + json.dumps(e) + "\n\n" for e in events))
+            if "/actions/draft1" in path:
+                self.card_reads += 1
+                assert r.request.headers["x-ap-session"] == self.session
+                if r.request.method == "POST":
+                    data = r.request.post_data_json
+                    self.decisions.append(data)
+                    if path.endswith("/revise"):
+                        self.card["revision"] += 1
+                        for key, value in data["changes"].items():
+                            self.card["changes"]["fields"][key]["after"] = value
+                    elif path.endswith("/confirm"):
+                        assert r.request.headers["x-ap-approval"] == "approval-3"
+                        self.card["status"] = "committed"
+                return await r.fulfill(json={**self.card,"approval": "approval-"+str(self.card["revision"])})
+            return await super().req(r)
+
+    mock = OperationsQA()
+    p = await mock.setup(b, "/macro")
+    await p.get_by_text("指标历史与发布日期", exact=True).click()
+    await expect(p.get_by_text("样例来源", exact=True)).to_be_visible()
+    composer = p.locator('textarea[placeholder*="可问任意"]')
+    if not await composer.is_visible():
+        await p.keyboard.press("Control+j")
+    await composer.fill("调整成长组预警上限")
+    await composer.press("Enter")
+    await expect(p.get_by_role("button",name="前往复盘与进化")).to_be_visible()
+    await expect(p.get_by_label("证券", exact=True)).to_have_count(0)
+    scope = p.get_by_role("combobox", name="股票池")
+    await expect(scope).to_have_value("lake")
+    await scope.select_option("watchlist")
+    await p.get_by_label("预警上限", exact=True).fill("")
+    await p.get_by_label("备注", exact=True).fill("")
+    await p.get_by_role("button", name="更新预览", exact=True).click()
+    await expect(p.get_by_text("版本 2", exact=True)).to_be_visible()
+    await p.get_by_label("预警上限", exact=True).fill("12")
+    await p.get_by_role("button", name="更新预览", exact=True).click()
+    await p.get_by_role("button", name="确认提交", exact=True).click()
+    await expect(p.get_by_text("已提交", exact=True)).to_be_visible()
+    assert mock.decisions == [
+        {"revision": 1, "changes": {"alert_above": None, "note": "", "scope": "watchlist"}},
+        {"revision": 2, "changes": {"alert_above": 12}}, {"revision": 3},
+    ]
+    await p.wait_for_function("""() => sessionStorage.getItem("alphapulse.v1.copilot.drafts")?.includes("draft1")""")
+    persisted = await p.evaluate("""() => localStorage.getItem("alphapulse.v1.copilot.sessions.v1")""")
+    assert mock.session not in persisted and "draft1" not in persisted and "approval-3" not in persisted
+    await p.reload()
+    await expect(p.get_by_text("指标历史与发布日期", exact=True)).to_be_visible()
+    if not await composer.is_visible():
+        await p.keyboard.press("Control+j")
+    await expect(p.get_by_text("已提交", exact=True)).to_be_visible()
+    reads = mock.card_reads
+    await p.evaluate("sessionStorage.clear()")
+    await p.reload()
+    await expect(p.get_by_text("指标历史与发布日期", exact=True)).to_be_visible()
+    if not await composer.is_visible():
+        await p.keyboard.press("Control+j")
+    await expect(p.get_by_text("历史草案已过期或属于其他会话", exact=False)).to_be_visible()
+    assert mock.card_reads == reads
+    await expect(p.get_by_role("button", name="确认提交", exact=True)).to_have_count(0)
+    assert not mock.errors, mock.errors
+    await p.close()
+
+
+async def assistant_reference_refresh(b):
+    """页面连续刷新后，问答只使用最近一次响应授权的引用，包括值未改变的情况。"""
+    class RefQA(QA):
+        def __init__(self):
+            super().__init__()
+            self.reads = 0
+            self.refs = []
+
+        async def req(self, r):
+            path = urlparse(r.request.url).path
+            if path.endswith("/operations/macro_catalog"):
+                return await r.fulfill(json={"count": 1, "items": [{"series_id": "DEMO", "name": "样例"}]})
+            if path.endswith("/operations/macro_history"):
+                self.reads += 1
+                headers = {"X-AP-Result": f"snapshot-{self.reads}"} if self.reads <= 3 else {}
+                return await r.fulfill(headers=headers, json={
+                    "series_id": "DEMO", "name": "样例", "frequency": "daily", "unit": "%",
+                    "coverage": "partial", "sample_count": 1, "points": [{
+                        "obs_date": DT1, "release_date": DT1, "source": "初值" if self.reads < 3 else "修正值",
+                        "value": 2 if self.reads < 3 else 3,
+                    }],
+                })
+            if path.endswith("/agents/copilot/stream"):
+                self.refs.append(r.request.post_data_json["page_state"]["result_refs"])
+                events = [{"type": "meta", "run_id": f"ref-{self.reads}"},
+                          {"type": "delta", "content": f"回读完成第{self.reads}次"},
+                          {"type": "done", "mode": "function_call"}]
+                return await r.fulfill(content_type="text/event-stream", body="".join(
+                    "data: " + json.dumps(e) + "\n\n" for e in events))
+            return await super().req(r)
+
+    mock = RefQA()
+    p = await mock.setup(b, "/macro", clock=True)
+    toggle = p.get_by_text("指标历史与发布日期", exact=True)
+    for attempt in range(1, 5):
+        if attempt > 1:
+            await toggle.click()
+            await expect(p.get_by_label("宏观指标", exact=True)).to_be_hidden()
+            await p.clock.fast_forward(31_000)
+        async with p.expect_response(lambda r: r.url.endswith("/operations/macro_history")):
+            await toggle.click()
+        await expect(p.get_by_text("初值" if attempt < 3 else "修正值", exact=True)).to_be_visible()
+        composer = p.locator('textarea[placeholder*="可问任意"]')
+        if not await composer.is_visible():
+            await p.keyboard.press("Control+j")
+        await composer.fill(f"读取样例第{attempt}次")
+        await composer.press("Enter")
+        await expect(p.get_by_text(f"回读完成第{attempt}次", exact=True)).to_be_visible()
+        await p.keyboard.press("Control+j")
+    assert mock.refs == [["snapshot-1"], ["snapshot-2"], ["snapshot-3"], []], mock.refs
+    assert not mock.errors, mock.errors
+    await p.close()
+
+
+async def operation_center(b):
+    class JobQA(QA):
+        def __init__(self):
+            super().__init__()
+            self.first = {"job_id": "ticket1", "operation": "example", "title": "批量扫描",
+                          "created": 1800000000, "status": "queued", "invalidates": []}
+            self.second = {**self.first, "job_id": "ticket2", "title": "策略回测", "status": "succeeded"}
+
+        async def req(self, r):
+            path = urlparse(r.request.url).path
+            if path.endswith("/actions"):
+                return await r.fulfill(json={"items": [], "events": []})
+            if path.endswith("/jobs"):
+                return await r.fulfill(json={"items": [self.first, self.second]})
+            if path.endswith("/jobs/ticket1/cancel"):
+                assert r.request.method == "POST" and r.request.headers.get("x-ap-session")
+                self.first["status"] = "cancelled"
+                return await r.fulfill(json=self.first)
+            if path.endswith("/jobs/ticket2"):
+                return await r.fulfill(json={**self.second,"result":{"样本数": 628}})
+            return await super().req(r)
+
+    mock = JobQA()
+    p = await mock.setup(b, "/")
+    await p.get_by_role("button",name="任务与审批中心").click()
+    dialog = p.get_by_role("dialog",name="任务与审批中心")
+    await dialog.get_by_role("button", name="取消排队").click()
+    await expect(dialog.get_by_text("已取消",exact=True)).to_be_visible()
+    await dialog.get_by_role("button",name="查看结果").click()
+    await expect(dialog.get_by_text("样本数",exact=False)).to_be_visible()
+    await p.keyboard.press("Escape")
+    await expect(dialog).to_be_hidden()
+    assert not mock.errors, mock.errors
+    await p.close()
+
+
+async def operation_resume(b):
+    """重载前的后台任务离开最近一页，仍要回读一次终态，处理已经失效的编号并停止轮询。"""
+    class ResumeQA(QA):
+        def __init__(self):
+            super().__init__()
+            self.resumed = False
+            self.polls = []
+
+        async def req(self, r):
+            url = urlparse(r.request.url)
+            if url.path.endswith("/actions"):
+                return await r.fulfill(json={"items": [], "events": []})
+            if url.path.endswith("/jobs"):
+                tracked = parse_qs(url.query).get("tracked", [])
+                self.polls.append(tracked)
+                item = {"job_id": "long-task", "operation": "example", "title": "批量扫描",
+                        "created": 1800000000, "status": "running", "invalidates": ["watchlist"]}
+                if not self.resumed:
+                    return await r.fulfill(json={"items": [item, {**item, "job_id": "gone"}]})
+                rows = [{**item, "status": "failed", "error": "扫描未完成，请核实数据源"}] if "long-task" in tracked else []
+                return await r.fulfill(json={"items": rows})
+            return await super().req(r)
+
+    mock = ResumeQA()
+    p = await mock.setup(b, "/", clock=True)
+    await p.get_by_role("button", name="任务与审批中心").click()
+    dialog = p.get_by_role("dialog", name="任务与审批中心")
+    await expect(dialog.get_by_text("后台任务 · 2 项进行中", exact=True)).to_be_visible()
+    await p.keyboard.press("Escape")
+    await expect(dialog).to_be_hidden()
+    mock.resumed = True
+    await p.reload()
+    await expect(p.get_by_text("扫描未完成，请核实数据源", exact=True)).to_be_visible(timeout=4500)
+    assert set(mock.polls[-1]) == {"long-task", "gone"}, mock.polls
+    assert await p.evaluate("sessionStorage.getItem('alphapulse.v1.pendingJobs')") is None
+    n = len(mock.polls)
+    await p.clock.fast_forward(8_000)
+    await p.wait_for_timeout(150)
+    assert len(mock.polls) == n, mock.polls
+    assert not mock.errors, mock.errors
+    await p.close()
+
+
+TESTS = (dynamic_submission, extension_catalog, operation_center, operation_resume, assistant_operations, assistant_reference_refresh, workspaces, factor_picker, plugin_rescan, virtual_screener, job_retry_identity, overview_budget, desktop_deferred_home, review, missing_review, switch, sizer, socket, intraday_ticks, settings, eod_receipt, desktop_updater, mobile, watchlist_search, legacy_routes, live_alerts_detail)
 
 
 async def run():

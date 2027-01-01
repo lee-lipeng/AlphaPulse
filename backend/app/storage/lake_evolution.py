@@ -1,28 +1,99 @@
 from __future__ import annotations
 
+import math
 from typing import Any
+
+from app.operations.scope import lake_write
+
+_LHB_COLUMNS = [
+    "trade_date", "symbol", "name", "reason_type", "side", "rank", "branch_name",
+    "buy_amount", "sell_amount", "net_amount", "pct_of_total", "is_3day_list",
+]
 
 
 class MarketDataLakeEvolutionMixin:
     # =========================================================================
     # v4.0 自进化智能体、龙虎榜席位动力学与盘中反事实特征宽表访问接口
     # =========================================================================
-    def upsert_lhb_seat_history(self, rows: list[dict[str, Any]]) -> int:
-        """批量写入全量龙虎榜历史席位明细。"""
-        cols = [
-            "trade_date",
-            "symbol",
-            "name",
-            "reason_type",
-            "side",
-            "rank",
-            "branch_name",
-            "buy_amount",
-            "sell_amount",
-            "net_amount",
-            "pct_of_total",
-            "is_3day_list",
-        ]
+    @staticmethod
+    def _lhb_coverage_sql(condition: str = "") -> str:
+        # 清单逐只记录买卖两侧的实际披露数，能识别漏掉末名、重复名次或整组错位。
+        return f"""
+            WITH sides AS (
+                SELECT trade_date, symbol, side, count(*) AS n,
+                       min(rank) = 1 AND max(rank) = count(*) AND count(DISTINCT rank) = count(*) AS contiguous
+                FROM lhb_seat_history {condition}
+                GROUP BY trade_date, symbol, side
+            )
+            SELECT trade_date, string_agg(symbol || ':' || side || ':' || n, ',' ORDER BY symbol, side) AS manifest
+            FROM sides GROUP BY trade_date HAVING bool_and(contiguous)
+        """
+
+    def completed_lhb_dates(self) -> set[str]:
+        """单股缓存回灌或缺失任何名次都不能代替全日同步。"""
+        with self.read_cursor() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT CAST(c.trade_date AS VARCHAR) FROM ({self._lhb_coverage_sql()}) c
+                JOIN lake_meta m ON m.key = 'lhb:complete:' || CAST(c.trade_date AS VARCHAR)
+                                AND m.value = c.manifest
+                """
+            ).fetchall()
+        return {row[0] for row in rows}
+
+    @lake_write
+    def save_lhb_day(
+        self, trade_date: str, rows: list[dict[str, Any]], expected_symbols: set[str], summary_only: set[str],
+    ) -> tuple[int, bool]:
+        """按证券整组替换，失败标的保留原记录，明细与全日清单在同一事务提交。"""
+        params = self._lhb_params(rows)
+        if len(params) != len(rows) or expected_symbols & summary_only:
+            raise ValueError("龙虎榜明细与上榜名单不符")
+        ranks: dict[tuple[str, str], list[int]] = {}
+        for row in params:
+            if row[0] != trade_date or row[1] not in expected_symbols or not all(map(math.isfinite, row[7:11])):
+                raise ValueError("龙虎榜标的、交易日或金额无效")
+            ranks.setdefault((row[1], row[4]), []).append(row[5])
+        received = {s for s, _ in ranks}
+        for symbol in received:
+            for side in ("buy", "sell"):
+                values = ranks.get((symbol, side), [])
+                if not 1 <= len(values) <= 5 or sorted(values) != list(range(1, len(values) + 1)):
+                    raise ValueError("龙虎榜缺失买卖侧或名次不连续")
+        expected = ",".join(f"{s}:{side}:{len(ranks[s, side])}" for s, side in sorted(ranks))
+        key = f"lhb:complete:{trade_date}"
+        with self._lock:
+            conn = self.conn
+            conn.execute("BEGIN TRANSACTION")
+            try:
+                conn.execute("DELETE FROM lake_meta WHERE key = ?", [key])
+                if received or summary_only:
+                    conn.execute(
+                        "DELETE FROM lhb_seat_history WHERE trade_date = ? AND symbol IN (SELECT unnest(?))",
+                        [trade_date, sorted(received | summary_only)],
+                    )
+                if params:
+                    conn.execute(
+                        f"INSERT INTO lhb_seat_history ({', '.join(_LHB_COLUMNS)}) "
+                        f"SELECT {', '.join('unnest(?)' for _ in _LHB_COLUMNS)}",
+                        [list(column) for column in zip(*params, strict=True)],
+                    )
+                complete = bool(received) and received == expected_symbols
+                if complete:
+                    actual = conn.execute(self._lhb_coverage_sql("WHERE trade_date = ?"), [trade_date]).fetchone()
+                    # 缩水的备源名单不可抹除其他已存证券，也不能据此宣告齐备。
+                    complete = bool(actual) and actual[1] == expected
+                    if complete:
+                        conn.execute("INSERT INTO lake_meta (key, value) VALUES (?, ?)", [key, expected])
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            self._stats_cache = None
+        return len(params), complete
+
+    @staticmethod
+    def _lhb_params(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
         params: list[tuple[Any, ...]] = []
         for r in rows:
             td = str(r.get("trade_date") or "").strip()[:10]
@@ -47,8 +118,28 @@ class MarketDataLakeEvolutionMixin:
                     bool(r.get("is_3day_list") or False),
                 )
             )
-        return self._bulk_upsert_tx("lhb_seat_history", cols, params)
+        return params
 
+    @lake_write
+    def upsert_lhb_seat_history(self, rows: list[dict[str, Any]], *, keep_existing: bool = False) -> int:
+        """冷启动只填补尚无任何明细的证券，防止旧缓存重新添加已撤销名次。"""
+        params = self._lhb_params(rows)
+        with self._lock:
+            if keep_existing and params:
+                dates = sorted({r[0] for r in params})
+                complete = {
+                    key.removeprefix("lhb:complete:") for (key,) in self.conn.execute(
+                        "SELECT key FROM lake_meta WHERE key LIKE 'lhb:complete:%'"
+                    ).fetchall()
+                }
+                known = set(self.conn.execute(
+                    "SELECT DISTINCT CAST(trade_date AS VARCHAR), symbol FROM lhb_seat_history "
+                    "WHERE trade_date IN (SELECT CAST(unnest(?) AS DATE))", [dates],
+                ).fetchall())
+                params = [r for r in params if r[0] not in complete and r[:2] not in known]
+            return self._bulk_upsert_tx("lhb_seat_history", _LHB_COLUMNS, params, keep_existing=keep_existing)
+
+    @lake_write
     def upsert_lhb_trajectories(self, rows: list[dict[str, Any]]) -> int:
         """批量写入席位跨日操作轨迹与次日实盘反馈样本。"""
         cols = [
@@ -112,6 +203,7 @@ class MarketDataLakeEvolutionMixin:
             )
         return self._bulk_upsert_tx("lhb_seat_trajectories", cols, params)
 
+    @lake_write
     def upsert_lhb_seat_profiles(self, rows: list[dict[str, Any]]) -> int:
         """批量写入动态席位五态概率画像宽表。"""
         cols = [
@@ -170,6 +262,7 @@ class MarketDataLakeEvolutionMixin:
             )
         return self._bulk_upsert_tx("lhb_seat_profiles_dynamic", cols, params)
 
+    @lake_write
     def upsert_lhb_cooccurrence(self, rows: list[dict[str, Any]]) -> int:
         """批量写入席位协同与博弈图谱边表。"""
         cols = [
@@ -209,6 +302,7 @@ class MarketDataLakeEvolutionMixin:
             )
         return self._bulk_upsert_tx("lhb_seat_cooccurrence", cols, params)
 
+    @lake_write
     def upsert_intraday_candidate_features(self, rows: list[dict[str, Any]]) -> int:
         """批量落盘盘中准入围 Near-Miss 特征快照（供反事实回放优化）。"""
         cols = [
@@ -307,6 +401,7 @@ class MarketDataLakeEvolutionMixin:
                     frozen.add(key)
             return self._bulk_upsert_tx("intraday_candidate_features", cols, list(selected.values()))
 
+    @lake_write
     def upsert_regime_history_daily(self, row: dict[str, Any]) -> int:
         """写入单日顺指数大周期 Regime 识别归档。"""
         td = str(row.get("trade_date") or "").strip()[:10]
@@ -331,12 +426,12 @@ class MarketDataLakeEvolutionMixin:
                 (
                     td,
                     reg,
-                    float(row.get("confidence") or 0.5),
-                    float(row.get("index_trend_score") or 50.0),
-                    float(row.get("breadth_score") or 50.0),
-                    float(row.get("sentiment_score") or 50.0),
-                    float(row.get("volume_ratio_ma5") or 1.0),
-                    float(row.get("broken_board_rate") or 0.0),
+                    row.get("confidence"),
+                    row.get("index_trend_score"),
+                    row.get("breadth_score"),
+                    row.get("sentiment_score"),
+                    row.get("volume_ratio_ma5"),
+                    row.get("broken_board_rate"),
                     str(row.get("summary") or "")[:240],
                 )
             ],
@@ -359,12 +454,12 @@ class MarketDataLakeEvolutionMixin:
             {
                 "trade_date": str(r[0]),
                 "regime": str(r[1]),
-                "confidence": round(float(r[2] or 0.5), 3),
-                "index_trend_score": round(float(r[3] or 50.0), 1),
-                "breadth_score": round(float(r[4] or 50.0), 1),
-                "sentiment_score": round(float(r[5] or 50.0), 1),
-                "volume_ratio_ma5": round(float(r[6] or 1.0), 2),
-                "broken_board_rate": round(float(r[7] or 0.0), 1),
+                "confidence": round(r[2], 3) if r[2] is not None else None,
+                "index_trend_score": round(r[3], 1) if r[3] is not None else None,
+                "breadth_score": round(r[4], 1) if r[4] is not None else None,
+                "sentiment_score": round(r[5], 1) if r[5] is not None else None,
+                "volume_ratio_ma5": round(r[6], 2) if r[6] is not None else None,
+                "broken_board_rate": round(r[7], 1) if r[7] is not None else None,
                 "summary": str(r[8] or ""),
             }
             for r in rows

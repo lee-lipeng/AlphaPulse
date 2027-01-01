@@ -2,88 +2,171 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+import asyncio
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from evolution_fixtures import evo_env as evo_env
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
-from app.core.calendar import trading_calendar
+from app.core import calendar
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.config import Settings
 from app.core.event_bus import EventBus
-from app.core.plugin_manager import PluginManager
 from app.core.policy_registry import PolicyRegistry
 from app.engines.evolution import (
     DecisionPostMortemEngine,
     EvolutionEngine,
     IntradayReplayEvaluator,
-    MarketCycleRegimeDetector,
     classify_decision_outcome_and_cause,
     compute_lag_risk_assessment,
     evaluate_timing_gate_deterministic,
 )
+from app.engines.evolution.market_pulse import CORE_REGIME_INDICES
 from app.engines.evolution.regime_detector import classify_market_cycle_regime
 from app.engines.lhb_dynamics import LhbDynamicsEngine, classify_trajectory_action
 from app.main import create_app
-from app.providers.router import DataRouter
-from app.storage.cache import MemoryTTLCache
+from app.operations.scope import observing
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
 from app.storage.models import (
     AiResearchReport,
+    DecisionSignalRecord,
     IntradaySignalLog,
     PolicyVersion,
     TradeJournalEntry,
 )
 
 
-@pytest.fixture
-async def evo_env(tmp_path: Path):
-    """构建完全隔离的本地 SQLite + DuckDB 进化引擎测试沙箱。"""
-    db = DatabaseManager(f"sqlite+aiosqlite:///{(tmp_path / 'evo.db').as_posix()}")
-    await db.initialize()
-    lake = MarketDataLake(tmp_path / "evo.duckdb", tmp_path / "parquet")
-    lake.initialize()
-    cache = MemoryTTLCache()
-    bus = EventBus()
-    router = DataRouter(PluginManager())
-    policy_reg = PolicyRegistry(db, event_bus=bus)
-    await policy_reg.hydrate_from_db()
-    lhb_eng = LhbDynamicsEngine(
-        router=router,
-        lake=lake,
-        db=db,
-        cache=cache,
-        policy_registry=policy_reg,
-        event_bus=bus,
-    )
-    regime_det = MarketCycleRegimeDetector(lake, policy_reg)
-    replay_eval = IntradayReplayEvaluator(lake=lake, db=db, policy_registry=policy_reg)
-    evo = EvolutionEngine(
-        db=db,
-        lake=lake,
-        policy_registry=policy_reg,
-        regime_detector=regime_det,
-        replay_evaluator=replay_eval,
-        lhb_dynamics=lhb_eng,
-        event_bus=bus,
-    )
+@pytest.mark.asyncio
+async def test_regime_requires_aligned_closes_and_verified_sentiment(evo_env, monkeypatch, freeze_market_clock):
+    detector, policy, lake = evo_env["regime"], evo_env["policy"], evo_env["lake"]
+    freeze_market_clock(datetime(2026, 12, 29, 16, tzinfo=CN_TZ))
+    monkeypatch.setattr("app.engines.evolution.regime_detector.datetime", calendar.datetime)
+    end = trading_calendar.latest_completed_trading_day()
+    days = [trading_calendar.add_trading_days(end, k) for k in range(-59, 1)]
+    policy.set_current_regime("BEAR_DEFENSIVE")
+    bars = [
+        dict(symbol=s, trade_date=d, open=px, high=px, low=px, close=px, volume=1e6)
+        for s, _, _ in CORE_REGIME_INDICES
+        for px, d in enumerate(days, 100)
+    ]
+    lake.upsert_daily_bars([row for row in bars if row["trade_date"] != days[-3]], is_index=True)
+    assert detector._load_metrics(end)["index_trend_score"] is None
+    lake.upsert_daily_bars([row for row in bars if row["trade_date"] == days[-3]], is_index=True)
+    lake.upsert_market_breadth([
+        dict(trade_date=d, pct_above_ma20=80, pct_above_ma60=75, nh_count=5, nl_count=1,
+             nh_nl_diff=4, regime="up") for d in days[-2:]
+    ])
+    rows = [
+        dict(trade_date=d, source="official_eod", score=50, stage="修复", limit_up_count=20,
+             limit_down_count=1, broken_board_rate=0, max_continuous=2, prev_zt_premium=0,
+             promotion_rate=0, up_ratio=50, total_amount_yi=1000)
+        for d in days[-6:]
+    ]
+    lake.upsert_sentiment_daily([*rows[:-1], dict(rows[-1], source="live_intraday")])
+    preview = await detector.detect_and_sync()
+    assert preview["sentiment_score"] is None and preview["volume_ratio_ma5"] is None
+    assert preview["regime"] == "BEAR_DEFENSIVE" and preview["confidence"] == 0
+    assert not lake.get_recent_regime_history(1)
+    lake.upsert_sentiment_daily([rows[-1]])
+    state = observing.set(True)
     try:
-        yield {
-            "db": db,
-            "lake": lake,
-            "bus": bus,
-            "policy": policy_reg,
-            "lhb": lhb_eng,
-            "regime": regime_det,
-            "replay": replay_eval,
-            "evo": evo,
-        }
+        preview = await detector.detect_and_sync()
     finally:
-        lake.close()
-        await db.close()
+        observing.reset(state)
+    assert preview["regime"] == "TREND_BULL" and preview["volume_ratio_ma5"] == 1
+    assert policy.current_regime == "BEAR_DEFENSIVE" and not lake.get_recent_regime_history(1)
+    await detector.detect_and_sync()
+    assert policy.current_regime == "TREND_BULL"
+    assert lake.get_recent_regime_history(1)[0]["broken_board_rate"] == 0
+    cold = PolicyRegistry(evo_env["db"])
+    await cold.hydrate_from_db()
+    assert cold.current_regime == "TREND_BULL"
+    lake.upsert_sentiment_daily([dict(rows[-1], score=0, broken_board_rate=50)])
+    assert (await detector.detect_and_sync())["regime"] == "BEAR_DEFENSIVE"
+    assert lake.get_recent_regime_history(1)[0]["sentiment_score"] == 0
+
+
+@pytest.mark.asyncio
+async def test_health_window_and_regime_filter_precede_strategy_limit(evo_env):
+    policy, db, engine = evo_env["policy"], evo_env["db"], evo_env["evo"]
+    end = trading_calendar.latest_completed_trading_day()
+    sid = "strat_01_leader_arb"
+    policy.set_current_regime("TREND_BULL")
+    await policy.set_governance_settings(adaptation={"lookback_days": 10})
+    async with db.session() as sess:
+        for i in range(40):
+            day = trading_calendar.add_trading_days(end, -1 if i < 38 else (-10 if i == 38 else 0))
+            symbol = f"600{i:03d}.SH"
+            date_str = day.isoformat()
+            sess.add(IntradaySignalLog(
+                signal_id=str(i), trade_date=date_str, symbol=symbol, strategy_id=sid, trigger_price=10,
+                triggered_at=f"10:{59 - i:02d}:00", t1_calculation_version=0 if i == 37 else 1,
+                t1_close_ret_pct=-1 if i < 30 else 1,
+            ))
+            sess.add(DecisionSignalRecord(
+                decision_id=f"intraday:{i}", trade_date=date_str, symbol=symbol, name=symbol,
+                ref_price=10, source_engine="intraday_strategy", strategy_code=sid, direction="buy",
+                regime_at_trigger="ROTATION_FAN" if 33 <= i < 37 else "TREND_BULL",
+            ))
+        for offset in (-1, -5):
+            sess.add(AiResearchReport(
+                trade_date=trading_calendar.add_trading_days(end, offset).isoformat(),
+                symbol="600000.SH", engine_mode="llm", verdict="看多", ret_t5=2,
+                dossier_json='{"debate_context":{"regime":"TREND_BULL"}}',
+            ))
+    health = await engine.get_strategy_health_attribution()
+    assert health["scored_samples"] == 30 and health["health_score"] == 0
+    assert health["ai_research_calibration"]["bullish_samples"] == 1
+    assert health["ai_research_calibration"]["benchmark_samples"] == 0
+    policy.set_current_regime("ROTATION_FAN")
+    other = await engine.get_strategy_health_attribution()
+    assert other["health_score"] is None and other["scored_samples"] == 0
+    assert other["ai_research_calibration"]["bullish_samples"] == 0
+
+
+@pytest.mark.asyncio
+async def test_policy_lists_do_not_override_newer_defensive_changes(evo_env):
+    policy, evo = evo_env["policy"], evo_env["evo"]
+    domain = "intraday.strategy_matrix"
+    first, second = "strat_01_leader_arb", "strat_02_weak_to_strong"
+    for invalid in (
+        {"cooled_strategies": [first, first]},
+        {"cooled_strategies": ["unknown"]},
+        {"cooled_confidence_cap": 59.99},
+        {"multipliers": {first: 1.05, "unknown": 1.1}},
+    ):
+        assert not policy.validate_patch(domain, "ALL", invalid)["ok"]
+    assert not policy.validate_patch("market.cycle_regime", "ALL", {"preferred_strategies": ["unknown"]})["ok"]
+    proposal = await evo.create_proposal(
+        domain=domain, regime="ALL", patch={"cooled_strategies": [first]},
+        title="试验冷却", diagnosis_md="手动配置的名单",
+    )
+    pid = proposal["proposal_id"]
+    assert proposal["status"] == "awaiting_approval"
+    await evo.decide_proposal(proposal_id=pid, decision="start_shadow")
+    await policy.activate_patch(
+        domain=domain, regime="ALL", patch={"cooled_strategies": [second]},
+        actor="fast_loop", reason="新证据触发降权",
+    )
+    with pytest.raises(ValueError, match="生效版本已变更"):
+        await evo.decide_proposal(proposal_id=pid, decision="approve")
+    with pytest.raises(ValueError, match="生效版本已变更"):
+        await policy.activate_patch(
+            domain=domain, regime="ALL", patch={"cooled_strategies": [first]},
+            actor="shadow_promoter", reason="过期名单",
+            expected_version_id=proposal["simulation"]["baseline_version"],
+        )
+    result = await evo.evaluate_running_shadows()
+    assert result["rejected"] == [pid] and not result["auto_activated"]
+    assert policy.get_policy(domain, "ALL").cooled_strategies == [second]
+    async with evo_env["db"].read_session() as sess:
+        assert await sess.scalar(select(TradeJournalEntry)) is None
 
 
 @pytest.mark.asyncio
@@ -345,14 +428,15 @@ async def test_counterfactual_replay_dual_loop_and_canary_watchdog(evo_env: dict
 
     # 1. 构造 24 条 Near-Miss 反事实特征样本：高追高偏离(>3.1%)全亏，低偏离(<=3.0%)全赚
     cand_rows: list[dict[str, Any]] = []
-    base_d = trading_calendar.latest_completed_trading_day() - timedelta(days=35)
+    base_d = trading_calendar.latest_completed_trading_day()
     for i in range(24):
-        d = (base_d + timedelta(days=i)).isoformat()
+        d = trading_calendar.add_trading_days(base_d, i - 24).isoformat()
         high_chase = i % 2 == 0
         cand_rows.append(
             {
                 "trade_date": d,
-                "strategy_id": "strat_03_vwap_pullback",
+                # 首阴反包实际消费追高阈值，VWAP 首踩本身只允许偏离 -0.35% 至 0.85%。
+                "strategy_id": "strat_04_first_yin_rebound",
                 "symbol": f"000{100 + i:03d}.SZ",
                 "name": f"样本股{i}",
                 "regime": "ALL",
@@ -384,7 +468,8 @@ async def test_counterfactual_replay_dual_loop_and_canary_watchdog(evo_env: dict
     assert sim["candidate"]["avg_t1_close_pct"] > sim["champion"]["avg_t1_close_pct"]
 
     # 2. 注入连续亏损信号触发快环自动防御降权 & 研报误判触发慢环 Text-Policy 演化
-    today_str = datetime.now().date().isoformat()
+    # 只纳入已经走满 T+1 / T+5 的样本。
+    today_str = trading_calendar.add_trading_days(trading_calendar.latest_completed_trading_day(), -6).isoformat()
     async with db.session() as sess:
         for i in range(8):
             sess.add(
@@ -422,7 +507,11 @@ async def test_counterfactual_replay_dual_loop_and_canary_watchdog(evo_env: dict
     cur_reg = fast_res["regime"]["regime"]
     cur_pol = policy.get_policy("intraday.strategy_matrix", cur_reg)
     assert "strat_02_weak_to_strong" in cur_pol.cooled_strategies  # type: ignore[attr-defined]
-    assert cur_pol.multipliers["strat_02_weak_to_strong"] < 1.0  # type: ignore[attr-defined]
+    assert cur_pol.multipliers["strat_02_weak_to_strong"] == pytest.approx(1 - policy.adaptation.max_multiplier_step)
+    assert fast_res["health_score"] == 0.0
+    repeat = await evo.run_fast_adaptation_cycle(actor="pytest_repeat")
+    assert repeat["applied_defensive_version"] is None
+    assert any("重复调参" in item["reason"] for item in repeat["skipped_by_causal_guard"])
 
     # 3. 慢环深度进化在刚完成快环改参的冷却期内默认克制暂缓；显式 force=True 应生成提案并验证驳回反写
     slow_deferred = await evo.run_slow_evolution_cycle(use_llm=False, actor="pytest_slow", force=False)
@@ -432,6 +521,10 @@ async def test_counterfactual_replay_dual_loop_and_canary_watchdog(evo_env: dict
     slow_res = await evo.run_slow_evolution_cycle(use_llm=False, actor="pytest_slow", force=True)
     assert len(slow_res["created_proposals"]) >= 1
     prop_id = slow_res["created_proposals"][0]["proposal_id"]
+    pending = {p["domain"] for p in slow_res["created_proposals"] if p["status"] != "rejected"}
+    assert "ai.debate_policy" in pending
+    repeat_slow = await evo.run_slow_evolution_cycle(use_llm=False, force=True)
+    assert pending.isdisjoint(p["domain"] for p in repeat_slow["created_proposals"])
 
     dec_rej = await evo.decide_proposal(
         proposal_id=prop_id,
@@ -458,14 +551,21 @@ async def test_counterfactual_replay_dual_loop_and_canary_watchdog(evo_env: dict
         trigger_source="manual",
     )
     await evo.decide_proposal(proposal_id=prop2["proposal_id"], decision="approve", actor="user")
-    # 模拟 Canary 激活之后新产生 6 笔严重劣化信号
-    future_ts = datetime.now(UTC) + timedelta(seconds=5)
+    # 模拟激活后的下一个交易日新产生 6 笔严重劣化信号，且 T+1 已走完。
+    activation = datetime.fromisoformat(today_str).replace(hour=16, tzinfo=CN_TZ)
+    observed_day = trading_calendar.add_trading_days(activation.date(), 1)
+    observed_at = datetime.combine(observed_day, datetime.min.time(), CN_TZ).replace(hour=10)
+    async with db.session() as sess:
+        version = await sess.scalar(select(PolicyVersion).where(PolicyVersion.proposal_id == prop2["proposal_id"]))
+        version.activated_at = activation
+    await policy.hydrate_from_db()
+    assert not (await evo.run_canary_watchdog())["rolled_back"]
     async with db.session() as sess:
         for i in range(6):
             sess.add(
                 IntradaySignalLog(
-                    signal_id=f"{today_str}:strat_03_vwap_pullback:600{200 + i:03d}.SH",
-                    trade_date=today_str,
+                    signal_id=f"{observed_day}:strat_03_vwap_pullback:600{200 + i:03d}.SH",
+                    trade_date=observed_day.isoformat(),
                     strategy_id="strat_03_vwap_pullback",
                     strategy_name="分时 VWAP 首踩低吸",
                     symbol=f"600{200 + i:03d}.SH",
@@ -476,7 +576,20 @@ async def test_counterfactual_replay_dual_loop_and_canary_watchdog(evo_env: dict
                     t1_high_ret_pct=-1.0,
                     t1_close_ret_pct=-4.5,
                     t1_calculation_version=1,
-                    created_at=future_ts,
+                    created_at=observed_at,
+                )
+            )
+    # 03 的 VWAP 回踩策略不读取追高上限，不能据此否决 01/02/04/05 的调整。
+    assert not (await evo.run_canary_watchdog())["rolled_back"]
+    async with db.session() as sess:
+        for i in range(6):
+            sess.add(
+                IntradaySignalLog(
+                    signal_id=f"{observed_day}:strat_04_first_yin_rebound:600{300 + i:03d}.SH",
+                    trade_date=observed_day.isoformat(), strategy_id="strat_04_first_yin_rebound",
+                    strategy_name="强势股首阴反包", symbol=f"600{300 + i:03d}.SH",
+                    name=f"受影响股票{i}", trigger_price=20.0, confidence_score=76.0,
+                    t1_close_ret_pct=-4.5, t1_calculation_version=1, created_at=observed_at,
                 )
             )
     wd = await evo.run_canary_watchdog()
@@ -509,24 +622,24 @@ async def test_evolution_api_and_mcp_mutation_boundary(tmp_path: Path, monkeypat
     try:
         # 1. MCP 安全边界：外部 MCP 不暴露 propose_mutation 工具且调用被拦截
         mcp_names = {t["name"] for t in c.mcp_server.list_tools()}
-        assert "get_market_cycle_regime_diagnosis" in mcp_names
-        assert "get_decision_postmortem_and_timing_gate" in mcp_names
-        assert "simulate_policy_evolution" in mcp_names
-        assert "propose_policy_evolution" not in mcp_names
+        assert "macro_history" in mcp_names
+        assert not any("evolution" in name for name in mcp_names)
         with pytest.raises(PermissionError):
-            await c.mcp_server.call_tool(
-                "propose_policy_evolution",
-                {"domain": "intraday.strategy_matrix", "patch": {}, "title": "bad", "diagnosis_md": "bad"},
-            )
+            await c.mcp_server.call_tool("watchlist_alerts", {})
+        with pytest.raises(ValueError):
+            await c.mcp_server.call_tool("propose_policy_evolution", {})
 
         # 2. FastAPI REST 端点全链路可用性检查
         app = create_app()
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             r_ov = await client.get("/api/v1/evolution/overview")
             assert r_ov.status_code == 200
             body = r_ov.json()
             assert body["governance"]["autonomy_level"] == "lv2_guarded_semi"
             assert len(body["domains"]) == 12
+            assert body["summary_counts"]["health_score"] is None
+            assert len(body["governance"]["adaptation_fields"]) == 17
+            assert body["governance"]["adaptation"]["min_live_indices"] == 3
             assert "timing_gate" in body
             assert "decision_summary" in body
 
@@ -535,8 +648,10 @@ async def test_evolution_api_and_mcp_mutation_boundary(tmp_path: Path, monkeypat
             assert "items" in r_dec.json()
 
             r_sync = await client.post("/api/v1/evolution/decisions/sync", json={"days": 30})
-            assert r_sync.status_code == 200
-            assert "timing_gate" in r_sync.json()
+            assert r_sync.status_code == 202
+            from app.operations.jobs import Worker
+            assert await Worker(c).step()
+            assert "timing_gate" in (await client.get("/api/v1/jobs/"+r_sync.json()["job_id"])).json()["result"]
 
             r_tg = await client.get("/api/v1/evolution/timing-gate")
             assert r_tg.status_code == 200
@@ -554,6 +669,47 @@ async def test_evolution_api_and_mcp_mutation_boundary(tmp_path: Path, monkeypat
             )
             assert r_gov.status_code == 200
             assert r_gov.json()["autonomy_level"] == "lv1_advisory"
+
+            # 无效整组更新不能修改自治等级，正常更新只覆盖提交项并清空下游缓存。
+            gov = "/api/v1/evolution/governance"
+            bad = await client.put(gov, json={
+                "autonomy_level": "lv3_bounded_auto", "adaptation": {"max_gate_adjustment": 10}
+            })
+            assert bad.status_code in (400, 422)
+            assert c.policy_registry.autonomy_level == "lv1_advisory"
+            keys = ("intraday:gate:last", "intraday:overview:v2:ALL:1", "advisor:trade_plan:600000.SH")
+            for key in keys:
+                await c.cache.set(key, {"old": True})
+            updated = await client.put(gov, json={"adaptation": {"lookback_days": 19, "live_enabled": False}})
+            assert updated.status_code == 200
+            for key in keys:
+                assert await c.cache.get(key) is None
+            assert updated.json()["adaptation"]["min_live_indices"] == 3
+            assert (await client.get("/api/v1/evolution/regime")).json()["market_pulse"]["status"] == "disabled"
+            assert (await client.get("/api/v1/evolution/overview")).json()["health"]["lookback_days"] == 19
+            for key in keys:
+                await c.cache.set(key, {"old": True})
+            await c.policy_registry.set_governance_settings(current_regime="TREND_BULL")
+            for key in keys:
+                assert await c.cache.get(key) is None
+            for owner, method, route in (
+                (c.postmortem_engine, "evaluate_evolution_timing_gate", "timing-gate"),
+                (c.evolution_engine, "get_cross_module_synergy_report", "synergy-report"),
+            ):
+                spy = AsyncMock(wraps=getattr(owner, method))
+                monkeypatch.setattr(owner, method, spy)
+                assert (await client.get(f"/api/v1/evolution/{route}")).status_code == 200
+                assert spy.await_args.kwargs["days"] == 19
+                assert (await client.get(f"/api/v1/evolution/{route}?days=14")).status_code == 200
+                assert spy.await_args.kwargs["days"] == 14
+            await asyncio.gather(
+                c.policy_registry.set_governance_settings(adaptation={"learning_rate": 0.1}),
+                c.policy_registry.set_governance_settings(adaptation={"min_samples": 12}),
+            )
+            cold = PolicyRegistry(c.db)
+            await cold.hydrate_from_db()
+            assert cold.adaptation.lookback_days == 19 and not cold.adaptation.live_enabled
+            assert cold.adaptation.learning_rate == 0.1 and cold.adaptation.min_samples == 12
 
             r_lhb = await client.get("/api/v1/evolution/lhb/profiles")
             assert r_lhb.status_code == 200
@@ -824,8 +980,8 @@ async def test_decision_ledger_backfill_and_targeted_slow_evolution(evo_env: dic
 
     # 1. 在 DuckDB 注入真实结构日线：指数平稳，9 只标的 T+1 盘中下探打掉 -5% 止损后 T+3 强反弹 +5%（典型洗盘打损）
     bars_to_insert: list[dict[str, Any]] = []
-    start_d = datetime.now().date() - timedelta(days=18)
-    trade_days = [(start_d + timedelta(days=k)).isoformat() for k in range(15)]
+    end = trading_calendar.latest_completed_trading_day()
+    trade_days = [trading_calendar.add_trading_days(end, k - 14).isoformat() for k in range(15)]
 
     # 基准指数 000001.SH 平稳小涨
     for idx, td in enumerate(trade_days):

@@ -24,7 +24,9 @@ CONSUMERS = {
     "market.cycle_regime": (
         ("evolution/regime_detector",),
         frozenset(
-            "bull_index_score_min bear_index_score_max hot_sentiment_min hot_broken_rate_max fan_volume_ratio_max bear_breadth_ma20_max trend_breadth_ma60_min regime_position_multiplier preferred_style preferred_strategies".split()
+            "bull_index_score_min bear_index_score_max hot_sentiment_min hot_broken_rate_max fan_volume_ratio_max "
+            "bear_breadth_ma20_max trend_breadth_ma60_min regime_position_multiplier preferred_style preferred_strategies "
+            "hysteresis_points bear_sentiment_max bear_broken_rate_min hot_index_score_min hot_min_boards hot_volume_ratio_min".split()
         ),
     ),
     "intraday.regime_gate": (
@@ -36,7 +38,7 @@ CONSUMERS = {
     "intraday.strategy_matrix": (
         ("intraday_strategy_overview",),
         frozenset(
-            "multipliers cooled_strategies max_dist_vwap_pct tail_min_above_vwap_ratio tail_max_ret_5m w2s_min_open_pct w2s_max_open_pct w2s_min_auction_ratio_pct vwap_min_above_ratio seal_decay_alert_pct t0_min_net_spread_pct lhb_dump_penalty_weight lhb_lock_boost_weight min_emit_confidence".split()
+            "multipliers cooled_strategies cooled_confidence_cap max_dist_vwap_pct tail_min_above_vwap_ratio tail_max_ret_5m w2s_min_open_pct w2s_max_open_pct w2s_min_auction_ratio_pct vwap_min_above_ratio seal_decay_alert_pct t0_min_net_spread_pct lhb_dump_penalty_weight lhb_lock_boost_weight min_emit_confidence".split()
         ),
     ),
     "lhb.seat_dynamics": (

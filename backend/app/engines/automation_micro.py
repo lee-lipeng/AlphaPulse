@@ -350,16 +350,29 @@ class AutomationAlertEngineMicroMixin:
                 if str(it.get("importance") or "") == "S":
                     themes = it.get("themes") or []
                     syms = it.get("symbols") or []
+                    full_title = str(it.get("title") or "").strip()
+                    full_content = str(it.get("content") or "").strip()
+                    source_str = str(it.get("source") or "快讯").strip()
+                    published_at = str(it.get("published_at") or "").strip()
+                    md_lines = [f"- **来源**：{source_str}"]
+                    if published_at:
+                        md_lines.append(f"- **发布时间**：{published_at}")
+                    md_lines.append(f"- **关联题材**：{', '.join(themes) or '—'}")
+                    md_lines.append(f"- **关联标的**：{', '.join(syms[:6]) or '—'}")
+                    if full_title:
+                        md_lines.append(f"\n### {full_title}")
+                    if full_content and full_content != full_title:
+                        md_lines.append(f"\n{full_content[:2000]}")
                     payload = NotificationPayload(
                         topic="news.breaking_s",
                         priority=NotifyPriority.P0,
-                        title=f"突发S级催化：{str(it.get('title') or '')[:48]}",
-                        summary=str(it.get("content") or it.get("title") or "")[:140],
+                        title=f"突发S级催化：{full_title[:80]}",
+                        summary=(full_content or full_title)[:180],
                         metrics=[
-                            MetricItem(label="来源", value=str(it.get("source") or "快讯"), trend="warn"),
+                            MetricItem(label="来源", value=source_str, trend="warn"),
                             MetricItem(label="题材", value=",".join(themes[:2]) or "突发催化", trend="up"),
                         ],
-                        markdown_body=f"- **标题**：{it.get('title')}\n- **关联题材**：{', '.join(themes) or '—'}\n- **关联标的**：{', '.join(syms[:4]) or '—'}",
+                        markdown_body="\n".join(md_lines),
                         tags=["突发催化", *themes[:2]],
                         action_url=f"{self._web_base}/news",
                         action_label="查看突发催化与联动前排",

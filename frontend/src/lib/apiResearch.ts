@@ -1,3 +1,5 @@
+import { operations } from "./operations.generated";
+import type { BacktestExitRule } from "../types/market";
 import { buildApiUrl } from "./env";
 import type { AnomalyCapitalResponse, ArchivedResearchReportItem, AuctionAnalysisResponse, AuctionCurveResponse, BacktestHeatmapResponse, BacktestWalkForwardResponse, BattlePlanStatus, DailyBattlePlanItem, DailyReviewResponse, DataLakeHealthResponse, LeftRightAnalysisResponse, MacroAdaptiveScreenerProfile, MacroOverviewResponse, MarketCycleResonanceResponse, MultiFactorScoreResponse, MultiFactorWeightItem, NationalEtfOverviewResponse, NaturalLanguageScreenResponse, NewsFeedResponse, PortfolioAnalyticsResponse, PositionSizeResult, RedlineSandboxResponse, ResearchCalibrationStats, ScreenerRunResponse, ScreenerStrategiesResponse, SentimentLadderResponse, SimulatedPortfolioResponse, StrategyBacktestResponse, StrategyDsl, TradeExecutionImportResponse, TradeExecutionItem, TrendOverviewResponse } from "../types/market";
 import { requestJson, type RequestOptions } from "./apiClient";
@@ -5,19 +7,13 @@ import { requestJson, type RequestOptions } from "./apiClient";
 export const researchApi = {
 
   getLakeHealth: (opts?: RequestOptions) =>
-    requestJson<DataLakeHealthResponse>("/api/v1/system/lake-health", opts),
+    operations.system_data_lake_health<DataLakeHealthResponse>({}, opts),
 
   triggerLakeHydrate: (batchSize = 80) =>
-    requestJson<{ ok: boolean; result: Record<string, unknown>; health: DataLakeHealthResponse }>(
-      `/api/v1/system/lake-hydrate?batch_size=${batchSize}`,
-      { method: "POST", timeoutMs: 120_000 }
-    ),
+    operations.system_trigger_lake_hydrate<{ ok: boolean; result: Record<string, unknown>; health: DataLakeHealthResponse }>({ batch_size: batchSize }, { timeoutMs: 120_000 }),
 
   triggerLakeSyncEod: () =>
-    requestJson<{ ok: boolean; result: Record<string, unknown>; health: DataLakeHealthResponse }>(
-      "/api/v1/system/lake-sync-eod",
-      { method: "POST", timeoutMs: 120_000 }
-    ),
+    operations.system_trigger_lake_sync_eod({}, { timeoutMs: 120_000 }),
 
   exportEncryptedBackup: (passphrase: string) =>
     requestJson<{ filename: string; counts: Record<string, number>; content: string }>(
@@ -45,39 +41,27 @@ export const researchApi = {
 
   // === Phase 2: 集合竞价、盘中异动资金、连板情绪与每日复盘 ===
   getAuctionAnalysis: (opts?: RequestOptions) =>
-    requestJson<AuctionAnalysisResponse>("/api/v1/short-term/auction", opts),
+    operations.short_term_auction_radar<AuctionAnalysisResponse>({}, opts),
 
   getAnomalyCapital: (opts?: RequestOptions) =>
-    requestJson<AnomalyCapitalResponse>("/api/v1/short-term/anomaly-capital", opts),
+    operations.short_term_anomaly_and_capital<AnomalyCapitalResponse>({}, opts),
 
-  getSentimentLadder: (opts?: RequestOptions, excludeSt?: boolean) =>
-    requestJson<SentimentLadderResponse>(
-      `/api/v1/short-term/sentiment-ladder${excludeSt !== undefined ? `?exclude_st=${excludeSt}` : ""}`,
-      {
-        timeoutMs: 30_000,
-        ...opts,
-      }
-    ),
+  getSentimentLadder: (opts?: RequestOptions, excludeSt?: boolean, refresh = false) =>
+    (refresh ? operations.short_term_refresh_sentiment_and_ladder : operations.short_term_sentiment_and_ladder)<SentimentLadderResponse>({ exclude_st: excludeSt }, { timeoutMs: 30_000, ...opts }),
 
   getDailyReview: (tradeDate?: string, opts?: RequestOptions) =>
-    requestJson<DailyReviewResponse>(
-      `/api/v1/short-term/review${tradeDate ? `?trade_date=${encodeURIComponent(tradeDate)}` : ""}`,
-      opts
-    ),
+    operations.short_term_daily_review<DailyReviewResponse>({ trade_date: tradeDate || undefined }, opts),
 
   captureDailyReviewSnapshot: () =>
-    requestJson<{
+    operations.short_term_capture_daily_review_snapshot<{
       ok: boolean;
       trade_date: string;
       archived_focus_symbols: number;
       watch_pool_count: number;
-    }>("/api/v1/short-term/review/snapshot", { method: "POST", timeoutMs: 45_000 }),
+    }>({}, { timeoutMs: 45_000 }),
 
   saveReviewNote: (payload: { trade_date: string; user_note: string; ai_summary?: string }) =>
-    requestJson<{ saved: boolean; trade_date: string }>("/api/v1/short-term/review/note", {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    }),
+    operations.short_term_save_daily_review_note<{ saved: boolean; trade_date: string }>(payload),
 
   pushDailyReview: (tradeDate: string) =>
     requestJson<{ results: Array<{ channel_id: number; status: string; error: string }> }>(
@@ -85,17 +69,11 @@ export const researchApi = {
       { method: "POST", body: JSON.stringify({ trade_date: tradeDate }) }
     ),
 
-  createJournalEntry: (payload: Record<string, unknown>) =>
-    requestJson<{ id: number; trade_date: string; symbol: string }>("/api/v1/short-term/journal", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+  createJournalEntry: (payload: Parameters<typeof operations.short_term_create_journal_entry>[0]) =>
+    operations.short_term_create_journal_entry<{ id: number; trade_date: string; symbol: string }>(payload),
 
-  updateJournalEntry: (id: number, payload: Record<string, unknown>) =>
-    requestJson<{ updated: boolean; id: number }>(`/api/v1/short-term/journal/${id}`, {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    }),
+  updateJournalEntry: (id: number, payload: Omit<Parameters<typeof operations.short_term_update_journal_entry>[0], "entry_id">) =>
+    operations.short_term_update_journal_entry<{ updated: boolean; id: number }>({ ...payload, entry_id: id }),
 
   deleteJournalEntry: (id: number) =>
     requestJson<{ deleted: boolean; id: number }>(`/api/v1/short-term/journal/${id}`, {
@@ -103,13 +81,8 @@ export const researchApi = {
     }),
 
   // === v5.0 可交互作战计划单、压异动 5 日滚动沙盘、竞价微结构曲线 ===
-  getBattlePlan: (tradeDate?: string, opts?: RequestOptions) => {
-    const qs = tradeDate ? `?trade_date=${encodeURIComponent(tradeDate)}` : "";
-    return requestJson<{ trade_date: string; count: number; items: DailyBattlePlanItem[] }>(
-      `/api/v1/short-term/battle-plan${qs}`,
-      opts
-    );
-  },
+  getBattlePlan: (tradeDate?: string, opts?: RequestOptions) =>
+    operations.short_term_list_daily_battle_plan<{ trade_date: string; count: number; items: DailyBattlePlanItem[] }>({ trade_date: tradeDate || undefined }, opts),
 
   upsertBattlePlan: (payload: {
     trade_date?: string;
@@ -129,16 +102,10 @@ export const researchApi = {
     status?: BattlePlanStatus;
     notes?: string;
   }) =>
-    requestJson<{ id: number; trade_date: string; symbol: string; status: string }>(
-      "/api/v1/short-term/battle-plan",
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
+    operations.short_term_upsert_daily_battle_plan<{ id: number; trade_date: string; symbol: string; status: string }>(payload),
 
   patchBattlePlan: (id: number, payload: Partial<DailyBattlePlanItem>) =>
-    requestJson<{ updated: boolean; id: number; status: string }>(
-      `/api/v1/short-term/battle-plan/${id}`,
-      { method: "PATCH", body: JSON.stringify(payload) }
-    ),
+    operations.short_term_patch_daily_battle_plan<{ updated: boolean; id: number; status: string }>({ ...payload, item_id: id }),
 
   deleteBattlePlan: (id: number) =>
     requestJson<{ deleted: boolean; id: number }>(`/api/v1/short-term/battle-plan/${id}`, {
@@ -146,37 +113,23 @@ export const researchApi = {
     }),
 
   getRedlineSandbox: (symbol: string, hypotheticalBenchPct = 0, opts?: RequestOptions) =>
-    requestJson<RedlineSandboxResponse>(
-      `/api/v1/short-term/redline-sandbox/${encodeURIComponent(symbol)}?hypothetical_bench_pct=${encodeURIComponent(String(hypotheticalBenchPct))}`,
-      { timeoutMs: 25_000, ...opts }
-    ),
+    operations.short_term_abnormal_redline_sandbox<RedlineSandboxResponse>({ symbol, hypothetical_bench_pct: hypotheticalBenchPct }, { timeoutMs: 25_000, ...opts }),
 
-  getAuctionCurve: (symbol: string, tradeDate?: string, opts?: RequestOptions) => {
-    const qs = tradeDate ? `?trade_date=${encodeURIComponent(tradeDate)}` : "";
-    return requestJson<AuctionCurveResponse>(
-      `/api/v1/short-term/auction-curve/${encodeURIComponent(symbol)}${qs}`,
-      opts
-    );
-  },
+  getAuctionCurve: (symbol: string, tradeDate?: string, opts?: RequestOptions) =>
+    operations.short_term_stock_auction_curve<AuctionCurveResponse>({ symbol, trade_date: tradeDate || undefined }, opts),
 
   // === Phase 3: 趋势周期、左右侧分析、国家队与宽基ETF、消息面、多策略选股 ===
   getTrendOverview: (opts?: RequestOptions) =>
-    requestJson<TrendOverviewResponse>("/api/v1/research/trend", { timeoutMs: 30_000, ...opts }),
+    operations.research_trend_overview<TrendOverviewResponse>({}, { timeoutMs: 30_000, ...opts }),
 
   getMacroOverview: (opts?: RequestOptions) =>
-    requestJson<MacroOverviewResponse>("/api/v1/research/macro", opts),
+    operations.research_macro_timing_overview<MacroOverviewResponse>({}, opts),
 
   getMarketCycleResonance: (opts?: RequestOptions) =>
-    requestJson<MarketCycleResonanceResponse>("/api/v1/research/cycle-resonance", {
-      timeoutMs: 25_000,
-      ...opts,
-    }),
+    operations.research_market_cycle_resonance<MarketCycleResonanceResponse>({}, { timeoutMs: 25_000, ...opts }),
 
   getLeftRightAnalysis: (symbol: string, opts?: RequestOptions) =>
-    requestJson<LeftRightAnalysisResponse>(
-      `/api/v1/research/left-right/${encodeURIComponent(symbol)}`,
-      { timeoutMs: 30_000, ...opts }
-    ),
+    operations.research_left_right_analysis<LeftRightAnalysisResponse>({ symbol }, { timeoutMs: 30_000, ...opts }),
 
   getNationalEtfOverview: (
     focusSymbol = "510300.SH",
@@ -186,19 +139,13 @@ export const researchApi = {
       reportPeriod?: string;
       refresh?: boolean;
     }
-  ) => {
-    const qs = new URLSearchParams({
+  ) =>
+    (opts?.refresh ? operations.research_refresh_national_etf_overview : operations.research_national_etf_overview)<NationalEtfOverviewResponse>({
       focus_symbol: focusSymbol,
       holder_category: holderCategory,
-    });
-    if (opts?.windowDays) qs.set("window_days", String(opts.windowDays));
-    if (opts?.reportPeriod) qs.set("report_period", opts.reportPeriod);
-    if (opts?.refresh) qs.set("refresh", "true");
-    return requestJson<NationalEtfOverviewResponse>(
-      `/api/v1/research/national-etf?${qs.toString()}`,
-      { timeoutMs: 35_000, signal: opts?.signal }
-    );
-  },
+      window_days: opts?.windowDays || undefined,
+      report_period: opts?.reportPeriod || undefined,
+    }, { timeoutMs: 35_000, signal: opts?.signal }),
 
   getNewsFeed: (
     params?: {
@@ -212,21 +159,19 @@ export const researchApi = {
       refresh?: boolean;
     },
     opts?: RequestOptions
-  ) => {
-    const qs = new URLSearchParams();
-    if (params?.importance) qs.set("importance", params.importance);
-    if (params?.sentiment) qs.set("sentiment", params.sentiment);
-    if (params?.source) qs.set("source", params.source);
-    if (params?.category) qs.set("category", params.category);
-    if (params?.hide_noise !== undefined) qs.set("hide_noise", String(params.hide_noise));
-    if (params?.keyword) qs.set("keyword", params.keyword);
-    if (params?.symbol) qs.set("symbol", params.symbol);
-    if (params?.refresh) qs.set("refresh", "true");
-    return requestJson<NewsFeedResponse>(`/api/v1/research/news?${qs.toString()}`, opts);
-  },
+  ) =>
+    (params?.refresh ? operations.research_refresh_news_feed : operations.research_news_feed)<NewsFeedResponse>({
+      importance: params?.importance || undefined,
+      sentiment: params?.sentiment || undefined,
+      source: params?.source || undefined,
+      category: params?.category || undefined,
+      hide_noise: params?.hide_noise,
+      keyword: params?.keyword || undefined,
+      symbol: params?.symbol || undefined,
+    }, opts),
 
   getScreenerStrategies: (opts?: RequestOptions) =>
-    requestJson<ScreenerStrategiesResponse>("/api/v1/research/screener/strategies", opts),
+    operations.research_list_screener_strategies<ScreenerStrategiesResponse>({}, opts),
 
   runScreener: (
     payload: {
@@ -239,18 +184,10 @@ export const researchApi = {
     },
     opts?: RequestOptions
   ) =>
-    requestJson<ScreenerRunResponse>("/api/v1/research/screener/run", {
-      method: "POST",
-      body: JSON.stringify(payload),
-      timeoutMs: 90_000,
-      ...opts,
-    }),
+    operations.research_run_screener<ScreenerRunResponse>(payload, { timeoutMs: 90_000, ...opts }),
 
   getMacroAdaptiveScreenerProfile: (opts?: RequestOptions) =>
-    requestJson<MacroAdaptiveScreenerProfile>(
-      "/api/v1/research/screener/macro-adaptive-profile",
-      opts
-    ),
+    operations.research_macro_adaptive_screener_profile<MacroAdaptiveScreenerProfile>({}, opts),
 
   runMultiFactorScreen: (
     payload: {
@@ -269,12 +206,7 @@ export const researchApi = {
     },
     opts?: RequestOptions
   ) =>
-    requestJson<MultiFactorScoreResponse>("/api/v1/research/screener/multifactor", {
-      method: "POST",
-      body: JSON.stringify(payload),
-      timeoutMs: 90_000,
-      ...opts,
-    }),
+    operations.research_run_multifactor_screener<MultiFactorScoreResponse>(payload, { timeoutMs: 90_000, ...opts }),
 
   calculatePositionSize: (payload: {
     capital: number;
@@ -285,14 +217,10 @@ export const researchApi = {
     target_price?: number | null;
     max_single_weight_pct?: number;
   }, opts?: RequestOptions) =>
-    requestJson<PositionSizeResult>("/api/v1/research/position-sizer", {
-      ...opts,
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    operations.research_calculate_position_size<PositionSizeResult>(payload, opts),
 
   getPortfolio: (opts?: RequestOptions) =>
-    requestJson<SimulatedPortfolioResponse>("/api/v1/research/portfolio", opts),
+    operations.research_simulated_portfolio<SimulatedPortfolioResponse>({}, opts),
 
   upsertPortfolioPosition: (payload: {
     symbol: string;
@@ -359,14 +287,8 @@ export const researchApi = {
       body: JSON.stringify({ total_capital }),
     }),
 
-  listTradeExecutions: (limit = 120, symbol?: string, opts?: RequestOptions) => {
-    const qs = new URLSearchParams({ limit: String(limit) });
-    if (symbol) qs.set("symbol", symbol);
-    return requestJson<{ items: TradeExecutionItem[]; count: number }>(
-      `/api/v1/research/portfolio/executions?${qs.toString()}`,
-      opts
-    );
-  },
+  listTradeExecutions: (limit = 120, symbol?: string, opts?: RequestOptions) =>
+    operations.research_list_trade_executions<{ items: TradeExecutionItem[]; count: number }>({ limit, symbol: symbol || undefined }, opts),
 
   recordTradeExecution: (payload: {
     symbol: string;
@@ -410,10 +332,7 @@ export const researchApi = {
   getTradeExecutionsExportUrl: () => buildApiUrl("/api/v1/research/portfolio/executions/export"),
 
   getPortfolioAnalytics: (windowDays = 180, opts?: RequestOptions) =>
-    requestJson<PortfolioAnalyticsResponse>(
-      `/api/v1/research/portfolio/analytics?window_days=${windowDays}`,
-      { timeoutMs: 25_000, ...opts }
-    ),
+    operations.research_portfolio_performance_analytics<PortfolioAnalyticsResponse>({ window_days: windowDays }, { timeoutMs: 25_000, ...opts }),
 
   runStrategyBacktest: (
     payload: {
@@ -426,21 +345,17 @@ export const researchApi = {
       trailing_trigger_pct?: number;
       trailing_drawdown_pct?: number;
       max_hold_days?: number;
+      fixed_horizon_only?: boolean;
       use_market_gate?: boolean;
       use_macro_vix_gate?: boolean;
-      exit_indicator_rule?: "none" | "close_below_ma20" | "close_below_ma10" | "rsi_overbought_80";
+      exit_indicator_rule?: BacktestExitRule;
       initial_capital?: number;
       universe_limit?: number;
       slippage_bps?: number;
     },
     opts?: RequestOptions
   ) =>
-    requestJson<StrategyBacktestResponse>("/api/v1/research/backtest/run", {
-      method: "POST",
-      body: JSON.stringify(payload),
-      timeoutMs: 60_000,
-      ...opts,
-    }),
+    operations.research_run_strategy_portfolio_backtest<StrategyBacktestResponse>(payload, { timeoutMs: 60_000, ...opts }),
 
   runBacktestHeatmap: (
     payload: {
@@ -452,18 +367,14 @@ export const researchApi = {
       trailing_trigger_pct?: number;
       trailing_drawdown_pct?: number;
       use_market_gate?: boolean;
-      exit_indicator_rule?: "none" | "close_below_ma20" | "close_below_ma10" | "rsi_overbought_80";
+      use_macro_vix_gate?: boolean;
+      exit_indicator_rule?: BacktestExitRule;
       stop_loss_values?: number[];
       hold_days_values?: number[];
     },
     opts?: RequestOptions
   ) =>
-    requestJson<BacktestHeatmapResponse>("/api/v1/research/backtest/heatmap", {
-      method: "POST",
-      body: JSON.stringify(payload),
-      timeoutMs: 60_000,
-      ...opts,
-    }),
+    operations.research_run_strategy_parameter_heatmap<BacktestHeatmapResponse>(payload, { timeoutMs: 60_000, ...opts }),
 
   runBacktestWalkForward: (
     payload: {
@@ -476,16 +387,12 @@ export const researchApi = {
       trailing_trigger_pct?: number;
       trailing_drawdown_pct?: number;
       use_market_gate?: boolean;
-      exit_indicator_rule?: "none" | "close_below_ma20" | "close_below_ma10" | "rsi_overbought_80";
+      use_macro_vix_gate?: boolean;
+      exit_indicator_rule?: BacktestExitRule;
     },
     opts?: RequestOptions
   ) =>
-    requestJson<BacktestWalkForwardResponse>("/api/v1/research/backtest/walk-forward", {
-      method: "POST",
-      body: JSON.stringify(payload),
-      timeoutMs: 60_000,
-      ...opts,
-    }),
+    operations.research_run_strategy_walk_forward<BacktestWalkForwardResponse>(payload, { timeoutMs: 60_000, ...opts }),
 
   saveCustomStrategy: (payload: {
     strategy_id?: string;
@@ -497,7 +404,7 @@ export const researchApi = {
     nl_prompt?: string;
     backtest_summary?: Record<string, unknown> | null;
   }) =>
-    requestJson<{
+    operations.research_save_custom_strategy<{
       strategy_id: string;
       name: string;
       category?: string;
@@ -508,10 +415,7 @@ export const researchApi = {
       origin_label?: string;
       saved: boolean;
       updated?: boolean;
-    }>("/api/v1/research/screener/strategies", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    }>(payload),
 
   deleteCustomStrategy: (strategyId: string) =>
     requestJson<{ deleted: boolean; strategy_id: string }>(
@@ -521,27 +425,20 @@ export const researchApi = {
 
   // === Phase 4: 自然语言转 DSL 选股与双向 MCP 协议 ===
   parseNaturalLanguageScreen: (prompt: string, useLlm = true) =>
-    requestJson<NaturalLanguageScreenResponse>("/api/v1/agents/nl-screen", {
-      method: "POST",
-      body: JSON.stringify({ prompt, use_llm: useLlm }),
-      timeoutMs: 45_000,
-    }),
+    operations.agents_parse_nl_screen<NaturalLanguageScreenResponse>({ prompt, use_llm: useLlm }, { timeoutMs: 45_000 }),
 
   getArchivedReports: (symbol = "", limit = 20, opts?: RequestOptions) =>
-    requestJson<{
+    operations.agents_list_archived_reports<{
       items: ArchivedResearchReportItem[];
       calibration?: ResearchCalibrationStats;
-    }>(
-      `/api/v1/agents/reports?symbol=${encodeURIComponent(symbol)}&limit=${limit}`,
-      opts
-    ),
+    }>({ symbol, limit }, opts),
   backfillResearchReports: () =>
-    requestJson<{
+    operations.agents_trigger_reports_backfill<{
       ok: boolean;
       checked: number;
       updated: number;
       calibration?: ResearchCalibrationStats;
-    }>("/api/v1/agents/reports/backfill", { method: "POST" }),
+    }>({}),
 
   steerCopilotRun: (runId: string, message: string) =>
     requestJson<{ accepted: boolean; run_id: string; queued_count: number }>(

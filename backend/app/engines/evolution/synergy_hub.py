@@ -5,7 +5,7 @@
 1. 真实交割单行为绩效（R-Multiple / 洗盘打损 / 止损宽度）→ 反哺 `advisor.trade_plan` & `trend.left_right`；
 2. 本地数据湖横截面滚动因子 RankIC → 反哺 `screener.factor_weights`（第 9 策略域）；
 3. 龙虎榜五态席位漂移与协同图谱 → 反哺 `lhb.seat_dynamics`；
-4. AI 多空辩论 T+5 复权胜率（含看多与看空回避）→ 反哺 `ai.debate_policy` 5 角色权重；
+4. 同周期看多研报的 T+5 均收与配对宽基差值用于提议调整技术和风控角色权重。
 5. 资讯 S/A 级催化与自动化预警噪声比 → 输出全域精确率遥测与降噪建议；
 6. 跨市场六层融合与全源决策台账 → 汇总全域多引擎超额贡献图谱。
 """
@@ -20,7 +20,7 @@ from typing import Any
 from loguru import logger
 from sqlalchemy import desc, select
 
-from app.core.calendar import CN_TZ
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.policy_registry import (
     AiDebateTextPolicy,
     LhbSeatDynamicsPolicy,
@@ -31,13 +31,14 @@ from app.core.policy_registry import (
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
 from app.storage.models import (
-    AiResearchReport,
     DailyBattlePlanItem,
     DecisionSignalRecord,
     NewsArticle,
     NotifyLog,
     TradeExecution,
 )
+
+from .feedback import calibrate_reports, load_benchmark_closes, mature_reports
 
 
 def _spearman_corr(xs: list[float], ys: list[float]) -> float | None:
@@ -209,18 +210,16 @@ class CrossModuleEvolutionHub:
             "connected": True,
         }
 
-    async def collect_ai_and_catalyst_signals(self, *, days: int = 30) -> dict[str, Any]:
+    async def collect_ai_and_catalyst_signals(
+        self, *, days: int = 30, regime: str | None = None, calibration: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """模块 3：汇总 AI 多空研报双向胜率（看多 + 回避）、S/A 级催化密度与自动化预警噪声比。"""
         cutoff_dt = datetime.now(CN_TZ).replace(tzinfo=None) - timedelta(days=days)
-        cutoff_str = (datetime.now(CN_TZ).date() - timedelta(days=days)).isoformat()
+        end = trading_calendar.latest_completed_trading_day()
+        cutoff_str = trading_calendar.add_trading_days(end, 1 - days).isoformat()
         async with self._db.read_session() as sess:
-            ai_rows = (
-                await sess.execute(
-                    select(AiResearchReport)
-                    .where(AiResearchReport.trade_date >= cutoff_str, AiResearchReport.ret_t5.is_not(None))
-                    .limit(120)
-                )
-            ).scalars().all()
+            if calibration is None:
+                ai_rows = (await sess.scalars(mature_reports(cutoff_str, end))).all()
             news_rows = (
                 await sess.execute(
                     select(NewsArticle)
@@ -240,20 +239,19 @@ class CrossModuleEvolutionHub:
             dec_rows = (
                 await sess.execute(
                     select(DecisionSignalRecord)
-                    .where(DecisionSignalRecord.trade_date >= cutoff_str)
+                    .where(DecisionSignalRecord.trade_date >= cutoff_str, DecisionSignalRecord.direction != "t0")
+                    .order_by(desc(DecisionSignalRecord.trade_date), desc(DecisionSignalRecord.id))
                     .limit(500)
                 )
             ).scalars().all()
 
-        bull_rets: list[float] = []
-        avoid_rets: list[float] = []
-        for r in ai_rows:
-            verdict_txt = str(r.verdict or "")
-            is_avoid = any(k in verdict_txt for k in ("回避", "风险", "破位", "观望"))
-            if is_avoid:
-                avoid_rets.append(float(r.ret_t5 or 0.0))
-            else:
-                bull_rets.append(float(r.ret_t5 or 0.0))
+        if calibration is None:
+            benchmarks = await self._lake.run_read_async(
+                load_benchmark_closes, self._lake, cutoff_str, end.isoformat(), [r.symbol for r in ai_rows]
+            )
+            calibration = calibrate_reports(
+                ai_rows, benchmarks, regime or self._policy.current_regime, self._policy.adaptation.bull_miss_pct
+            )
 
         # 统计各决策源引擎覆盖与超额表现
         by_src: dict[str, list[float]] = defaultdict(list)
@@ -277,10 +275,13 @@ class CrossModuleEvolutionHub:
         return {
             "module": "ai_news_automation",
             "label": "AI研报 · 资讯催化 · 预警降噪",
-            "ai_bull_samples": len(bull_rets),
-            "ai_bull_avg_t5_pct": round(sum(bull_rets) / len(bull_rets), 2) if bull_rets else None,
-            "ai_avoid_samples": len(avoid_rets),
-            "ai_avoid_avg_t5_pct": round(sum(avoid_rets) / len(avoid_rets), 2) if avoid_rets else None,
+            "ai_bull_samples": calibration["bullish_samples"],
+            "ai_bull_avg_t5_pct": calibration["bullish_avg_ret_t5"],
+            "ai_avoid_samples": calibration["avoid_samples"],
+            "ai_avoid_avg_t5_pct": calibration["avoid_avg_ret_t5"],
+            "benchmark_samples": calibration["benchmark_samples"],
+            "paired_avg_ret_t5": calibration["paired_avg_ret_t5"],
+            "avg_excess_pct": calibration["avg_excess_pct"],
             "sa_catalyst_count": len(news_rows),
             "notify_total_30d": total_notifies,
             "notify_failed_30d": failed_notifies,
@@ -295,12 +296,13 @@ class CrossModuleEvolutionHub:
         lhb_drift_count: int = 0,
         regime: str | None = None,
         days: int = 45,
+        calibration: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """汇总全站多模块协同观测报告并生成跨模块结构化进化假设（CrossModuleHypotheses）。"""
         active_regime = regime or self._policy.current_regime
         pf_sig = await self.collect_portfolio_behavior_signals(days=days)
         ic_sig = await self.collect_factor_ic_signals(lookback_days=min(45, days))
-        ai_sig = await self.collect_ai_and_catalyst_signals(days=days)
+        ai_sig = await self.collect_ai_and_catalyst_signals(days=days, regime=active_regime, calibration=calibration)
 
         hypotheses: list[dict[str, Any]] = []
 
@@ -392,29 +394,33 @@ class CrossModuleEvolutionHub:
                     }
                 )
 
-        # 假设 4：AI 多空辩论看多研报 T+5 均收益显著为负 → 提升空头风控审计权重
+        # 绝对收益偏低且配对样本也跑输同期宽基，才建议长期上调空头审计权重。
+        cfg = self._policy.adaptation
         if (
-            ai_sig["ai_bull_samples"] >= 5
-            and ai_sig["ai_bull_avg_t5_pct"] is not None
-            and ai_sig["ai_bull_avg_t5_pct"] <= -2.0
+            ai_sig["benchmark_samples"] >= cfg.ai_min_samples
+            and ai_sig["avg_excess_pct"] < 0
+            and ai_sig["paired_avg_ret_t5"] is not None
+            and ai_sig["paired_avg_ret_t5"] <= cfg.ai_mean_floor_pct
         ):
             deb_pol = self._policy.get_policy("ai.debate_policy", regime=active_regime)
             assert isinstance(deb_pol, AiDebateTextPolicy)
-            if deb_pol.w_bear_risk_audit <= 0.36 and deb_pol.w_technical >= 0.14:
-                step = 0.03
+            step = deb_pol.bounded_risk_shift(cfg.ai_risk_step_pct / 100)
+            if step >= 0.0001:
                 hypotheses.append(
                     {
                         "source_module": "ai_debate_calibration",
                         "domain": "ai.debate_policy",
                         "regime": active_regime,
-                        "title": f"[AI辩论权重演化] 近期看多研报 T+5 均收 {ai_sig['ai_bull_avg_t5_pct']:+.2f}%，上调空头风控审计权重",
+                        "title": f"[AI辩论权重演化] 配对看多研报 T+5 均收 {ai_sig['paired_avg_ret_t5']:+.2f}%，上调空头风控审计权重",
                         "patch": {
-                            "w_bear_risk_audit": round(deb_pol.w_bear_risk_audit + step, 3),
-                            "w_technical": round(deb_pol.w_technical - step, 3),
+                            "w_bear_risk_audit": round(deb_pol.w_bear_risk_audit + step, 8),
+                            "w_technical": round(deb_pol.w_technical - step, 8),
                         },
                         "rationale": (
-                            f"近 {days} 日 {ai_sig['ai_bull_samples']} 份看多研报 T+5 均值 {ai_sig['ai_bull_avg_t5_pct']:+.2f}%，"
-                            "提升空头风控辩手权重 +3% 以强化辩论阶段的压力测试与证伪审查。"
+                            f"近 {days} 个交易日 {ai_sig['ai_bull_samples']} 份看多研报中，"
+                            f"{ai_sig['benchmark_samples']} 份大模型终审研报已配对，T+5 均收 {ai_sig['paired_avg_ret_t5']:+.2f}%，"
+                            f"较同期宽基平均差 {ai_sig['avg_excess_pct']:+.2f} 个百分点，"
+                            f"建议提高空头风控审计权重 {step * 100:g} 个百分点。"
                         ),
                         "risk_level": "low",
                     }

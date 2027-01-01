@@ -30,6 +30,7 @@ from app.core.policy_models import NewsScoringPolicy
 from app.core.symbol import normalize_symbol
 from app.engines.short_term import ACTIVE_UNIVERSE, UNIVERSE_THEME_MAP
 from app.mcp.fuyao_client import FuyaoMcpClient
+from app.operations.scope import observing
 from app.providers.router import DataRouter
 from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
@@ -119,7 +120,7 @@ class NewsCatalystEngine(
         local_only: bool = False,
     ) -> dict[str, Any]:
         """获取四源去重消息面流：全窗口先去重统计、再过滤分页，保证切换数据源时各来源计数恒定准确。"""
-        if not local_only:
+        if not local_only and not observing.get():
             if force_refresh:
                 await self.sync_latest_news()
             elif (await self._cache.get("phase3:news_synced")) is None:
@@ -429,7 +430,7 @@ class NewsCatalystEngine(
         try:
             async with self._db.read_session() as sess:
                 rows = (
-                    await sess.execute(select(Security).where(Security.is_index.is_(False)))
+                    await sess.execute(select(Security).where(Security.current_filter(), Security.is_index.is_(False)))
                 ).scalars().all()
             for r in rows:
                 clean_name = r.name.replace(" ", "").replace("*ST", "").replace("ST", "").strip()

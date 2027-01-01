@@ -253,7 +253,7 @@ export function useTableSort<T, K extends string>(
   initialDir: SortDirection = "desc",
   persistKey?: string
 ) {
-  const storageKey = persistKey ? `alphapulse.sort.${persistKey}` : "";
+  const storageKey = persistKey ? `alphapulse.v1.sort.${persistKey}` : "";
 
   const loadSortState = (key: string): { key: K | null; dir: SortDirection } => {
     if (key) {

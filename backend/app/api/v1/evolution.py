@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Literal
 
-from fastapi import APIRouter, Query
+from fastapi import Query
 from pydantic import BaseModel, Field
 
 from app.container import get_container
+from app.core.cache_keys import CacheKeys
+from app.core.evolution_config import EvolutionAdaptationConfig
+from app.core.policy_models import DEFAULT_INTRADAY_STRATEGY_IDS, POLICY_SCHEMAS
 from app.core.policy_registry import AutonomyLevel
+from app.domains import changes
+from app.domains.fields import EVOLUTION_COLUMNS
+from app.operations import QueryRouter
+from app.operations.scope import assistant_job
 from app.schemas import evolution as responses
 
-router = APIRouter(prefix="/evolution", tags=["AI自进化与席位动力学"])
+router = QueryRouter(prefix="/evolution", tags=["AI自进化与席位动力学"])
+# 策略参数名来自业务模型，新增参数在目录、试算、提案与回放中共享同一口径。
+POLICY_COLUMNS = EVOLUTION_COLUMNS | frozenset(EvolutionAdaptationConfig.model_fields) | frozenset(DEFAULT_INTRADAY_STRATEGY_IDS) | frozenset(
+    key for entry in POLICY_SCHEMAS.values() for key, field in entry["model"].model_fields.items()
+    if not (isinstance(field.json_schema_extra, dict) and field.json_schema_extra.get("private"))
+)
 
 
 class GovernanceUpdateRequest(BaseModel):
@@ -20,6 +33,7 @@ class GovernanceUpdateRequest(BaseModel):
     autonomy_level: AutonomyLevel | None = None
     daily_token_budget: int | None = Field(default=None, ge=10_000, le=2_000_000)
     current_regime: str | None = None
+    adaptation: dict[str, Any] | None = Field(None, description="仅传需要更改的盘中修正和快慢环反馈参数")
 
 
 class PolicySimulateRequest(BaseModel):
@@ -75,34 +89,54 @@ class DecisionSyncRequest(BaseModel):
 class LhbSyncRebuildRequest(BaseModel):
     """龙虎榜全量同步与五态席位动力学重算请求。"""
 
-    trade_date: str | None = Field(default=None)
+    trade_date: date | None = None
     hydrate_history_days: int = Field(default=0, ge=0, le=5)
 
 
-@router.get("/overview", response_model=responses.GetEvolutionOverviewResponse, response_model_exclude_unset=True)
+@router.query(
+    "/overview",
+    columns=POLICY_COLUMNS,
+    response_model=responses.GetEvolutionOverviewResponse,
+    response_model_exclude_unset=True,
+)
 async def get_evolution_overview() -> dict[str, Any]:
-    """获取 AI 进化中心首屏全景（周期感知、策略健康矩阵、8大域参数、提案收件箱、版本与席位雷达）。"""
+    """获取 AI 进化中心首屏全景（周期感知、策略健康矩阵、策略域参数、提案收件箱、版本与席位雷达）。"""
     c = get_container()
     return await c.evolution_engine.get_evolution_overview()
 
 
-@router.get("/regime", response_model=responses.GetMarketCycleRegimeResponse, response_model_exclude_unset=True)
+@router.query(
+    "/regime",
+    columns=POLICY_COLUMNS,
+    response_model=responses.GetMarketCycleRegimeResponse,
+    response_model_exclude_unset=True,
+)
 async def get_market_cycle_regime(persist: bool = Query(False)) -> dict[str, Any]:
     """实时评估当前顺指数大周期 Regime 与顺周期决策建议。"""
     c = get_container()
-    return await c.regime_detector.detect_and_sync(persist=persist)
+    return await c.regime_detector.detect_and_sync(persist=persist, include_live=True)
 
 
-@router.get("/health", response_model=responses.GetStrategyHealthResponse, response_model_exclude_unset=True)
-async def get_strategy_health(days: int = Query(30, ge=7, le=180)) -> dict[str, Any]:
+@router.query(
+    "/health",
+    columns=POLICY_COLUMNS,
+    response_model=responses.GetStrategyHealthResponse,
+    response_model_exclude_unset=True,
+)
+async def get_strategy_health(days: int | None = Query(None, ge=7, le=180)) -> dict[str, Any]:
     """获取盘中七大策略 T+1 实盘胜率归因、AI 研报校准与个人账本错题反馈。"""
     c = get_container()
     return await c.evolution_engine.get_strategy_health_attribution(days=days)
 
 
-@router.get("/policies", response_model=responses.ListPolicyDomainsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/policies",
+    columns=POLICY_COLUMNS,
+    response_model=responses.ListPolicyDomainsResponse,
+    response_model_exclude_unset=True,
+)
 async def list_policy_domains(regime: str | None = Query(None)) -> dict[str, Any]:
-    """返回全部 8 大可演化策略域的 L0 护栏上下界与当前生效参数。"""
+    """返回全部已注册策略域的 L0 护栏上下界与当前生效参数。"""
     c = get_container()
     reg = regime or c.policy_registry.current_regime
     return {
@@ -112,7 +146,15 @@ async def list_policy_domains(regime: str | None = Query(None)) -> dict[str, Any
     }
 
 
-@router.post("/policies/{domain}/simulate", response_model=responses.SimulatePolicyPatchResponse, response_model_exclude_unset=True)
+@router.job(
+    "/policies/{domain}/simulate",
+    preview=changes.policy_job,
+    budget=lambda req: not req.allow_large_step,
+    invalidates=["operation-jobs"],
+    columns=POLICY_COLUMNS,
+    response_model=responses.SimulatePolicyPatchResponse,
+    response_model_exclude_unset=True,
+)
 async def simulate_policy_patch(domain: str, req: PolicySimulateRequest) -> dict[str, Any]:
     """对指定策略域补丁执行 Gate 1 L0 护栏 + Gate 2 反事实重放与参数高原检定。"""
     c = get_container()
@@ -138,7 +180,12 @@ async def rollback_policy_domain(domain: str, req: PolicyRollbackRequest) -> dic
     )
 
 
-@router.get("/proposals", response_model=responses.ListEvolutionProposalsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/proposals",
+    columns=POLICY_COLUMNS,
+    response_model=responses.ListEvolutionProposalsResponse,
+    response_model_exclude_unset=True,
+)
 async def list_evolution_proposals(
     status: str | None = Query(None),
     limit: int = Query(40, ge=1, le=100),
@@ -150,7 +197,15 @@ async def list_evolution_proposals(
     return {"count": len(items), "items": items}
 
 
-@router.post("/proposals", response_model=responses.CreateEvolutionProposalResponse, response_model_exclude_unset=True)
+@router.job(
+    "/proposals",
+    preview=changes.policy_job,
+    budget=lambda req: not req.allow_large_step,
+    invalidates=["evolution-policy-domains", "evolution-overview"],
+    columns=POLICY_COLUMNS,
+    response_model=responses.CreateEvolutionProposalResponse,
+    response_model_exclude_unset=True,
+)
 async def create_evolution_proposal(req: ProposalCreateRequest) -> dict[str, Any]:
     """发起新的策略进化提案（自动经过 Gate 1 与 Gate 2 校验）。"""
     c = get_container()
@@ -160,7 +215,7 @@ async def create_evolution_proposal(req: ProposalCreateRequest) -> dict[str, Any
         patch=req.patch,
         title=req.title,
         diagnosis_md=req.diagnosis_md,
-        trigger_source="manual",
+        trigger_source="assistant" if assistant_job.get() else "manual",
         risk_level=req.risk_level,
         allow_large_step=req.allow_large_step,
     )
@@ -181,7 +236,11 @@ async def decide_evolution_proposal(
     )
 
 
-@router.get("/proposals/{proposal_id}/shadow-logs", response_model=responses.ListProposalShadowLogsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/proposals/{proposal_id}/shadow-logs",
+    response_model=responses.ListProposalShadowLogsResponse,
+    response_model_exclude_unset=True,
+)
 async def list_proposal_shadow_logs(
     proposal_id: str,
     limit: int = Query(120, ge=10, le=300),
@@ -234,7 +293,11 @@ async def list_proposal_shadow_logs(
     }
 
 
-@router.get("/versions", response_model=responses.ListPolicyVersionsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/versions",
+    response_model=responses.ListPolicyVersionsResponse,
+    response_model_exclude_unset=True,
+)
 async def list_policy_versions(
     domain: str | None = Query(None),
     regime: str | None = Query(None),
@@ -247,7 +310,12 @@ async def list_policy_versions(
     return {"count": len(items), "items": items}
 
 
-@router.get("/audit", response_model=responses.ListEvolutionAuditResponse, response_model_exclude_unset=True)
+@router.query(
+    "/audit",
+    columns=POLICY_COLUMNS,
+    response_model=responses.ListEvolutionAuditResponse,
+    response_model_exclude_unset=True,
+)
 async def list_evolution_audit(limit: int = Query(50, ge=1, le=150), page: int = Query(1, ge=1)) -> dict[str, Any]:
     """查询自进化系统全链路审计日志。"""
     c = get_container()
@@ -257,19 +325,23 @@ async def list_evolution_audit(limit: int = Query(50, ge=1, le=150), page: int =
 
 @router.put("/governance", response_model=responses.UpdateGovernanceSettingsResponse, response_model_exclude_unset=True)
 async def update_governance_settings(req: GovernanceUpdateRequest) -> dict[str, Any]:
-    """切换全局自治等级（Lv1 仅建议 / Lv2 护栏半自动 / Lv3 边界全自动）与 Token 预算。"""
+    """更新自治等级、当前周期、Token 预算或自适应参数。"""
     c = get_container()
     res = await c.policy_registry.set_governance_settings(
         autonomy_level=req.autonomy_level,
         daily_token_budget=req.daily_token_budget,
         current_regime=req.current_regime,
+        adaptation=req.adaptation,
     )
+    if req.adaptation or req.current_regime is not None or req.autonomy_level is not None:
+        await CacheKeys.invalidate_policy_domains(c.cache)
     await c.evolution_engine._log_audit(
         actor="user",
         action_type="governance_updated",
         domain="ALL",
         regime=res["current_regime"],
-        summary=f"更新自进化治理设置：自治等级={res['autonomy_level']} · Token预算={res['daily_token_budget']}",
+        summary=(f"更新自进化治理设置：自治等级={res['autonomy_level']} · Token预算={res['daily_token_budget']}"
+                 + (f" · 调整 {len(req.adaptation)} 项自适应参数" if req.adaptation else "")),
         metadata=res,
     )
     return res
@@ -282,7 +354,12 @@ async def trigger_fast_adaptation_cycle() -> dict[str, Any]:
     return await c.evolution_engine.run_fast_adaptation_cycle(actor="user_manual")
 
 
-@router.get("/decisions", response_model=responses.ListDecisionSignalsReplayResponse, response_model_exclude_unset=True)
+@router.query(
+    "/decisions",
+    columns=POLICY_COLUMNS,
+    response_model=responses.ListDecisionSignalsReplayResponse,
+    response_model_exclude_unset=True,
+)
 async def list_decision_signals_replay(
     trade_date: str | None = Query(None, description="可选：限定单一复盘交易日 YYYY-MM-DD"),
     days: int = Query(21, ge=5, le=120),
@@ -305,7 +382,13 @@ async def list_decision_signals_replay(
     )
 
 
-@router.post("/decisions/sync", response_model=responses.SyncAndBackfillDecisionsResponse, response_model_exclude_unset=True)
+@router.job(
+    "/decisions/sync",
+    columns=POLICY_COLUMNS,
+    invalidates=["evolution-decisions-replay", "evolution-timing-gate-compact"],
+    response_model=responses.SyncAndBackfillDecisionsResponse,
+    response_model_exclude_unset=True,
+)
 async def sync_and_backfill_decisions(req: DecisionSyncRequest) -> dict[str, Any]:
     """手动同步全站推荐买卖点并从 DuckDB 日线回填走势路径与 7 类深度错因。"""
     c = get_container()
@@ -314,11 +397,18 @@ async def sync_and_backfill_decisions(req: DecisionSyncRequest) -> dict[str, Any
     return {**res, "timing_gate": gate}
 
 
-@router.get("/timing-gate", response_model=responses.GetEvolutionTimingGateResponse, response_model_exclude_unset=True)
-async def get_evolution_timing_gate(days: int = Query(30, ge=7, le=120)) -> dict[str, Any]:
+@router.query(
+    "/timing-gate",
+    columns=POLICY_COLUMNS,
+    response_model=responses.GetEvolutionTimingGateResponse,
+    response_model_exclude_unset=True,
+)
+async def get_evolution_timing_gate(days: int | None = Query(None, ge=7, le=120)) -> dict[str, Any]:
     """获取五维进化必要度、反滞后性评估与主导错因靶向诊断。"""
     c = get_container()
-    return await c.postmortem_engine.evaluate_evolution_timing_gate(days=days, auto_sync=True)
+    return await c.postmortem_engine.evaluate_evolution_timing_gate(
+        days=days or c.policy_registry.adaptation.lookback_days, auto_sync=True
+    )
 
 
 @router.post("/cycles/slow", response_model=responses.TriggerSlowEvolutionCycleResponse, response_model_exclude_unset=True)
@@ -330,7 +420,12 @@ async def trigger_slow_evolution_cycle(req: SlowCycleRequest) -> dict[str, Any]:
     )
 
 
-@router.get("/lhb/profiles", response_model=responses.ListLhbSeatDynamicsProfilesResponse, response_model_exclude_unset=True)
+@router.query(
+    "/lhb/profiles",
+    columns=POLICY_COLUMNS,
+    response_model=responses.ListLhbSeatDynamicsProfilesResponse,
+    response_model_exclude_unset=True,
+)
 async def list_lhb_seat_dynamics_profiles(
     regime: str = Query("ALL"),
     only_drifted: bool = Query(False),
@@ -345,14 +440,24 @@ async def list_lhb_seat_dynamics_profiles(
     return {"count": len(items), "regime": regime, "items": items}
 
 
-@router.get("/synergy-report", response_model=responses.GetEvolutionSynergyReportResponse, response_model_exclude_unset=True)
-async def get_evolution_synergy_report(days: int = Query(45, ge=7, le=180)) -> dict[str, Any]:
+@router.query(
+    "/synergy-report",
+    columns=POLICY_COLUMNS,
+    response_model=responses.GetEvolutionSynergyReportResponse,
+    response_model_exclude_unset=True,
+)
+async def get_evolution_synergy_report(days: int | None = Query(None, ge=7, le=180)) -> dict[str, Any]:
     """获取 AEE v5.0 全站多模块协同观测报告（交割单行为/因子IC/席位漂移/AI辩论/催化降噪）及复合进化假设。"""
     c = get_container()
-    return await c.evolution_engine.get_cross_module_synergy_report(days=days)
+    return await c.evolution_engine.get_cross_module_synergy_report(days=days or c.policy_registry.adaptation.lookback_days)
 
 
-@router.get("/lhb/branch", response_model=responses.GetLhbBranchDeepProfileResponse, response_model_exclude_unset=True)
+@router.query(
+    "/lhb/branch",
+    columns=POLICY_COLUMNS,
+    response_model=responses.GetLhbBranchDeepProfileResponse,
+    response_model_exclude_unset=True,
+)
 async def get_lhb_branch_deep_profile(
     branch_name: str = Query(..., min_length=1),
     limit: int = Query(30, ge=5, le=80),
@@ -362,7 +467,12 @@ async def get_lhb_branch_deep_profile(
     return await c.lhb_dynamics_engine.get_branch_deep_profile(branch_name, limit=limit)
 
 
-@router.get("/lhb/forecast/{symbol}", response_model=responses.GetStockLhbForecastResponse, response_model_exclude_unset=True)
+@router.query(
+    "/lhb/forecast/{symbol}",
+    columns=POLICY_COLUMNS,
+    response_model=responses.GetStockLhbForecastResponse,
+    response_model_exclude_unset=True,
+)
 async def get_stock_lhb_forecast(
     symbol: str,
     trade_date: str | None = Query(None),
@@ -375,18 +485,29 @@ async def get_stock_lhb_forecast(
     )
 
 
-@router.get("/lhb/radar", response_model=responses.GetLhbDriftRadarResponse, response_model_exclude_unset=True)
+@router.query(
+    "/lhb/radar",
+    columns=POLICY_COLUMNS,
+    response_model=responses.GetLhbDriftRadarResponse,
+    response_model_exclude_unset=True,
+)
 async def get_lhb_drift_radar(limit: int = Query(20, ge=1, le=50)) -> dict[str, Any]:
     """获取全市场席位风格漂移告警、新晋高胜率黑马席位与协同/毒药图谱高亮。"""
     c = get_container()
     return await c.lhb_dynamics_engine.get_drift_and_darkhorse_alerts(limit=limit)
 
 
-@router.post("/lhb/sync-rebuild", response_model=responses.SyncAndRebuildLhbDynamicsResponse, response_model_exclude_unset=True)
+@router.job(
+    "/lhb/sync-rebuild",
+    columns=POLICY_COLUMNS,
+    invalidates=["evolution-lhb-profiles", "evolution-lhb-branch", "evolution-overview"],
+    response_model=responses.SyncAndRebuildLhbDynamicsResponse,
+    response_model_exclude_unset=True,
+)
 async def sync_and_rebuild_lhb_dynamics(req: LhbSyncRebuildRequest) -> dict[str, Any]:
     """一键同步全市场龙虎榜明细（可选额外水合近 N 个交易日）并重算五态概率与协同图谱。"""
     c = get_container()
-    sync_res = await c.lhb_dynamics_engine.sync_daily_lhb_full(req.trade_date)
+    sync_res = await c.lhb_dynamics_engine.sync_daily_lhb_full(req.trade_date.isoformat() if req.trade_date else None)
     hyd_res = None
     if req.hydrate_history_days > 0:
         hyd_res = await c.lhb_dynamics_engine.hydrate_history_batch(

@@ -160,6 +160,30 @@ def test_compute_monthly_yoy_exact() -> None:
     assert res == [("2026-01-01", 3.0), ("2026-02-01", 2.0)]
 
 
+async def test_readonly_fed_path_matches_synced_path_without_persisting(macro_container: AppContainer):
+    from app.operations.scope import observing
+
+    c = macro_container
+    # 仅有 3M 序列不足以自举。为三期快照提供完整的短端曲线。
+    rows = _build_seed_rows()
+    for offset in (0, 7, 30):
+        day = (date(2026, 12, 18) - timedelta(days=offset)).isoformat()
+        for code, value in (("US_1M", 4.2), ("US_2M", 4.1), ("US_6M", 4.0), ("US_EFFR", 4.3)):
+            rows.append(make_series_row(code, day, value, release_date=day, source="test"))
+    c.lake.upsert_global_macro_series(rows)
+    assert not c.lake.get_global_rate_path_snapshots()["latest"]
+    token = observing.set(True)
+    try:
+        view = await c.global_macro_engine.get_overview(include_live_anchors=False)
+        assert view["rates"]["fedwatch"]["available"]
+        assert not c.lake.get_global_rate_path_snapshots()["latest"]
+    finally:
+        observing.reset(token)
+    persisted = await c.global_macro_engine.get_overview(include_live_anchors=False)
+    assert c.lake.get_global_rate_path_snapshots()["latest"]
+    assert persisted["rates"]["fedwatch"] == view["rates"]["fedwatch"]
+
+
 async def test_lake_global_macro_crud_and_overview_models(macro_container: AppContainer) -> None:
     c = macro_container
     written = c.lake.upsert_global_macro_series(_build_seed_rows())
@@ -276,17 +300,17 @@ async def test_api_network_config_ic_debate_and_mcp_tools(macro_container: AppCo
 
     app = create_app()
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
         # 1. GET /overview & /series & /catalog
         r_ov = await client.get("/api/v1/global-macro/overview")
         assert r_ov.status_code == 200
         assert r_ov.json()["banner"]["cycle_quadrant"] == "goldilocks"
 
-        r_ser = await client.get("/api/v1/global-macro/series/US_10Y?limit=10")
+        r_ser = await client.post("/api/v1/operations/macro_history", json={"series_id": "US_10Y", "limit": 10})
         assert r_ser.status_code == 200
         assert len(r_ser.json()["points"]) == 10
 
-        r_cat = await client.get("/api/v1/global-macro/catalog")
+        r_cat = await client.post("/api/v1/operations/macro_catalog", json={})
         assert r_cat.status_code == 200
         assert r_cat.json()["count"] >= 40
 
@@ -358,19 +382,11 @@ async def test_api_network_config_ic_debate_and_mcp_tools(macro_container: AppCo
         }
         assert any(e.get("type") == "done" and e.get("verdict") for e in events)
 
-    # 4. 验证 6 个统一全球宏观工具已注册至 ToolRegistry 并可被 Copilot / MCP 直接调用
-    for tool_name in (
-        "get_global_macro_regime",
-        "get_global_liquidity_pulse",
-        "get_central_bank_rates_and_curves",
-        "get_global_macro_equity_playbook",
-        "get_global_capital_flows_cot",
-        "get_global_macro_calendar",
-    ):
-        assert c.tool_registry.get_definition(tool_name) is not None
+    for tool_name in ("macro_catalog", "global_macro_calendar", "global_macro_cot"):
         res = await c.tool_registry.execute(tool_name, {})
-        assert res.ok is True
-        assert res.data
+        assert res.ok and res.data
+    assert "macro_history" in {t["name"] for t in c.mcp_server.list_tools()}
+    assert (await c.mcp_server.call_tool("macro_history", {"series_id": "US_10Y", "limit": 10}))["sample_count"] == 10
 
 
 def test_fedwatch_zq_calendar_stripping_exact() -> None:
@@ -553,7 +569,7 @@ async def test_phase2_cot_fedwatch_open_rai_oecd_imf_and_alerts(
 
     # 校验新增 REST 钻取接口 /cot、/cot/{market_code} 与 /fedwatch
     app = create_app()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
         r_cot = await client.get("/api/v1/global-macro/cot")
         assert r_cot.status_code == 200
         assert len(r_cot.json()["items"]) == 2
@@ -580,7 +596,7 @@ async def test_phase3_ic_archive_plugin_and_etf_macro_resonance(
 
     # 1. 验证 AI 投委会流式辩论自动归档及列表/详情/删除接口闭环
     app = create_app()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
         r_sse = await client.post(
             "/api/v1/global-macro/ic-debate/stream",
             json={"focus_question": "Phase 3 归档校验议题", "use_llm": False},
@@ -768,7 +784,7 @@ async def test_audit_regressions_cot_dollar_smile_auth_and_global_alerts(
 
     # 4. /api/v1/global-macro/ic-debate 受 external_api_key 鉴权保护，且详情返回 created_at
     app = create_app()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
         r_sse = await client.post(
             "/api/v1/global-macro/ic-debate/stream",
             json={"focus_question": "鉴权与时间字段校验", "use_llm": False},
@@ -784,10 +800,13 @@ async def test_audit_regressions_cot_dollar_smile_auth_and_global_alerts(
         assert r_det.status_code == 200
         assert r_det.json().get("created_at")
 
-        # 启用 external_api_key 后重建 app 验证 401 与 200
+        # 个人投委会报告要求独立的交互授权。
         import app.main as main_mod
 
-        auth_settings = c.settings.model_copy(update={"external_api_key": "release-test-secret"})
+        auth_settings = c.settings.model_copy(update={
+            "external_api_key": "release-test-secret", "ui_key": "test-interactive",
+        })
+        monkeypatch.setattr("app.operations.actions.get_settings", lambda: auth_settings)
         monkeypatch.setattr(main_mod, "get_settings", lambda: auth_settings)
         auth_app = create_app()
         async with AsyncClient(transport=ASGITransport(app=auth_app), base_url="http://test") as auth_client:
@@ -797,7 +816,15 @@ async def test_audit_regressions_cot_dollar_smile_auth_and_global_alerts(
                 "/api/v1/global-macro/ic-debate/reports",
                 headers={"X-API-Key": "release-test-secret"},
             )
-            assert r_auth.status_code == 200
+            assert r_auth.status_code == 403
+            interactive = await auth_client.get(
+                "/api/v1/global-macro/ic-debate/reports",
+                headers={
+                    "X-API-Key": "release-test-secret", "Origin": "http://test",
+                    "X-AP-UI-Key": "test-interactive", "X-AP-Session": "a" * 48,
+                },
+            )
+            assert interactive.status_code == 200
 
     # 5. GlobalMacroHttpPool 独立 loop_id 与 explicit 清空不再回退 .env
     import app.core.http as http_mod

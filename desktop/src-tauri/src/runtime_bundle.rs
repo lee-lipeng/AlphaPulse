@@ -3,7 +3,7 @@
 //! 设计要点：
 //! - 使用已锁定在 Cargo.lock 中的 `flate2` + `sha2`，零新增外部传递依赖；
 //! - 内置支持 PAX 扩展头（长路径 / UTF-8）与 GNU LongName 的安全 tar 解包器，严格拦截路径穿越；
-//! - 首次启动按归档 SHA-256 指纹原子解压至用户可写目录（`%LOCALAPPDATA%\AlphaPulse\rt\<sha12>`），
+//! - 首次启动按归档 SHA-256 指纹原子解压至用户可写目录（`%LOCALAPPDATA%\AlphaPulse-v1\rt\<sha12>`），
 //!   后续启动零解压开销直接命中缓存，并自动清理旧版本残留运行时目录；
 //! - 彻底使用实体 `python.exe`（零 uv trampoline / 零 NTFS 目录联接），完全免疫 MSI 的 RedirectionTrust 策略。
 
@@ -64,30 +64,36 @@ fn manifest_search_dirs(resource_dir: Option<&Path>) -> Vec<PathBuf> {
     search_dirs
 }
 
-/// 读取安装包资源目录中的内置运行时清单（即使归档已被安装器预解压并清理后仍可校验版本指纹）。
-pub fn locate_bundled_manifest(
+/// 安装后可清理归档，但必须保留与宿主版本一致的清单来验证预解压目录。
+fn parse_manifest(raw: &str) -> Option<BundledRuntimeManifest> {
+    let manifest: BundledRuntimeManifest = serde_json::from_str(raw).ok()?;
+    if manifest.schema_version != 1
+        || manifest.app_version != env!("CARGO_PKG_VERSION")
+        || manifest.sha256.len() != 64
+        || !manifest.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    for path in [&manifest.archive, &manifest.python_relpath] {
+        if path.trim().is_empty()
+            || path.contains([':', '\0'])
+            || sanitize_relative_path(path).ok()?.as_os_str().is_empty()
+        {
+            return None;
+        }
+    }
+    Some(manifest)
+}
+
+fn locate_bundled_manifest(
     resource_dir: Option<&Path>,
 ) -> Option<(PathBuf, BundledRuntimeManifest)> {
-    for dir in manifest_search_dirs(resource_dir) {
-        let manifest_path = dir.join(MANIFEST_FILENAME);
-        if !manifest_path.is_file() {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(manifest) = serde_json::from_str::<BundledRuntimeManifest>(&raw) else {
-            continue;
-        };
-        if manifest.schema_version != 1
-            || manifest.sha256.len() < 12
-            || manifest.python_relpath.trim().is_empty()
-        {
-            continue;
-        }
-        return Some((dir, manifest));
-    }
-    None
+    manifest_search_dirs(resource_dir)
+        .into_iter()
+        .find_map(|dir| {
+            let raw = fs::read_to_string(dir.join(MANIFEST_FILENAME)).ok()?;
+            Some((dir, parse_manifest(&raw)?))
+        })
 }
 
 /// 返回安装目录同级的默认预解压运行时路径（`<exe_dir>/runtime`）。
@@ -101,13 +107,7 @@ pub fn default_preinstalled_runtime_dir() -> io::Result<PathBuf> {
 
 /// 查找由安装器在安装阶段预解压好的同级内置运行时（`<exe_dir>/runtime`，0 毫秒直启）。
 pub fn locate_preinstalled_runtime(resource_dir: Option<&Path>) -> Option<PreparedBundledRuntime> {
-    let manifest_opt = locate_bundled_manifest(resource_dir).map(|(_, m)| m);
-    let default_py = if cfg!(target_os = "windows") {
-        "python.exe"
-    } else {
-        "bin/python3"
-    };
-
+    let (_, manifest) = locate_bundled_manifest(resource_dir)?;
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = default_preinstalled_runtime_dir() {
         candidate_dirs.push(dir);
@@ -119,90 +119,30 @@ pub fn locate_preinstalled_runtime(resource_dir: Option<&Path>) -> Option<Prepar
         }
     }
 
-    for runtime_dir in candidate_dirs {
-        let marker_path = runtime_dir.join(READY_MARKER_FILENAME);
-        let Ok(marker_raw) = fs::read_to_string(&marker_path) else {
-            continue;
-        };
-        let marker = marker_raw.trim();
-        if marker.len() < 12 {
-            continue;
-        }
-
-        if let Some(manifest) = &manifest_opt {
-            if !marker.eq_ignore_ascii_case(manifest.sha256.trim()) {
-                // 清单指纹与预解压目录不一致（如升级覆盖未完成），回退至归档重新解压
-                continue;
-            }
-            let python_exe = runtime_dir.join(&manifest.python_relpath);
-            if python_exe.is_file() {
-                return Some(PreparedBundledRuntime {
-                    python_exe,
-                    runtime_dir,
-                    version: manifest.app_version.clone(),
-                    extracted_now: false,
-                });
-            }
-        } else {
-            let python_exe = runtime_dir.join(default_py);
-            if python_exe.is_file() {
-                return Some(PreparedBundledRuntime {
-                    python_exe,
-                    runtime_dir,
-                    version: env!("CARGO_PKG_VERSION").to_string(),
-                    extracted_now: false,
-                });
-            }
-        }
-    }
-    None
+    candidate_dirs.into_iter().find_map(|runtime_dir| {
+        let python_exe = check_ready_runtime(&runtime_dir, &manifest)?;
+        Some(PreparedBundledRuntime {
+            python_exe,
+            runtime_dir,
+            version: manifest.app_version.clone(),
+            extracted_now: false,
+        })
+    })
 }
 
-/// 查找安装包资源目录中的内置后端运行时清单与归档文件。
+/// 查找与宿主配套的内置后端归档。
 pub fn locate_bundled_runtime(resource_dir: Option<&Path>) -> Option<BundledRuntimeLocator> {
-    for dir in manifest_search_dirs(resource_dir) {
-        let manifest_path = dir.join(MANIFEST_FILENAME);
-        if !manifest_path.is_file() {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(manifest) = serde_json::from_str::<BundledRuntimeManifest>(&raw) else {
-            continue;
-        };
-        if manifest.schema_version != 1
-            || manifest.sha256.len() < 12
-            || manifest.python_relpath.trim().is_empty()
-        {
-            continue;
-        }
-        let archive_path = dir.join(&manifest.archive);
-        if archive_path.is_file() {
-            return Some(BundledRuntimeLocator {
-                manifest,
-                archive_path,
-            });
-        }
-    }
-    None
+    let (dir, manifest) = locate_bundled_manifest(resource_dir)?;
+    let archive_path = dir.join(&manifest.archive);
+    archive_path.is_file().then_some(BundledRuntimeLocator {
+        manifest,
+        archive_path,
+    })
 }
 
 /// 计算用户可写的运行时缓存根目录（短路径，规避 Program Files 只读与 Windows MAX_PATH）。
 pub fn runtime_cache_root() -> io::Result<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            let p = PathBuf::from(local_app_data);
-            if !p.as_os_str().is_empty() {
-                return Ok(p.join("AlphaPulse").join("rt"));
-            }
-        }
-    }
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法解析用户主目录"))?;
-    Ok(PathBuf::from(home).join(".alphapulse").join("rt"))
+    Ok(crate::desktop_cache_root()?.join("rt"))
 }
 
 fn fingerprint_dir_name(sha256: &str) -> String {
@@ -326,7 +266,7 @@ fn cleanup_stale_runtimes(rt_root: &Path, active_dir_name: &str) {
     }
 }
 
-/// 当运行态已直接使用安装目录同级的预解压运行时，静默回收早期遗留在 `%LOCALAPPDATA%\AlphaPulse\rt` 的旧兜底缓存。
+/// 当运行态已直接使用安装目录同级的预解压运行时，静默回收早期遗留在 `%LOCALAPPDATA%\AlphaPulse-v1\rt` 的旧兜底缓存。
 pub fn cleanup_legacy_user_cache_if_unused() {
     if let Ok(rt_root) = runtime_cache_root() {
         if rt_root.is_dir() {
@@ -873,6 +813,32 @@ mod tests {
     }
 
     #[test]
+    fn manifest_requires_matching_host_digest_and_local_paths() {
+        let valid = serde_json::json!({
+            "schema_version": 1,
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "archive": "runtime.tar.gz",
+            "python_relpath": "bin/python3",
+            "sha256": "a".repeat(64)
+        });
+        assert!(parse_manifest(&valid.to_string()).is_some());
+        for (key, value) in [
+            ("schema_version", serde_json::json!(2)),
+            ("app_version", serde_json::json!("0.0.0")),
+            ("sha256", serde_json::json!("abc123456789")),
+            ("sha256", serde_json::json!("z".repeat(64))),
+            ("archive", serde_json::json!("../another.tar.gz")),
+            ("python_relpath", serde_json::json!(".")),
+            ("python_relpath", serde_json::json!(r"C:\other\python.exe")),
+            ("python_relpath", serde_json::json!(r"..\python.exe")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            assert!(parse_manifest(&invalid.to_string()).is_none(), "{key}");
+        }
+    }
+
+    #[test]
     fn extract_ustar_and_pax_long_utf8_paths() {
         let mut tar = Vec::new();
         append_tar_entry(&mut tar, "python.exe", b"stub-python", b'0');
@@ -1029,7 +995,10 @@ mod tests {
         assert_eq!(fs::read(target_dir.join("python.exe")).unwrap(), b"py-v2");
 
         let old_dir = base.join(format!("runtime.old.{}", std::process::id()));
-        assert!(old_dir.is_dir(), "defer_old_cleanup=true 时应暂留 runtime.old.<pid>");
+        assert!(
+            old_dir.is_dir(),
+            "defer_old_cleanup=true 时应暂留 runtime.old.<pid>"
+        );
         let stale_tmp = base.join("runtime.tmp.99999");
         fs::create_dir_all(&stale_tmp).unwrap();
 
@@ -1051,8 +1020,7 @@ mod tests {
         let res_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources");
         let manifest_path = res_dir.join(MANIFEST_FILENAME);
         let raw = fs::read_to_string(&manifest_path).expect("读取真实 manifest 失败");
-        let manifest: BundledRuntimeManifest =
-            serde_json::from_str(&raw).expect("解析真实 manifest 失败");
+        let manifest = parse_manifest(&raw).expect("真实清单与桌面版本或归档约定不符");
         let archive_path = res_dir.join(&manifest.archive);
         let custom_out = std::env::var_os("ALPHAPULSE_TEST_EXTRACT_OUT").map(PathBuf::from);
         let out_dir = custom_out.clone().unwrap_or_else(|| {

@@ -474,6 +474,7 @@ export interface GlobalMacroOverviewResponse {
 }
 
 export interface GlobalMacroSyncResponse {
+  unavailable_sources: string[];
   ok: boolean;
   scope: string;
   synced_at: string;

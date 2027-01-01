@@ -103,7 +103,7 @@ class PromptRegistry:
 
     @classmethod
     def build_chief_verdict_prompt(cls, *, role_weights: dict[str, float], policy_injection: str = "") -> str:
-        weight_line = " · ".join(f"{k}={v:.0%}" for k, v in role_weights.items())
+        weight_line = " · ".join(f"{k}={v:.2%}" for k, v in role_weights.items())
         return (
             "你是 AlphaPulse 【首席策略风控官】。\n"
             f"请综合所有分析师报告、多空双轮交叉辩论（含反驳），按专家权重（{weight_line}）"
@@ -115,210 +115,6 @@ class PromptRegistry:
             f"{cls.ANTI_HALLUCINATION_RULE}\n"
             f"结尾必须附带：{UNIFIED_DISCLAIMER}"
         )
-
-
-class DynamicToolRouter:
-    """动态工具路由器：按页面映射 + 用户意图关键词精准裁剪每轮注入 LLM 的工具子集（Top 15）。"""
-
-    # 始终保留的高频基础工具（检索标的、页面快照、个股基础分析）
-    ALWAYS_ON_TOOLS: tuple[str, ...] = (
-        "search_securities",
-        "get_page_snapshot",
-        "get_spot_quote",
-        "get_stock_kline_analysis",
-        "get_stock_trade_plan",
-    )
-
-    # 意图关键词 -> 工具集合路由表
-    INTENT_ROUTING_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
-        (
-            ("龙虎榜", "席位", "游资", "砸盘", "格局", "拉萨", "马甲", "毒药", "营业部"),
-            (
-                "get_stock_lhb_game_forecast",
-                "get_seat_behavior_profile",
-                "get_lhb_seat_drift_alerts",
-                "get_post_market_sentiment_replay",
-                "propose_lhb_seat_label_evolution",
-            ),
-        ),
-        (
-            ("进化", "回滚", "调参", "策略参数", "提案", "影子", "赛马", "复盘归因", "滞后", "门控", "周期"),
-            (
-                "get_market_cycle_regime_diagnosis",
-                "get_decision_postmortem_and_timing_gate",
-                "get_evolution_health_and_policies",
-                "simulate_policy_evolution",
-                "propose_policy_evolution",
-                "rollback_policy_version",
-            ),
-        ),
-        (
-            ("宏观", "美联储", "流动性", "美债", "利率", "美元", "人民币", "衰退", "黑天鹅", "cot", "黄金", "原油"),
-            (
-                "get_global_macro_regime",
-                "get_global_liquidity_pulse",
-                "get_central_bank_rates_and_curves",
-                "get_global_macro_equity_playbook",
-                "get_global_capital_flows_cot",
-                "get_global_macro_calendar",
-                "get_macro_timing",
-            ),
-        ),
-        (
-            ("期权", "期指", "中金所", "基差", "pcr", "qvix", "gex", "痛点", "中信", "对冲"),
-            (
-                "get_options_market_overview",
-                "get_cffex_institution_positions",
-                "get_stock_options_fusion",
-            ),
-        ),
-        (
-            ("etf", "国家队", "汇金", "护盘", "宽基", "份额", "可转债", "轮动"),
-            (
-                "get_national_etf_flow",
-                "get_etf_momentum_rotation",
-                "get_convertible_bond_radar",
-            ),
-        ),
-        (
-            ("持仓", "仓位", "自选", "动态分组", "动态自选", "策略自选", "订阅策略", "预警", "止损", "做t", "作战计划", "交易计划", "采纳", "拉黑", "黑名单", "覆写", "日志", "错题", "复盘笔记", "盈亏日历", "加入自选", "添加自选", "帮我记", "帮我加"),
-            (
-                "get_portfolio_overview",
-                "get_watchlist",
-                "subscribe_dynamic_watchlist_group",
-                "calculate_position_size",
-                "run_pre_trade_checklist",
-                "propose_workbench_action",
-                "propose_short_term_action",
-                "get_monthly_review_calendar",
-                "recall_trading_lessons",
-            ),
-        ),
-        (
-            ("选股", "因子", "回测", "回撤", "ic", "策略", "策略库", "自定义策略", "添加策略", "保存策略", "删除策略", "动态分组", "动态自选", "扫描", "筛选", "dsl", "自然语言", "热力图", "过拟合", "walk", "多因子", "稳健性"),
-            (
-                "list_screener_strategies",
-                "compile_natural_language_strategy",
-                "save_custom_strategy",
-                "subscribe_dynamic_watchlist_group",
-                "delete_custom_strategy",
-                "run_strategy_screener",
-                "run_multifactor_screener",
-                "run_strategy_backtest",
-                "run_strategy_robustness_check",
-                "evaluate_factor_ic",
-                "get_alt_alpha_factors",
-                "propose_workbench_action",
-            ),
-        ),
-        (
-            ("相似", "历史形态", "历史走势", "题材龙头", "身位", "中军", "同题材", "比价"),
-            (
-                "match_stock_history_rhymes",
-                "get_theme_leader_matrix",
-            ),
-        ),
-        (
-            ("连板", "涨停", "炸板", "情绪", "竞价", "联动", "板块", "主线", "题材", "诱多", "资金", "异动"),
-            (
-                "get_sentiment_cycle",
-                "get_intraday_strategies",
-                "get_intraday_sector_radar",
-                "get_sector_linkage_compare",
-                "get_auction_radar",
-                "get_anomaly_and_capital",
-            ),
-        ),
-        (
-            ("消息", "新闻", "公告", "排雷", "财报", "基本面", "估值", "pe", "pb"),
-            (
-                "get_news_catalyst",
-                "get_stock_fundamentals_and_risk",
-                "get_stock_hologram",
-            ),
-        ),
-    )
-
-    @classmethod
-    def select_openai_tools(
-        cls,
-        registry: Any,
-        *,
-        page_id: str,
-        question: str,
-        focus_symbol: str = "",
-        max_tools: int = 15,
-    ) -> list[dict[str, Any]]:
-        """根据当前页面 + 用户问题意图精选高相关工具 OpenAI Schema 列表（大幅削减 Token 开销）。"""
-        all_tools = registry.to_openai_tools()
-        if len(all_tools) <= max_tools:
-            return all_tools
-
-        by_name: dict[str, dict[str, Any]] = {}
-        for t in all_tools:
-            fn = t.get("function") or {}
-            name = str(fn.get("name") or "")
-            if name:
-                by_name[name] = t
-
-        chosen_names: list[str] = []
-        seen: set[str] = set()
-
-        def _add(name: str) -> None:
-            if name in by_name and name not in seen and len(chosen_names) < max_tools:
-                seen.add(name)
-                chosen_names.append(name)
-
-        # 1. 始终保留的核心基础工具
-        for n in cls.ALWAYS_ON_TOOLS:
-            _add(n)
-
-        # 2. 意图关键词精准匹配
-        q_low = (question or "").lower()
-        for keywords, tool_names in cls.INTENT_ROUTING_RULES:
-            if any(kw in q_low for kw in keywords):
-                for n in tool_names:
-                    _add(n)
-
-        # 3. 当前页面的权威工具集
-        from app.tools.registry import PAGE_TOOL_MAPPING
-
-        page_meta = PAGE_TOOL_MAPPING.get(page_id) or {}
-        for n in page_meta.get("tools") or ():
-            _add(str(n))
-
-        # 4. 若问题携带焦点证券且尚未满额，补齐个股深度工具
-        if focus_symbol:
-            for n in (
-                "get_stock_fundamentals_and_risk",
-                "get_stock_intraday_detail",
-                "analyze_left_right",
-                "get_stock_hologram",
-                "run_pre_trade_checklist",
-            ):
-                _add(n)
-
-        # 无直接相关证据时只补齐到十二项，额外名额留给页面与明确意图。
-        for n in (
-            "get_market_overview",
-            "get_deep_market_insight",
-            "get_cross_layer_resonance",
-            "get_sentiment_cycle",
-            "get_intraday_strategies",
-            "get_anomaly_and_capital",
-            "get_auction_radar",
-            "get_macro_timing",
-            "get_national_etf_flow",
-            "get_news_catalyst",
-            "get_watchlist",
-            "get_portfolio_overview",
-            "get_daily_review",
-        ):
-            if len(chosen_names) >= 12:
-                break
-            _add(n)
-
-        return [by_name[n] for n in chosen_names]
 
 
 class DeterministicFactCritic:
@@ -387,6 +183,9 @@ class AgentRuntime:
 
     @property
     def daily_tokens_used(self) -> int:
+        # 网关在新一天首次请求前可能还保留昨天的原始计数。
+        if hasattr(self.gateway, "get_usage_stats"):
+            return int(self.gateway.get_usage_stats()["tokens_used"])
         return int(getattr(self.gateway, "_daily_tokens_used", 0) or 0)
 
     @asynccontextmanager
@@ -421,14 +220,14 @@ class AgentRuntime:
 
     async def _stream(self, name: str, iterator: AsyncIterator[Any], tier: str) -> AsyncIterator[Any]:
         # 每次等上游下一项单独计时，不将客户端消费耗时算作模型超时；
-        # Copilot 多轮工具结果汇总后首包 TTFT 可能长于逐 token 间隔，为首包提供更宽裕等待窗口。
+        # 工具汇总、诊股和复盘的大段上下文会增加首包等待时间，保留显式配置的短超时。
         first_chunk = True
         async with self.node(name, "stream"), aclosing(iterator):
             while True:
                 base_timeout = self.timeout(tier)
                 wait_sec = (
                     max(base_timeout, 75.0)
-                    if (name == "copilot" and first_chunk and base_timeout >= 10.0)
+                    if (name in {"copilot", "diagnosis"} and first_chunk and base_timeout >= 10.0)
                     else base_timeout
                 )
                 try:

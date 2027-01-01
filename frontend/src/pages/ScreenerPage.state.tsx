@@ -35,6 +35,10 @@ interface NlCompiledMeta {
 
 const NL_EXAMPLES = [
   {
+    label: "布林顶底 2.0",
+    prompt: "筛选沪深主板触发布林顶底2.0 B点的股票",
+  },
+  {
     label: "欧奈尔 RPS+口袋支点",
     prompt: "筛选RPS20大于80且触发口袋支点、站上20日线的强势领涨股",
   },
@@ -153,7 +157,19 @@ export function useScreenerPageState() {
     [catalog?.strategies, activeId]
   );
   const currentScreenTarget = () =>
-    activeStrategy && !activeStrategy.dsl ? { strategy_id: activeId } : { dsl };
+    activeStrategy?.source === "plugin" ? { strategy_id: activeId } : { dsl };
+
+  // 切换策略或编辑条件后，旧请求不得覆盖草稿，也不能把旧胜率保存到新规则。
+  const invalidateScreen = () => {
+    scanAbortRef.current?.abort();
+    setRunning(false);
+    setResult(null);
+    setSelectedSyms(new Set());
+  };
+  const editDraft = () => {
+    invalidateScreen();
+    setActiveId("adhoc_dsl");
+  };
 
   const executeScreen = async (opts: {
     strategy_id?: string;
@@ -222,12 +238,11 @@ export function useScreenerPageState() {
         return;
       }
       handledUrlKeyRef.current = key;
+      invalidateScreen();
       setActiveId(found.strategy_id);
       if (found.dsl) setDsl(found.dsl);
       setNlMeta(null);
-      if (urlTab === "backtest") {
-        setResult((cur) => (cur && cur.strategy_id !== found.strategy_id ? null : cur));
-      } else {
+      if (urlTab !== "backtest") {
         void executeScreen({ strategy_id: found.strategy_id });
       }
     } else {
@@ -376,21 +391,29 @@ export function useScreenerPageState() {
   };
 
   const handleSelectStrategy = (s: StrategyDefinition, opts?: { openBacktest?: boolean }) => {
+    invalidateScreen();
     setActiveId(s.strategy_id);
     setNlMeta(null);
     if (s.dsl) {
       setDsl(s.dsl);
     }
     if (opts?.openBacktest) {
-      setResult((cur) => (cur && cur.strategy_id !== s.strategy_id ? null : cur));
       setScreenerTab("backtest");
       return;
     }
     void executeScreen({ strategy_id: s.strategy_id });
   };
 
+  const loadStudyCase = (name: string, rules: DslRule[]) => {
+    editDraft();
+    setNlMeta(null);
+    setDsl({ logic: "AND", rules: rules.map((rule) => ({ ...rule })) });
+    setSaveName(name);
+    setSaveCategory("自定义策略");
+  };
+
   const handleAddRule = () => {
-    setActiveId("adhoc_dsl");
+    editDraft();
     setDsl((prev) => ({
       ...prev,
       rules: [...prev.rules, { field: "volume_ratio", op: ">=", value: 1.1 }],
@@ -398,7 +421,7 @@ export function useScreenerPageState() {
   };
 
   const handleUpdateRule = (index: number, patch: Partial<DslRule>) => {
-    setActiveId("adhoc_dsl");
+    editDraft();
     setDsl((prev) => ({
       ...prev,
       rules: prev.rules.map((r, i) => (i === index ? { ...r, ...patch } : r)),
@@ -406,7 +429,7 @@ export function useScreenerPageState() {
   };
 
   const handleRemoveRule = (index: number) => {
-    setActiveId("adhoc_dsl");
+    editDraft();
     setDsl((prev) => ({
       ...prev,
       rules: prev.rules.length > 1 ? prev.rules.filter((_, i) => i !== index) : prev.rules,
@@ -415,7 +438,7 @@ export function useScreenerPageState() {
 
   const buildValidationSnapshot = (): StrategyBacktestSnapshot | null => {
     const val = result?.validation;
-    if (!val || !val.horizons?.length) return null;
+    if (!val?.horizons?.length || !result?.dsl || JSON.stringify(result.dsl) !== JSON.stringify(dsl)) return null;
     const h5 = val.horizons.find((h) => h.days === 5) || val.horizons[0];
     if (!h5 || h5.samples <= 0) return null;
     return {
@@ -468,14 +491,14 @@ export function useScreenerPageState() {
         dsl,
         origin: resolvedOrigin,
         nl_prompt: resolvedPrompt || undefined,
-        backtest_summary: resolvedSummary
-          ? (resolvedSummary as unknown as Record<string, unknown>)
-          : undefined,
+        backtest_summary: resolvedSummary ? { ...resolvedSummary } : undefined,
       });
       setSaveName("");
       setActiveId(res.strategy_id);
       setNlMeta(null);
-      await queryClient.invalidateQueries({ queryKey: ["screener-strategies"] });
+      await Promise.all(["screener-strategies", "dynamic-watchlist-groups", "dynamic-watchlist-items"].map(
+        key => queryClient.invalidateQueries({ queryKey: [key] })
+      ));
       toast.ok(
         res.updated
           ? `已更新自定义策略「${res.name}」`
@@ -496,7 +519,9 @@ export function useScreenerPageState() {
     deleteInflightRef.current.add(sid);
     try {
       await api.deleteCustomStrategy(sid);
-      await queryClient.invalidateQueries({ queryKey: ["screener-strategies"] });
+      await Promise.all(["screener-strategies", "dynamic-watchlist-groups", "dynamic-watchlist-items"].map(
+        key => queryClient.invalidateQueries({ queryKey: [key] })
+      ));
       toast.ok(`自定义策略「${name}」已删除`);
     } catch (err) {
       toast.error((err as Error).message || "删除策略失败");
@@ -514,7 +539,7 @@ export function useScreenerPageState() {
     try {
       const parsed = await api.parseNaturalLanguageScreen(q, true);
       setDsl(parsed.dsl);
-      setActiveId("adhoc_dsl");
+      editDraft();
       const rawSuggested = parsed.name.replace(/^语义选股[:：]\s*/, "").trim() || q;
       const suggestedName =
         rawSuggested.length > 32 ? `${rawSuggested.slice(0, 31).trim()}…` : rawSuggested;
@@ -583,7 +608,7 @@ export function useScreenerPageState() {
       });
       await queryClient.invalidateQueries({ queryKey: ["dynamic-watchlist-groups"] });
       toast.ok(
-        `已添加到自选动态分组「${res.group.name}」（当前命中 ${res.group.last_matched_count} 只，可在行情首页自选观察实时查看）`,
+        `已保存动态分组「${res.group.name}」${res.pending_job ? "，扫描进度可在任务中心查看" : ""}`,
         {
           action: {
             label: "前往查看",
@@ -662,11 +687,13 @@ export function useScreenerPageState() {
     tiltAlert,
     catalog,
     currentScreenTarget,
+    editDraft,
     executeScreen,
     handleAddToWatchlist,
     handleExportCsv,
     handleSelectStrategy,
     handleAddRule,
+    loadStudyCase,
     handleUpdateRule,
     handleRemoveRule,
     handleSaveCustom,

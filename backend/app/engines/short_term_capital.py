@@ -9,6 +9,7 @@ from loguru import logger
 
 from app.core.calendar import CN_TZ, MarketSession, trading_calendar
 from app.core.http import push2_cooldown_guard, shared_http_pool
+from app.operations.scope import observing
 
 from .short_term_common import _to_num
 
@@ -236,7 +237,8 @@ class ShortTermEngineCapitalMixin:
                 for s in stock_flows[:500]
             ]
             try:
-                await self._lake.run_async(self._lake.upsert_capital_flows, cf_rows_to_persist)
+                if not observing.get():
+                    await self._lake.run_async(self._lake.upsert_capital_flows, cf_rows_to_persist)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"持久化个股主力资金流跳过: {exc}")
 

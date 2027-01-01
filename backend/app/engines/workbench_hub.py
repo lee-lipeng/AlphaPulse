@@ -104,7 +104,7 @@ async def get_theme_leaders(
                 ind_peers = (
                     await sess.execute(
                         select(Security.symbol, Security.name)
-                        .where(Security.industry == clean_concept, Security.is_index.is_(False))
+                        .where(Security.current_filter(), Security.industry == clean_concept, Security.is_index.is_(False))
                         .limit(80)
                     )
                 ).all()

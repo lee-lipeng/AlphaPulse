@@ -145,12 +145,63 @@ class MultiAgentResearchServiceLlmMixin:
 
         if any(k in prompt for k in ("多头排列", "均线多头", "右侧主升")):
             rules.append({"field": "ma_bullish", "op": "==", "value": 1})
-        if any(k in prompt for k in ("站上20日", "20日线上", "站稳20日")):
+        if any(k in prompt for k in ("站上20日", "20日线上", "站稳20日", "高于20日均线", "大于20日均线")):
             rules.append({"field": "above_ma20", "op": "==", "value": 1})
-        if any(k in prompt for k in ("站上60日", "60日线上", "生命线上")):
+        if any(k in prompt for k in ("站上60日", "60日线上", "生命线上", "高于60日均线", "大于60日均线")):
             rules.append({"field": "above_ma60", "op": "==", "value": 1})
-        if any(k in prompt for k in ("macd红柱", "MACD红柱", "macd金叉", "MACD金叉", "零轴上方")):
+        compact = re.sub(r"\s+", "", prompt).upper()
+        if "MACD红柱" in compact and not any(k in compact for k in ("红柱增长","红柱放大")):
             rules.append({"field": "macd_hist", "op": ">", "value": 0})
+        if "零轴上方" in compact or "零轴以上" in compact:
+            rules.append({"field": "macd_dif", "op": ">", "value": 0})
+            if "双线" in compact:
+                rules.append({"field": "macd_dea", "op": ">", "value": 0})
+        # 金叉只在交叉当日触发。视频的选股式和主图 B/S 点也各自独立。
+        for keywords, field in (
+            (("MACD金叉",), "macd_cross_up"),
+            (("MACD死叉",), "macd_cross_down"),
+            (("MACD红柱增长","MACD红柱放大"), "macd_red_growing"),
+            (("MACD绿柱缩短","MACD绿柱收缩"), "macd_green_shrinking"),
+            (("KDJ金叉",), "kdj_cross_up"),
+            (("KDJ死叉",), "kdj_cross_down"),
+            (("DMA金叉","DMA上穿AMA"), "dma_cross_up"),
+            (("TRIX金叉","TRIX上穿TRMA"), "trix_cross_up"),
+            (("PSY金叉","PSY上穿PSYMA"), "psy_cross_up"),
+            (("DMI金叉","PDI上穿MDI"), "dmi_cross_up"),
+            (("上穿SAR",), "sar_cross_up"),
+            (("5日线上穿10日线","MA5上穿MA10"), "ma5_cross_ma10"),
+            (("20日线上穿60日线","MA20上穿MA60"), "ma20_cross_ma60"),
+            (("布林下轨收回", "收回布林下轨"), "boll_reclaim_lower"),
+            (("触及布林下轨", "触碰布林下轨"), "boll_touch_lower"),
+            (("上穿布林中轨",), "boll_cross_mid"),
+            (("上穿布林上轨", "突破布林上轨"), "boll_break_upper"),
+            (("上穿BBI",), "bbi_cross_up"),
+            (("炸板",), "limit_up_opened"),
+            (("一字涨停","一字板"), "limit_up_one_price"),
+            (("昨日涨停","昨天涨停","昨涨停"), "after_limit_up"),
+            (("今日涨停","今天涨停","收盘涨停"), "limit_up"),
+            (("沪深主板",), "is_main_board"),
+        ):
+            matched = next((key for key in keywords if key in compact), None)
+            if matched:
+                negative = compact.partition(matched)[0].endswith(("非","剔除","排除","不要","不含"))
+                rules.append({"field": field, "op": "==", "value": int(not negative)})
+        if "首板" in compact:
+            previous = compact.partition("首板")[0].endswith(("昨日","昨天","昨"))
+            rules.append({"field": "after_streak" if previous else "limit_up_first", "op": "==", "value": 1})
+        for aliases, value in ((("大盘强势","强势市","强市"),1),(("大盘震荡","震荡市"),0),
+                              (("大盘弱势","弱势市","弱市"),-1)):
+            if any(k in compact for k in aliases):
+                rules.append({"field":"market_regime","op":"==","value":value})
+        if "布林顶底" in compact or "筛选公式2.0" in compact:
+            signals = [field for key, field in (("B点", "boll_v2_buy"), ("S点", "boll_v2_sell")) if key in compact]
+            for field in signals or ["boll_v2_screen"]:
+                rules.append({"field": field, "op": "==", "value": 1})
+        for m in re.finditer(r"(昨日|昨天|昨)?(至少)?([二三四五六七八九]|\d{1,2})?(连板|连续涨停)", compact):
+            count = m[3]
+            height = 2 if not count else int(count) if count.isdigit() else "一二三四五六七八九".index(count) + 1
+            op = ">=" if not count or m[2] or "以上" in compact[m.end() : m.end() + 3] else "=="
+            rules.append({"field": "after_streak" if m[1] else "limit_up_streak", "op": op, "value": height})
         if any(k in prompt for k in ("突破20日新高", "逼近新高", "创20日新高")):
             rules.append({"field": "dist_high20_pct", "op": ">=", "value": -2.5})
         if any(k in prompt for k in ("超跌", "左侧", "潜伏", "深跌")):
@@ -170,8 +221,21 @@ class MultiAgentResearchServiceLlmMixin:
             rules.append({"field": "rps60", "op": ">=", "value": float(m.group(1))})
         elif m := re.search(r"rps(?:\s*20)?[^\d]{0,4}(\d+(?:\.\d+)?)", prompt, re.IGNORECASE):
             rules.append({"field": "rps20", "op": ">=", "value": float(m.group(1))})
-        if m := re.search(r"换手率?[大于超过>=]+(\d+(?:\.\d+)?)", prompt):
-            rules.append({"field": "turnover_rate", "op": ">=", "value": float(m.group(1))})
+        if m := re.search(
+            r"(?:(5|20)日(?:平均|均))?换手率?\s*(不低于|不少于|至少|大于等于|大于|高于|超过|不高于|不超过|至多|小于等于|小于|低于|>=|<=|>|<|≥|≤)\s*(\d+(?:\.\d+)?)",
+            prompt,
+        ):
+            period, relation, threshold = m.groups()
+            if relation in ("大于", "高于", "超过", ">"):
+                op = ">"
+            elif relation in ("小于", "低于", "<"):
+                op = "<"
+            elif relation in ("不高于", "不超过", "至多", "小于等于", "<=", "≤"):
+                op = "<="
+            else:
+                op = ">="
+            field = f"turnover_ma{period}" if period else "turnover_rate"
+            rules.append({"field": field, "op": op, "value": float(threshold)})
         if m := re.search(r"(?:pe|市盈率)[小于低于<=]+(\d+(?:\.\d+)?)", prompt, re.IGNORECASE):
             rules.append({"field": "pe_ttm", "op": ">", "value": 0})
             rules.append({"field": "pe_ttm", "op": "<=", "value": float(m.group(1))})
@@ -195,13 +259,8 @@ class MultiAgentResearchServiceLlmMixin:
         if m := re.search(r"回撤[大于超过>=]+(\d+(?:\.\d+)?)", prompt):
             rules.append({"field": "drawdown_60d", "op": "<=", "value": -abs(float(m.group(1)))})
 
-        # 若未命中任何特定关键词，提供稳健的默认多头趋势条件组合
         if not rules:
-            rules = [
-                {"field": "above_ma20", "op": "==", "value": 1},
-                {"field": "ret_20d", "op": ">", "value": 0},
-                {"field": "volume_ratio", "op": ">=", "value": 1.0},
-            ]
+            raise ValueError("未识别到可执行的选股条件，请明确指标、比较关系和阈值。")
 
         clean_title = re.sub(r"^(?:请帮我|帮我|筛选|找出|选出|寻找|查找)+", "", prompt.strip()).strip()
         if len(clean_title) > 26:

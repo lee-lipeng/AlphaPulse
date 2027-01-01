@@ -24,6 +24,7 @@ from app.core.symbol import (
     normalize_symbol,
 )
 from app.providers.router import AllProvidersFailedError
+from app.storage.models import WATCHLIST_GROUPS_SETTING_KEY as WATCHLIST_GROUPS_SETTING_KEY
 from app.storage.models import SystemSetting, WatchlistItem
 
 from .price_queries import _compute_multi_period_resonance as _compute_multi_period_resonance
@@ -45,7 +46,6 @@ if TYPE_CHECKING:
     from app.container import AppContainer
 
 DEFAULT_WATCHLIST_GROUP = "自选股"
-WATCHLIST_GROUPS_SETTING_KEY = "watchlist_custom_groups"
 
 
 async def load_custom_watchlist_groups(sess: Any) -> list[str]:
@@ -476,9 +476,12 @@ async def query_watchlist(container: AppContainer, group_name: str = "") -> dict
     quote_source = "none"
     if symbols:
         try:
-            quotes, quote_source = await container.data_router.fetch_spot_quotes(symbols)
+            # 行情是附加信息。为首屏聚合的 3 秒预算留出查询、序列化时间，
+            # 慢源时仍返回本地分组及标的，页面可继续用行情流补齐报价。
+            async with asyncio.timeout(2.0):
+                quotes, quote_source = await container.data_router.fetch_spot_quotes(symbols)
             quote_map = {q.symbol: q.model_dump(mode="json") for q in quotes}
-        except AllProvidersFailedError:
+        except (AllProvidersFailedError, TimeoutError):
             quote_source = "unavailable"
 
     universe_name_map, _ = _get_universe_maps()

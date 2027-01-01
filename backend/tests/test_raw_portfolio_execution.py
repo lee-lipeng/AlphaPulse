@@ -1,14 +1,13 @@
 from datetime import date, timedelta
 from types import SimpleNamespace
 
-import httpx
 import pytest
-from fastapi import FastAPI
+from execution_fixtures import job_client
 
-from app.api.v1 import research
 from app.engines.backtest import PortfolioBacktestEngine
 from app.engines.execution_history import _FIELDS, import_execution_history
 from app.engines.screener import ScreenerEngine
+from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
 
 SYMBOL = "600519.SH"
@@ -102,21 +101,19 @@ def load(lake, tape, symbol=SYMBOL):
 
 
 async def post(lake, monkeypatch, suffix="run", **params):
-    app = FastAPI()
-    app.include_router(research.router, prefix="/api/v1")
-    bt = PortfolioBacktestEngine(lake, ScreenerEngine)
-    monkeypatch.setattr(research, "get_container", lambda: SimpleNamespace(backtest_engine=bt))
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.initialize()
+    runtime = SimpleNamespace(db=db, backtest_engine=PortfolioBacktestEngine(lake, ScreenerEngine))
     args = dict(custom_dsl=DSL, days=100, max_positions=5, use_market_gate=False, slippage_bps=20)
     if suffix == "run":
         args.update(
             max_hold_days=3, stop_loss_pct=-20, trailing_trigger_pct=30, trailing_drawdown_pct=20
         )
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as c:
-        result = await c.post("/api/v1/research/backtest/" + suffix, json={**args, **params})
-        assert result.status_code == 200, result.text
-        return result.json()
+    try:
+        async with job_client(runtime, monkeypatch) as (_, submit):
+            return await submit("/api/v1/research/backtest/" + suffix, json={**args, **params})
+    finally:
+        await db.close()
 
 
 @pytest.mark.parametrize("scale", [1.0, SCALE, 0.23])

@@ -29,6 +29,7 @@ class DomainTopics:
     # 自进化与策略治理
     POLICY_ACTIVATED = "evolution.policy_activated"
     POLICY_ROLLED_BACK = "evolution.policy_rolled_back"
+    REGIME_CHANGED = "evolution.regime_changed"
     LHB_TRAJECTORIES_UPDATED = "lhb.trajectories_updated"
 
 

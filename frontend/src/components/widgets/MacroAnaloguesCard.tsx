@@ -1,7 +1,7 @@
 /**
  * 多维跨市场历史相似状态窗口检索卡片（P3）：
  * - 基于当前全球 VIX / 美债 10Y 实际利率 / 铜金比代理 × 国内 ERP / MA20 宽度 / 短线情绪联合特征向量；
- * - 检索 DuckDB 历史最相似的 5 个非重叠窗口，并统计真实 20D 后验沪深 300 / 创业板 / 黄金胜率与中位数收益。
+ * - 检索 DuckDB 历史最相似的 5 个非重叠窗口，并按指定交易日数统计沪深 300 / 创业板 / 黄金胜率与中位数收益。
  */
 
 import { useQuery } from "@tanstack/react-query";
@@ -24,13 +24,14 @@ export function MacroAnaloguesCard() {
   });
 
   const data = query.data;
+  const assets = Object.keys(data?.forward_summary ?? {});
 
   return (
     <section className="panel overflow-hidden">
       <div className="panel-head flex-wrap gap-2 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <History className="h-3.5 w-3.5 text-accent" />
-          <span className="panel-title">多维跨市场历史相似状态检索（全球宏观 × 国内周期 20D 后验统计）</span>
+          <span className="panel-title">多维跨市场历史相似状态检索（全球宏观 × 国内周期 {data?.forward_days ?? 20} 日后验统计）</span>
           {data?.active_features && data.active_features.length > 0 && (
             <span className="tag text-2xs text-muted">
               对齐维度：{data.active_features.join(" / ")}
@@ -57,7 +58,7 @@ export function MacroAnaloguesCard() {
           </div>
         ) : (
           <>
-            {/* 20D 后验大类资产胜率与中位数汇总卡片 */}
+            {/* 后验大类资产胜率与中位数汇总卡片 */}
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
               {Object.entries(data.forward_summary).map(([key, stat]) => (
                 <div key={key} className="rounded-xs border border-line bg-canvas px-3 py-2">
@@ -96,9 +97,9 @@ export function MacroAnaloguesCard() {
                     <th className="text-right">向量相似度</th>
                     <th className="text-right">当日 VIX / TIPS</th>
                     <th className="text-right">当日 ERP / 宽度</th>
-                    <th className="text-right">后20D 沪深300</th>
-                    <th className="text-right">后20D 创业板</th>
-                    <th className="text-right">后20D 黄金</th>
+                    {assets.map((key) => (
+                      <th key={key} className="text-right">后 {data.forward_days} 日 {ASSET_LABELS[key] || key}</th>
+                    ))}
                   </tr>
                 </thead>
                 <tbody>
@@ -116,15 +117,14 @@ export function MacroAnaloguesCard() {
                         {m.snapshot.erp_pct != null ? `${m.snapshot.erp_pct.toFixed(2)}%` : "—"} /{" "}
                         {m.snapshot.breadth_ma20 != null ? `${m.snapshot.breadth_ma20.toFixed(0)}%` : "—"}
                       </td>
-                      <td className={`num text-right font-medium ${m.forward_returns_20d.hs300 != null ? trendClass(m.forward_returns_20d.hs300) : "text-faint"}`}>
-                        {m.forward_returns_20d.hs300 != null ? formatPct(m.forward_returns_20d.hs300) : "—"}
-                      </td>
-                      <td className={`num text-right font-medium ${m.forward_returns_20d.chinext != null ? trendClass(m.forward_returns_20d.chinext) : "text-faint"}`}>
-                        {m.forward_returns_20d.chinext != null ? formatPct(m.forward_returns_20d.chinext) : "—"}
-                      </td>
-                      <td className={`num text-right font-medium ${m.forward_returns_20d.gold_gld != null ? trendClass(m.forward_returns_20d.gold_gld) : "text-faint"}`}>
-                        {m.forward_returns_20d.gold_gld != null ? formatPct(m.forward_returns_20d.gold_gld) : "—"}
-                      </td>
+                      {assets.map((key) => {
+                        const value = m.forward_returns_pct[key];
+                        return (
+                          <td key={key} className={`num text-right font-medium ${value != null ? trendClass(value) : "text-faint"}`}>
+                            {value != null ? formatPct(value) : "—"}
+                          </td>
+                        );
+                      })}
                     </tr>
                   ))}
                 </tbody>

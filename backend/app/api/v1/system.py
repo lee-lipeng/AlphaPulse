@@ -7,11 +7,12 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from app import __version__
+from app import SCHEMA_EPOCH, __version__
+from app.api.v1.market import sync_close_snapshot
 from app.api.ws import get_ws_hub_stats
 from app.container import get_container
 from app.core.backup import export_encrypted_backup, restore_encrypted_backup
@@ -19,10 +20,12 @@ from app.core.calendar import trading_calendar
 from app.core.config_center import RuntimeConfigBundle
 from app.core.net_guard import validate_outbound_url
 from app.core.plugin_manager import PluginCategory
+from app.domains.fields import READ_COLUMNS
+from app.operations import QueryRouter
 from app.schemas import system as responses
 from app.storage.models import ProviderConfig
 
-router = APIRouter(prefix="/system", tags=["系统与插件治理"])
+router = QueryRouter(prefix="/system", tags=["系统与插件治理"])
 
 
 class ProviderConfigUpdateRequest(BaseModel):
@@ -55,6 +58,7 @@ class EncryptedBackupRestoreRequest(BaseModel):
 
 
 class SystemHealthResponse(BaseModel):
+    schema_epoch: int = SCHEMA_EPOCH
     status: str
     app: str
     version: str
@@ -84,6 +88,7 @@ async def system_health() -> dict[str, Any]:
     lake_stats = await c.cache.singleflight("lake:stats", lambda: c.lake.run_read_async(c.lake.get_stats_cached))
     return {
         "status": "ok",
+        "schema_epoch": SCHEMA_EPOCH,
         "app": c.settings.app_name,
         "version": __version__,
         "session": trading_calendar.get_session().value,
@@ -145,9 +150,9 @@ async def prepare_graceful_shutdown() -> dict[str, Any]:
 
 @router.get("/providers", response_model=responses.ListProvidersResponse, response_model_exclude_unset=True)
 async def list_providers() -> dict[str, Any]:
-    """获取全部零付费数据源适配器健康状态与能力矩阵。"""
+    """获取全部零付费数据源适配器健康状态、凭据脱敏状态与能力矩阵。"""
     c = get_container()
-    return {"items": c.data_router.get_health_snapshot()}
+    return {"items": c.data_router.get_health_snapshot(include_key_meta=True)}
 
 
 @router.put("/providers/{provider_id}", response_model=responses.UpdateProviderConfigResponse, response_model_exclude_unset=True)
@@ -205,10 +210,14 @@ async def update_provider_config(
     if req.priority is not None:
         desc.instance.priority = req.priority
     c.plugin_manager.set_enabled(PluginCategory.PROVIDER, provider_id, req.enabled)
-    c.data_router.configure_provider(provider_id, merged_plain)
+    # 若显式传入空串清除 Key，同步下发空 api_key 确保内存中的旧 Key 即时失效
+    runtime_cfg = dict(merged_plain)
+    if req.api_key is not None and req.api_key.strip() == "":
+        runtime_cfg["api_key"] = ""
+    c.data_router.configure_provider(provider_id, runtime_cfg)
     if provider_id == "fuyao":
         c.fuyao_mcp.configure(api_key=str(merged_plain.get("api_key") or ""))
-    return {"saved": True, "providers": c.data_router.get_health_snapshot()}
+    return {"saved": True, "providers": c.data_router.get_health_snapshot(include_key_meta=True)}
 
 
 @router.post("/providers/{provider_id}/reset-breaker", response_model=responses.ResetProviderBreakerResponse, response_model_exclude_unset=True)
@@ -276,7 +285,13 @@ async def toggle_plugin(
     return {"updated": True, "category": category.value, "plugin_id": plugin_id, "enabled": req.enabled}
 
 
-@router.post("/sync/securities", response_model=responses.TriggerSecuritySyncResponse, response_model_exclude_unset=True)
+@router.job(
+    "/sync/securities",
+    columns=READ_COLUMNS,
+    invalidates=["security-search"],
+    response_model=responses.TriggerSecuritySyncResponse,
+    response_model_exclude_unset=True,
+)
 async def trigger_security_sync() -> dict[str, Any]:
     """手动触发全市场 A 股证券代码目录同步。"""
     c = get_container()
@@ -286,9 +301,14 @@ async def trigger_security_sync() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=f"证券目录同步失败: {exc}") from exc
 
 
-@router.get("/lake-health", response_model=responses.GetDataLakeHealthResponse, response_model_exclude_unset=True)
+@router.query(
+    "/lake-health",
+    columns=READ_COLUMNS,
+    response_model=responses.GetDataLakeHealthResponse,
+    response_model_exclude_unset=True,
+)
 async def get_data_lake_health() -> dict[str, Any]:
-    """获取 DuckDB 本地数据湖全部 30 张核心表的行数、覆盖周期、成熟度比例与断档体检报告。"""
+    """获取 DuckDB 本地数据湖全部数据表的行数、覆盖周期、成熟度比例与断档体检报告。"""
     c = get_container()
     return await c.lake.run_read_async(c.lake.get_health_dashboard)
 
@@ -331,11 +351,17 @@ async def reset_runtime_config() -> dict[str, Any]:
     return {"ok": True, **c.runtime_config.export_view()}
 
 
-@router.post("/lake-hydrate", response_model=responses.TriggerLakeHydrateResponse, response_model_exclude_unset=True)
-async def trigger_lake_hydrate(batch_size: int = 80) -> dict[str, Any]:
-    """手动一键触发一批活跃股历史日线补齐。"""
+@router.job(
+    "/lake-hydrate",
+    columns=READ_COLUMNS,
+    invalidates=["system-lake-health"],
+    response_model=responses.TriggerLakeHydrateResponse,
+    response_model_exclude_unset=True,
+)
+async def trigger_lake_hydrate(batch_size: int = Query(80, ge=10, le=200)) -> dict[str, Any]:
+    """行情数据湖小批量补全作业，按 batch_size 补齐活跃股历史日线。"""
     c = get_container()
-    safe_batch = max(10, min(int(batch_size), 200))
+    safe_batch = batch_size
     hydrated = await c.market_sync.hydrate_lake_batch(batch_size=safe_batch)
     health = await c.lake.run_async(c.lake.get_health_dashboard)
     return {
@@ -345,18 +371,24 @@ async def trigger_lake_hydrate(batch_size: int = 80) -> dict[str, Any]:
     }
 
 
-@router.post("/lake-sync-eod", response_model=responses.TriggerLakeSyncEodResponse, response_model_exclude_unset=True)
+@router.job(
+    "/lake-sync-eod",
+    columns=READ_COLUMNS,
+    invalidates=["system-lake-health", "equity-turnovers"],
+    response_model=responses.TriggerLakeSyncEodResponse,
+    response_model_exclude_unset=True,
+)
 async def trigger_lake_sync_eod() -> dict[str, Any]:
-    """手动一键执行当日全市场 EOD 快照与主力资金批量落湖。"""
+    """系统维护同步当日收盘日线和估值快照，返回数据湖健康概览。"""
     c = get_container()
-    res = await c.universe_engine.persist_eod_snapshot_to_lake()
+    res = await sync_close_snapshot(c)
     health = await c.lake.run_async(c.lake.get_health_dashboard)
     return {"ok": True, "result": res, "health": health}
 
 
 @router.post("/backup/export", response_model=responses.ExportLocalEncryptedBackupResponse, response_model_exclude_unset=True)
 async def export_local_encrypted_backup(req: EncryptedBackupExportRequest) -> dict[str, Any]:
-    """将自选股、持仓、买卖流水、错题本、复盘手记、自定义策略与预警规则加密导出为 .apbak 包。"""
+    """按业务字段清单导出 .apbak 加密备份，排除密钥、会话与后台任务。"""
     c = get_container()
     try:
         return await export_encrypted_backup(c.db, req.passphrase)

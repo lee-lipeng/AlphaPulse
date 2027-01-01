@@ -324,8 +324,8 @@ export interface MultiFactorMatchItem {
   ret_5d: number;
   ret_20d: number;
   rps20: number;
-  rps60: number;
-  drawdown_60d: number;
+  rps60: number | null;
+  drawdown_60d: number | null;
   volume_ratio: number;
   turnover_rate: number;
   rsi14: number;
@@ -369,14 +369,14 @@ export interface MacroMarketAnaloguesResponse {
   available: boolean;
   reason?: string;
   current_date: string | null;
-  forward_days?: number;
+  forward_days: number;
   active_features: string[];
   current_snapshot?: Record<string, number>;
   matches: Array<{
     match_date: string;
     similarity_pct: number;
     snapshot: Record<string, number>;
-    forward_returns_20d: Record<string, number | null>;
+    forward_returns_pct: Record<string, number | null>;
   }>;
   forward_summary: Record<
     string,
@@ -428,6 +428,7 @@ export interface StrategyBacktestResponse {
     trailing_trigger_pct: number;
     trailing_drawdown_pct: number;
     max_hold_days: number;
+    fixed_horizon_only?: boolean;
     use_market_gate: boolean;
     use_macro_vix_gate?: boolean;
     initial_capital: number;

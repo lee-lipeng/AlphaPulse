@@ -206,7 +206,7 @@ export function mountPrices(model: ReturnType<typeof useChartModel>) {
             { side: "B" | "S"; amount: number; time: Time; slotIdx: number }
           >();
           for (const tk of largeOrderTicks) {
-            if (tk.amount < minYuan || (tk.side !== "B" && tk.side !== "S")) continue;
+            if (tk.amount == null || tk.amount < minYuan || (tk.side !== "B" && tk.side !== "S")) continue;
             const hh = String(tk.time || "").slice(0, 5);
             const slotTime = hhmmToTime.get(hh);
             const slotIdx = hhmmToIdx.get(hh);

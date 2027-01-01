@@ -9,7 +9,7 @@ import { useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowDown, ArrowUp, Compass, Copy, ExternalLink, Loader2, Radar, ShieldAlert, Sparkles, Star, X } from "lucide-react";
 import { api } from "../../lib/api";
-import { boardLabel, formatAmount, formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
+import { boardLabel, formatAmount, formatPct, formatQuoteAmount, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { useCopilotContext } from "../../stores/copilotContext";
 import { useLinkageDrawer } from "../../stores/linkageDrawer";
 import { isTopOverlay, useOverlayDismiss } from "../../stores/overlayStack";
@@ -175,7 +175,7 @@ export function StockQuickPeekModal() {
                 <span className={`num text-sm font-medium ${pctCls}`}>
                   {formatPct(q.pct_chg)}
                 </span>
-                <span className="num text-xs text-muted">额 {formatAmount(q.amount)}</span>
+                <span className="num text-xs text-muted">{formatQuoteAmount(q)}</span>
                 {q.turnover_rate != null && q.turnover_rate > 0 && (
                   <span className="num text-xs text-muted">换 {q.turnover_rate.toFixed(2)}%</span>
                 )}

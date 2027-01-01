@@ -33,6 +33,21 @@ from app.storage.models import NotifyChannel, NotifyLog
 class NotifierDispatcher:
     """社交推送统一分发引擎。"""
 
+    @staticmethod
+    def _serialize_payload_detail(payload: NotificationPayload) -> dict[str, Any]:
+        """提取告警完整结构化详情（供站内 WS 广播与审计日志落库复用）。"""
+        return {
+            "summary": (payload.summary or "")[:1000],
+            "markdown_body": (payload.markdown_body or "")[:8000],
+            "metrics": [
+                {"label": m.label, "value": m.value, "trend": m.trend}
+                for m in (payload.metrics or [])[:12]
+            ],
+            "tags": [str(t) for t in (payload.tags or [])[:12]],
+            "action_url": payload.action_url or "",
+            "action_label": payload.action_label or "",
+        }
+
     def __init__(
         self,
         plugin_mgr: PluginManager,
@@ -167,7 +182,9 @@ class NotifierDispatcher:
             if any(EventBus._matches(pat, payload.topic) for pat in topics):
                 matched.append(ch)
 
-        # 同步向站内 EventBus 广播实时告警事件（供 WebSocket 顶栏通知铃铛即时展示）
+        detail = self._serialize_payload_detail(payload)
+
+        # 同步向站内 EventBus 广播实时告警事件（供 WebSocket 顶栏通知铃铛即时展示与查看全文）
         try:
             await event_bus.publish(
                 DomainEvent(
@@ -177,10 +194,8 @@ class NotifierDispatcher:
                         "topic": payload.topic,
                         "priority": payload.priority.value,
                         "title": payload.title,
-                        "summary": payload.summary,
-                        "tags": payload.tags,
-                        "action_url": payload.action_url,
                         "created_at": payload.created_at.isoformat(),
+                        **detail,
                     },
                 )
             )
@@ -201,6 +216,7 @@ class NotifierDispatcher:
                             title=payload.title[:200],
                             status="success",
                             error_message="",
+                            detail_json=json.dumps(detail, ensure_ascii=False),
                         )
                     )
             except Exception:  # noqa: BLE001
@@ -218,6 +234,7 @@ class NotifierDispatcher:
         status: str,
         error_message: str,
     ) -> None:
+        detail = self._serialize_payload_detail(payload)
         async with self._db.session() as sess:
             sess.add(
                 NotifyLog(
@@ -229,5 +246,6 @@ class NotifierDispatcher:
                     title=payload.title[:200],
                     status=status,
                     error_message=error_message[:1000],
+                    detail_json=json.dumps(detail, ensure_ascii=False),
                 )
             )

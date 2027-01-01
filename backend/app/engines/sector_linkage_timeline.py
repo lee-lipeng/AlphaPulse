@@ -8,6 +8,7 @@ from typing import Any
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.symbol import (
     calc_limit_prices,
+    is_index_symbol,
     normalize_symbol,
 )
 from app.engines.universe import (
@@ -17,6 +18,7 @@ from app.engines.universe import (
 from .sector_linkage_common import (
     _bar_field,
     _extract_hhmm,
+    minute_reference_price,
 )
 
 
@@ -31,10 +33,12 @@ class SectorLinkageEngineTimelineMixin:
         archived_rows: list[dict[str, Any]] | None,
         sem: asyncio.Semaphore,
         is_index: bool = False,
-    ) -> list[dict[str, Any]]:
-        """加载单只标的当日/历史日 1m 归一化分时点（DuckDB 归档 -> 内存缓存 -> 实时分时通道）。"""
+    ) -> tuple[list[dict[str, Any]], float]:
+        """返回归一化分时点及其对应的昨收，避免曲线和摘要采用不同基准。"""
         pts: list[dict[str, Any]] = []
-        if archived_rows:
+        # 盘中临时归档可能只有半天，不能盖住后续实时行情。
+        if archived_rows and (is_historical or archived_rows[-1].get("hhmm") == "15:00"):
+            prev_close = minute_reference_price(archived_rows[0], prev_close)
             for b in archived_rows:
                 close_px = float(b["close"])
                 pct_v = float(b.get("pct_chg") or 0.0)
@@ -57,12 +61,12 @@ class SectorLinkageEngineTimelineMixin:
                         "amount": float(b.get("amount") or 0.0),
                     }
                 )
-            return pts
+            return pts, prev_close
 
         if is_historical:
-            return []
+            return [], prev_close
 
-        bar_cache_key = f"linkage:1m_pts:{target_td}:{sym}"
+        bar_cache_key = f"linkage:1m_pts:{target_td}:{trading_calendar.get_session().value}:{sym}"
         cached_pts = await self._cache.get(bar_cache_key)
         if cached_pts is not None:
             return cached_pts
@@ -76,25 +80,19 @@ class SectorLinkageEngineTimelineMixin:
             except Exception:  # noqa: BLE001
                 bars = []
         if not bars:
-            return []
+            return [], prev_close
 
-        day_dates = sorted(
-            {
-                str(_bar_field(b, "time", "")).strip().replace("T", " ")[:10]
-                for b in bars
-                if _bar_field(b, "time")
-            }
-        )
-        latest_d = day_dates[-1] if day_dates else target_td
         filtered = [
             b
             for b in bars
-            if str(_bar_field(b, "time", "")).strip().replace("T", " ")[:10] == latest_d
+            if str(_bar_field(b, "time", "")).strip().replace("T", " ")[:10] == target_td
             and float(_bar_field(b, "close", 0.0) or 0.0) > 0
         ]
-        ref_prev = prev_close
-        if ref_prev <= 0 and filtered:
-            ref_prev = float(_bar_field(filtered[0], "open", 0.0) or _bar_field(filtered[0], "close", 0.0))
+        if not filtered:
+            return [], prev_close
+        ref_prev = minute_reference_price(filtered[0], prev_close)
+        if ref_prev <= 0:
+            return [], 0.0
         cum_vol = 0.0
         cum_amt = 0.0
         by_hhmm_pt: dict[str, dict[str, Any]] = {}
@@ -117,8 +115,8 @@ class SectorLinkageEngineTimelineMixin:
                 vwap_px = compute_adaptive_vwap(c_px, cum_vol, cum_amt, c_px * 0.9, c_px * 1.1) if cum_vol > 0 else c_px
             if vwap_px < c_px * 0.7 or vwap_px > c_px * 1.3:
                 vwap_px = c_px
-            pct_v = round((c_px - ref_prev) / ref_prev * 100.0, 2) if ref_prev > 0 else 0.0
-            vw_pct = round((vwap_px - ref_prev) / ref_prev * 100.0, 2) if ref_prev > 0 else 0.0
+            pct_v = round((c_px - ref_prev) / ref_prev * 100.0, 2)
+            vw_pct = round((vwap_px - ref_prev) / ref_prev * 100.0, 2)
             by_hhmm_pt[hhmm] = {
                 "hhmm": hhmm,
                 "price": round(c_px, 3),
@@ -131,8 +129,8 @@ class SectorLinkageEngineTimelineMixin:
         pts = [by_hhmm_pt[k] for k in sorted(by_hhmm_pt.keys())]
         if pts:
             ttl_1m = 15.0 if trading_calendar.is_market_live() else 300.0
-            await self._cache.set(bar_cache_key, pts, ttl_seconds=ttl_1m)
-        return pts
+            await self._cache.set(bar_cache_key, (pts, ref_prev), ttl_seconds=ttl_1m)
+        return pts, ref_prev
 
     @staticmethod
     def _detect_intraday_events(
@@ -211,12 +209,15 @@ class SectorLinkageEngineTimelineMixin:
                 "series": {},
             }
 
-        _, _, name_map, _ = await self._load_concept_members_and_map()
-        quote_map = (
-            await self._load_historical_quote_map(target_td, norm_syms, name_map)
-            if is_historical
-            else await self._ensure_quote_map()
-        )
+        # 分时曲线只需要证券名称，实时快照完整时连名称目录也无需另取。
+        name_map: dict[str, str] = {}
+        if is_historical:
+            name_map, _ = await self._universe.get_name_and_industry_maps()
+            quote_map = await self._load_historical_quote_map(target_td, norm_syms, name_map)
+        else:
+            quote_map = await self._ensure_quote_map()
+            if any(not (quote_map.get(sym) and quote_map[sym].name) for sym in norm_syms):
+                name_map, _ = await self._universe.get_name_and_industry_maps()
         query_syms = list(norm_syms)
         if include_index and "000001.SH" not in query_syms:
             query_syms.append("000001.SH")
@@ -235,22 +236,27 @@ class SectorLinkageEngineTimelineMixin:
             q = quote_map.get(sym)
             name = (q.name if q and q.name else name_map.get(sym, sym))
             prev_close = float(q.prev_close) if (q and q.prev_close > 0) else 0.0
-            pts = await self._load_symbol_1m_points(
+            pts, prev_close = await self._load_symbol_1m_points(
                 sym,
                 prev_close=prev_close,
                 target_td=target_td,
                 is_historical=is_historical,
                 archived_rows=archived.get(sym),
                 sem=sem,
-                is_index=False,
+                is_index=is_index_symbol(sym),
             )
             last_pt = pts[-1] if pts else None
             price = float(q.price) if (q and q.price > 0) else (float(last_pt["price"]) if last_pt else 0.0)
-            pct_chg = (
-                round(float(q.pct_chg), 2)
-                if q is not None
-                else (round(float(last_pt["pct"]), 2) if last_pt else 0.0)
-            )
+            if last_pt and last_pt["hhmm"] == "15:00" and (is_historical or archived.get(sym)):
+                # 收盘快照和涨跌幅取同一归档，避免与复权日线口径混用。
+                price = float(last_pt["price"])
+                pct_chg = float(last_pt["pct"])
+            else:
+                pct_chg = (
+                    round(float(q.pct_chg), 2)
+                    if q is not None
+                    else (round(float(last_pt["pct"]), 2) if last_pt else 0.0)
+                )
             dist_vwap_pct = (
                 round(float(last_pt["pct"]) - float(last_pt["vwap_pct"]), 2)
                 if (last_pt and last_pt.get("vwap_pct") is not None)
@@ -274,7 +280,7 @@ class SectorLinkageEngineTimelineMixin:
                 return []
             q_idx = quote_map.get("000001.SH")
             prev_c = float(q_idx.prev_close) if (q_idx and q_idx.prev_close > 0) else 0.0
-            idx_pts = await self._load_symbol_1m_points(
+            idx_pts, _ = await self._load_symbol_1m_points(
                 "000001.SH",
                 prev_close=prev_c,
                 target_td=target_td,
@@ -319,16 +325,16 @@ class SectorLinkageEngineTimelineMixin:
         async def _load_one(item: dict[str, Any]) -> dict[str, Any]:
             sym = item["symbol"]
             prev_close = float(item.get("prev_close") or 0.0)
-            up_lim, _ = calc_limit_prices(prev_close, sym, item.get("name") or sym)
-            pts = await self._load_symbol_1m_points(
+            pts, prev_close = await self._load_symbol_1m_points(
                 sym,
                 prev_close=prev_close,
                 target_td=target_td,
                 is_historical=is_historical,
                 archived_rows=archived.get(sym),
                 sem=sem,
-                is_index=False,
+                is_index=is_index_symbol(sym),
             )
+            up_lim, _ = calc_limit_prices(prev_close, sym, item.get("name") or sym) if prev_close > 0 else (0.0, 0.0)
             events = self._detect_intraday_events(pts, up_lim)
             return {
                 "symbol": sym,

@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from app.schemas.market import TriggerEodLakeSyncResponse
 from app.schemas.response import ResponsePayload
 
 
@@ -64,25 +65,36 @@ class TriggerSecuritySyncResponse(ResponsePayload):
     source: str | None = None
 
 
+class LakeTableHealth(ResponsePayload):
+    table: str
+    label: str
+    row_count: int
+    entity_count: int | None = None
+    earliest_date: str | None = None
+    latest_date: str | None = None
+    status: str
+
+
 class GetDataLakeHealthResponse(ResponsePayload):
+    table_count: int | None = None
     db_path: str | None = None
     total_symbols: int | float | None = None
     mature_symbols_120d: int | float | None = None
     mature_ratio_pct: int | float | None = None
-    tables: list[dict[str, Any]] | None = None
+    tables: list[LakeTableHealth] | None = None
     gaps: list[str] | None = None
 
 
 class TriggerLakeHydrateResponse(ResponsePayload):
     ok: bool | None = None
     result: dict[str, Any] | None = None
-    health: dict[str, Any] | None = None
+    health: GetDataLakeHealthResponse | None = None
 
 
 class TriggerLakeSyncEodResponse(ResponsePayload):
-    ok: bool | None = None
-    result: dict[str, Any] | None = None
-    health: dict[str, Any] | None = None
+    ok: bool
+    result: TriggerEodLakeSyncResponse
+    health: GetDataLakeHealthResponse | None = None
 
 
 class ExportLocalEncryptedBackupResponse(ResponsePayload):

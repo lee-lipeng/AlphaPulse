@@ -235,3 +235,11 @@ class TradingCalendar:
 
 
 trading_calendar = TradingCalendar()
+
+
+def latest_closed_trading_day(now: datetime | None = None) -> date:
+    """返回日线总量可完整结算的最近交易日；部分板块盘后定价交易至 15:30。"""
+    dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
+    if trading_calendar.is_trading_day(dt.date()) and dt.time() < time(15, 30):
+        return trading_calendar.previous_trading_day(dt.date())
+    return trading_calendar.last_trading_day(dt.date())

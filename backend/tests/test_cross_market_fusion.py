@@ -277,6 +277,47 @@ def test_p3_macro_market_analogues_deterministic() -> None:
     assert res["matches"][0]["similarity_pct"] >= 95.0
     assert res["forward_summary"]["hs300"]["samples"] == 3
 
+    from app.operations import project
+    from app.schemas.market import GetMacroMarketAnaloguesResponse
+
+    for horizon in (5, 20, 60):
+        raw = CrossMarketFusionEngine.find_macro_market_analogues_deterministic(
+            feature_rows=f_rows, asset_series={"hs300": hs300, "chinext": gld, "new_index": gld},
+            top_k=3, forward_days=horizon, min_gap_days=20, exclude_recent_days=25,
+        )
+        result = GetMacroMarketAnaloguesResponse.model_validate(raw)
+        public = project(result.model_dump(exclude_unset=True), result.model_json_schema())
+        assert public["forward_days"] == horizon
+        assert set(public["forward_summary"]) == {"hs300", "chinext", "new_index"}
+        assert public["forward_summary"] == raw["forward_summary"]
+        for match in public["matches"]:
+            day = date.fromisoformat(match["match_date"])
+            target = (day + timedelta(days=horizon)).isoformat()
+            expected = round((gld[target] / gld[day.isoformat()] - 1) * 100, 2)
+            assert match["forward_returns_pct"]["new_index"] == expected
+        assert public["matches"] == raw["matches"]
+        days = sorted(date.fromisoformat(m["match_date"]) for m in public["matches"])
+        assert days and all((b - a).days >= max(20, horizon) for a, b in zip(days, days[1:], strict=False))
+
+    # 晚开市的资产不复用首个窗口。跨市场休市令原本相距 40 日的两段实际重叠。
+    late = dict(list(gld.items())[60:])
+    sparse = {d: gld[d] for i, d in enumerate(gld) if i % 3 == 0}
+    aligned = CrossMarketFusionEngine.find_macro_market_analogues_deterministic(
+        feature_rows=f_rows, asset_series={"hs300": hs300, "late": late, "sparse": sparse},
+        top_k=5, forward_days=20,
+    )
+    assert aligned["matches"][0]["forward_returns_pct"]["late"] is None
+    assert aligned["matches"][0]["forward_returns_pct"]["sparse"] is not None
+    assert (start + timedelta(days=60)).isoformat() not in {m["match_date"] for m in aligned["matches"]}
+
+    for i, feature in enumerate(f_rows[-60:]):
+        feature["sentiment_score"] = i
+    matured = CrossMarketFusionEngine.find_macro_market_analogues_deterministic(
+        feature_rows=f_rows, asset_series={"hs300": hs300}, forward_days=60,
+    )
+    assert matured["available"] and matured["matches"]
+    assert "A股短线情绪" not in matured["active_features"]
+
 
 @pytest.mark.asyncio
 async def test_p1_p2_p3_container_and_tools_wired(tmp_path: Path) -> None:
@@ -301,9 +342,9 @@ async def test_p1_p2_p3_container_and_tools_wired(tmp_path: Path) -> None:
     assert c.screener_engine._fusion is c.fusion_engine
 
     tool_names = {t.name for t in c.tool_registry.list_definitions()}
-    assert "get_cross_layer_resonance" in tool_names
-    assert "get_stock_hologram" in tool_names
-    assert "get_macro_market_analogues" in tool_names
+    assert "market_cross_layer_resonance" in tool_names
+    assert "market_macro_market_analogues" in tool_names
+    assert "get_stock_hologram" not in tool_names  # 组合压力测试包含个人账户信息
 
 
 @pytest.mark.asyncio

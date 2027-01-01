@@ -397,7 +397,7 @@ async def _pull_sina_and_em(client) -> list[dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001
         logger.debug(f"拉取新浪外盘扩展锚点跳过: {exc}")
 
-    # DATA-FIX-04 & V3.1：多源冗余拉取纳斯达克金龙(251.HXC / gb_$hxc)与费城半导体(124.SOX / gb_$sox)，严格校验点数 >= 1000
+    # DATA-FIX-04：多源冗余拉取纳斯达克金龙(251.HXC / gb_$hxc)与费城半导体(124.SOX / gb_$sox)，严格校验点数 >= 1000
     try:
         resp_idx = await client.get(
             "https://hq.sinajs.cn/list=gb_$hxc,gb_$sox",

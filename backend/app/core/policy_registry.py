@@ -13,22 +13,31 @@ import json
 import uuid
 from copy import deepcopy
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 from loguru import logger
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, update
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.event_bus import DomainEvent, EventBus
+from app.core.events import DomainTopics
+from app.core.evolution_config import PAIRED_CANARY_DAYS, EvolutionAdaptationConfig
 from app.storage.db import DatabaseManager
-from app.storage.models import EvolutionAuditEvent, PolicyVersion, SystemSetting
+from app.storage.evolution_state import (
+    EvolutionConflict,
+    advance_fast_progress,
+    sync_version_proposal,
+    update_pending_proposal,
+)
+from app.storage.models import EvolutionAuditEvent, EvolutionProposal, PolicyVersion, SystemSetting
 
 from .policy_bindings import missing_consumers
 from .policy_models import DEFAULT_INTRADAY_STRATEGY_IDS as DEFAULT_INTRADAY_STRATEGY_IDS
 from .policy_models import POLICY_SCHEMAS as POLICY_SCHEMAS
 from .policy_models import REGIME_LABELS as REGIME_LABELS
 from .policy_models import REGIME_PRESET_OVERRIDES as REGIME_PRESET_OVERRIDES
+from .policy_models import REGIME_STYLE_FIELDS
 from .policy_models import SCALAR_MAX_REL_STEP as SCALAR_MAX_REL_STEP
 from .policy_models import VALID_REGIMES as VALID_REGIMES
 from .policy_models import WEIGHT_MAX_DELTA as WEIGHT_MAX_DELTA
@@ -78,6 +87,31 @@ def _fmt_cn_dt(dt: datetime | None) -> str:
     return aware.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
+class _ActivePolicy(NamedTuple):
+    model: BaseModel
+    version_id: str
+    status: str
+    # 同一历史版本可多次激活，数据库与内存均使用不带时区的 UTC 时刻标识本轮观察。
+    activated_at: datetime | None = None
+
+    def matches(self, row: PolicyVersion) -> bool:
+        return (self.version_id, self.status, self.activated_at) == (row.version_id, row.status, row.activated_at)
+
+    def check_current(self, rows: list[PolicyVersion]) -> None:
+        if self.status == "default" and not rows:
+            return
+        if len(rows) != 1 or not self.matches(rows[0]):
+            raise EvolutionConflict("数据库中的生效版本已变更，请重新加载策略")
+
+
+def _requires_observation(version: PolicyVersion) -> bool:
+    """归档仅表示被替换。曾经有灰度期限的版本必须有结算记录才能直接恢复。"""
+    if not version.canary_until_date:
+        return False
+    outcome = json.loads(version.metrics_json or "{}").get("watchdog_outcome")
+    return outcome not in {"supported", "no_degradation", "manual_only"}
+
+
 class PolicyRegistry:
     """统一可演化策略参数与版本治理注册中心（支持同步毫秒热读与异步事务持久化）。"""
 
@@ -87,11 +121,11 @@ class PolicyRegistry:
             logger.warning(f"策略域 {domain} 缺少字段消费声明 {fields}")
         self._db = db
         self._event_bus = event_bus
-        # 内存热缓存：(domain, regime) -> (model_instance, version_id, status)
-        self._active_cache: dict[tuple[str, str], tuple[BaseModel, str, str]] = {}
+        self._active_cache: dict[tuple[str, str], _ActivePolicy] = {}
         self._current_regime: RegimeCode = "ALL"
         self._autonomy_level: AutonomyLevel = "lv2_guarded_semi"
         self._daily_token_budget: int = 120_000
+        self._adaptation = EvolutionAdaptationConfig()
         self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._lock: asyncio.Lock | None = None
         self._init_defaults()
@@ -109,7 +143,7 @@ class PolicyRegistry:
         reg = str(regime or "ALL").strip().upper()
         cur = self._active_cache.get((domain, reg))
         if cur is not None and cur[1] == version_id and cur[2] == "canary":
-            self._active_cache[(domain, reg)] = (cur[0], cur[1], "active")
+            self._active_cache[(domain, reg)] = cur._replace(status="active")
 
     def _build_default_model(self, domain: str, regime: str = "ALL") -> BaseModel:
         meta = POLICY_SCHEMAS.get(domain)
@@ -131,7 +165,7 @@ class PolicyRegistry:
         for domain in POLICY_SCHEMAS:
             for regime in VALID_REGIMES:
                 model = self._build_default_model(domain, regime)
-                self._active_cache[(domain, regime)] = (model, f"default:{domain}:{regime}", "default")
+                self._active_cache[(domain, regime)] = _ActivePolicy(model, f"default:{domain}:{regime}", "default")
 
     @property
     def current_regime(self) -> RegimeCode:
@@ -151,6 +185,10 @@ class PolicyRegistry:
     @property
     def daily_token_budget(self) -> int:
         return self._daily_token_budget
+
+    @property
+    def adaptation(self) -> EvolutionAdaptationConfig:
+        return self._adaptation
 
     async def hydrate_from_db(self) -> dict[str, Any]:
         """启动时从 SQLite 恢复全部生效策略版本、自治等级与当前周期。"""
@@ -175,7 +213,7 @@ class PolicyRegistry:
                     model_cls: type[BaseModel] = POLICY_SCHEMAS[r.domain]["model"]
                     merged = _deep_merge(self._build_default_model(r.domain, r.regime).model_dump(), payload)
                     model = model_cls.model_validate(merged)
-                    self._active_cache[(r.domain, r.regime)] = (model, r.version_id, r.status)
+                    self._active_cache[(r.domain, r.regime)] = _ActivePolicy(model, r.version_id, r.status, r.activated_at)
                     loaded += 1
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"跳过无效持久化策略版本 [{r.version_id}]: {exc}")
@@ -184,7 +222,8 @@ class PolicyRegistry:
                 await sess.execute(
                     select(SystemSetting).where(
                         SystemSetting.key.in_(
-                            ("evolution_autonomy_level", "evolution_daily_token_budget", "evolution_current_regime")
+                            ("evolution_autonomy_level", "evolution_daily_token_budget", "evolution_current_regime",
+                             "evolution_adaptation")
                         )
                     )
                 )
@@ -203,6 +242,11 @@ class PolicyRegistry:
                         pass
                 elif sr.key == "evolution_current_regime" and sr.value in VALID_REGIMES:
                     self._current_regime = sr.value  # type: ignore[assignment]
+                elif sr.key == "evolution_adaptation":
+                    try:
+                        self._adaptation = EvolutionAdaptationConfig.model_validate_json(sr.value)
+                    except ValidationError:
+                        logger.warning("自进化治理参数无效，沿用上次有效配置")
 
         logger.info(
             f"PolicyRegistry 加载完成: {loaded} 个持久化策略版本 · 自治等级={self._autonomy_level} · 当前周期={self._current_regime}"
@@ -215,38 +259,60 @@ class PolicyRegistry:
         autonomy_level: AutonomyLevel | None = None,
         daily_token_budget: int | None = None,
         current_regime: str | None = None,
+        adaptation: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """更新并持久化全局进化治理配置（自治等级/Token预算/当前周期）。"""
-        updates: dict[str, str] = {}
-        if autonomy_level is not None:
-            if autonomy_level not in ("lv1_advisory", "lv2_guarded_semi", "lv3_bounded_auto"):
-                raise ValueError(f"不支持的自治等级: {autonomy_level}")
-            self._autonomy_level = autonomy_level
-            updates["evolution_autonomy_level"] = autonomy_level
-        if daily_token_budget is not None:
-            val = max(10_000, min(2_000_000, int(daily_token_budget)))
-            self._daily_token_budget = val
-            updates["evolution_daily_token_budget"] = str(val)
-        if current_regime is not None:
-            reg = self.set_current_regime(current_regime)
-            updates["evolution_current_regime"] = reg
+        """在锁内合并局部更新，整组校验并提交成功后才替换内存配置。"""
+        async with self._get_lock():
+            previous_regime = self._current_regime
+            updates: dict[str, str] = {}
+            if autonomy_level is not None:
+                if autonomy_level not in ("lv1_advisory", "lv2_guarded_semi", "lv3_bounded_auto"):
+                    raise ValueError(f"不支持的自治等级: {autonomy_level}")
+                updates["evolution_autonomy_level"] = autonomy_level
+            if daily_token_budget is not None:
+                daily_token_budget = max(10_000, min(2_000_000, int(daily_token_budget)))
+                updates["evolution_daily_token_budget"] = str(daily_token_budget)
+            if current_regime is not None:
+                current_regime = current_regime.strip().upper()
+                if current_regime not in VALID_REGIMES:
+                    raise ValueError(f"未知市场周期: {current_regime}")
+                updates["evolution_current_regime"] = current_regime
+            config = self._adaptation
+            if adaptation is not None:
+                config = EvolutionAdaptationConfig.model_validate(config.model_dump() | adaptation)
+                updates["evolution_adaptation"] = config.model_dump_json()
 
-        if self._db is not None and updates:
-            now_utc = datetime.now(UTC)
-            async with self._db.session() as sess:
-                for k, v in updates.items():
-                    row = await sess.get(SystemSetting, k)
-                    if row is None:
-                        sess.add(SystemSetting(key=k, value=v, updated_at=now_utc))
-                    else:
-                        row.value = v
-                        row.updated_at = now_utc
+            if self._db is not None and updates:
+                now_utc = datetime.now(UTC)
+                async with self._db.session() as sess:
+                    for key, value in updates.items():
+                        row = await sess.get(SystemSetting, key)
+                        if row is None:
+                            sess.add(SystemSetting(key=key, value=value, updated_at=now_utc))
+                        else:
+                            row.value = value
+                            row.updated_at = now_utc
 
-        return {
-            "autonomy_level": self._autonomy_level,
-            "daily_token_budget": self._daily_token_budget,
-            "current_regime": self._current_regime,
-        }
+            if autonomy_level is not None:
+                self._autonomy_level = autonomy_level
+            if daily_token_budget is not None:
+                self._daily_token_budget = daily_token_budget
+            if current_regime is not None:
+                self.set_current_regime(current_regime)
+            self._adaptation = config
+            result = {
+                "autonomy_level": self._autonomy_level,
+                "daily_token_budget": self._daily_token_budget,
+                "current_regime": self._current_regime,
+                "adaptation": config.model_dump(),
+            }
+        if self._event_bus and previous_regime != result["current_regime"]:
+            await self._event_bus.publish(DomainEvent(
+                topic=DomainTopics.REGIME_CHANGED,
+                payload={"previous": previous_regime, "regime": result["current_regime"]},
+                source="policy_registry",
+            ))
+        return result
 
     def get_policy(self, domain: str, regime: str | None = None) -> BaseModel:
         """同步毫秒级读取指定策略域当前生效强类型配置对象（自动按当前周期匹配）。"""
@@ -266,7 +332,7 @@ class PolicyRegistry:
         target_regime = str(regime or self._current_regime or "ALL").strip().upper()
         if target_regime not in VALID_REGIMES:
             target_regime = "ALL"
-        model, version_id, status = self._active_cache[(domain, target_regime)]
+        model, version_id, status, _ = self._active_cache[(domain, target_regime)]
         return {
             "domain": domain,
             "label": POLICY_SCHEMAS[domain]["label"],
@@ -294,6 +360,8 @@ class PolicyRegistry:
             return {"ok": False, "violations": [f"未知市场周期: {regime}"], "diff": {}, "candidate": {}}
         if not isinstance(patch, dict) or not patch:
             return {"ok": False, "violations": ["变更补丁不能为空"], "diff": {}, "candidate": {}}
+        if domain == "market.cycle_regime" and reg != "ALL" and patch.keys() - REGIME_STYLE_FIELDS:
+            return {"ok": False, "violations": ["周期识别阈值仅在全局基准（ALL）中生效"], "diff": {}, "candidate": {}}
 
         current_model = self.get_policy(domain, reg)
         current_dict = current_model.model_dump()
@@ -316,11 +384,20 @@ class PolicyRegistry:
             }
 
         validated_dict = validated_model.model_dump()
+        # 仅限制新补丁，保留旧版本可回读性。倍率按键合并，名单则整体替换。
+        if domain == "intraday.strategy_matrix" and isinstance(patch.get("multipliers"), dict):
+            if patch["multipliers"].keys() - set(DEFAULT_INTRADAY_STRATEGY_IDS):
+                violations.append("策略倍率包含未知的盘中策略")
+        for key in ("cooled_strategies", "preferred_strategies"):
+            if key in patch and key in validated_dict:
+                ids = validated_dict[key]
+                if len(set(ids)) != len(ids) or set(ids).difference(DEFAULT_INTRADAY_STRATEGY_IDS):
+                    violations.append(f"策略名单 [{key}] 不得包含重复或未知的盘中策略")
         diff = compute_policy_diff(current_dict, validated_dict)
         if not diff:
             return {
                 "ok": False,
-                "violations": ["候选补丁与当前生效参数完全一致，无有效变更"],
+                "violations": violations or ["候选补丁与当前生效参数完全一致，无有效变更"],
                 "diff": {},
                 "candidate": validated_dict,
             }
@@ -343,6 +420,12 @@ class PolicyRegistry:
                             violations.append(
                                 f"Trust-Region 超步长 [{key}]: 策略倍率单次变动 {delta:.3f} 超过上限 0.25"
                             )
+                    elif (domain, key) in {
+                        ("market.cycle_regime", "hot_min_boards"),
+                        ("intraday.regime_gate", "defensive_position_cap_pct"),
+                    } and delta <= 1:
+                        # 小整数的最小可调单位可能超过相对步长，仍受上面的绝对边界校验。
+                        continue
                     elif abs(float(before)) >= 1.0:
                         rel = delta / max(1.0, abs(float(before)))
                         if rel > SCALAR_MAX_REL_STEP + 0.05:
@@ -377,17 +460,24 @@ class PolicyRegistry:
         metrics: dict[str, Any] | None = None,
         canary_days: int = 5,
         allow_large_step: bool = False,
+        expected_version_id: str | None = None,
+        proposal_revision: datetime | None = None,
+        feedback: str | None = None,
+        processed_samples: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         """执行门禁验证后原子发布新策略版本，旧版本自动归档，写入审计日志与事件总线。"""
         async with self._get_lock():
             reg = str(regime or "ALL").strip().upper()
+            if expected_version_id and self.get_policy_meta(domain, reg)["version_id"] != expected_version_id:
+                raise EvolutionConflict("生效版本已变更，请基于最新参数重新提案")
             check = self.validate_patch(domain, reg, patch, allow_large_step=allow_large_step)
             if not check["ok"]:
                 raise ValueError("; ".join(check["violations"]))
 
             model_cls: type[BaseModel] = POLICY_SCHEMAS[domain]["model"]
             new_model = model_cls.model_validate(check["candidate"])
-            parent_vid = self._active_cache[(domain, reg)][1]
+            parent = self._active_cache[(domain, reg)]
+            parent_vid = parent.version_id
             version_id = f"pv_{datetime.now(CN_TZ).strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:6]}"
             status = "canary" if canary_days > 0 else "active"
             now_utc = datetime.now(UTC)
@@ -401,6 +491,24 @@ class PolicyRegistry:
 
             if self._db is not None:
                 async with self._db.session() as sess:
+                    await advance_fast_progress(sess, reg, processed_samples)
+                    if proposal_id is not None:
+                        prop = await sess.get(EvolutionProposal, proposal_id)
+                        if (
+                            prop is None or prop.domain != domain or prop.regime != reg
+                            or (proposal_revision is not None and prop.updated_at != proposal_revision)
+                            or json.loads(prop.candidate_patch_json) != patch
+                        ):
+                            raise EvolutionConflict("提案内容或状态已变更，请刷新后重试")
+                        values = {
+                            "status": "canary_active" if canary_days else "stable_active",
+                            "activated_version_id": version_id,
+                        }
+                        if feedback is not None:
+                            values["user_feedback"] = feedback[:400]
+                        if actor == "shadow_promoter":
+                            values["shadow_metrics_json"] = json.dumps(metrics or {}, ensure_ascii=False)
+                        await update_pending_proposal(sess, prop, **values)
                     prev_rows = (
                         await sess.execute(
                             select(PolicyVersion).where(
@@ -408,10 +516,14 @@ class PolicyRegistry:
                                 PolicyVersion.regime == reg,
                                 PolicyVersion.status.in_(("active", "canary")),
                             )
+                            .with_for_update()
                         )
                     ).scalars().all()
+                    parent.check_current(prev_rows)
                     for pr in prev_rows:
                         pr.status = "archived"
+                        if pr.proposal_id:
+                            await sync_version_proposal(sess, pr.version_id, "archived")
 
                     sess.add(
                         PolicyVersion(
@@ -422,7 +534,7 @@ class PolicyRegistry:
                             status=status,
                             payload_json=json.dumps(check["candidate"], ensure_ascii=False),
                             diff_json=json.dumps(check["diff"], ensure_ascii=False),
-                            metrics_json=json.dumps(metrics or {}, ensure_ascii=False),
+                            metrics_json=json.dumps({**(metrics or {}), "canary_days": canary_days}, ensure_ascii=False),
                             created_by=actor,
                             reason=reason[:300],
                             proposal_id=proposal_id,
@@ -446,7 +558,7 @@ class PolicyRegistry:
                         )
                     )
 
-            self._active_cache[(domain, reg)] = (new_model, version_id, status)
+            self._active_cache[(domain, reg)] = _ActivePolicy(new_model, version_id, status, now_utc.replace(tzinfo=None))
 
         if self._event_bus is not None:
             await self._event_bus.publish(
@@ -476,6 +588,43 @@ class PolicyRegistry:
             "payload": check["candidate"],
         }
 
+    async def settle_canary(self, version: PolicyVersion, *, outcome: str, reason: str) -> bool:
+        """锁内复查灰度身份，过期待复核不转正，也不重复刷审计。"""
+        slot = (version.domain, version.regime)
+        waiting = outcome == "needs_review"
+        metrics = json.loads(version.metrics_json or "{}")
+        if waiting and metrics.get("watchdog_outcome") == outcome:
+            return False
+        metrics.update(watchdog_outcome=outcome, watchdog_reason=reason)
+        async with self._get_lock():
+            if self._db is None or version.status != "canary" or not self._active_cache[slot].matches(version):
+                return False
+            async with self._db.session() as sess:
+                result = await sess.execute(
+                    update(PolicyVersion).where(
+                        PolicyVersion.version_id == version.version_id,
+                        PolicyVersion.status == "canary",
+                        PolicyVersion.activated_at == version.activated_at,
+                        PolicyVersion.metrics_json == version.metrics_json,
+                    ).values(
+                        status="canary" if waiting else "active", metrics_json=json.dumps(metrics, ensure_ascii=False)
+                    )
+                )
+                if result.rowcount != 1:
+                    return False
+                if version.proposal_id and not waiting:
+                    await sync_version_proposal(sess, version.version_id, "stable_active")
+                sess.add(EvolutionAuditEvent(
+                    actor="canary_watchdog",
+                    action_type="canary_review_required" if waiting else "canary_graduated",
+                    domain=version.domain, regime=version.regime, to_version=version.version_id,
+                    proposal_id=version.proposal_id, summary=f"版本 {version.version_id}：{reason}",
+                    metadata_json=json.dumps({"outcome": outcome}),
+                ))
+            if not waiting:
+                self.mark_canary_graduated(*slot, version.version_id)
+            return True
+
     async def rollback_to_version(
         self,
         *,
@@ -484,6 +633,8 @@ class PolicyRegistry:
         target_version_id: str | None = None,
         actor: str = "user",
         reason: str = "手动回滚",
+        expected_version_id: str | None = None,
+        expected_activated_at: datetime | None = None,
     ) -> dict[str, Any]:
         """一键秒级回滚至指定历史版本或上一个稳定版本（或出厂默认基线）。"""
         if domain not in POLICY_SCHEMAS:
@@ -493,6 +644,12 @@ class PolicyRegistry:
             raise ValueError(f"未知市场周期: {regime}")
 
         async with self._get_lock():
+            live = self._active_cache[(domain, reg)]
+            if expected_version_id and (
+                live.version_id != expected_version_id or live.status != "canary"
+                or (expected_activated_at is not None and live.activated_at != expected_activated_at)
+            ):
+                raise EvolutionConflict("灰度版本已变化，放弃旧版回滚")
             return await self._rollback_to_version_unlocked(
                 domain=domain,
                 reg=reg,
@@ -510,11 +667,20 @@ class PolicyRegistry:
         actor: str = "user",
         reason: str = "手动回滚",
     ) -> dict[str, Any]:
-        cur_model, cur_vid, _ = self._active_cache[(domain, reg)]
+        current = self._active_cache[(domain, reg)]
+        cur_model, cur_vid = current.model, current.version_id
         target_payload: dict[str, Any]
         resolved_target_vid: str
 
-        if target_version_id and target_version_id.startswith("default:"):
+        default_vid = f"default:{domain}:{reg}"
+        if target_version_id is not None:
+            if target_version_id == cur_vid:
+                raise ValueError("目标版本已生效，不能回滚到当前版本")
+            if not target_version_id or (target_version_id.startswith("default:") and target_version_id != default_vid):
+                raise ValueError("回滚目标必须属于当前策略域和周期")
+            if self._db is None and target_version_id != default_vid:
+                raise ValueError("找不到指定的回滚目标")
+        if target_version_id == default_vid:
             default_model = self._build_default_model(domain, reg)
             target_payload = default_model.model_dump()
             resolved_target_vid = f"default:{domain}:{reg}"
@@ -523,21 +689,26 @@ class PolicyRegistry:
                 target_row: PolicyVersion | None = None
                 if target_version_id:
                     target_row = await sess.get(PolicyVersion, target_version_id)
+                    if target_row is None or target_row.domain != domain or target_row.regime != reg:
+                        raise ValueError("回滚目标不存在或不属于当前策略域和周期")
                 else:
-                    hist = (
-                        await sess.execute(
-                            select(PolicyVersion)
-                            .where(
-                                PolicyVersion.domain == domain,
-                                PolicyVersion.regime == reg,
-                                PolicyVersion.version_id != cur_vid,
-                                PolicyVersion.status.in_(("archived", "active")),
-                            )
-                            .order_by(desc(PolicyVersion.created_at), desc(PolicyVersion.version_id))
-                            .limit(1)
+                    history = await sess.stream_scalars(
+                        select(PolicyVersion)
+                        .where(
+                            PolicyVersion.domain == domain,
+                            PolicyVersion.regime == reg,
+                            PolicyVersion.status == "archived",
                         )
-                    ).scalars().first()
-                    target_row = hist
+                        .order_by(desc(PolicyVersion.activated_at), desc(PolicyVersion.version_id))
+                        .execution_options(yield_per=25)
+                    )
+                    try:
+                        async for previous in history:
+                            if not _requires_observation(previous):
+                                target_row = previous
+                                break
+                    finally:
+                        await history.close()
                 if target_row is None:
                     default_model = self._build_default_model(domain, reg)
                     target_payload = default_model.model_dump()
@@ -557,17 +728,41 @@ class PolicyRegistry:
         restored_dict = restored_model.model_dump()
         diff = compute_policy_diff(cur_model.model_dump(), restored_dict)
         now_utc = datetime.now(UTC)
+        new_status = "default" if resolved_target_vid == default_vid else "active"
 
         if self._db is not None:
             async with self._db.session() as sess:
-                cur_row = await sess.get(PolicyVersion, cur_vid)
-                if cur_row is not None and cur_row.status in ("active", "canary"):
-                    cur_row.status = "rolled_back"
-                if not resolved_target_vid.startswith("default:"):
-                    t_row = await sess.get(PolicyVersion, resolved_target_vid)
-                    if t_row is not None:
-                        t_row.status = "active"
-                        t_row.activated_at = now_utc
+                live = (await sess.scalars(select(PolicyVersion).where(
+                    PolicyVersion.domain == domain, PolicyVersion.regime == reg,
+                    PolicyVersion.status.in_(("active", "canary")),
+                ).with_for_update())).all()
+                current.check_current(live)
+                for row in live:
+                    row.status = "rolled_back" if row.version_id == cur_vid else "archived"
+                    if row.proposal_id:
+                        await sync_version_proposal(sess, row.version_id, row.status)
+                if resolved_target_vid != default_vid:
+                    target = await sess.get(PolicyVersion, resolved_target_vid, with_for_update=True)
+                    if target is None or target.domain != domain or target.regime != reg:
+                        raise EvolutionConflict("目标版本已变更，请刷新后重试")
+                    if _requires_observation(target):
+                        # 指定未结算的父版本时重新观察，不能凭一次回滚把它变为已验证版本。
+                        new_status = "canary"
+                        metrics = json.loads(target.metrics_json or "{}")
+                        metrics.pop("watchdog_outcome", None)
+                        metrics.pop("watchdog_reason", None)
+                        minimum = PAIRED_CANARY_DAYS if metrics.get("paired_shadow_required") else 1
+                        duration = max(minimum, int(metrics.get("canary_days") or 5))
+                        target.canary_until_date = trading_calendar.add_trading_days(
+                            now_utc.astimezone(CN_TZ).date(), duration
+                        ).isoformat()
+                        target.metrics_json = json.dumps(metrics, ensure_ascii=False)
+                    target.status = new_status
+                    target.activated_at = now_utc
+                    if target.proposal_id:
+                        await sync_version_proposal(
+                            sess, target.version_id, "canary_active" if new_status == "canary" else "stable_active"
+                        )
                 sess.add(
                     EvolutionAuditEvent(
                         actor=actor,
@@ -577,13 +772,15 @@ class PolicyRegistry:
                         from_version=cur_vid,
                         to_version=resolved_target_vid,
                         summary=f"[{domain}/{reg}] 由 {cur_vid} 回滚至 {resolved_target_vid}：{reason[:180]}",
-                        metadata_json=json.dumps({"diff": diff}, ensure_ascii=False),
+                        metadata_json=json.dumps({"diff": diff, "restored_status": new_status}, ensure_ascii=False),
                         created_at=now_utc,
                     )
                 )
 
-        new_status = "default" if resolved_target_vid.startswith("default:") else "active"
-        self._active_cache[(domain, reg)] = (restored_model, resolved_target_vid, new_status)
+        self._active_cache[(domain, reg)] = _ActivePolicy(
+            restored_model, resolved_target_vid, new_status,
+            now_utc.replace(tzinfo=None) if new_status != "default" else None,
+        )
 
         if self._event_bus is not None:
             await self._event_bus.publish(
@@ -647,19 +844,22 @@ class PolicyRegistry:
         ]
 
     def list_domains_catalog(self, regime: str | None = None) -> list[dict[str, Any]]:
-        """导出全量 8 大策略域的元数据、字段约束（L0 护栏上下界）与当前生效参数。"""
+        """导出可配置策略域的元数据、字段约束与当前生效参数。"""
         reg = str(regime or self._current_regime or "ALL").strip().upper()
         if reg not in VALID_REGIMES:
             reg = "ALL"
         items: list[dict[str, Any]] = []
         for domain, meta in POLICY_SCHEMAS.items():
             model_cls: type[BaseModel] = meta["model"]
-            model, vid, status = self._active_cache[(domain, reg)]
+            model, vid, status, _ = self._active_cache[(domain, reg)]
+            payload = model.model_dump()
             default_vals = self._build_default_model(domain, reg).model_dump()
             schema = model_cls.model_json_schema()
             props = schema.get("properties") or {}
             fields_meta: list[dict[str, Any]] = []
             for fname, finfo in props.items():
+                if domain == "market.cycle_regime" and reg != "ALL" and fname not in REGIME_STYLE_FIELDS:
+                    continue
                 fields_meta.append(
                     {
                         "name": fname,
@@ -668,7 +868,7 @@ class PolicyRegistry:
                         "minimum": finfo.get("minimum"),
                         "maximum": finfo.get("maximum"),
                         "default": default_vals.get(fname),
-                        "current": model.model_dump().get(fname),
+                        "current": payload.get(fname),
                     }
                 )
             items.append(
@@ -681,7 +881,7 @@ class PolicyRegistry:
                     "regime_label": REGIME_LABELS.get(reg, reg),
                     "version_id": vid,
                     "status": status,
-                    "payload": model.model_dump(),
+                    "payload": payload,
                     "default_payload": default_vals,
                     "fields": fields_meta,
                 }

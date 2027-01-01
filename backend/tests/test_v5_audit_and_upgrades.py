@@ -277,7 +277,7 @@ def test_plugin_manager_blocks_builtin_override_and_records_load_errors(tmp_path
     (bad_dir / "broken_plugin.py").write_text('raise RuntimeError("broken test plugin")\n', encoding="utf-8")
     pm.discover_external_plugins(tmp_path)
     errors = pm.get_load_errors()
-    assert any(e["file"] == "broken_plugin.py" and "broken test plugin" in e["error"] for e in errors)
+    assert any(e["file"] == "broken_plugin.py" and "未受信任" in e["error"] for e in errors)
 
 
 @pytest.mark.asyncio
@@ -477,7 +477,7 @@ async def test_p0_fixes_and_v4_workbench_endpoints_e2e(
             assert snap.user_note == "纪律第一，不追高"
             assert "AI 复盘结论" in snap.ai_summary
 
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             # 3. 推送渠道类型返回声明式 config_schema & secret_fields
             r_types = await client.get("/api/v1/notify/types")
             assert r_types.status_code == 200
@@ -563,7 +563,9 @@ async def test_p0_fixes_and_v4_workbench_endpoints_e2e(
                 "post_market",
             }
             assert "portfolio_summary" in deck_body
-            assert "breadth" in deck_body
+            assert "breadth" not in deck_body
+            assert deck_body["sentiment"]["exclude_st"] is True
+            assert "up_count" not in deck_body["sentiment"]
 
             # 8. v4.0 本地 DuckDB 历史相似 K 线匹配器 /history-rhymes/{symbol}
             r_rhymes = await client.get(
@@ -630,6 +632,7 @@ async def test_p0_fixes_and_v4_workbench_endpoints_e2e(
         from app.core.config import get_settings
 
         monkeypatch.setattr(get_settings(), "external_api_key", "super-secret-admin-key")
+        monkeypatch.setattr(get_settings(), "ui_key", "test-interactive")
         secured_app = create_app()
         async with AsyncClient(transport=ASGITransport(app=secured_app), base_url="http://test") as sclient:
             r_unauth = await sclient.get("/api/v1/notify/channels")
@@ -646,12 +649,13 @@ async def test_p0_fixes_and_v4_workbench_endpoints_e2e(
             assert (await sclient.get(
                 "/api/v1/research/portfolio",
                 headers={"X-API-Key": "super-secret-admin-key"},
-            )).status_code == 200
+            )).status_code == 403
             r_auth = await sclient.get(
                 "/api/v1/notify/channels",
                 headers={"X-API-Key": "super-secret-admin-key"},
             )
-            assert r_auth.status_code == 200
+            assert r_auth.status_code == 403
+            assert (await sclient.get("/api/v1/notify/channels",headers={"X-API-Key":"super-secret-admin-key","X-AP-Session":"a"*48,"X-AP-UI-Key":"test-interactive","Origin":"http://test"})).status_code==200
 
         # 14. WebSocket 广播枢纽：验证连接登记、订阅更新与 EventBus 告警帧实时广播
         from app.api.ws import ws_hub
@@ -659,7 +663,7 @@ async def test_p0_fixes_and_v4_workbench_endpoints_e2e(
         class _FakeWS:
             pass
 
-        reg = await ws_hub.register(_FakeWS())  # type: ignore[arg-type]
+        reg = await ws_hub.register(_FakeWS(), alerts=True)  # type: ignore[arg-type]
         assert reg is not None
         cid, sub = reg
         try:
@@ -840,8 +844,8 @@ async def test_deep_market_insight_divergence_theme_continuity_and_time_travel(
     import json
 
     from app.engines.market_insight import build_deep_market_insight
+    from app.operations.discovery import RunTools
     from app.storage.models import DailyReviewSnapshot
-    from app.tools.registry import PAGE_TOOL_MAPPING
 
     settings = Settings(
         home_dir=tmp_path / "home",
@@ -1055,14 +1059,14 @@ async def test_deep_market_insight_divergence_theme_continuity_and_time_travel(
         assert hist_res["sentiment_cycle"]["latest_date"] <= mid_dt
 
         # 3) 内置工具与页面工具映射校验
-        tool_def = container.tool_registry.get_definition("get_deep_market_insight")
+        tool_def = container.tool_registry.get_definition("market_deep_market_insight")
         assert tool_def is not None
         tool_out = await tool_def.handler(container, {"lookback_days": 15})
         assert tool_out["stance_tag"] == "左侧试错"
         assert len(tool_out["series"]) <= 15
-        assert "get_deep_market_insight" in PAGE_TOOL_MAPPING["review"]["tools"]
-        assert "get_deep_market_insight" in PAGE_TOOL_MAPPING["overview"]["tools"]
-        assert "get_deep_market_insight" in PAGE_TOOL_MAPPING["sentiment"]["tools"]
+        for page in ("review", "overview", "sentiment"):
+            run = RunTools(container.tool_registry, "跨日行情深度研判", page)
+            assert "market_deep_market_insight" in run.granted
     finally:
         await container.shutdown()
 
@@ -1278,8 +1282,26 @@ async def test_auto_lake_sync_sql_breadth_and_intraday_guard(
         assert skip_res["synced_bars"] == 0
 
         # 状态接口与新鲜度扫描校验
+        from app.core.symbol import CORE_INDICES
+
+        monkeypatch.setattr("app.engines.auto_sync.latest_closed_trading_day", lambda *_: dates[-1])
         st = await container.auto_sync.get_status()
+        assert not st["all_fresh"] and st["coverage"]["indices_date"] == ""
+        assert set(st["coverage"]["missing_indices"]) == set(CORE_INDICES) - {"000001.SH"}
+        for symbol in CORE_INDICES:
+            if symbol != "000001.SH":
+                history = dates[:-1] if symbol == "399006.SZ" else dates
+                _seed_bars(container.lake, symbol, history, 3200.0, drift=0.002, is_index=True)
+        _seed_bars(container.lake, "000002.SH", dates, 3300.0, drift=0.002, is_index=True)
+        st = await container.auto_sync.get_status()
+        assert st["coverage"]["indices_date"] == dates[-2].isoformat()
+        assert st["coverage"]["missing_indices"] == ["399006.SZ"]
+        _seed_bars(container.lake, "399006.SZ", dates, 3200.0, drift=0.002, is_index=True)
+        st = await container.auto_sync.get_status()
+        assert st["coverage"]["missing_indices"] == []
         assert st["coverage"]["indices_date"] == dates[-1].isoformat()
+        past = container.lake.get_lake_freshness_summary(dates[-3])
+        assert past["indices_date"] == dates[-3].isoformat()
         assert st["coverage"]["breadth_date"] == dates[-1].isoformat()
     finally:
         await container.shutdown()
@@ -1431,7 +1453,9 @@ async def test_news_v53_grading_sentiment_noise_filter_and_invariant_source_coun
 
 
 @pytest.mark.asyncio
-async def test_v54_deep_audit_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_v54_deep_audit_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, freeze_market_clock,
+) -> None:
     """验证深度审查修复：ETF 新股误伤防护、沪市指数识别、市值量纲、熔断半开探针归还与自动入库实跑。"""
     from app.core.symbol import calc_limit_prices, is_index_symbol, normalize_mv_yi, safe_float
     from app.providers.base import DailyBar, ProviderUnsupportedError
@@ -1471,7 +1495,8 @@ async def test_v54_deep_audit_regressions(tmp_path: Path, monkeypatch: pytest.Mo
     cb.record_success(12.0)
     assert cb.state == CircuitState.CLOSED
 
-    # 5. AutoLakeSyncService.run_catchup_cycle 实跑指数与 ETF 同步无签名 TypeError
+    # 5. 以完整收盘后时刻核对所有指数，避免执行机器的时区和交易阶段影响断言。
+    freeze_market_clock(datetime(2026, 12, 14, 15, 45, tzinfo=CN_TZ))
     test_settings = Settings(
         home_dir=tmp_path / "home",
         data_dir=tmp_path / "data",
@@ -1526,16 +1551,35 @@ async def test_v54_deep_audit_regressions(tmp_path: Path, monkeypatch: pytest.Mo
         async def _stub_reconcile(_c, lookback_days: int = 60, force: bool = False):
             return {"reconciled_official": 1, "reconciled_lake": 0, "purged_corrupt": 0}
 
-        async def _stub_macro_erp():
-            return {"data_status": "live"}
+        async def _stub_erp_series(need_remote, valid_erp_cnt):
+            return {
+                "pe_by_dt": {"2026-12-14": 12.5},
+                "bond_by_dt": {"2026-12-14": (2.4, 4.1)},
+                "cn10y": 2.4,
+                "as_of": "2026-12-14",
+            }
 
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr(
+            container.data_router, "fetch_verified_spot_quotes", AsyncMock(return_value=([], "empty")),
+        )
+        monkeypatch.setattr(
+            container.universe_engine, "persist_eod_snapshot_to_lake",
+            AsyncMock(return_value={"source": "test", "synced_bars": 0}),
+        )
         monkeypatch.setattr(container.national_etf_engine, "get_overview", _stub_etf_overview)
         monkeypatch.setattr(container.options_engine, "sync_daily_options_to_lake", _stub_opt_sync)
-        monkeypatch.setattr(container.macro_engine, "_compute_erp_valuation", _stub_macro_erp)
+        monkeypatch.setattr("app.engines.macro_timing_valuation._fetch_erp_series", _stub_erp_series)
         monkeypatch.setattr("app.engines.auto_sync.reconcile_sentiment_history", _stub_reconcile)
         res = await container.auto_sync.run_catchup_cycle(force=True, reason="unit_test")
-        assert any("指数日线" in a for a in res["last_actions"])
-        assert "宽基ETF份额" in res["last_actions"]
+        from app.core.symbol import CORE_INDICES
+
+        assert f"指数日线({len(CORE_INDICES)}只)" in res["last_actions"]
+        assert not res["coverage"]["missing_indices"]
+        assert {"核验宽基ETF份额", "核验期权多空", "核验宏观ERP"} <= set(res["last_actions"])
+        assert res["coverage"]["macro_date"] == "2026-12-14"
+        assert not res["all_fresh"] and not res["coverage"]["etf_date"]
         assert etf_called_windows == [20]
     finally:
         await container.shutdown()

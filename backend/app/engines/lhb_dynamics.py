@@ -22,7 +22,7 @@ import math
 import random
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -31,7 +31,7 @@ from app.core.calendar import trading_calendar
 from app.core.event_bus import DomainEvent, EventBus
 from app.core.policy_registry import LhbSeatDynamicsPolicy, PolicyRegistry
 from app.core.symbol import MarketBoard, normalize_symbol
-from app.providers.router import DataRouter
+from app.providers.router import AllProvidersFailedError, DataRouter
 from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
@@ -44,6 +44,7 @@ from .lhb_dynamics_common import OBSERVED_ACTION_TO_KEY as OBSERVED_ACTION_TO_KE
 from .lhb_dynamics_common import _infer_seat_category_prior as _infer_seat_category_prior
 from .lhb_dynamics_common import _js_divergence as _js_divergence
 from .lhb_dynamics_common import classify_trajectory_action as classify_trajectory_action
+from .lhb_dynamics_common import distinct_seat_trades
 from .lhb_dynamics_common import infer_seat_archetype as infer_seat_archetype
 from .lhb_dynamics_forecast import LhbDynamicsEngineForecastMixin
 from .lhb_dynamics_profiles import LhbDynamicsEngineProfilesMixin
@@ -117,7 +118,7 @@ class LhbDynamicsEngine(
                 "trade_date": str(r.trade_date)[:10],
                 "symbol": r.symbol,
                 "name": r.name,
-                "reason_type": "",
+                "reason_type": r.explanation,
                 "side": r.side,
                 "rank": int(r.rank or 1),
                 "branch_name": r.branch_name,
@@ -125,71 +126,94 @@ class LhbDynamicsEngine(
                 "sell_amount": float(r.sell_amount or 0.0),
                 "net_amount": float(r.net_amount or 0.0),
                 "pct_of_total": 0.0,
-                "is_3day_list": False,
+                "is_3day_list": r.is_3day_list,
             }
             for r in rows
         ]
-        return await self._lake.run_async(self._lake.upsert_lhb_seat_history, payload)
+        return await self._lake.run_async(self._lake.upsert_lhb_seat_history, payload, keep_existing=True)
 
     async def sync_daily_lhb_full(
-        self, trade_date_str: str | None = None, *, max_stocks: int = 65
+        self, trade_date_str: str | None = None
     ) -> dict[str, Any]:
         """全量拉取指定交易日龙虎榜全部上榜个股买卖前五至 DuckDB `lhb_seat_history`。"""
         td = (trade_date_str or trading_calendar.latest_completed_trading_day().isoformat())[:10]
-        em = self._router.get_provider("eastmoney")
-        if em is None or not hasattr(em, "fetch_lhb_list_by_date_fast"):
-            return {"trade_date": td, "stocks": 0, "rows": 0, "status": "provider_unavailable"}
+        day = date.fromisoformat(td)
 
         async with self._sync_lock:
-            items = await em.fetch_lhb_list_by_date_fast(td, limit=max_stocks)
+            try:
+                items, listing_source = await self._router.fetch_lhb_list(day)
+            except AllProvidersFailedError:
+                return {"trade_date": td, "stocks": 0, "rows": 0, "status": "provider_unavailable"}
             if not items:
                 return {"trade_date": td, "stocks": 0, "rows": 0, "status": "empty"}
 
+            summaries = {
+                item["symbol"]: item["reason"] for item in items
+                if item.get("seat_period", 1) is None
+            }
+            items = [item for item in items if item["symbol"] not in summaries]
             sem = asyncio.Semaphore(3)
+            sources: dict[str, str] = {}
+
+            symbols = [it["symbol"] for it in items]
+            bulk = await self._router.fetch_lhb_batch(symbols, day, listing_source)
 
             async def _fetch_one(it: dict[str, Any]) -> list[dict[str, Any]]:
-                async with sem:
-                    await asyncio.sleep(random.uniform(0.06, 0.16))
-                    try:
-                        detail = await asyncio.wait_for(
-                            em.fetch_lhb_seat_details_fast(it["symbol"], td), timeout=4.5
+                detail = bulk.get(it["symbol"])
+                source = listing_source
+                if not detail:
+                    async with sem:
+                        await asyncio.sleep(random.uniform(0.06, 0.16))
+                        try:
+                            detail, source = await self._router.fetch_lhb_details(it["symbol"], day)
+                        except AllProvidersFailedError:
+                            return []
+                out: list[dict[str, Any]] = []
+                tot_amt = float(it.get("total_amount") or 0.0)
+                for side in ("buy", "sell"):
+                    for row in detail.get(side) or []:
+                        b_amt = float(row.get("buy_amount") or 0.0)
+                        s_amt = float(row.get("sell_amount") or 0.0)
+                        pct_tot = round((max(b_amt, s_amt) / tot_amt) * 100.0, 2) if tot_amt > 0 else 0.0
+                        out.append(
+                            {
+                                "trade_date": td,
+                                "symbol": it["symbol"],
+                                "name": it.get("name") or it["symbol"],
+                                "reason_type": str(row.get("explanation") or it.get("reason") or "")[:80],
+                                "side": side,
+                                "rank": int(row.get("rank") or 1),
+                                "branch_name": str(row.get("branch_name") or "").strip(),
+                                "buy_amount": b_amt,
+                                "sell_amount": s_amt,
+                                "net_amount": float(row.get("net_amount") or (b_amt - s_amt)),
+                                "pct_of_total": pct_tot,
+                                "is_3day_list": bool(row.get("is_3day_list", it.get("is_3day_list", False))),
+                            }
                         )
-                    except Exception:  # noqa: BLE001
-                        return []
-                    out: list[dict[str, Any]] = []
-                    tot_amt = float(it.get("total_amount") or 0.0)
-                    for side in ("buy", "sell"):
-                        for row in detail.get(side) or []:
-                            b_amt = float(row.get("buy_amount") or 0.0)
-                            s_amt = float(row.get("sell_amount") or 0.0)
-                            pct_tot = round((max(b_amt, s_amt) / tot_amt) * 100.0, 2) if tot_amt > 0 else 0.0
-                            out.append(
-                                {
-                                    "trade_date": td,
-                                    "symbol": it["symbol"],
-                                    "name": it.get("name") or it["symbol"],
-                                    "reason_type": str(it.get("reason") or "")[:80],
-                                    "side": side,
-                                    "rank": int(row.get("rank") or 1),
-                                    "branch_name": str(row.get("branch_name") or "").strip(),
-                                    "buy_amount": b_amt,
-                                    "sell_amount": s_amt,
-                                    "net_amount": float(row.get("net_amount") or (b_amt - s_amt)),
-                                    "pct_of_total": pct_tot,
-                                    "is_3day_list": bool(it.get("is_3day_list") or False),
-                                }
-                            )
-                    return out
+                if {r["side"] for r in out if r["branch_name"]} == {"buy", "sell"}:
+                    sources[it["symbol"]] = source
+                else:
+                    return []
+                return out
 
             batches = await asyncio.gather(*[_fetch_one(it) for it in items])
             flat_rows = [r for sub in batches for r in sub if r.get("branch_name")]
-            saved = await self._lake.run_async(self._lake.upsert_lhb_seat_history, flat_rows) if flat_rows else 0
+            saved, complete = await self._lake.run_async(
+                self._lake.save_lhb_day, td, flat_rows, set(symbols), set(summaries),
+            )
+            missing = [symbol for symbol in symbols if symbol not in sources]
 
         return {
             "trade_date": td,
-            "stocks": len(items),
+            "stocks": len(sources),
+            "expected_stocks": len(items),
+            "summary_only": summaries,
+            "missing_symbols": missing,
+            "listing_source": listing_source,
+            "seat_sources": sources,
             "rows": saved,
-            "status": "ok" if saved > 0 else "empty",
+            "status": "ok" if complete else "partial" if items else "empty",
         }
 
     async def hydrate_history_batch(self, *, target_days: int = 90, batch_days: int = 3) -> dict[str, Any]:
@@ -203,23 +227,14 @@ class LhbDynamicsEngine(
                 candidate_dates.append(cursor.isoformat())
             cursor -= timedelta(days=1)
 
-        def _find_missing() -> list[str]:
-            with self._lake.read_cursor() as conn:
-                existing = {
-                    str(r[0])
-                    for r in conn.execute(
-                        "SELECT DISTINCT CAST(trade_date AS VARCHAR) FROM lhb_seat_history"
-                    ).fetchall()
-                }
-            return [d for d in candidate_dates if d not in existing][: max(1, min(batch_days, 8))]
-
-        missing_dates = await self._lake.run_async(_find_missing)
+        existing = await self._lake.run_async(self._lake.completed_lhb_dates)
+        missing_dates = [d for d in candidate_dates if d not in existing][: max(1, min(batch_days, 8))]
         total_rows = 0
         synced_dates: list[str] = []
         for d_str in missing_dates:
-            res = await self.sync_daily_lhb_full(d_str, max_stocks=45)
-            if res.get("rows", 0) > 0:
-                total_rows += int(res["rows"])
+            res = await self.sync_daily_lhb_full(d_str)
+            total_rows += int(res.get("rows", 0))
+            if res.get("status") == "ok":
                 synced_dates.append(d_str)
 
         if synced_dates:
@@ -228,6 +243,7 @@ class LhbDynamicsEngine(
         return {
             "checked_missing": len(missing_dates),
             "synced_dates": synced_dates,
+            "incomplete_dates": [d for d in missing_dates if d not in synced_dates],
             "rows_inserted": total_rows,
         }
 
@@ -319,10 +335,12 @@ class LhbDynamicsEngine(
                 lambda: {"buy": 0.0, "sell": 0.0, "net": 0.0}
             )
             buy_entries: list[tuple[str, str, str, float, float, float]] = []
-            for td, sym, _nm, _side, bname, b_amt, s_amt, _n_amt, is3 in hist_rows:
+            trades = distinct_seat_trades(
+                (row[3], (row[0], row[1], row[4], row[5], row[6]), row)
+                for row in hist_rows if not row[8]
+            )
+            for td, sym, _nm, _side, bname, b_amt, s_amt, _n_amt, _is3 in trades:
                 td_s, sym_s, bn_s = str(td), str(sym), str(bname)
-                if bool(is3):
-                    continue
                 listed_by_date_sym.add((td_s, sym_s))
                 slot = seat_agg[(td_s, sym_s, bn_s)]
                 is_multi_inst = any(k in bn_s for k in ("机构专用", "沪股通专用", "深股通专用"))

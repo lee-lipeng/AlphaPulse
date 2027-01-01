@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
+from bisect import bisect_right
+from collections.abc import Iterable, Sequence
 from datetime import date
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
@@ -15,13 +19,25 @@ if TYPE_CHECKING:
 
 else:
     pl = lazy_module("polars")
-from app.core.symbol import calc_limit_prices
+from app.core.symbol import (
+    CHINEXT_PREFIX,
+    STAR_PREFIXES,
+    MarketBoard,
+    calc_limit_prices,
+    normalize_symbol,
+)
 from app.engines.short_term import ACTIVE_UNIVERSE, UNIVERSE_NAME_MAP, UNIVERSE_THEME_MAP
-from app.storage.listings import INACTIVE_STATES, eligible_clause, listing_state, load_periods
-from app.storage.models import Security, WatchlistItem
+from app.storage.listings import (
+    INACTIVE_STATES,
+    current_episode,
+    eligible_clause,
+    listing_state,
+    load_periods,
+)
+from app.storage.models import Security, SecurityListing, WatchlistItem
 from app.strategies.base import BaseStrategy
 
-from .screener_common import DSL_FIELD_CATALOG
+from .screener_common import FIELD_LABELS, MULTIFACTOR_PRESETS, selection_order
 
 
 class ScreenerEngineScoringMixin:
@@ -57,56 +73,10 @@ class ScreenerEngineScoringMixin:
                 "matches": [],
             }
 
-        if len(syms) > 80:
-            async def _fetch_fast_quotes() -> tuple[list[Any], str]:
-                if self._universe is not None:
-                    snaps_q, src = await self._universe.get_market_snapshot()
-                    if snaps_q:
-                        return snaps_q, src
-                return [], "local_duckdb"
-
-            (quotes, source), batch_bars, bench_df = await asyncio.gather(
-                _fetch_fast_quotes(),
-                asyncio.to_thread(self._lake.get_daily_bars_batch, syms, 220),
-                self._load_benchmark_bars(),
-            )
-            qmap = {q.symbol: q for q in quotes}
-            empty = pl.DataFrame()
-            dfs = [batch_bars.get(s, empty) for s in syms]
-        else:
-            sem = asyncio.Semaphore(16)
-
-            async def _guarded_bars(sym: str) -> pl.DataFrame:
-                async with sem:
-                    return await self._load_bars(sym, sync_if_missing=True)
-
-            quotes_tuple, dfs, bench_df = await asyncio.gather(
-                self._router.fetch_spot_quotes(syms),
-                asyncio.gather(*[_guarded_bars(s) for s in syms]),
-                self._load_benchmark_bars(),
-            )
-            quotes, source = quotes_tuple
-            qmap = {q.symbol: q for q in quotes}
-
-        raw_snaps = await self._scan_current_rows(universe, dfs, qmap, exclude_st)
-        snaps = [snap for *_, snap in raw_snaps]
-        bench_ret_20d = 0.0
-        if not bench_df.is_empty() and len(bench_df) >= 21:
-            b_closes = bench_df["close"].to_list()
-            if b_closes[-21] and float(b_closes[-21]) > 0:
-                bench_ret_20d = (float(b_closes[-1]) / float(b_closes[-21]) - 1.0) * 100.0
-        cap_map = await asyncio.to_thread(
-            self._lake.get_latest_capital_flows_batch,
-            [s["symbol"] for s in snaps],
-            5,
+        raw_snaps, _, _, source = await self._scan_current_rows(
+            universe, exclude_st, {factor["field"] for factor in factors}
         )
-        for snap in snaps:
-            snap["rs_excess_20d"] = round(float(snap.get("ret_20d") or 0.0) - bench_ret_20d, 2)
-            cf = cap_map.get(snap["symbol"])
-            if cf:
-                snap["main_net_5d_wan"] = cf["main_net_5d_wan"]
-                snap["main_net_ratio"] = cf["main_net_ratio"]
-
+        snaps = [snap for *_, snap in raw_snaps]
         # P3 跨模块复合过滤：排雷红灯剔除 + RRG 强行业过滤 + 全球宏观顺风加权
         red_excluded = 0
         rrg_filtered = 0
@@ -172,7 +142,7 @@ class ScreenerEngineScoringMixin:
         # 仅校准内置模板，保留用户自定义权重及原始请求。
         policy = getattr(self, "_policy", None)
         calibrated = factors
-        builtin = preset_name in {"全天候趋势成长均衡", "强势动量轻阻力领跑", "低估安全边际左侧潜伏"}
+        builtin = any(preset["name"] == preset_name for preset in MULTIFACTOR_PRESETS)
         if policy and builtin:
             from .evolution.domain_replay import factor_scale
             from .evolution.ledger import observe
@@ -213,7 +183,8 @@ class ScreenerEngineScoringMixin:
                 m["rrg_quadrant"] = rrg_quad_map[ind_k]
 
         return {
-            "as_of": trading_calendar.effective_data_trading_day().isoformat(),
+            "as_of": (raw_snaps[0][-1].get("signal_date") if raw_snaps else None)
+            or trading_calendar.effective_data_trading_day().isoformat(),
             "source": source,
             "preset_name": preset_name,
             "standardize": standardize,
@@ -274,7 +245,7 @@ class ScreenerEngineScoringMixin:
                     m["macro_alignment"] = tag
                     if adj > 0:
                         m["reasons"] = [f"{tag}(+{adj:.1f})", *(m.get("reasons") or [])][:4]
-                matches.sort(key=lambda x: (x["score"], x["rps20"], x["ret_20d"]), reverse=True)
+                matches.sort(key=selection_order)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"多因子宏观顺风加权降级: {exc}")
         return gm_quad_label
@@ -300,9 +271,9 @@ class ScreenerEngineScoringMixin:
                 buckets["sh_main"].append(item)
             elif sym.startswith(("000", "001", "002", "003")):
                 buckets["sz_main"].append(item)
-            elif sym.startswith(("300", "301")):
+            elif sym.startswith(CHINEXT_PREFIX):
                 buckets["chinext"].append(item)
-            elif sym.startswith("688"):
+            elif sym.startswith(STAR_PREFIXES):
                 buckets["star"].append(item)
             else:
                 buckets["other"].append(item)
@@ -363,19 +334,26 @@ class ScreenerEngineScoringMixin:
         return [symbol for symbol, *_ in cls.select_stratified_bundles(bundles, target_size=target_size)]
 
     @staticmethod
+    def historical_quote(value: float, scale: float, *, is_etf: bool = False) -> float:
+        """让原始精度与保留四位的前复权价格在同一报价单位上判板。"""
+        return round(value / scale + 1e-8, 3 if is_etf else 2) * scale if scale != 1 else value
+
+    @staticmethod
     def historical_limit_prices(
         prev_close: float, symbol: str, name: str, td: str, scale: float = 1.0
     ) -> tuple[float, float]:
         """Round to the market tick in raw price units, then put on the replay series scale."""
-        up, down = calc_limit_prices(prev_close / scale, symbol, name, trade_date=date.fromisoformat(td))
-        return round(up * scale, 4), round(down * scale, 4)
+        digits = 3 if normalize_symbol(symbol).board == MarketBoard.ETF else 2
+        base = round(prev_close / scale + 1e-8, digits)
+        up, down = calc_limit_prices(base, symbol, name, trade_date=date.fromisoformat(td))
+        return up * scale, down * scale
 
     @staticmethod
     def historical_price_scales(df: pl.DataFrame) -> list[float]:
         """Batch market lake bars use qfq on read and retain the applied source factors."""
         if "adj_factor" not in df.columns:
             return [1.0] * len(df)
-        factors = [float(f) if f is not None and f > 0 else 1.0 for f in df["adj_factor"].to_list()]
+        factors = [float(f) if f is not None and math.isfinite(f) and f > 0 else 1.0 for f in df["adj_factor"].to_list()]
         return [f / factors[-1] for f in factors] if factors else []
 
     @staticmethod
@@ -399,24 +377,114 @@ class ScreenerEngineScoringMixin:
             i = j
         return scores
 
-    @staticmethod
-    def _assign_cross_sectional_rps(snaps: list[dict[str, Any]]) -> None:
-        """为当前横截面有效股票统一计算同值同秩的 RPS20 / RPS60。"""
-        from .screener import ScreenerEngine
+    @classmethod
+    def _assign_cross_sectional_rps(cls, snaps: list[dict[str, Any]], as_of: str = "") -> str:
+        """只给最新有效截面排名。停牌股的旧日期无法代表当日全池，不能单独成组。"""
+        current = max(as_of, max((s.get("signal_date") or "" for s in snaps), default=""))
         for key_ret, key_rps in (("ret_20d", "rps20"), ("ret_60d", "rps60")):
-            items = [(idx, float(snap[key_ret])) for idx, snap in enumerate(snaps) if snap.get(key_ret) is not None]
-            for idx, rank in ScreenerEngine._average_rank_scores(items, rps=True).items():
+            items = []
+            for idx, snap in enumerate(snaps):
+                value = snap.get(key_ret)
+                snap[key_rps] = None
+                if (snap.get("signal_date") or "") != current:
+                    continue
+                if value is not None and math.isfinite(value):
+                    items.append((idx, round(value, 2)))
+            for idx, rank in cls._average_rank_scores(items, rps=True).items():
                 snaps[idx][key_rps] = rank
+        return current
 
-    async def _scan_current_rows(self, universe, dfs, qmap, exclude_st):
-        async with self._db.read_session() as sess:
-            periods = await load_periods(sess, [s for s, _, _ in universe])
-        return await asyncio.to_thread(self._scan_factor_rows, universe, dfs, qmap, exclude_st, periods)
+    @classmethod
+    def _historical_ranks(
+        cls,
+        series: Iterable[tuple[str, Sequence[str], Sequence[float], Sequence[float]]],
+        valuations: dict[str, Any],
+        *,
+        exclude_st: bool = True,
+        timeline: set[str] | None = None,
+    ) -> dict[str, tuple[dict[str, float], dict[str, float]]]:
+        """两种回测共用按日股票池。过滤价用当日原价，区间涨幅用连续复权价。"""
+        groups: dict[str, tuple[list[tuple[str, float]], list[tuple[str, float]]]] = {}
+        for symbol, dates, closes, scales in series:
+            is_etf = normalize_symbol(symbol).board == MarketBoard.ETF
+            history = valuations.get(symbol, ()) if exclude_st else ()
+            for idx in range(24, len(dates)):
+                td = dates[idx]
+                if timeline is not None and td not in timeline:
+                    continue
+                price = closes[idx]
+                if not math.isfinite(price) or price <= 0 or closes[idx - 20] <= 0:
+                    continue
+                if not is_etf and round(price / scales[idx] + 1e-8, 2) < 1.5:
+                    continue
+                if history:
+                    pos = bisect_right(history, td, key=itemgetter(0)) - 1
+                    if pos >= 0 and history[pos][1].get("is_st"):
+                        continue
+                short, long = groups.setdefault(td, ([], []))
+                short.append((symbol, round((price / closes[idx - 20] - 1.0) * 100.0, 2)))
+                if idx >= 60 and closes[idx - 60] > 0:
+                    long.append((symbol, round((price / closes[idx - 60] - 1.0) * 100.0, 2)))
+        return {
+            td: (cls._average_rank_scores(short, rps=True), cls._average_rank_scores(long, rps=True))
+            for td, (short, long) in groups.items()
+        }
+
+    async def _scan_current_rows(
+        self, universe: list[tuple[str, str, str]], exclude_st: bool, fields: set[str] | None,
+    ):
+        """规则选股与多因子评分共用加载路径，防止复牌、重新上市或行情缺失时范围不同。"""
+        syms = [s for s, _, _ in universe]
+        # 大池通过一次 DuckDB 列式查询加载日线，并复用全市场快照。
+        if len(syms) > 80:
+            async def _fetch_fast_quotes() -> tuple[list[Any], str]:
+                if self._universe is not None:
+                    snaps, src = await self._universe.get_market_snapshot()
+                    if snaps:
+                        return snaps, src
+                return [], "local_duckdb"
+
+            (quotes, source), batch_bars, bench_df = await asyncio.gather(
+                _fetch_fast_quotes(),
+                asyncio.to_thread(self._lake.get_daily_bars_batch, syms, 220),
+                self._load_benchmark_bars(),
+            )
+            qmap = {q.symbol: q for q in quotes}
+            empty = pl.DataFrame()
+            dfs = [batch_bars.get(s, empty) for s in syms]
+        else:
+            sem = asyncio.Semaphore(16)
+
+            async def _guarded_bars(sym: str) -> pl.DataFrame:
+                async with sem:
+                    return await self._load_bars(sym, sync_if_missing=True)
+
+            quotes_tuple, dfs, bench_df = await asyncio.gather(
+                self._router.fetch_spot_quotes(syms),
+                asyncio.gather(*[_guarded_bars(s) for s in syms]),
+                self._load_benchmark_bars(),
+            )
+            quotes, source = quotes_tuple
+            qmap = {q.symbol: q for q in quotes}
+
+        if getattr(self, "_db", None) is not None:
+            async with self._db.read_session() as sess:
+                periods = await load_periods(sess, syms)
+            day = trading_calendar.today_cn()
+            dfs = [
+                current_episode(frame, periods.get(sym, ()), day)
+                for sym, frame in zip(syms, dfs, strict=True)
+            ]
+        live_bench = await self._live_benchmark(bench_df, qmap, fields)
+        rows = await asyncio.to_thread(
+            self._scan_factor_rows, universe, dfs, qmap, exclude_st, fields, live_bench,
+        )
+        return rows, dfs, bench_df, source
 
     async def _resolve_universe(
         self, scope: str, exclude_st: bool = True, exclude_bse: bool = False
     ) -> list[tuple[str, str, str]]:
-        """解析选股股票池：core（核心龙头）/ watchlist（自选池）/ lake（DuckDB 全市场已落湖池，上限放开至 5500）。"""
+        """自选池保留用户选择，全市场池按已核实的 A 股在市范围取样。"""
         day = trading_calendar.today_cn()
         if scope == "watchlist":
             async with self._db.session() as sess:
@@ -433,12 +501,13 @@ class ScreenerEngineScoringMixin:
             return out
 
         if scope == "lake":
-            lake_syms = await asyncio.to_thread(self._lake.list_mature_symbols, min_bars=25, limit=5500)
+            lake_syms = await asyncio.to_thread(self._lake.list_mature_symbols, min_bars=25, equities_only=True)
             if not lake_syms:
-                lake_syms = await asyncio.to_thread(self._lake.list_covered_symbols, limit=5500)
+                lake_syms = await asyncio.to_thread(self._lake.list_covered_symbols, equities_only=True)
             async with self._db.session() as sess:
+                verified = set((await sess.scalars(select(SecurityListing.exchange).distinct())).all())
                 sec_rows = (
-                    (await sess.execute(select(Security).where(Security.symbol.in_(lake_syms))))
+                    (await sess.execute(select(Security).where(Security.current_filter(), Security.symbol.in_(lake_syms))))
                     .scalars()
                     .all()
                     if lake_syms
@@ -453,7 +522,7 @@ class ScreenerEngineScoringMixin:
                 if exclude_bse and sym.endswith(".BJ"):
                     continue
                 sec = sec_map.get(sym)
-                if sec and sec.is_index:
+                if (sec is None and sym[-2:] in verified) or (sec and sec.is_index):
                     continue
                 name = (sec.name if sec and sec.name else "") or UNIVERSE_NAME_MAP.get(sym, sym)
                 if exclude_st and "ST" in name.upper():
@@ -463,7 +532,7 @@ class ScreenerEngineScoringMixin:
                     or UNIVERSE_THEME_MAP.get(sym, "全市场池")
                 )
                 out_lake.append((sym, name, theme))
-            if lake_syms:
+            if lake_syms or verified:
                 return out_lake  # 有湖数据但过滤后为空，不能换成另一个股票池。
 
         async with self._db.read_session() as sess:
@@ -485,19 +554,26 @@ class ScreenerEngineScoringMixin:
         if not isinstance(rules, list) or len(rules) == 0:
             raise ValueError("策略至少需要包含 1 条筛选条件")
         valid_ops = {">", ">=", "<", "<=", "==", "!="}
-        valid_fields = {f["field"] for f in DSL_FIELD_CATALOG}
+        valid_fields = FIELD_LABELS
         for r in rules:
-            if r.get("field") not in valid_fields:
+            if not isinstance(r, dict):
+                raise ValueError("策略条件必须为 JSON 对象")
+            if not isinstance(r.get("field"), str) or r["field"] not in valid_fields:
                 raise ValueError(f"不支持的因子字段: {r.get('field')}")
-            if r.get("op") not in valid_ops:
+            if not isinstance(r.get("op"), str) or r["op"] not in valid_ops:
                 raise ValueError(f"不支持的比较运算符: {r.get('op')}")
-            float(r.get("value"))
+            try:
+                finite = math.isfinite(float(r.get("value")))
+            except (TypeError, ValueError, OverflowError):
+                finite = False
+            if not finite:
+                raise ValueError(f"因子 {r['field']} 的阈值必须是有限数值")
 
     @staticmethod
     def evaluate_dsl(snap: dict[str, Any], dsl: dict[str, Any]) -> tuple[bool, float, list[str]]:
         logic = str(dsl.get("logic") or "AND").upper()
         rules = dsl.get("rules") or []
-        label_map = {f["field"]: f["label"] for f in DSL_FIELD_CATALOG}
+        label_map = FIELD_LABELS
 
         results: list[bool] = []
         reasons: list[str] = []
@@ -506,7 +582,7 @@ class ScreenerEngineScoringMixin:
             op = str(rule["op"])
             target = float(rule["value"])
             raw_val = snap.get(field)
-            if raw_val is None:
+            if raw_val is None or not math.isfinite(target) or not math.isfinite(float(raw_val)):
                 results.append(False)
                 continue
             val = float(raw_val)
@@ -530,7 +606,7 @@ class ScreenerEngineScoringMixin:
                 reasons.append(f"{label_map.get(field, field)}={val:.2f} ({op} {target:g})")
 
         matched = all(results) if logic == "AND" else any(results)
-        if not matched:
+        if not results or not matched:
             return False, 0.0, []
 
         hit_ratio = sum(1 for x in results if x) / max(1, len(results))
@@ -539,8 +615,8 @@ class ScreenerEngineScoringMixin:
             max(
                 40.0,
                 hit_ratio * 60.0
-                + float(snap.get("rps20", 50.0)) * 0.22
-                + min(15.0, float(snap.get("volume_ratio", 1.0)) * 4.5),
+                + (float(snap["rps20"]) if snap.get("rps20") is not None else 50.0) * 0.22
+                + min(15.0, (float(snap["volume_ratio"]) if snap.get("volume_ratio") is not None else 1.0) * 4.5),
             ),
         )
         return True, score, reasons
@@ -554,6 +630,7 @@ class ScreenerEngineScoringMixin:
         valuations = getattr(self._lake, "get_valuations_history_batch", None)
         flows = getattr(self._lake, "get_capital_flows_history_batch", None)
         return (
-            valuations(symbols) if valuations and (plugin_strategy or fields & {"pe_ttm", "pb", "total_mv_yi"}) else {},
+            # 历史涨跌停和 ST 过滤依赖当时的标记，即使条件中没有估值因子也要加载。
+            valuations(symbols) if valuations else {},
             flows(symbols) if flows and (plugin_strategy or fields & {"main_net_5d_wan", "main_net_ratio"}) else {},
         )

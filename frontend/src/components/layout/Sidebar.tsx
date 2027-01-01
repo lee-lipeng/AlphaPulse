@@ -7,6 +7,7 @@
 import { NavLink, useLocation } from "react-router-dom";
 import { PanelLeftClose, PanelLeftOpen, X } from "lucide-react";
 import {
+  APP_VERSION,
   handleDesktopDragMouseDown,
   handleDesktopTitleDoubleClick,
 } from "../../lib/env";
@@ -140,7 +141,7 @@ export function Sidebar({
                 AlphaPulse
               </span>
               <span className="num rounded bg-surface px-1.5 py-0.5 text-2xs text-faint">
-                v{health?.version ?? "2.2.1"}
+                v{health?.version ?? APP_VERSION}
               </span>
             </div>
           )}

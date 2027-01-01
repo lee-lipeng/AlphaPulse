@@ -33,7 +33,7 @@ export function Panel({
   className = "",
   children,
 }: PanelProps) {
-  const storageKey = panelId ? `alphapulse.panel.${panelId}` : "";
+  const storageKey = panelId ? `alphapulse.v1.panel.${panelId}` : "";
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     if (!collapsible || !storageKey) return defaultCollapsed;
     try {

@@ -66,6 +66,11 @@ async def test_paired_observations(tmp_path):
         old = registry.get_policy(domain).model_dump()
         new = old | {"positive_min": 0.2}
         assert not evaluate(domain, rows[:10], old, new, 0)["evidence_passed"]
+        # 独立观察有 10 胜 2 负，若沿用历史寻优的后半区验证就只剩 4 胜 2 负。
+        observed = [dict(r, t1=-0.1 if i in (7, 10) else 2) for i, r in enumerate(rows[:12])]
+        assert not evaluate(domain, observed, old, new, 0)["evidence_passed"]
+        result = evaluate(domain, observed, old, new, 0, independent=True)
+        assert result["evidence_passed"] and result["oos_sign_p"] == pytest.approx(79 / 4096, abs=1e-5)
         for row in rows[10:]:
             row["t1"] = -1
         assert not evaluate(domain, rows, old, new, 0)["evidence_passed"]
@@ -231,6 +236,7 @@ async def test_nine_domain_lifecycle(tmp_path, monkeypatch):
             await engine.decide_proposal(proposal_id=pid, decision="start_shadow")
             async with db.session() as session:
                 row = await session.get(EvolutionProposal, pid)
+                assert row.shadow_target_days == 12
                 row.shadow_start_date = days[13].isoformat()
         monkeypatch.setattr(trading_calendar, "latest_completed_trading_day", lambda: days[28])
         result = await engine.evaluate_running_shadows()
@@ -239,8 +245,11 @@ async def test_nine_domain_lifecycle(tmp_path, monkeypatch):
             await engine.decide_proposal(proposal_id=pid, decision="approve")
         async with db.session() as session:
             for version in (await session.scalars(select(PolicyVersion))).all():
+                activation = version.activated_at.replace(tzinfo=UTC).astimezone(CN_TZ).date()
+                assert version.canary_until_date == trading_calendar.add_trading_days(activation, 13).isoformat()
                 version.activated_at = datetime.combine(days[27], datetime.min.time(), UTC)
                 version.canary_until_date = days[35].isoformat()
+        await registry.hydrate_from_db()
         monkeypatch.setattr(trading_calendar, "latest_completed_trading_day", lambda: days[36])
         assert not (await engine.run_canary_watchdog())["graduated"]
         monkeypatch.setattr(trading_calendar, "latest_completed_trading_day", lambda: end)

@@ -292,6 +292,70 @@ def build_fed_rate_path_snapshots(
     return out
 
 
+def _parse_cftc_archive(kind: str, payload: bytes) -> list[dict[str, Any]]:
+    """逐行解析年度持仓，只对关注的合约构造字段映射，避免多份解压文本驻留内存。"""
+    target_map = CFTC_TFF_MARKETS if kind == "tff" else CFTC_DISAGG_MARKETS
+    records: list[dict[str, Any]] = []
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        member = next(item for item in archive.infolist() if not item.is_dir())
+        with archive.open(member) as source, io.TextIOWrapper(
+            source, encoding="utf-8-sig", errors="replace", newline=""
+        ) as text:
+            reader = csv.reader(text)
+            columns = next(reader)
+            code_index = columns.index("CFTC_Contract_Market_Code")
+            for fields in reader:
+                if len(fields) <= code_index:
+                    continue
+                code = fields[code_index].strip()
+                if code not in target_map:
+                    continue
+                row = dict(zip(columns, fields, strict=False))
+                rdate = str(row.get("Report_Date_as_YYYY-MM-DD") or "").strip()[:10]
+                if len(rdate) != 10:
+                    continue
+                mname, aclass = target_map[code]
+                oi = _to_float(row.get("Open_Interest_All")) or 0.0
+                if kind == "tff":
+                    am_l = _to_float(row.get("Asset_Mgr_Positions_Long_All"))
+                    am_s = _to_float(row.get("Asset_Mgr_Positions_Short_All"))
+                    lv_l = _to_float(row.get("Lev_Money_Positions_Long_All"))
+                    lv_s = _to_float(row.get("Lev_Money_Positions_Short_All"))
+                    dl_l = _to_float(row.get("Dealer_Positions_Long_All"))
+                    dl_s = _to_float(row.get("Dealer_Positions_Short_All"))
+                    am_net = (am_l - am_s) if (am_l is not None and am_s is not None) else None
+                    lv_net = (lv_l - lv_s) if (lv_l is not None and lv_s is not None) else None
+                    dl_net = (dl_l - dl_s) if (dl_l is not None and dl_s is not None) else None
+                    mm_net = None
+                else:
+                    mm_l = _to_float(row.get("M_Money_Positions_Long_All"))
+                    mm_s = _to_float(row.get("M_Money_Positions_Short_All"))
+                    # CFTC Disaggregated 官方表头含双下划线 Swap__Positions_Short_All
+                    sw_l = _to_float(row.get("Swap_Positions_Long_All"))
+                    sw_s = _to_float(row.get("Swap__Positions_Short_All") or row.get("Swap_Positions_Short_All"))
+                    pm_l = _to_float(row.get("Prod_Merc_Positions_Long_All"))
+                    pm_s = _to_float(row.get("Prod_Merc_Positions_Short_All"))
+                    mm_net = (mm_l - mm_s) if (mm_l is not None and mm_s is not None) else None
+                    dl_net = (sw_l - sw_s) if (sw_l is not None and sw_s is not None) else None
+                    am_net = (pm_l - pm_s) if (pm_l is not None and pm_s is not None) else None
+                    lv_net = None
+
+                records.append({
+                    "report_type": kind,
+                    "market_code": code,
+                    "report_date": rdate,
+                    "market_name": mname,
+                    "asset_class": aclass,
+                    "open_interest": round(oi, 1),
+                    "asset_mgr_net": round(am_net, 1) if am_net is not None else None,
+                    "lev_funds_net": round(lv_net, 1) if lv_net is not None else None,
+                    "dealer_net": round(dl_net, 1) if dl_net is not None else None,
+                    "managed_money_net": round(mm_net, 1) if mm_net is not None else None,
+                    "source": "cftc_zip",
+                })
+    return records
+
+
 class Phase2OfficialMacroProvider:
     """Phase 2 华尔街官方零付费扩展适配器（CFTC COT / OECD CLI / IMF WEO）。"""
 
@@ -376,6 +440,9 @@ class Phase2OfficialMacroProvider:
                     raw_by_key.setdefault((rk, mc), {})[rd] = dict(h)
         transport = "direct"
 
+        # 多年文件可并行下载。解析留给单个工作线程，避免拖慢启动探针和行情推送。
+        parse_lock = asyncio.Lock()
+
         async def _pull_zip(kind: str, yr: int) -> None:
             nonlocal transport
             url = (
@@ -391,62 +458,15 @@ class Phase2OfficialMacroProvider:
                 return
 
             try:
-                zf = zipfile.ZipFile(io.BytesIO(resp.content))
-                inner_name = zf.namelist()[0]
-                text = zf.read(inner_name).decode("utf-8", errors="ignore")
+                async with parse_lock:
+                    records = await asyncio.to_thread(_parse_cftc_archive, kind, resp.content)
             except Exception as exc:  # noqa: BLE001
-                logger.debug(f"CFTC {kind} {yr} ZIP 解压异常: {exc}")
+                logger.debug(f"CFTC {kind} {yr} ZIP 解析异常: {exc}")
                 return
 
-            target_map = CFTC_TFF_MARKETS if kind == "tff" else CFTC_DISAGG_MARKETS
-            reader = csv.DictReader(io.StringIO(text))
-            for row in reader:
-                code = str(row.get("CFTC_Contract_Market_Code") or "").strip()
-                if code not in target_map:
-                    continue
-                rdate = str(row.get("Report_Date_as_YYYY-MM-DD") or "").strip()[:10]
-                if len(rdate) != 10:
-                    continue
-                mname, aclass = target_map[code]
-                oi = _to_float(row.get("Open_Interest_All")) or 0.0
-                if kind == "tff":
-                    am_l = _to_float(row.get("Asset_Mgr_Positions_Long_All"))
-                    am_s = _to_float(row.get("Asset_Mgr_Positions_Short_All"))
-                    lv_l = _to_float(row.get("Lev_Money_Positions_Long_All"))
-                    lv_s = _to_float(row.get("Lev_Money_Positions_Short_All"))
-                    dl_l = _to_float(row.get("Dealer_Positions_Long_All"))
-                    dl_s = _to_float(row.get("Dealer_Positions_Short_All"))
-                    am_net = (am_l - am_s) if (am_l is not None and am_s is not None) else None
-                    lv_net = (lv_l - lv_s) if (lv_l is not None and lv_s is not None) else None
-                    dl_net = (dl_l - dl_s) if (dl_l is not None and dl_s is not None) else None
-                    mm_net = None
-                else:
-                    mm_l = _to_float(row.get("M_Money_Positions_Long_All"))
-                    mm_s = _to_float(row.get("M_Money_Positions_Short_All"))
-                    # CFTC Disaggregated 官方表头含双下划线 Swap__Positions_Short_All
-                    sw_l = _to_float(row.get("Swap_Positions_Long_All"))
-                    sw_s = _to_float(row.get("Swap__Positions_Short_All") or row.get("Swap_Positions_Short_All"))
-                    pm_l = _to_float(row.get("Prod_Merc_Positions_Long_All"))
-                    pm_s = _to_float(row.get("Prod_Merc_Positions_Short_All"))
-                    mm_net = (mm_l - mm_s) if (mm_l is not None and mm_s is not None) else None
-                    dl_net = (sw_l - sw_s) if (sw_l is not None and sw_s is not None) else None
-                    am_net = (pm_l - pm_s) if (pm_l is not None and pm_s is not None) else None
-                    lv_net = None
-
-                bucket = raw_by_key.setdefault((kind, code), {})
-                bucket[rdate] = {
-                    "report_type": kind,
-                    "market_code": code,
-                    "report_date": rdate,
-                    "market_name": mname,
-                    "asset_class": aclass,
-                    "open_interest": round(oi, 1),
-                    "asset_mgr_net": round(am_net, 1) if am_net is not None else None,
-                    "lev_funds_net": round(lv_net, 1) if lv_net is not None else None,
-                    "dealer_net": round(dl_net, 1) if dl_net is not None else None,
-                    "managed_money_net": round(mm_net, 1) if mm_net is not None else None,
-                    "source": "cftc_zip",
-                }
+            for record in records:
+                bucket = raw_by_key.setdefault((kind, record["market_code"]), {})
+                bucket[record["report_date"]] = record
 
         jobs = [_pull_zip(kind, yr) for kind in ("tff", "disagg") for yr in years]
         await asyncio.gather(*jobs)

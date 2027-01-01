@@ -13,6 +13,7 @@ from app.core.symbol import (
     normalize_theme_name,
 )
 from app.engines.universe import compute_adaptive_vwap
+from app.operations.scope import observing
 from app.providers.base import QuoteSnapshot
 from app.storage.models import (
     DailyReviewSnapshot,
@@ -198,7 +199,7 @@ class ShortTermEngineReviewMixin:
         }
 
         # 往日不得用当前行情补写；15:30 前的今日数据也只作预览。
-        if not is_intraday_preview:
+        if not observing.get() and not is_intraday_preview:
             await self._upsert_review_snapshot(target_date, core_payload, watch_candidates)
 
         prev_realization = await self._evaluate_prev_watch_pool_realization(

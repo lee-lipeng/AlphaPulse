@@ -3,7 +3,7 @@
 所有工具注册至 `AlphaPulseToolRegistry` 后，自动同步暴露给：
 1. 内部 AI 助手（Function Calling / ReAct 降级）；
 2. AlphaPulse MCP Server（Streamable HTTP + stdio）；
-3. Open REST Tool Gateway（`/api/v1/tools/*`）。
+3. Open REST Tool Gateway（`/api/v1/extensions/*`）。
 """
 
 from __future__ import annotations

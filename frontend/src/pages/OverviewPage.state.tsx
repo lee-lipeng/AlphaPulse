@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsFetching, useQuery, useQueryClient } from "@tanstack/react-query";
 import { DEFAULT_WATCHLIST_GROUP } from "../components/widgets/QuickAlertPopover";
 import { useTableSort } from "../components/ui/primitives";
 import { useBatchIntradayCurves } from "../hooks/useBatchIntradayCurves";
 import { preferSocketQuote, useMarketConnection, useMarketSocket } from "../hooks/useMarketSocket";
+import { useMarketBreadth } from "../hooks/useMarketBreadth";
 import { useRefreshPolicy } from "../hooks/useRefreshPolicy";
 import { api } from "../lib/api";
+import { jobSubmission, JobTerminatedError } from "../lib/apiClient";
+import { refreshActivePage } from "../lib/queryClient";
 import { readFileAsBase64 } from "../lib/exportDoc";
 import { validatePositionInput } from "../lib/validation";
 import { scheduleUndoable, toast } from "../stores/toast";
@@ -86,7 +89,7 @@ export function useOverviewPageState() {
   const [watchSearch, setWatchSearch] = useState("");
   const [watchViewMode, setWatchViewModeState] = useState<"table" | "gallery">(() => {
     try {
-      return window.localStorage.getItem("alphapulse.watch_view") === "gallery"
+      return window.localStorage.getItem("alphapulse.v1.watch_view") === "gallery"
         ? "gallery"
         : "table";
     } catch {
@@ -96,7 +99,7 @@ export function useOverviewPageState() {
   const setWatchViewMode = (mode: "table" | "gallery") => {
     setWatchViewModeState(mode);
     try {
-      window.localStorage.setItem("alphapulse.watch_view", mode);
+      window.localStorage.setItem("alphapulse.v1.watch_view", mode);
     } catch {
       // ignore
     }
@@ -122,7 +125,6 @@ export function useOverviewPageState() {
 
   const [capitalInput, setCapitalInput] = useState("");
   const [editingCapital, setEditingCapital] = useState(false);
-  const [excludeStBreadth, setExcludeStBreadth] = useState(true);
 
   const indicesQuery = useQuery({
     queryKey: ["core-indices"],
@@ -136,7 +138,10 @@ export function useOverviewPageState() {
   const watchlistQuery = useQuery({
     queryKey: ["watchlist"],
     queryFn: ({ signal }) => api.getWatchlist({ signal }),
-    refetchInterval: wsLive ? false : intervalMs,
+    refetchInterval: (query) =>
+      query.state.data?.quote_source === "unavailable" && query.state.dataUpdateCount < 3
+        ? 4_000
+        : wsLive ? false : intervalMs,
   });
 
   const dynamicGroupsQuery = useQuery({
@@ -186,14 +191,7 @@ export function useOverviewPageState() {
     staleTime: 15_000,
   });
 
-  const breadthQuery = useQuery({
-    queryKey: ["breadth-distribution", excludeStBreadth],
-    queryFn: ({ signal }) => api.getBreadthDistribution(false, { signal }, excludeStBreadth),
-    placeholderData: keepPreviousData,
-    // 双源同时不可用时，即使休市也补查一次，避免停留在无数据状态。
-    refetchInterval: (query) => query.state.data?.data_status === "unavailable" && query.state.dataUpdateCount < 2
-      ? 5000 : intervalMs,
-  });
+  const { breadthQuery, excludeStBreadth, setExcludeStBreadth } = useMarketBreadth(intervalMs);
 
   const macroQuery = useQuery({
     queryKey: ["macro-overview"],
@@ -218,7 +216,7 @@ export function useOverviewPageState() {
   const autoSyncQuery = useQuery({
     queryKey: ["auto-sync-status"],
     queryFn: ({ signal }) => api.getAutoSyncStatus({ signal }),
-    refetchInterval: (q) => (q.state.data?.state === "syncing" ? 3_500 : 60_000),
+    refetchInterval: (q) => (syncingEod || q.state.data?.state === "syncing" ? 2_000 : 60_000),
   });
 
   const autoSync = autoSyncQuery.data ?? null;
@@ -397,16 +395,6 @@ export function useOverviewPageState() {
     [posSymbol, posShares, posCost, posStop]
   );
 
-  const refreshAll = () => {
-    void Promise.all([
-      indicesQuery.refetch(),
-      watchlistQuery.refetch(),
-      breadthQuery.refetch(),
-      macroQuery.refetch(),
-      portfolioQuery.refetch(),
-    ]);
-  };
-
   const handleRefreshDynamicGroup = async (groupId: string) => {
     if (refreshingDynId === groupId) return;
     setRefreshingDynId(groupId);
@@ -431,9 +419,12 @@ export function useOverviewPageState() {
     setRefreshingDynId(groupId);
     try {
       const res = await api.updateDynamicWatchlistGroup(groupId, { universe_scope: scope });
+      await queryClient.cancelQueries({ queryKey: ["dynamic-watchlist-items", groupId] });
       queryClient.setQueryData(["dynamic-watchlist-items", groupId], res);
-      await queryClient.invalidateQueries({ queryKey: ["dynamic-watchlist-groups"] });
-      toast.ok(`已切换股票池为「${res.group.universe_scope_label}」并重算命中 ${res.group.last_matched_count} 只`);
+      await Promise.all(["dynamic-watchlist-groups", "dynamic-watchlist-items"].map(
+        key => queryClient.invalidateQueries({ queryKey: [key] })
+      ));
+      toast.ok(`已保存股票池「${res.group.universe_scope_label}」${res.pending_job ? "，扫描进度可在任务中心查看" : ""}`);
     } catch (err) {
       toast.error((err as Error).message || "切换动态分组股票池失败");
     } finally {
@@ -558,24 +549,33 @@ export function useOverviewPageState() {
     });
   };
 
-  const handleTriggerEodSync = async () => {
+  const handleTriggerEodSync = async (submission = jobSubmission()) => {
     setSyncingEod(true);
     try {
-      const res = await api.triggerAutoSyncNow(false);
+      const res = await api.triggerAutoSyncNow(false, submission);
+      await queryClient.cancelQueries({ queryKey: ["auto-sync-status"] });
       queryClient.setQueryData(["auto-sync-status"], res);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["breadth-distribution"] }),
         queryClient.invalidateQueries({ queryKey: ["deep-market-insight"] }),
         queryClient.invalidateQueries({ queryKey: ["sentiment-ladder"] }),
+        queryClient.invalidateQueries({ queryKey: ["system-lake-health"] }),
       ]);
-      toast.ok(
-        res.last_actions.length > 0
-          ? `行情自动同步完成：${res.last_actions.join("、")}`
-          : `全部市场数据已是最新（截至 ${res.latest_closed_day}）`
-      );
+      if (!res.all_fresh || res.last_error) {
+        toast.info(res.last_error || `截至 ${res.latest_closed_day} 的行情数据仍有缺口，请查看同步状态`);
+      } else {
+        toast.ok(
+          res.last_actions.length > 0
+            ? `核心行情已同步，${res.last_actions.join("、")}`
+            : `核心行情已是最新（截至 ${res.latest_closed_day}）`
+        );
+      }
     } catch (err) {
       toast.error((err as Error).message || "行情同步失败", {
-        action: { label: "重试", onClick: () => void handleTriggerEodSync() },
+        action: {
+          label: "重试",
+          onClick: () => void handleTriggerEodSync(err instanceof JobTerminatedError ? undefined : submission),
+        },
       });
     } finally {
       setSyncingEod(false);
@@ -671,8 +671,9 @@ export function useOverviewPageState() {
     }
   };
 
+  const deckFetching = useIsFetching({ queryKey: ["command-deck"] });
   const anyFetching =
-    indicesQuery.isFetching || watchlistQuery.isFetching || breadthQuery.isFetching;
+    indicesQuery.isFetching || watchlistQuery.isFetching || breadthQuery.isFetching || deckFetching > 0;
   return { navigate, intervalMs, macroRadarExpanded, setMacroRadarExpanded, distTab, setDistTab,
     lowerDeckTab, setLowerDeckTab, watchGroupFilter, setWatchGroupFilter, watchSearch, setWatchSearch,
     watchViewMode, setWatchViewMode, syncingEod, showWatchImport,
@@ -685,7 +686,7 @@ export function useOverviewPageState() {
     activeDynamicGroupLive, refreshingDynId, pinningSym, breadthQuery, globalMacroStrip, autoSync,
     indices, watchlist, breadthDist, macro, portfolio, ws, liveIndices, liveWatchlist, watchGroups,
     sortedRows, sortKey, sortDir, toggleSort, watchSparkMap, watchSparkLoading,
-    portfolioSparkMap, portfolioSparkLoading, maxAmount, maxBucketCount, posValidation, refreshAll,
+    portfolioSparkMap, portfolioSparkLoading, maxAmount, maxBucketCount, posValidation, refreshAll: refreshActivePage,
     handleRefreshDynamicGroup, handleChangeDynamicScope, handleDeleteDynamicGroup,
     handleCreateWatchlistGroup, handleDeleteWatchlistGroup,
     handlePinDynamicStock, handleBatchImportWatchlist,

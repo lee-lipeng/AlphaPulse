@@ -1,6 +1,7 @@
 import { makePortfolioSnapshot, portfolioArchiveLabel } from "../../lib/portfolioArchive";
 import { BookmarkPlus, Bot, Grid3X3, Pin, Play, Save, ShieldCheck } from "lucide-react";
 import { formatPct, trendClass } from "../../lib/format";
+import cases from "../../lib/screenerStudy.json";
 import { toast } from "../../stores/toast";
 import { Button, Input, NumberInput, Select, Switch } from "../ui/primitives";
 import { type ExitRule, BacktestEquityChart } from "./StrategyBacktestPanel.state";
@@ -55,6 +56,15 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
     sA,
   } = state;
   const archivedBt = activeStrategy?.backtest_summary;
+  const rules = (customDsl ?? activeStrategy?.dsl)?.rules ?? [];
+  const weakMarket = rules.some((r) => r.field === "market_regime" && r.op === "==" && r.value === -1);
+  const neutralMarket = rules.some((r) => r.field === "market_regime" && r.op === "==" && r.value === 0);
+  const currentReport = labTab === "single" ? result : labTab === "heatmap" ? heatmapRes : wfRes;
+  const study = customDsl?.logic === "AND" && cases.find((example) =>
+    example.rules.length === rules.length && example.rules.every((rule, i) =>
+      rule.field === rules[i].field && rule.op === rules[i].op && rule.value === rules[i].value
+    )
+  );
   const archiveLabel = archivedBt && portfolioArchiveLabel(archivedBt);
   return (<>
         {/* 共享基础风控参数栏（使用容器查询响应式折行，AI 抽屉展开时零挤压重叠） */}
@@ -107,7 +117,7 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
               <div className="min-w-0 space-y-0.5">
                 <span className="block truncate text-2xs text-faint">持有周期网格</span>
                 <div className="num flex h-7 items-center truncate rounded-sm border border-line bg-surface px-2 text-2xs text-muted">
-                  5/10/15/20日
+                  {labTab === "walk_forward" ? "6/10/15 日" : "5/10/15/20 日"}
                 </div>
               </div>
             )}
@@ -115,6 +125,7 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
               <span className="block truncate text-2xs text-faint">指标退出条件</span>
               <Select
                 controlSize="sm"
+                aria-label="指标退出条件"
                 value={exitRule}
                 onChange={(e) => setExitRule(e.target.value as ExitRule)}
                 className="w-full"
@@ -123,6 +134,7 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
                 <option value="close_below_ma20">跌破 MA20</option>
                 <option value="close_below_ma10">跌破 MA10</option>
                 <option value="rsi_overbought_80">RSI14≥80止盈</option>
+                <option value="boll_v2_sell">布林顶底 2.0 S 点 · 次日开盘</option>
               </Select>
             </label>
             <div className="flex min-w-0 flex-col justify-end gap-1 pb-0.5">
@@ -136,11 +148,10 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
                 <span className="text-2xs text-muted">{useMarketGate ? "开" : "关"}</span>
               </div>
             </div>
-            {labTab === "single" && (
               <div className="flex min-w-0 flex-col justify-end gap-1 pb-0.5">
                 <span
                   className="truncate text-2xs text-faint"
-                  title="跨市场宏观闸门：全球 VIX≥26 或国内情绪<25 恐慌期禁止开新仓"
+                  title="信号日前已发布的 VIX ≥ 26 或当日情绪低于 25 时拦截次日开仓。VIX 观测超过 7 个自然日按缺失处理，缺失项不拦截。"
                 >
                   VIX/情绪闸门
                 </span>
@@ -153,7 +164,6 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
                   <span className="text-2xs text-muted">{useMacroVixGate ? "开" : "关"}</span>
                 </div>
               </div>
-            )}
             <div className="min-w-0">
               {labTab === "single" && (
                 <Button
@@ -195,9 +205,48 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
           </div>
         )}
 
+        {labTab !== "factor_ic" && currentReport?.status === "ok" && currentReport.message && (
+          <p className="text-xs text-warn">{currentReport.message}</p>
+        )}
+        {labTab === "walk_forward" && (
+          <p className="text-2xs text-muted">
+            每折只测试 6 组止损和持有期。−5% 配 6 或 10 日，−7% 和 −9% 各配 10 或 15 日。
+          </p>
+        )}
+        {labTab !== "factor_ic" && (weakMarket || neutralMarket) && useMarketGate && (
+          <p className="text-xs text-warn">
+            当前条件筛选{weakMarket ? "弱市" : "震荡市"}，沪深 300 低于 MA20 的 99.5% 时，均线闸门会阻止开仓。可关闭闸门对比两种结果。
+          </p>
+        )}
+        {labTab !== "factor_ic" && exitRule === "boll_v2_sell" && (
+          <p className="text-xs text-muted">
+            S 点在收盘确认，最早于下一交易日开盘卖出。开盘跌停则收盘再试，仍跌停或停牌则顺延，止损和到期规则仍然生效。
+          </p>
+        )}
+
         {/* === 子页签 1：单次回测 + A/B 对比 === */}
         {labTab === "single" && (
           <>
+            {study && (
+              <div className="flex flex-wrap items-center gap-2 rounded-sm border border-line p-2 text-2xs text-muted">
+                <Button
+                  size="sm"
+                  disabled={mutation.isPending}
+                  onClick={() => mutation.mutate({ fixed: true, holdDays: study.hold + 1 })}
+                >
+                  本地固定持有试算
+                </Button>
+                <span className="flex-1 basis-64">
+                  {study.name} · 10 仓，含买入日 {study.hold + 1} 日，仅到期收盘退出。本次关闭两个闸门、止损和止盈。
+                  沿用本地回测天数、抽样股票池、候选分配与费用，结果可能与全主板研究不同。
+                </span>
+              </div>
+            )}
+            {result?.params?.fixed_horizon_only && (
+              <p className="text-xs text-muted">
+                下方为固定持有试算结果，持有 {result.params.max_hold_days} 日。上方风控参数仅用于常规回测。
+              </p>
+            )}
             {!result && !mutation.isPending && (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-dashed border-line-strong bg-canvas/70 px-3.5 py-3 text-xs text-muted">
                 <div className="space-y-1">
@@ -248,7 +297,7 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-2xs text-muted">
                     {baselineA
-                      ? `已固定基准 A：「${baselineA.strategy_name}」（止损 ${baselineA.params?.stop_loss_pct}% / 持有 ${baselineA.params?.max_hold_days}日），修改参数再跑即自动并排对比`
+                      ? `已固定基准 A「${baselineA.strategy_name}」（${baselineA.params?.fixed_horizon_only ? "仅到期退出" : `止损 ${baselineA.params?.stop_loss_pct}%`} / 持有 ${baselineA.params?.max_hold_days}日），修改参数再跑即自动并排对比`
                       : "可将本次回测结果固定为对比基准 A，调参或切换策略后再跑即可同图对照"}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -566,7 +615,9 @@ export function renderRiskControls(state: NonNullable<ReturnType<typeof useStrat
                         <tr>
                           <th>代码</th>
                           <th>买入→卖出</th>
-                          <th className="text-right">买价/卖价</th>
+                          <th className="text-right" title="买价含佣金。跨除权持仓的卖价按买入时每股折算，未扣卖出费用。">
+                            买价/卖价
+                          </th>
                           <th className="text-right">持有</th>
                           <th className="text-right">净收益</th>
                           <th>离场原因</th>

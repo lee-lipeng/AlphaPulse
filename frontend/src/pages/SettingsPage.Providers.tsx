@@ -1,5 +1,6 @@
-import { Activity, AlertTriangle, RefreshCw, RotateCcw } from "lucide-react";
-import { Button, Panel, SecretInput, Switch } from "../components/ui/primitives";
+import { Fragment } from "react";
+import { Activity, AlertTriangle, CheckCircle2, KeyRound, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { Button, ConfirmPopover, Panel, SecretInput, Switch } from "../components/ui/primitives";
 import { api } from "../lib/api";
 import { toast } from "../stores/toast";
 import { CAPABILITY_LABELS } from "./SettingsPage.state";
@@ -8,36 +9,46 @@ import { renderDataLake } from "./SettingsPage.DataLake";
 
 export function renderProviders(state: NonNullable<ReturnType<typeof useSettingsPageState>>) {
   const {
-    fuyaoKey, setFuyaoKey, busyAction, settingsTab, healthQuery, diagnosticsQuery, diagnostics,
-    handleSaveFuyao, handleSyncSecurities, providers, reloadingPlugins, plugins,
-    pluginLoadErrors, pluginsDir, invalidateAfterPluginChange, handleReloadPlugins,
+    providerKeyDrafts, setProviderKeyDraft, editingKeyProviderId, toggleProviderKeyEditor,
+    closeProviderKeyEditor, busyAction, settingsTab, healthQuery, providersQuery, diagnosticsQuery,
+    diagnostics, handleSaveProviderKey, handleClearProviderKey, handleSyncSecurities, providers,
+    reloadingPlugins, plugins, pluginLoadErrors, pluginsDir, invalidateAfterPluginChange,
+    handleReloadPlugins,
   } = state;
+
+  const keyProviders = providers.filter((p) => p.requires_api_key);
+  const configuredKeyCount = keyProviders.filter(
+    (p) => p.has_api_key ?? (p.available || Boolean(p.daily_limited))
+  ).length;
+  const pendingKeyCount = keyProviders.length - configuredKeyCount;
+
   return (<>
 
-      {/* 3. 数据源路由与健康表格 */}
+      {/* 3. 数据源路由与健康表格（各需 Key 数据源在对应行内一一配置） */}
       {settingsTab === "data" && (
       <section className="panel">
         <div className="panel-head flex-wrap py-1.5">
-          <span className="panel-title">零付费数据源路由</span>
           <div className="flex flex-wrap items-center gap-2">
-            <form onSubmit={(e) => void handleSaveFuyao(e)} className="flex items-center gap-1.5">
-              <SecretInput
-                controlSize="sm"
-                value={fuyaoKey}
-                onChange={(e) => setFuyaoKey(e.target.value)}
-                placeholder="fuyao.aicubes.cn 免费 API Key"
-                className="w-64"
-              />
-              <Button
-                type="submit"
-                size="sm"
-                variant="primary"
-                loading={busyAction === "fuyao"}
-                disabled={Boolean(busyAction)}
+            <span className="panel-title">零付费数据源路由</span>
+            {providers.length > 0 && (
+              <span className="num panel-meta">共 {providers.length} 源</span>
+            )}
+            {keyProviders.length > 0 && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium ${
+                  pendingKeyCount > 0
+                    ? "border-warn/40 bg-warn/10 text-warn"
+                    : "border-ok/35 bg-ok/10 text-ok"
+                }`}
               >
-                保存扶摇 Key
-              </Button>
-            </form>
+                <KeyRound className="h-3 w-3 shrink-0" aria-hidden="true" />
+                {pendingKeyCount > 0
+                  ? `${pendingKeyCount} 源待配置 Key`
+                  : `需 Key 源 ${configuredKeyCount}/${keyProviders.length} 已就绪`}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               size="sm"
               loading={busyAction === "sync-sec"}
@@ -57,60 +68,100 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
                 <th>数据源</th>
                 <th>优先级</th>
                 <th>状态</th>
+                <th>凭据</th>
                 <th className="text-right">调用 / 成功率</th>
                 <th className="text-right">均耗</th>
                 <th>能力</th>
               </tr>
             </thead>
             <tbody>
-              {providers.map((p) => (
-                <tr key={p.provider_id}>
-                  <td className="whitespace-nowrap">
-                    <div className="flex items-center gap-1.5">
-                      <span className="font-medium text-fg-strong">{p.name}</span>
-                      {p.health.last_error && (
-                        <span
-                          className="max-w-[180px] truncate rounded-xs border border-danger/35 bg-danger/10 px-1.5 py-0.2 text-2xs text-danger"
-                          title={p.health.last_error}
-                        >
-                          最近报错（悬停看详情）
-                        </span>
-                      )}
-                    </div>
-                  </td>
-                  <td className="num whitespace-nowrap text-muted">P{p.priority}</td>
-                  <td className="whitespace-nowrap">
-                    {(() => {
-                      const isDegraded =
-                        p.available &&
-                        p.health.state === "closed" &&
-                        p.health.total_calls >= 3 &&
-                        p.health.success_rate < 60;
-                      const dotBg = !p.available
+              {providers.map((p) => {
+                const hasKey = p.has_api_key ?? (p.available || Boolean(p.daily_limited));
+                const isEditingKey = editingKeyProviderId === p.provider_id;
+                const isSavingThisKey = busyAction === `provider-key:${p.provider_id}`;
+                const draftValue = providerKeyDrafts[p.provider_id] ?? "";
+                const needsKeySetup = p.requires_api_key && !hasKey;
+                const isDegraded =
+                  p.available &&
+                  p.health.state === "closed" &&
+                  p.health.total_calls >= 3 &&
+                  p.health.success_rate < 60;
+                const dotBg = !p.enabled
+                  ? "var(--color-disabled)"
+                  : needsKeySetup
+                    ? "var(--color-warn)"
+                    : p.daily_limited
+                      ? "var(--color-warn)"
+                      : !p.available
                         ? "var(--color-disabled)"
                         : p.health.state !== "closed"
                           ? "var(--color-danger)"
                           : isDegraded
                             ? "var(--color-warn)"
                             : "var(--color-ok)";
-                      const textCls = !p.available
-                        ? "text-faint"
-                        : p.health.state !== "closed"
-                          ? "text-danger"
-                          : isDegraded
-                            ? "text-warn"
-                            : "text-fg";
-                      const statusText = !p.available
-                        ? "待配置 Key"
+                const textCls = !p.enabled
+                  ? "text-faint"
+                  : needsKeySetup || p.daily_limited
+                    ? "text-warn"
+                    : !p.available
+                      ? "text-faint"
+                      : p.health.state !== "closed"
+                        ? "text-danger"
+                        : isDegraded
+                          ? "text-warn"
+                          : "text-fg";
+                const statusText = !p.enabled
+                  ? "已停用"
+                  : needsKeySetup
+                    ? "待配置 Key"
+                    : p.daily_limited
+                      ? "今日限额"
+                      : !p.available
+                        ? "暂不可用"
                         : p.health.state !== "closed"
                           ? `熔断 (${p.health.state})`
                           : isDegraded
                             ? "部分降级"
                             : "正常";
-                      return (
-                        <span className="inline-flex items-center gap-1.5 text-sm">
+
+                return (
+                  <Fragment key={p.provider_id}>
+                    <tr className={isEditingKey ? "bg-surface/40" : ""}>
+                      <td className="whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-medium text-fg-strong">{p.name}</span>
+                          {p.health.last_error && (
+                            <span
+                              className="max-w-[180px] truncate rounded-xs border border-danger/35 bg-danger/10 px-1.5 py-0.2 text-2xs text-danger"
+                              title={p.health.last_error}
+                            >
+                              最近报错（悬停看详情）
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="num whitespace-nowrap text-muted">P{p.priority}</td>
+                      <td className="whitespace-nowrap">
+                        <span
+                          className="inline-flex items-center gap-1.5 text-sm"
+                          title={
+                            p.daily_limited
+                              ? "当日免费额度已用尽，次日自动恢复"
+                              : undefined
+                          }
+                        >
                           <span className="dot" style={{ background: dotBg }} />
-                          <span className={textCls}>{statusText}</span>
+                          {needsKeySetup ? (
+                            <button
+                              type="button"
+                              onClick={() => toggleProviderKeyEditor(p.provider_id)}
+                              className="text-warn underline-offset-2 hover:underline"
+                            >
+                              {statusText}
+                            </button>
+                          ) : (
+                            <span className={textCls}>{statusText}</span>
+                          )}
                           {p.health.state !== "closed" && (
                             <button
                               type="button"
@@ -119,6 +170,7 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
                                   .resetProviderBreaker(p.provider_id)
                                   .then(() => {
                                     void healthQuery.refetch();
+                                    void providersQuery.refetch();
                                     toast.ok(`已重置 ${p.name} 熔断器并恢复探测`);
                                   })
                                   .catch((err: unknown) =>
@@ -134,26 +186,161 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
                             </button>
                           )}
                         </span>
-                      );
-                    })()}
-                  </td>
-                  <td className="num whitespace-nowrap text-right text-fg">
-                    {p.health.total_calls} / {p.health.success_rate}%
-                  </td>
-                  <td className="num whitespace-nowrap text-right text-muted">
-                    {p.health.avg_latency_ms}ms
-                  </td>
-                  <td>
-                    <div className="flex max-w-[260px] flex-wrap gap-1">
-                      {p.capabilities.map((cap) => (
-                        <span key={cap} className="tag text-2xs" title={cap}>
-                          {CAPABILITY_LABELS[cap] || cap}
-                        </span>
-                      ))}
-                    </div>
-                  </td>
-                </tr>
-              ))}
+                      </td>
+                      <td className="whitespace-nowrap">
+                        {!p.requires_api_key ? (
+                          <span className="text-2xs text-faint">免 Key</span>
+                        ) : !hasKey ? (
+                          <button
+                            type="button"
+                            aria-expanded={isEditingKey}
+                            aria-label={`配置 ${p.name} API Key`}
+                            onClick={() => toggleProviderKeyEditor(p.provider_id)}
+                            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-2xs font-medium transition-colors ${
+                              isEditingKey
+                                ? "border-accent bg-accent-soft text-accent-strong"
+                                : "border-warn/45 bg-warn/10 text-warn hover:bg-warn/20"
+                            }`}
+                          >
+                            <KeyRound className="h-3 w-3 shrink-0" aria-hidden="true" />
+                            <span>{isEditingKey ? "收起配置" : "配置 Key"}</span>
+                          </button>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5">
+                            <span
+                              className="num inline-flex items-center gap-1 rounded-full border border-ok/35 bg-ok/10 px-2 py-0.5 text-2xs font-medium text-ok"
+                              title={
+                                p.api_key_masked
+                                  ? `已配置加密凭据：${p.api_key_masked}`
+                                  : "已配置加密凭据"
+                              }
+                            >
+                              <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              <span>{p.api_key_masked || "已配置"}</span>
+                            </span>
+                            <button
+                              type="button"
+                              aria-expanded={isEditingKey}
+                              aria-label={`修改 ${p.name} API Key`}
+                              onClick={() => toggleProviderKeyEditor(p.provider_id)}
+                              className={`rounded-xs border px-1.5 py-0.5 text-2xs transition-colors ${
+                                isEditingKey
+                                  ? "border-accent bg-accent-soft text-accent-strong"
+                                  : "border-line bg-surface/70 text-muted hover:border-line-hover hover:text-fg-strong"
+                              }`}
+                            >
+                              {isEditingKey ? "收起" : "修改"}
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                      <td className="num whitespace-nowrap text-right text-fg">
+                        {p.health.total_calls} / {p.health.success_rate}%
+                      </td>
+                      <td className="num whitespace-nowrap text-right text-muted">
+                        {p.health.avg_latency_ms}ms
+                      </td>
+                      <td>
+                        <div className="flex max-w-[260px] flex-wrap gap-1">
+                          {p.capabilities.map((cap) => (
+                            <span key={cap} className="tag text-2xs" title={cap}>
+                              {CAPABILITY_LABELS[cap] || cap}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                    </tr>
+
+                    {p.requires_api_key && isEditingKey && (
+                      <tr className="bg-canvas/45 hover:!bg-canvas/45">
+                        <td colSpan={7} className="!h-auto !px-3.5 !py-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-accent/30 border-l-2 border-l-accent bg-panel/90 px-3.5 py-2.5 shadow-sm">
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-fg-strong">
+                                  <KeyRound className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
+                                  <span>{p.name} · API Key 凭据配置</span>
+                                </span>
+                                {hasKey && p.api_key_masked && (
+                                  <span className="num rounded-full border border-ok/30 bg-ok/10 px-2 py-px text-2xs text-ok">
+                                    当前：{p.api_key_masked}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-2xs leading-relaxed text-muted">
+                                {p.api_key_hint ||
+                                  "API Key 将采用本地 AES-256 加密存储，保存后即时热生效并自动重置熔断状态。"}
+                              </p>
+                            </div>
+
+                            <form
+                              onSubmit={(e) => void handleSaveProviderKey(p, e)}
+                              className="flex flex-wrap items-center gap-2"
+                            >
+                              <SecretInput
+                                controlSize="sm"
+                                autoFocus
+                                aria-label={`${p.name} API Key`}
+                                value={draftValue}
+                                onChange={(e) =>
+                                  setProviderKeyDraft(p.provider_id, e.target.value)
+                                }
+                                placeholder={
+                                  hasKey
+                                    ? "输入新 Key 覆盖当前配置"
+                                    : p.api_key_placeholder || `输入 ${p.name} API Key`
+                                }
+                                className="w-72 max-w-full"
+                              />
+                              <Button
+                                type="submit"
+                                size="sm"
+                                variant="primary"
+                                loading={isSavingThisKey}
+                                disabled={Boolean(busyAction) || !draftValue.trim()}
+                              >
+                                保存 Key
+                              </Button>
+                              {hasKey && (
+                                <ConfirmPopover
+                                  align="right"
+                                  confirmVariant="danger"
+                                  title={`确定清除 ${p.name} API Key？`}
+                                  description="清除后将停用该数据源依赖 Key 的通道，行情自动回退至其他零付费数据源。"
+                                  confirmLabel="确定清除"
+                                  cancelLabel="取消"
+                                  onConfirm={() => handleClearProviderKey(p)}
+                                >
+                                  {(triggerProps) => (
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      disabled={Boolean(busyAction)}
+                                      className="hover:text-danger"
+                                      {...triggerProps}
+                                    >
+                                      <Trash2 className="h-3 w-3" />
+                                      清除
+                                    </Button>
+                                  )}
+                                </ConfirmPopover>
+                              )}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={isSavingThisKey}
+                                onClick={closeProviderKeyEditor}
+                              >
+                                取消
+                              </Button>
+                            </form>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>

@@ -1,4 +1,6 @@
-# AlphaPulse 系统概要架构设计 (HLD v2.0)
+# AlphaPulse 系统概要架构设计（历史文档 HLD v2.0）
+
+> 本文保留旧版设计背景。当前源码的操作契约、权限、存储和验证以 [V1 接入说明](AI_OPERATIONS_V1.md) 与 [部署说明](DEPLOYMENT.md) 为准。
 
 > **对应需求基线**：[SRS.md](SRS.md) · **发布记录**：[GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases)  
 > **目标范围**：全周期智能投研与交易决策工作台的全局架构、L1 统一运行时配置与调度治理、分层存储与并行读池、零付费多源路由（A 股多源 + 全球宏观双通道）、数据真实性防线、跨市场六层融合、全站跨模块协同双环自进化、统一 Agent 运行时、龙虎榜五态席位动力学、双向 MCP/Open REST 生态与 **Fey Atelier 10 工作台前端终端**
@@ -42,7 +44,8 @@ AlphaPulse/
 │   │   │   ├── lazy_import.py             # 重型科学计算依赖按需懒加载
 │   │   │   ├── event_bus.py               # 异步领域事件总线 (Pub/Sub，驱动策略发布/回滚缓存失效、盘后落湖刷新等联动)
 │   │   │   ├── plugin_manager.py          # 六大插件扩展点发现、启停持久化、热重载与异常采集中心
-│   │   │   ├── policy_registry.py         # L2 统一策略参数注册与治理平面（9 大强类型策略域、4 周期矩阵、L0 红线与秒级回滚）
+│   │   │   ├── policy_registry.py         # 策略注册与治理（12 个策略域、4 周期矩阵、L0 红线与版本回滚）
+│   │   │   ├── evolution_config.py        # 人工配置的盘中修正、快环学习与研报校准参数
 │   │   │   ├── symbol.py                  # A 股/指数/ETF 代码标准化（LRU 缓存）、分板块涨跌停、题材名归一与双量纲安全转换
 │   │   │   └── calendar.py                # 中国 A 股交易日历（含交易日推进 add_trading_days）、有效数据交易日与连续竞价状态机
 │   │   ├── schemas/                       # 标准化 API 响应契约 (ApiResponse[T] / ResponseMeta / PageMeta / 可选 X-Api-Envelope: v2)
@@ -189,11 +192,10 @@ AlphaPulse/
 - **盘中板块联动与盘后复盘（`SectorLinkageEngine` & `SentimentReplayEngine`）**：零新增全市场轮询压力下每 60s 采样板块强度与情绪分时轨，自动拆分同主线五类角色（情绪龙/容量中军/20cm 弹性/低位补涨/负反馈锚）执行分时共振与 5 大防诱多红灯诊断；盘后 `15:08` 自动固化核心梯队 1m 分时与涨停股性基因，支撑盘后卡位/共振复盘与一票一策三情景观察池。
 
 ### 2.6 全站跨模块协同双环自进化与龙虎榜五态席位动力学
-- **L0/L1/L2 三层配置与策略注册中心（`RuntimeConfigCenter` & `PolicyRegistry`）**：将原先硬编码的 18 大宽基 ETF 目录、交易摩擦成本、黑天鹅预警阈值与 27 项调度任务收敛至 L1 运行时配置中心（`/api/v1/system/runtime-config` 支持热更新）；将量化与 AI 引擎可进化参数收敛为 **9 大强类型 Pydantic 策略域**（新增第 9 域 `screener.factor_weights` 多因子权重），支持按 **四大顺指数周期（带 ±3.5 迟滞防抖带）** 差异化配置，内嵌 L0 不可变物理红线与 Trust-Region 步长护栏、Git-like 不可变版本树与基于 `EventBus` 的发布/回滚热缓存失效。
-- **跨模块联合进化中枢（`CrossModuleEvolutionHub`）与快慢双环（`EvolutionEngine`）**：
-  - **快环（每日 `15:42`）**：T+1 回填 → 顺指数周期同步 → MWU 策略可靠度倍率更新与逆风保护性冷却 → Shadow 双轨影子赛马计分（深合并补丁）→ Canary 交易日观察期劣化自动回滚与热缓存同步；
-  - **慢环（每日 `19:00`）**：Track A（扣减真实佣金/印花税/滑点成本的反事实重放与嵌套倍率高原检验）+ Track B（席位漂移与 AI 研报/错题 Text-Policy 演化，受 `daily_token_budget` 硬限额与历史驳回记忆约束）+ **Track C（跨模块联合假设）**：串联真实交割单/作战计划合规 → 反哺 `advisor.trade_plan`；串联 DuckDB 横截面因子 RankIC → 反哺 `screener.factor_weights`；串联龙虎榜席位漂移 → 反哺 `lhb.seat_dynamics`；串联 AI 多空双向 T+5 胜率 → 反哺 `ai.debate_policy` 5 角色权重；串联资讯 S/A 级催化与告警去重噪声比输出全域观测遥测。
-  - 结合 `DecisionPostMortemEngine` 提供全引擎买卖点偏差归因与进化时机反滞后门控，并通过 `GET /api/v1/evolution/synergy-report` 向前端展示 8 大业务子系统闭环供血状态。
+- **配置与治理**由 `RuntimeConfigCenter` 管理交易成本、预警和调度，由 `PolicyRegistry` 管理 12 个策略域、4 种市场周期和全局基准。9 个域支持按日配对回放。版本发布受 L0 红线与单次步长限制，发布和回滚通过事件总线使相关缓存失效。人工设置的学习力度独立存储于 `SystemSetting`。详见[自进化参数与生效范围](EVOLUTION_ADAPTATION.md)。
+- **盘中修正**由容器共享的 `MarketPulseService` 核验 4 只指数的交易所时间、方向与覆盖，向总闸门、个股辩论、AI 助手和进化中心提供同一口径。临时调整不发布策略版本，回放使用决策时冻结的输入。
+- **快环**默认 15:42 回填 T+1，按收盘证据同步周期，使用同周期样本计算策略可靠度。按自治等级处理保护性降权、冷却与审批，并巡检影子观察、灰度回滚和转正。
+- **慢环**默认 19:00 执行错因归类与时机判断，结合反事实回放、交割单、因子 RankIC、席位漂移与 T+5 研报复盘提出候选。同周期大模型看多研报的配对均收与指数差值决定能否提议调高风控权重。通过 `GET /api/v1/evolution/synergy-report` 查询跨模块反馈。
 - **动态龙虎榜席位动力学（`LhbDynamicsEngine`）**：全量落湖买卖前五并构建跨日操作轨迹，对未上榜样本执行 **Censoring Bias 双轨隔离**；基于时间指数衰减与 **Dirichlet-Multinomial 经验贝叶斯收缩** 计算五态次日行为概率（`DUMP_OPEN` / `SELL_ON_STRENGTH` / `LOCK_HOLD` / `ADD_POSITION` / `INTRADAY_T0`），通过 **JS 散度** 监测风格漂移、通过 **PMI** 挖掘协同马甲军团与毒药同车组合，直接反哺盘中策略置信度、复盘观察池与买前风控体检。
 
 ### 2.7 安全防线与桌面端生命周期守护

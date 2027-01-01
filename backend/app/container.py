@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any
 
@@ -46,6 +47,7 @@ from app.engines.evolution import (
     MarketCycleRegimeDetector,
 )
 from app.engines.evolution.ledger import DecisionLedger
+from app.engines.evolution.market_pulse import MarketPulseService
 from app.engines.global_macro import GlobalMacroEngine
 from app.engines.intraday_strategy import IntradayStrategyEngine
 from app.engines.lhb_dynamics import LhbDynamicsEngine
@@ -80,7 +82,9 @@ from app.providers.builtin.exchange_quotes import (
     SzseQuoteProvider,
 )
 from app.providers.builtin.fuyao import FuyaoProvider
+from app.providers.builtin.index_history import CniIndexProvider, CsIndexProvider, SohuIndexProvider
 from app.providers.builtin.sina import SinaQuoteProvider
+from app.providers.builtin.sina_lhb import SinaLhbProvider
 from app.providers.builtin.tdx import TdxNativeProvider
 from app.providers.builtin.tencent import TencentQuoteProvider
 from app.providers.router import DataRouter
@@ -99,7 +103,7 @@ class AppContainer:
         self.settings = settings or get_settings()
         self.cipher = SecretCipher(self.settings.master_key_path)
         self.event_bus: EventBus = event_bus
-        self.plugin_manager: PluginManager = PluginManager()
+        self.plugin_manager: PluginManager = PluginManager(self.settings.trusted_plugin_hashes)
         self.cache: MemoryTTLCache = MemoryTTLCache(
             ttl_provider=lambda: self.runtime_config.current.runtime_profiles.cache_ttl_seconds
         )
@@ -144,7 +148,8 @@ class AppContainer:
             policy_registry=self.policy_registry,
             event_bus=self.event_bus,
         )
-        self.regime_detector = MarketCycleRegimeDetector(self.lake, self.policy_registry)
+        self.market_pulse = MarketPulseService(self.data_router, self.cache, self.policy_registry)
+        self.regime_detector = MarketCycleRegimeDetector(self.lake, self.policy_registry, self.market_pulse)
         self.postmortem_engine = DecisionPostMortemEngine(
             db=self.db,
             lake=self.lake,
@@ -209,6 +214,7 @@ class AppContainer:
             fusion_engine=self.fusion_engine,
             policy_registry=self.policy_registry,
             lhb_dynamics_engine=self.lhb_dynamics_engine,
+            market_pulse=self.market_pulse,
         )
         self.memory_service = ReflectiveMemoryService(self.db)
         self.trade_advisor = TradeAdvisorEngine(
@@ -296,6 +302,7 @@ class AppContainer:
             policy_registry=self.policy_registry,
             lhb_dynamics_engine=self.lhb_dynamics_engine,
             runtime_config=self.runtime_config,
+            market_pulse=self.market_pulse,
         )
         self.automation_engine = AutomationAlertEngine(
             self.data_router,
@@ -374,6 +381,7 @@ class AppContainer:
 
         self.event_bus.subscribe(DomainTopics.POLICY_ACTIVATED, _on_policy_changed)
         self.event_bus.subscribe(DomainTopics.POLICY_ROLLED_BACK, _on_policy_changed)
+        self.event_bus.subscribe(DomainTopics.REGIME_CHANGED, _on_policy_changed)
         self.event_bus.subscribe(DomainTopics.LAKE_EOD_SYNCED, _on_lake_eod_synced)
 
     async def _warm_home_market(self) -> None:
@@ -396,6 +404,8 @@ class AppContainer:
             # 避开首轮全市场批量报价，弱网下也不能无限推迟自动补库。
             if self._home_warmup_task is not None:
                 await asyncio.wait({self._home_warmup_task}, timeout=12.0)
+            # 海外源首次全量拉取涉及数十个连接，先让首屏行情获取网络和解析资源。
+            self.global_macro_engine.trigger_background_sync_if_needed()
             await self.auto_sync.run_catchup_cycle(reason="startup")
         except asyncio.CancelledError:
             return
@@ -409,8 +419,8 @@ class AppContainer:
 
         patch_mini_racer_thread_safety()
         self.settings.ensure_directories()
-        self.lake.initialize()
         await self.db.initialize()
+        self.lake.initialize()
         self._register_builtin_plugins()
         fallback_roots = (
             (self.settings.bundled_plugins_dir,)
@@ -439,6 +449,7 @@ class AppContainer:
         self.llm_config_mgr.load()
         self.llm_config_mgr.start_watcher()
         try:
+            await self.automation_engine.list_alert_rules()
             auto_cfg = await self.automation_engine.get_config()
         except Exception:  # noqa: BLE001
             auto_cfg = None
@@ -450,7 +461,6 @@ class AppContainer:
         ):
             self._home_warmup_task = asyncio.create_task(self._warm_home_market())
             self._startup_sync_task = asyncio.create_task(self._run_startup_auto_sync())
-            self.global_macro_engine.trigger_background_sync_if_needed()
         self._started = True
         logger.info("AlphaPulse 后端微内核启动完成")
 
@@ -497,9 +507,13 @@ class AppContainer:
             SseQuoteProvider(),
             SzseQuoteProvider(),
             BseQuoteProvider(),
+            CniIndexProvider(),
+            CsIndexProvider(),
+            SohuIndexProvider(),
             BaostockProvider(),
             AkShareProvider(),
             EastmoneyDirectProvider(),
+            SinaLhbProvider(),
         ]
         for prov in providers:
             self.plugin_manager.register(
@@ -621,11 +635,14 @@ class AppContainer:
 
 
 _container: AppContainer | None = None
+operation_context: ContextVar[AppContainer | None] = ContextVar("operation_context", default=None)
 
 
 def get_container() -> AppContainer:
     """获取全局应用容器实例。"""
     global _container
+    if (bound := operation_context.get()) is not None:
+        return bound
     if _container is None:
         _container = AppContainer()
     return _container

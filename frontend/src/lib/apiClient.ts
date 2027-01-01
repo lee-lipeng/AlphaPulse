@@ -1,12 +1,23 @@
-import { buildApiUrl, getExternalApiKey } from "./env";
-
-
-
+import { buildApiUrl, getExternalApiKey, interactionHeaders, reportAccess } from "./env";
+import { operationPaths as paths } from "./operationPaths.generated";
 
 export interface RequestOptions {
+  headers?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
   keepalive?: boolean;
+}
+
+/** 路径参数和查询参数均从生成的业务契约传入。 */
+export function queryPath(path: string, args: Record<string, unknown>): string {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(args)) {
+    if (value == null) continue;
+    const token = "{" + key + "}";
+    if (path.includes(token)) path = path.replace(token, encodeURIComponent(String(value)));
+    else params.set(key, String(value));
+  }
+  return params.size ? path + "?" + params : path;
 }
 
 export class ApiError extends Error {
@@ -69,7 +80,7 @@ const recentGetCache = new Map<string, { expiresAt: number; data: unknown }>();
 const RECENT_GET_TTL_MS = 1_500;
 
 function isDeduplicatableGet(method: string, path: string): boolean {
-  if (method !== "GET") return false;
+  if (method !== "GET" || /^\/api\/v1\/(jobs|actions)([/?]|$)/.test(path)) return false;
   return !/[?&](?:force_refresh|refresh)=true(?:&|$)/i.test(path);
 }
 
@@ -119,7 +130,8 @@ export async function downloadApiFile(url: string, filename: string) {
   if (new URL(url, location.href).origin !== new URL(buildApiUrl("/"), location.href).origin) {
     throw new Error("下载地址与当前服务不一致");
   }
-  const response = await fetch(url, { headers: key ? { "X-API-Key": key } : {}, redirect: "error" });
+  const response = await fetch(url, { headers: { ...(key ? { "X-API-Key": key } : {}), ...interactionHeaders() }, redirect: "error" });
+  reportAccess(response);
   if (!response.ok) throw new ApiError(`导出失败（HTTP ${response.status}）`, response.status);
   const link = document.createElement("a");
   link.href = URL.createObjectURL(await response.blob());
@@ -127,6 +139,8 @@ export async function downloadApiFile(url: string, filename: string) {
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
+
+export const resultReferences = new WeakMap<object, string>();
 
 async function rawFetchJson<T>(
   path: string,
@@ -136,14 +150,16 @@ async function rawFetchJson<T>(
   const apiKey = getExternalApiKey();
   const resp = await fetch(buildApiUrl(path), {
     ...init,
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
-      "X-Api-Envelope": "v2",
       ...(apiKey ? { "X-API-Key": apiKey } : {}),
+      ...interactionHeaders(path.startsWith("/api/v1/")),
       ...(init.headers || {}),
     },
     signal,
   });
+  reportAccess(resp);
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;
     try {
@@ -155,40 +171,53 @@ async function rawFetchJson<T>(
     throw new ApiError(detail, resp.status);
   }
   const body = await resp.json();
-  // 兼容旧服务的裸响应及独立的 MCP 协议，只解包带标准元信息的成功信封。
-  if (body?.ok === true && body.code === "OK" && body.meta?.request_id && "data" in body) {
-    return body.data as T;
-  }
+  const reference = resp.headers.get("X-AP-Result");
+  if (reference && body && typeof body === "object") resultReferences.set(body, reference);
   return body as T;
 }
 
-// 首屏按鉴权边界合并请求。只复用首次读取，后续手动刷新和轮询仍按原粒度执行。
-const overviewFields = new Map<string, [string, string]>([
-  ["/api/v1/notify/logs?limit=25", ["personal", "logs"]],
-  ["/api/v1/short-term/battle-plan", ["personal", "plan"]],
-  ["/api/v1/watchlist", ["personal", "watchlist"]],
-  ["/api/v1/research/portfolio", ["personal", "portfolio"]],
-  ["/api/v1/market/command-deck", ["personal", "deck"]],
-  ["/api/v1/research/macro", ["market", "macro"]],
-  ["/api/v1/global-macro/overview?include_live_anchors=false", ["market", "global_macro"]],
-  ["/api/v1/market/auto-sync-status", ["market", "sync"]],
+// 首屏只合并与聚合接口口径一致的请求。排序后比较，保留额外筛选条件的独立请求。
+const overviewGroups = {
+  personal: queryPath(paths.overview_personal_overview, { defer_deck: true }),
+  market: queryPath(paths.overview_market_overview, { defer_macro: true }),
+};
+
+function overviewKey(path: string) {
+  const [url, query] = path.split("?", 2);
+  if (!query) return url;
+  const params = new URLSearchParams(query);
+  params.sort();
+  return url + "?" + params;
+}
+
+const overviewFields = new Map<string, [keyof typeof overviewGroups, string]>([
+  [queryPath(paths.notify_list_notify_logs, { limit: 30 }), ["personal", "logs"]],
+  [paths.short_term_list_daily_battle_plan, ["personal", "plan"]],
+  [paths.watchlist_list_watchlist, ["personal", "watchlist"]],
+  [paths.research_simulated_portfolio, ["personal", "portfolio"]],
+  [paths.market_command_deck, ["personal", "deck"]],
+  [paths.research_macro_timing_overview, ["market", "macro"]],
+  [queryPath(paths.global_macro_overview, { include_live_anchors: false }), ["market", "global_macro"]],
+  [paths.market_auto_sync_status, ["market", "sync"]],
 ]);
 const overviewLoads = new Map<string, Promise<Record<string, unknown>>>();
 const startupKey = getExternalApiKey();
-const startupDeadline = location.pathname === "/" ? Date.now() + 4000 : 0;
+// 桌面宿主加载脚本时内置服务可能尚未启动，窗口从首个首页业务请求开始。
+let startupDeadline = location.pathname === "/" ? null : 0;
 
 async function readInitial<T>(path: string, init: RequestInit, signal: AbortSignal): Promise<T> {
-  const entry = overviewFields.get(path);
-  if (entry && !init.headers && location.pathname === "/" && Date.now() < startupDeadline
+  const key = overviewFields.size ? overviewKey(path) : path;
+  const entry = overviewFields.get(key);
+  if (entry && startupDeadline === null) startupDeadline = Date.now() + 4000;
+  if (entry && !init.headers && location.pathname === "/" && Date.now() < (startupDeadline ?? 0)
       && getExternalApiKey() === startupKey) {
-    overviewFields.delete(path);
+    overviewFields.delete(key);
     const [group, field] = entry;
     let load = overviewLoads.get(group);
     if (!load) {
-      // 驾驶舱冷启动可能依赖外部行情，未就绪时由下方的单项请求补取。
-      const query = group === "personal" ? "?defer_deck=true" : "";
+      // 驾驶舱和股债估值依赖外盘，首屏先渲染已就绪数据，再复用服务端并发任务补取慢项。
       load = rawFetchJson<Record<string, unknown>>(
-        `/api/v1/overview/${group}${query}`, {}, AbortSignal.timeout(8000)
+        overviewGroups[group], {}, AbortSignal.timeout(8000)
       );
       overviewLoads.set(group, load);
       window.setTimeout(() => overviewLoads.delete(group), 8500);
@@ -196,14 +225,86 @@ async function readInitial<T>(path: string, init: RequestInit, signal: AbortSign
     try {
       const result = await load;
       if (signal.aborted) throw signal.reason;
-      if (result[field] != null) return result[field] as T;
+      const value = result[field];
+      if (value != null) {
+        const ref = resultReferences.get(result);
+        if (ref && typeof value === "object") resultReferences.set(value, ref);
+        return value as T;
+      }
     } catch (error) {
       if (signal.aborted || (error instanceof ApiError && error.status === 401)) throw error;
-      // 旧版本服务端没有聚合接口，仍可逐个读取。
+      // 聚合暂不可用时分项查询。
     }
   }
   return rawFetchJson<T>(path, init, signal);
 }
+
+export interface JobTicket {
+  job_id: string;
+  operation: string;
+  title: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled" | "unknown";
+  created: number;
+  started: number | null;
+  finished: number | null;
+  error: string;
+  invalidates: string[];
+  result?: unknown;
+}
+
+export function announceJob(job: JobTicket, silent = false) {
+  window.dispatchEvent(new CustomEvent("alphapulse-job", { detail: { ...job, silent } }));
+}
+
+async function waitForJob<T>(job: JobTicket, signal?: AbortSignal | null): Promise<T> {
+  announceJob(job);
+  const deadline = Date.now() + 15 * 60_000;
+  let latest = job;
+  while (latest.status === "queued" || latest.status === "running") {
+    if (Date.now() > deadline) throw new ApiError("任务仍在后台，请在任务中心查看进度", 408);
+    await new Promise(resolve => window.setTimeout(resolve, 900));
+    signal?.throwIfAborted();
+    try {
+      latest = await requestJson<JobTicket>(`/api/v1/jobs/${encodeURIComponent(job.job_id)}`, { signal });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      throw new ApiError("任务已提交，连接中断。请到任务中心核实结果，避免重复提交。", 503);
+    }
+  }
+  announceJob(latest);
+  if (latest.status === "failed" || latest.status === "cancelled") {
+    throw new JobTerminatedError(latest.error || "任务已取消", 409);
+  }
+  if (latest.status !== "succeeded") throw new ApiError(latest.error || "任务结果未确认，请核实任务状态", 409);
+  discardQueryCache();
+  return latest.result as T;
+}
+
+/** 用户主动刷新不应命中刚完成的旧响应，仍允许多个观察者共用在途请求。 */
+export function clearCompletedReads() {
+  recentGetCache.clear();
+  overviewFields.clear();
+  overviewLoads.clear();
+}
+
+/** 写入后还要分离写入前发出的请求，防止旧响应覆盖新查询。 */
+export function discardQueryCache() {
+  clearCompletedReads();
+  inflightGets.clear();
+}
+
+const SUBMISSION_HEADER = "X-AP-Submission";
+
+function submissionId() {
+  return Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+}
+
+/** 一次用户操作用一个提交编号。丢失回执时由原重试按钮持有，不按参数缓存不同用户意图。 */
+export function jobSubmission(): RequestOptions {
+  return { headers: { [SUBMISSION_HEADER]: submissionId() } };
+}
+
+export class JobTerminatedError extends ApiError {}
 
 export async function requestJson<T>(
   path: string,
@@ -214,11 +315,10 @@ export async function requestJson<T>(
 
   // 任何写操作立即清空微缓存，确保写后立刻读 100% 拿到最新状态
   if (method !== "GET") {
-    recentGetCache.clear();
-    overviewFields.clear();
+    discardQueryCache();
   }
 
-  if (isDeduplicatableGet(method, path)) {
+  if (!extHeaders && isDeduplicatableGet(method, path)) {
     const now = Date.now();
     const cached = recentGetCache.get(path);
     if (cached && cached.expiresAt > now) {
@@ -242,6 +342,7 @@ export async function requestJson<T>(
         sharedCtrl.signal
       )
         .then((data) => {
+          if (inflightGets.get(path) !== entry) return data;
           recentGetCache.set(path, { expiresAt: Date.now() + RECENT_GET_TTL_MS, data });
           if (recentGetCache.size > 128) {
             const ts = Date.now();
@@ -297,7 +398,23 @@ export async function requestJson<T>(
 
   const { signal, cleanup } = createCombinedSignal(extSignal ?? undefined, timeoutMs);
   try {
-    return await rawFetchJson<T>(path, { ...restInit, headers: extHeaders }, signal);
+    const headers = new Headers(extHeaders);
+    if (method === "POST" && !headers.has(SUBMISSION_HEADER)) {
+      headers.set(SUBMISSION_HEADER, submissionId());
+    }
+    const result = await rawFetchJson<T>(path, { ...restInit, headers: Object.fromEntries(headers) }, signal);
+    if (method !== "GET") discardQueryCache();
+    const body = result as Partial<JobTicket> & { pending_job?: JobTicket } | null;
+    if (method !== "GET" && !path.startsWith("/api/v1/jobs/")) {
+      // 嵌套票据属于已提交命令的后续作业。作业失败不能改变保存回执的类型或状态。
+      if (body?.pending_job?.job_id) {
+        announceJob(body.pending_job, true);
+      } else if (body?.job_id && body.operation && body.status) {
+        cleanup();
+        return waitForJob<T>(body as JobTicket, extSignal);
+      }
+    }
+    return result;
   } catch (err) {
     if (signal.aborted && signal.reason instanceof ApiError) {
       throw signal.reason;

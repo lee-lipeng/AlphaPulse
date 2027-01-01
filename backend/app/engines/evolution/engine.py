@@ -3,10 +3,10 @@
 统筹快慢双环与四关防过拟合安全门禁：
 1. **快环在线自适应（run_fast_adaptation_cycle）**：
    - 自动刷新顺指数大周期 Regime，回填盘中信号与反事实候选真实 T+1 收益；
-   - 按各策略近 20 日已兑现收益运行在线专家加权（MWU + 均值回归），计算动态可靠度倍率；
+   - 按配置窗口内各策略已兑现收益运行在线专家加权（MWU + 均值回归），计算动态可靠度倍率；
    - 对显著逆风策略触发保护性降权与冷却（Lv2/Lv3 防御性降权自动执行并记审计，绝不放宽风险）；
    - 推进所有 Shadow 影子赛马提案的 Champion vs Shadow 记分与到期裁决；
-   - 执行 CanaryRollbackWatchdog：若观察期新版本实盘胜率/回撤显著劣化，秒级自动回滚！
+   - 巡检观察期版本，依据激活后的成熟样本执行回滚或转正。
 2. **慢环深度认知进化（run_slow_evolution_cycle）**：
    - 轨道 A：在反事实重放沙箱内对退化盘中策略执行 Trust-Region 局部寻优，仅放行样本外与参数高原双通过候选；
    - 轨道 B：消费龙虎榜席位动力学引擎发现的风格漂移与新晋黑马，自动沉淀席位生态优化建议；
@@ -17,16 +17,17 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 
-from app.core.calendar import CN_TZ
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.event_bus import DomainEvent, EventBus
 from app.core.policy_registry import (
     DEFAULT_INTRADAY_STRATEGY_IDS,
@@ -42,9 +43,10 @@ from app.engines.evolution.replay_evaluator import (
 from app.engines.evolution.synergy_hub import CrossModuleEvolutionHub
 from app.engines.lhb_dynamics import LhbDynamicsEngine
 from app.storage.db import DatabaseManager
+from app.storage.evolution_state import EvolutionConflict, load_fast_progress
 from app.storage.lake import MarketDataLake
 from app.storage.models import (
-    AiResearchReport,
+    DecisionSignalRecord,
     EvolutionAuditEvent,
     IntradaySignalLog,
     TradeExecution,
@@ -55,6 +57,14 @@ from .engine_common import STRATEGY_DISPLAY_NAMES as STRATEGY_DISPLAY_NAMES
 from .engine_common import _fmt_cn_dt as _fmt_cn_dt
 from .engine_proposals import EvolutionEngineProposalsMixin
 from .engine_shadows import EvolutionEngineShadowsMixin
+from .feedback import (
+    calibrate_reports,
+    load_benchmark_closes,
+    mature_reports,
+    mature_signals,
+    next_multiplier,
+    strategy_card,
+)
 
 
 class EvolutionEngine(
@@ -96,6 +106,7 @@ class EvolutionEngine(
         self._agents = agent_service
         self._llm = llm_gateway
         self._event_bus = event_bus
+        self._fast_lock = asyncio.Lock()
         self._synergy_hub = CrossModuleEvolutionHub(
             db=db,
             lake=lake,
@@ -146,39 +157,37 @@ class EvolutionEngine(
     # =========================================================================
     # 1. 全系统策略健康度与绩效退化归因诊断
     # =========================================================================
-    async def get_strategy_health_attribution(self, days: int = 30) -> dict[str, Any]:
-        """聚合盘中七大策略 T+1 实盘兑现、AI 研报 T+5 校准与个人交易账本回撤，输出定量退化诊断。"""
-        cutoff = (datetime.now(CN_TZ).date() - timedelta(days=max(10, int(days)) * 2)).isoformat()
-        current_regime = self._policy.current_regime
+    async def get_strategy_health_attribution(
+        self, days: int | None = None, *, regime: str | None = None
+    ) -> dict[str, Any]:
+        """在同一交易日窗口内统计当前周期各策略最近 30 笔兑现及成熟研报。"""
+        config = self._policy.adaptation
+        days = days or config.lookback_days
+        end = trading_calendar.latest_completed_trading_day()
+        cutoff = trading_calendar.add_trading_days(end, 1 - days).isoformat()
+        current_regime = regime or self._policy.current_regime
         strat_pol = self._policy.get_policy("intraday.strategy_matrix", regime=current_regime)
         assert isinstance(strat_pol, IntradayStrategyMatrixPolicy)
 
+        # 各策略分别取样，避免成交密集的策略挤掉低频策略。未明确归属的信号仅供全局统计。
+        signal = IntradaySignalLog
+        order = (signal.trade_date.desc(), signal.triggered_at.desc(), signal.id.desc())
+        recent = mature_signals(cutoff, end, current_regime, only_version_regime=regime is not None).with_only_columns(
+            signal.id,
+            func.row_number().over(partition_by=signal.strategy_id, order_by=order).label("rn"),
+        )
+        ranked = recent.subquery()
         async with self._db.read_session() as sess:
-            sig_rows = (
-                await sess.execute(
-                    select(IntradaySignalLog)
-                    .where(
-                        IntradaySignalLog.trade_date >= cutoff,
-                        IntradaySignalLog.t1_close_ret_pct.is_not(None),
-                    )
-                    .order_by(desc(IntradaySignalLog.trade_date), desc(IntradaySignalLog.id))
-                    .limit(600)
-                )
-            ).scalars().all()
-
-            rep_rows = (
-                await sess.execute(
-                    select(AiResearchReport)
-                    .where(AiResearchReport.ret_t5.is_not(None))
-                    .order_by(desc(AiResearchReport.id))
-                    .limit(120)
-                )
-            ).scalars().all()
+            sig_rows = (await sess.scalars(
+                select(signal).join(ranked, ranked.c.id == signal.id).where(ranked.c.rn <= 30)
+                .order_by(*order)
+            )).all()
+            rep_rows = (await sess.scalars(mature_reports(cutoff, end))).all()
 
             exec_rows = (
                 await sess.execute(
                     select(TradeExecution)
-                    .where(TradeExecution.realized_pnl_pct.is_not(None))
+                    .where(TradeExecution.realized_pnl_pct.is_not(None), TradeExecution.trade_date.between(cutoff, end.isoformat()))
                     .order_by(desc(TradeExecution.trade_date), desc(TradeExecution.id))
                     .limit(120)
                 )
@@ -187,129 +196,26 @@ class EvolutionEngine(
             journal_rows = (
                 await sess.execute(
                     select(TradeJournalEntry)
+                    .where(TradeJournalEntry.trade_date.between(cutoff, end.isoformat()))
                     .order_by(desc(TradeJournalEntry.trade_date), desc(TradeJournalEntry.id))
                     .limit(80)
                 )
             ).scalars().all()
 
+        benchmarks = await self._lake.run_read_async(
+            load_benchmark_closes, self._lake, cutoff, end.isoformat(), [s.symbol for s in (*sig_rows, *rep_rows)],
+        )
         by_sid: dict[str, list[IntradaySignalLog]] = defaultdict(list)
         for s in sig_rows:
-            by_sid[str(s.strategy_id)].append(s)
-
-        strategy_cards: list[dict[str, Any]] = []
-        degraded_strategies: list[dict[str, Any]] = []
-        for sid in DEFAULT_INTRADAY_STRATEGY_IDS:
-            items = by_sid.get(sid) or []
-            recent = items[:30]
-            n = len(recent)
-            cur_mult = float(strat_pol.multipliers.get(sid, 1.0))
-            is_cooled = sid in strat_pol.cooled_strategies
-            if n == 0:
-                prior_note = (
-                    f"样本积累中，沿用当前周期先验权重 ({cur_mult:.2f}x)"
-                    if abs(cur_mult - 1.0) > 1e-3
-                    else "样本积累中，暂保持基准权重"
-                )
-                strategy_cards.append(
-                    {
-                        "strategy_id": sid,
-                        "strategy_name": STRATEGY_DISPLAY_NAMES.get(sid, sid),
-                        "sample_count": 0,
-                        "win_rate_pct": None,
-                        "avg_t1_open_pct": None,
-                        "avg_t1_high_pct": None,
-                        "avg_t1_close_pct": None,
-                        "consecutive_losses": 0,
-                        "current_multiplier": cur_mult,
-                        "is_cooled": is_cooled,
-                        "health_status": "insufficient_data",
-                        "diagnosis": prior_note,
-                    }
-                )
-                continue
-
-            closes = [float(x.t1_close_ret_pct or 0.0) for x in recent]
-            opens = [float(x.t1_open_ret_pct) for x in recent if x.t1_open_ret_pct is not None]
-            highs = [float(x.t1_high_ret_pct) for x in recent if x.t1_high_ret_pct is not None]
-            wins = sum(1 for c in closes if c > 0)
-            win_rate = round(wins / n * 100.0, 1)
-            avg_c = round(sum(closes) / n, 2)
-            avg_o = round(sum(opens) / len(opens), 2) if opens else 0.0
-            avg_h = round(sum(highs) / len(highs), 2) if highs else 0.0
-
-            consec_loss = 0
-            for c in closes:
-                if c < 0:
-                    consec_loss += 1
-                else:
-                    break
-
-            if (n >= 6 and win_rate < 36.0 and avg_c <= -1.0) or (consec_loss >= 4 and avg_c < 0):
-                h_status = "degraded"
-                diag = f"显著逆风退化：近 {n} 笔胜率仅 {win_rate}%（均收 {avg_c:+.2f}% / 连亏 {consec_loss} 笔），建议降权冷却或收紧过滤门槛"
-            elif n >= 5 and win_rate < 48.0 and avg_c < 0:
-                h_status = "warning"
-                diag = f"温和走弱：胜率 {win_rate}% / 均收 {avg_c:+.2f}%，建议缩小偏离度与仓位"
-            elif win_rate >= 58.0 and avg_c >= 0.8:
-                h_status = "strong"
-                prior_hint = (
-                    f"（当前受 {REGIME_LABELS.get(current_regime, current_regime)} 先验倍率 {cur_mult:.2f}x 约束，可触发快环提案上调）"
-                    if cur_mult < 0.75
-                    else ""
-                )
-                diag = f"顺周期强势：胜率 {win_rate}% / 均收 {avg_c:+.2f}%（次日冲高均值 {avg_h:+.2f}%）{prior_hint}"
-            else:
-                h_status = "healthy"
-                diag = f"运行平稳：胜率 {win_rate}% / 均收 {avg_c:+.2f}%"
-
-            card = {
-                "strategy_id": sid,
-                "strategy_name": STRATEGY_DISPLAY_NAMES.get(sid, sid),
-                "sample_count": n,
-                "win_rate_pct": win_rate,
-                "avg_t1_open_pct": avg_o,
-                "avg_t1_high_pct": avg_h,
-                "avg_t1_close_pct": avg_c,
-                "consecutive_losses": consec_loss,
-                "current_multiplier": cur_mult,
-                "is_cooled": is_cooled,
-                "health_status": h_status,
-                "diagnosis": diag,
-            }
-            strategy_cards.append(card)
-            if h_status == "degraded":
-                degraded_strategies.append(card)
-
-        # AI 研报 T+5 误判归因统计（与 agents.py 保持一致：优先 dossier stance，否则按 verdict 文案归类）
-        from app.ai.agents import classify_verdict_stance
-
-        bull_total = bull_hits = 0
-        bull_miss_cases: list[dict[str, Any]] = []
-        for r in rep_rows:
-            rt5 = float(r.ret_t5 or 0.0)
-            stance = classify_verdict_stance(r.verdict or "")
-            try:
-                dj = json.loads(r.dossier_json or "{}")
-                if isinstance(dj, dict) and dj.get("stance") in ("bullish", "avoid", "neutral"):
-                    stance = str(dj["stance"])
-            except json.JSONDecodeError:
-                pass
-            if stance == "bullish":
-                bull_total += 1
-                if rt5 > 0:
-                    bull_hits += 1
-                elif rt5 <= -3.0:
-                    bull_miss_cases.append(
-                        {
-                            "trade_date": str(r.trade_date),
-                            "symbol": r.symbol,
-                            "name": r.name,
-                            "verdict": r.verdict,
-                            "ret_t5": round(rt5, 2),
-                        }
-                    )
-
-        ai_bull_hit_rate = round(bull_hits / bull_total * 100.0, 1) if bull_total > 0 else None
+            if math.isfinite(s.t1_close_ret_pct):
+                by_sid[s.strategy_id].append(s)
+        strategy_cards = [
+            strategy_card(sid, by_sid[sid], strat_pol.multipliers[sid], sid in strat_pol.cooled_strategies,
+                          benchmarks, config)
+            for sid in DEFAULT_INTRADAY_STRATEGY_IDS
+        ]
+        degraded_strategies = [c for c in strategy_cards if c["health_status"] == "degraded"]
+        ai_calibration = calibrate_reports(rep_rows, benchmarks, current_regime, config.bull_miss_pct)
 
         # 个人实盘/模拟账本近期错题归因
         mistake_counts: dict[str, int] = defaultdict(int)
@@ -334,27 +240,22 @@ class EvolutionEngine(
             else None
         )
 
-        # 全局健康度评分 (0~100)
-        scored_strats = [c for c in strategy_cards if c["win_rate_pct"] is not None]
-        if scored_strats:
-            base_health = sum(float(c["win_rate_pct"]) for c in scored_strats) / len(scored_strats)
-            health_score = round(max(15.0, min(98.0, base_health + 15.0 - len(degraded_strategies) * 10.0)), 1)
-        else:
-            health_score = 72.0
+        # 健康分为已达样本门槛策略的合并胜率，空库保持未评估。
+        scored = [c for c in strategy_cards if c["sample_count"] >= config.min_samples]
+        sample_count = sum(c["sample_count"] for c in scored)
+        health_score = round(sum(c["win_count"] for c in scored) * 100 / sample_count, 1) if sample_count else None
 
         return {
             "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
             "current_regime": current_regime,
-            "current_regime_label": REGIME_LABELS.get(current_regime, current_regime),
+            "current_regime_label": REGIME_LABELS[current_regime],
             "health_score": health_score,
+            "scored_samples": sample_count,
+            "lookback_days": days,
             "degraded_count": len(degraded_strategies),
             "strategies": strategy_cards,
             "degraded_strategies": degraded_strategies,
-            "ai_research_calibration": {
-                "bullish_samples": bull_total,
-                "bullish_t5_hit_rate_pct": ai_bull_hit_rate,
-                "recent_bull_misses": bull_miss_cases[:6],
-            },
+            "ai_research_calibration": ai_calibration,
             "portfolio_feedback": {
                 "closed_trades": exec_n,
                 "win_rate_pct": exec_wr,
@@ -367,55 +268,148 @@ class EvolutionEngine(
     # 2. 快环在线自适应（确定性 MWU 权重 + 自动防御降权 + Shadow 计分 + Watchdog 自动回滚）
     # =========================================================================
     async def run_fast_adaptation_cycle(self, *, actor: str = "fast_loop") -> dict[str, Any]:
-        """执行每日/触发式快环自适应闭环（零 LLM 依赖，100% 本地确定性运行）。"""
+        """串行处理定时与手动巡检，防止同一批兑现结果被重复学习。"""
+        async with self._fast_lock:
+            return await self._run_fast_cycle(actor)
+
+    async def _run_fast_cycle(self, actor: str) -> dict[str, Any]:
+        config = self._policy.adaptation
         # 1) 回填盘中信号与反事实候选收益
         if self._intraday is not None and hasattr(self._intraday, "backfill_signal_realizations"):
             try:
                 await self._intraday.backfill_signal_realizations()
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"本轮信号兑现回填失败，保留已有有效证据：{exc}")
         cand_backfilled = await self._replay.backfill_candidate_returns()
-        decision_sync = await self._postmortem.sync_and_backfill_decisions(days=30)
+        decision_sync = await self._postmortem.sync_and_backfill_decisions(days=config.lookback_days, force=True)
 
         # 2) 更新顺指数同周期 Regime 并执行深度错因与反滞后因果核验
         regime_info = await self._regime.detect_and_sync(persist=True)
         active_regime = str(regime_info["regime"])
         timing_gate = await self._postmortem.evaluate_evolution_timing_gate(
-            days=30, regime_info=regime_info, auto_sync=False
+            days=config.lookback_days, regime_info=regime_info, auto_sync=False
         )
-        strat_guards = timing_gate.get("strategy_causal_guards") or {}
+        # 先锁定基准版本，再取证据。计算期间若人工改变名单，发布时必须拒绝旧结果。
+        domain = "intraday.strategy_matrix"
+        baseline = self._policy.get_policy_meta(domain, active_regime)["version_id"]
+        health = await self.get_strategy_health_attribution(days=config.lookback_days, regime=active_regime)
+        applied_defensive_version, applied_count, created_proposals, skipped_by_causal_guard, processed = (
+            await self._adapt_strategy_slot(actor, health, timing_gate, baseline)
+        )
 
-        # 3) 计算健康度归因与 MWU 在线专家倍率建议（接入因果保护：不误杀自愈/止盈偏差/大盘突杀买点）
-        health = await self.get_strategy_health_attribution(days=30)
+        # 收盘可能刚好换周期。当天兑现的其他周期只生成建议，绝不在后台改动非生效槽。
+        end = trading_calendar.latest_completed_trading_day()
+        due = trading_calendar.previous_trading_day(end).isoformat()
+        async with self._db.read_session() as sess:
+            other_slots = (await sess.scalars(
+                select(DecisionSignalRecord.regime_at_trigger)
+                .join(IntradaySignalLog, DecisionSignalRecord.decision_id == "intraday:" + IntradaySignalLog.signal_id)
+                .where(
+                    IntradaySignalLog.trade_date == due, IntradaySignalLog.t1_calculation_version >= 1,
+                    IntradaySignalLog.t1_close_ret_pct.is_not(None),
+                    DecisionSignalRecord.regime_at_trigger.not_in(("ALL", active_regime)),
+                ).distinct()
+            )).all()
+        for slot in other_slots:
+            if slot not in REGIME_LABELS:
+                continue
+            prior_version = self._policy.get_policy_meta(domain, slot)["version_id"]
+            prior = await self.get_strategy_health_attribution(days=config.lookback_days, regime=slot)
+            if not prior["scored_samples"]:
+                continue
+            gate = await self._postmortem.evaluate_evolution_timing_gate(
+                days=config.lookback_days, regime_info={"regime": slot, "regime_label": REGIME_LABELS[slot]},
+                auto_sync=False,
+            )
+            _, _, suggestions, _, _ = await self._adapt_strategy_slot(actor, prior, gate, prior_version, advisory_day=due)
+            created_proposals.extend(suggestions)
+
+        # 4) 推进 Shadow 影子赛马评估 & Canary Watchdog 自动回滚检查
+        shadow_summary = await self.evaluate_running_shadows()
+        watchdog_summary = await self.run_canary_watchdog()
+
+        # 若发现退化策略，广播领域事件通知慢环或推送系统
+        if health["degraded_count"] > 0 and self._event_bus is not None:
+            await self._event_bus.publish(
+                DomainEvent(
+                    topic="evolution.drift_detected",
+                    payload={
+                        "regime": active_regime,
+                        "degraded_strategies": [c["strategy_id"] for c in health["degraded_strategies"]],
+                        "health_score": health["health_score"],
+                    },
+                    source="evolution_fast_loop",
+                )
+            )
+
+        await self._log_audit(
+            actor=actor,
+            action_type="fast_adaptation_cycle",
+            domain="intraday.strategy_matrix",
+            regime=active_regime,
+            to_version=applied_defensive_version,
+            summary=(
+                f"快环巡检完成：当前周期 {regime_info['regime_label']} · 计分样本 {health['scored_samples']} 笔 · "
+                f"已降权 {applied_count} 项 · 提案 {len(created_proposals)} 条 · Watchdog 回滚 {len(watchdog_summary['rolled_back'])} 项"
+            ),
+            metadata={
+                "processed_through": processed,
+                "adaptation": config.model_dump(),
+                "candidate_backfilled": cand_backfilled,
+                "shadow_evaluated": shadow_summary["evaluated"],
+                "watchdog_rolled_back": watchdog_summary["rolled_back"],
+            },
+        )
+
+        return {
+            "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "regime": regime_info,
+            "health_score": health["health_score"],
+            "candidate_backfilled": cand_backfilled,
+            "decision_sync": decision_sync,
+            "timing_gate": timing_gate,
+            "skipped_by_causal_guard": skipped_by_causal_guard,
+            "applied_defensive_version": applied_defensive_version,
+            "created_proposals": created_proposals,
+            "shadow_summary": shadow_summary,
+            "watchdog_summary": watchdog_summary,
+        }
+
+    async def _adapt_strategy_slot(
+        self, actor: str, health: dict[str, Any], timing_gate: dict[str, Any], baseline: str,
+        *, advisory_day: str | None = None,
+    ) -> tuple[str | None, int, list[str], list[dict[str, str]], dict[str, str]]:
+        """按触发周期调权，同一策略的处理进度和版本或提案在同一事务提交。"""
+        config = self._policy.adaptation
+        active_regime = health["current_regime"]
+        strat_guards = timing_gate.get("strategy_causal_guards") or {}
         strat_pol = self._policy.get_policy("intraday.strategy_matrix", regime=active_regime)
         assert isinstance(strat_pol, IntradayStrategyMatrixPolicy)
 
-        new_mults = dict(strat_pol.multipliers)
-        new_cooled = set(strat_pol.cooled_strategies)
+        cooldowns: set[str] = set()
+        recoveries: set[str] = set()
         defensive_changes: dict[str, Any] = {}
         offensive_changes: dict[str, Any] = {}
         skipped_by_causal_guard: list[dict[str, str]] = []
 
-        eta = 0.12  # 保守学习率防震荡
-        mean_rev = 0.03
+        async with self._db.read_session() as sess:
+            processed = await load_fast_progress(sess, active_regime)
+        latest: dict[str, str] = {}
         for card in health["strategies"]:
             sid = card["strategy_id"]
-            n = int(card["sample_count"])
-            if n < 5 or card["avg_t1_close_pct"] is None:
+            if card["sample_count"] < config.min_samples or card["avg_t1_close_pct"] is None:
                 continue
-            avg_c = float(card["avg_t1_close_pct"])
-            wr = float(card["win_rate_pct"] or 50.0)
-            old_m = float(new_mults.get(sid, 1.0))
-
-            # 标准化奖励信号 r in [-1, 1]
-            r_signal = max(-1.0, min(1.0, avg_c / 3.0 + (wr - 50.0) / 80.0))
-            updated = old_m * math.exp(eta * r_signal) * (1.0 - mean_rev) + 1.0 * mean_rev
-            # 限制单次 Trust-Region 变动 <= 0.18
-            updated = max(old_m - 0.18, min(old_m + 0.18, updated))
-            updated = round(max(0.35, min(1.30, updated)), 3)
+            if advisory_day and card["latest_trade_date"] != advisory_day:
+                continue
+            latest[sid] = card["latest_trade_date"]
+            if latest[sid] <= processed.get(sid, ""):
+                skipped_by_causal_guard.append({"strategy_id": sid, "reason": "尚无新交易日的兑现样本，避免重复调参"})
+                continue
+            old_m = card["current_multiplier"]
+            updated = next_multiplier(card, config)
 
             sg = strat_guards.get(sid) or {}
-            wants_downgrade = (card["health_status"] == "degraded") or (updated < old_m - 0.03)
+            wants_downgrade = card["health_status"] == "degraded" or updated < old_m
             if wants_downgrade:
                 if sg.get("is_self_healing"):
                     skipped_by_causal_guard.append(
@@ -443,12 +437,14 @@ class EvolutionEngine(
                     continue
 
             if card["health_status"] == "degraded":
-                updated = min(updated, 0.55)
-                new_cooled.add(sid)
-            elif card["health_status"] in ("healthy", "strong") and sid in new_cooled and wr >= 52.0:
-                new_cooled.discard(sid)
+                if not card["is_cooled"]:
+                    cooldowns.add(sid)
+            elif card["is_cooled"] and card["win_rate_pct"] >= 52 and card["learning_return_pct"] > 0 and card["avg_t1_close_pct"] > 0 and updated >= old_m:
+                recoveries.add(sid)
 
-            if abs(updated - old_m) >= 0.03:
+            # 低学习率也应允许有效更新，同时保留最小噪声过滤和原有 0.03 上限。
+            threshold = min(0.03, max(0.005, old_m * config.learning_rate / 2))
+            if abs(updated - old_m) >= threshold - 1e-9:
                 if updated < old_m:
                     defensive_changes[sid] = updated
                 else:
@@ -457,20 +453,42 @@ class EvolutionEngine(
         applied_defensive_version = None
         created_proposals: list[str] = []
 
+        def skip_conflict(exc: EvolutionConflict):
+            # 本槽基准已失效，保留此前已提交的结果，让其余周期和巡检正常运行。
+            logger.warning(f"快环 {active_regime} 放弃旧基准变更：{exc}")
+            for sid in latest:
+                if latest[sid] > processed.get(sid, ""):
+                    skipped_by_causal_guard.append({"strategy_id": sid, "reason": str(exc)})
+            count = len(defensive_changes) if applied_defensive_version else 0
+            return applied_defensive_version, count, created_proposals, skipped_by_causal_guard, processed
+
+        async def suggest(patch, samples, title, diagnosis, risk):
+            prop = await self.create_proposal(
+                domain="intraday.strategy_matrix", regime=active_regime, patch=patch,
+                title=title, diagnosis_md=diagnosis, trigger_source="fast_drift", risk_level=risk,
+                expected_version_id=baseline, processed_samples=samples,
+            )
+            if prop.get("proposal_id"):
+                if prop["status"] != "rejected":
+                    created_proposals.append(prop["proposal_id"])
+                processed.update(samples)
+
         # 防御性降权/冷却（只降不升风险）：在 Lv2/Lv3 下自动生效并记审计；在 Lv1 下形成提案
-        cooled_added = sorted(new_cooled - set(strat_pol.cooled_strategies))
+        cooled_added = sorted(cooldowns)
         if defensive_changes or cooled_added:
-            def_mults = dict(strat_pol.multipliers)
-            def_mults.update(defensive_changes)
             def_patch = {
-                "multipliers": def_mults,
+                "multipliers": defensive_changes,
                 "cooled_strategies": sorted(set(strat_pol.cooled_strategies) | set(cooled_added)),
             }
+            def_samples = {sid: latest[sid] for sid in set(defensive_changes) | cooldowns}
             reason = (
                 f"快环 MWU 检测到 {active_regime} 周期逆风策略退化"
-                f"（降权 {list(defensive_changes.keys())} / 冷却 {cooled_added}），自动执行保护性收敛"
+                f"（降权 {list(defensive_changes.keys())} / 冷却 {cooled_added}），建议保护性收敛"
             )
-            if self._policy.autonomy_level in ("lv2_guarded_semi", "lv3_bounded_auto"):
+            if (
+                not advisory_day and self._policy.current_regime == active_regime
+                and self._policy.autonomy_level in ("lv2_guarded_semi", "lv3_bounded_auto")
+            ):
                 try:
                     act = await self._policy.activate_patch(
                         domain="intraday.strategy_matrix",
@@ -480,86 +498,39 @@ class EvolutionEngine(
                         reason=reason,
                         metrics={"health_score": health["health_score"], "defensive_only": True},
                         canary_days=5,
+                        expected_version_id=baseline,
+                        processed_samples=def_samples,
                     )
                     applied_defensive_version = act["version_id"]
+                    processed.update(def_samples)
+                    baseline = applied_defensive_version
+                except EvolutionConflict as exc:
+                    return skip_conflict(exc)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"快环防御性降权激活跳过: {exc}")
             else:
-                prop = await self.create_proposal(
-                    domain="intraday.strategy_matrix",
-                    regime=active_regime,
-                    patch=def_patch,
-                    title=f"快环风控建议：下调 {active_regime} 周期逆风盘中策略权重",
-                    diagnosis_md=reason,
-                    trigger_source="fast_drift",
-                    risk_level="low",
-                )
-                if prop.get("proposal_id"):
-                    created_proposals.append(prop["proposal_id"])
+                try:
+                    await suggest(def_patch, def_samples, f"快环风控建议：下调 {active_regime} 周期逆风盘中策略权重", reason, "low")
+                except EvolutionConflict as exc:
+                    return skip_conflict(exc)
+
 
         # 正向加权提案（提升风险偏好，绝不在快环跳过 Shadow 直接生效）
-        if offensive_changes:
+        if offensive_changes or recoveries:
             cur_after = self._policy.get_policy("intraday.strategy_matrix", regime=active_regime)
             assert isinstance(cur_after, IntradayStrategyMatrixPolicy)
-            off_mults = dict(cur_after.multipliers)
-            off_mults.update(offensive_changes)
-            prop = await self.create_proposal(
-                domain="intraday.strategy_matrix",
-                regime=active_regime,
-                patch={"multipliers": off_mults},
-                title=f"快环顺势建议：上调 {active_regime} 周期高胜率策略权重",
-                diagnosis_md=f"基于近 30 日真实 T+1 兑现，策略 {list(offensive_changes.keys())} 持续胜率占优，建议平滑上调可靠度倍率。",
-                trigger_source="fast_drift",
-                risk_level="medium",
-            )
-            if prop.get("proposal_id"):
-                created_proposals.append(prop["proposal_id"])
-
-        # 4) 推进 Shadow 影子赛马评估 & Canary Watchdog 自动回滚检查
-        shadow_summary = await self.evaluate_running_shadows()
-        watchdog_summary = await self.run_canary_watchdog()
-
-        # 若发现退化策略，广播领域事件通知慢环或推送系统
-        if health["degraded_count"] > 0 and self._event_bus is not None:
-            await self._event_bus.publish(
-                DomainEvent(
-                    topic="evolution.drift_detected",
-                    payload={
-                        "regime": active_regime,
-                        "degraded_strategies": [c["strategy_id"] for c in health["degraded_strategies"]],
-                        "health_score": health["health_score"],
-                    },
-                    source="evolution_fast_loop",
+            off_samples = {sid: latest[sid] for sid in set(offensive_changes) | recoveries}
+            off_patch: dict[str, Any] = {"multipliers": offensive_changes}
+            if recoveries:
+                off_patch["cooled_strategies"] = sorted(set(cur_after.cooled_strategies) - recoveries)
+            try:
+                await suggest(
+                    off_patch, off_samples, f"快环顺势建议：{active_regime} 周期策略恢复与调权",
+                    (f"基于近 {config.lookback_days} 个交易日 T+1 兑现，建议提高倍率 {sorted(offensive_changes)}，"
+                     f"解除冷却 {sorted(recoveries)}，等待验证。"),
+                    "medium",
                 )
-            )
-
-        await self._log_audit(
-            actor=actor,
-            action_type="fast_adaptation_cycle",
-            domain="intraday.strategy_matrix",
-            regime=active_regime,
-            to_version=applied_defensive_version,
-            summary=(
-                f"快环巡检完成：当前周期 {regime_info['regime_label']} · 健康分 {health['health_score']} · "
-                f"防御降权 {len(defensive_changes)} 项 · 提案 {len(created_proposals)} 条 · Watchdog 回滚 {len(watchdog_summary['rolled_back'])} 项"
-            ),
-            metadata={
-                "candidate_backfilled": cand_backfilled,
-                "shadow_evaluated": shadow_summary["evaluated"],
-                "watchdog_rolled_back": watchdog_summary["rolled_back"],
-            },
-        )
-
-        return {
-            "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-            "regime": regime_info,
-            "health_score": health["health_score"],
-            "candidate_backfilled": cand_backfilled,
-            "decision_sync": decision_sync,
-            "timing_gate": timing_gate,
-            "skipped_by_causal_guard": skipped_by_causal_guard,
-            "applied_defensive_version": applied_defensive_version,
-            "created_proposals": created_proposals,
-            "shadow_summary": shadow_summary,
-            "watchdog_summary": watchdog_summary,
-        }
+            except EvolutionConflict as exc:
+                return skip_conflict(exc)
+        count = len(defensive_changes) if applied_defensive_version else 0
+        return applied_defensive_version, count, created_proposals, skipped_by_causal_guard, processed

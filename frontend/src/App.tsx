@@ -13,6 +13,7 @@ import {
   useRouteError,
 } from "react-router-dom";
 import { AlertCircle, RefreshCw } from "lucide-react";
+import { AccessPrompt } from "./components/layout/AccessPrompt";
 import { DesktopBootScreen } from "./components/layout/DesktopBootScreen";
 import { TerminalLayout } from "./components/layout/TerminalLayout";
 import { ErrorBoundary, SkeletonMetrics, SkeletonTable } from "./components/ui/primitives";
@@ -183,7 +184,7 @@ export function App() {
     return <DesktopBootScreen onReady={handleDesktopReady} />;
   }
 
-  return <RouterProvider router={router} />;
+  return <><RouterProvider router={router} /><AccessPrompt /></>;
 }
 
 export default App;

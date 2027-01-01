@@ -36,6 +36,7 @@ import { ConfirmPopover } from "../ui/ConfirmPopover";
 import { Kbd } from "../ui/Tooltip";
 import type { NavGroup } from "./navConfig";
 import { ThemePopover } from "./ThemePopover";
+import { ActivityCenter } from "./ActivityCenter";
 import { LiveAlertsBell } from "./TopBar.LiveAlertsBell";
 import { WindowControls } from "./WindowControls";
 
@@ -430,6 +431,7 @@ export function TopBar({
             </button>
           )}
 
+          <ActivityCenter />
           <LiveAlertsBell />
 
           <ThemePopover />

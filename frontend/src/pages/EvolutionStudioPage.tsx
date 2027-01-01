@@ -4,7 +4,7 @@
  * 聚合四大核心工作台视图：
  * 1. 顺指数周期感知与策略健康矩阵（Regime 实时诊断 + 7大盘中策略 MWU 倍率与退化归因 + AI研报校准）；
  * 2. 进化提案收件箱与 Shadow 双轨影子赛马（Gate 1/2 证据展示 + 批准/启动影子/带反馈驳回）；
- * 3. 八大可演化策略域参数矩阵与 Git 式版本回滚树（分周期在线调参 + 实时沙箱反事实检验 + 秒级回滚）；
+ * 3. 策略域参数矩阵与版本回滚树（分周期在线调参、沙箱反事实检验与回滚）；
  * 4. 龙虎榜席位五态动力学雷达（单股次日博弈推演 + 风格漂移/新晋黑马告警 + 协同马甲/毒药图谱 + 席位深度穿透）。
  */
 
@@ -25,6 +25,7 @@ import { ArcGauge, Button, ConfirmPopover, DataState, PageHeader, Panel, Segment
 import { labelPolicyField, REGIME_OPTIONS, AUTONOMY_OPTIONS, STATUS_BADGE } from "./EvolutionStudioPage.state";
 import { renderSeatDynamics } from "./EvolutionStudioPage.SeatDynamics";
 import { renderPolicyDesk } from "./EvolutionStudioPage.PolicyDesk";
+import { PolicyFieldEditor } from "./EvolutionStudioPage.PolicyFields";
 import { needsReplayEvidence, useEvolutionStudioPageState } from "./EvolutionStudioPage.state";
 import { renderShadowLogDialog } from "./EvolutionStudioPage.ShadowLogDialog";
 
@@ -33,6 +34,7 @@ export function EvolutionStudioPage() {
   const {
     tab, pendingLv3Confirm, setPendingLv3Confirm, policyRegime, setPolicyRegime,
     setSelectedDomain, patchDraft, setPatchDraft, simResult, setSimResult, overviewQuery,
+    changePolicyField, hasDraft, staleDraft, policyBusy, canSubmit,
     refreshAll, governanceMut, fastCycleMut, slowCycleMut, lhbRebuildMut, rollbackMut,
     simulateMut, createPropMut, ov, activeDomainCatalog, currentDomainObj,
   } = state;
@@ -45,9 +47,9 @@ export function EvolutionStudioPage() {
           ov ? (
             <span className="inline-flex flex-wrap items-center gap-2">
               <span className="tag border-accent/40 font-medium text-accent">
-                顺指数周期：{ov.governance.current_regime_label}
+                生效参数槽 {ov.governance.current_regime_label}
               </span>
-              <span>置信度 {(ov.regime.confidence * 100).toFixed(0)}%</span>
+              <span>{ov.regime.index_trend_score == null ? "收盘指数待补齐" : `收盘诊断置信度 ${(ov.regime.confidence * 100).toFixed(0)}%`}</span>
               <span>更新于 {ov.as_of}</span>
             </span>
           ) : (
@@ -99,22 +101,21 @@ export function EvolutionStudioPage() {
             {/* 顶部核心 KPI + 自治旋钮（1440px 下 4 张 KPI 满排一行，消除 3+1 孤立留白） */}
             <div className="grid grid-cols-2 gap-3 md:grid-cols-4 2xl:grid-cols-6">
               <div className="panel p-3">
-                <div className="text-2xs text-faint">当前顺指数大周期</div>
+                <div className="text-2xs text-faint">收盘周期诊断</div>
                 <div className="mt-1 truncate text-sm font-semibold text-accent">
                   {ov.regime.regime_label}
                 </div>
                 <div className="num mt-0.5 text-2xs text-muted">
                   仓位倍率 {ov.regime.aligned_decision.position_multiplier.toFixed(2)}x · 指数分{" "}
-                  {ov.regime.index_trend_score}
+                  {ov.regime.index_trend_score ?? "—"}
                 </div>
               </div>
 
               <div className="panel flex items-center justify-between gap-2 p-3">
                 <div className="min-w-0">
-                  <div className="text-2xs text-faint">全策略进化健康分</div>
+                  <div className="text-2xs text-faint">健康分 · 达标策略合并胜率</div>
                   <div className="num mt-1 text-lg font-semibold text-fg-strong">
-                    {ov.summary_counts.health_score}
-                    <span className="ml-1 text-2xs font-normal text-faint">/ 100</span>
+                    {ov.summary_counts.health_score == null ? "待样本积累" : `${ov.summary_counts.health_score}%`}
                   </div>
                   <div className="mt-0.5 text-2xs text-muted">
                     {ov.summary_counts.degraded_strategies > 0 ? (
@@ -122,11 +123,13 @@ export function EvolutionStudioPage() {
                         {ov.summary_counts.degraded_strategies} 套策略显著退化
                       </span>
                     ) : (
-                      <span className="text-ok">无策略显著退化</span>
+                      <span>参与计分 {ov.health.scored_samples ?? 0} 笔</span>
                     )}
                   </div>
                 </div>
-                <ArcGauge value={ov.summary_counts.health_score} label={`${ov.summary_counts.health_score}`} size={72} />
+                {ov.summary_counts.health_score != null && (
+                  <ArcGauge value={ov.summary_counts.health_score} label={`${ov.summary_counts.health_score}`} size={72} />
+                )}
               </div>
 
               <div className="panel p-3">
@@ -138,7 +141,7 @@ export function EvolutionStudioPage() {
                   </span>
                 </div>
                 <div className="mt-0.5 text-2xs text-muted">
-                  观察期版本 {ov.summary_counts.canary_versions} 个 (Watchdog 护航)
+                  灰度 {ov.summary_counts.canary_versions} 个，其中待复核 {ov.summary_counts.review_required_versions ?? 0} 个
                 </div>
               </div>
 
@@ -198,8 +201,10 @@ export function EvolutionStudioPage() {
                   </div>
                 )}
               </div>
-            </div>{renderPolicyDesk(state)}{tab === "policies" && (
-              <div className="space-y-4">
+            </div>
+            {renderPolicyDesk(state)}
+            {tab === "policies" && (
+              <fieldset disabled={policyBusy} className="min-w-0 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs text-muted">
                     <GitBranch className="h-4 w-4 text-accent" />
@@ -207,7 +212,9 @@ export function EvolutionStudioPage() {
                   </div>
                   <Segmented
                     value={policyRegime}
+                    wrap
                     onChange={(v) => {
+                      if (v === policyRegime) return;
                       setPolicyRegime(v as EvolutionRegimeCode);
                       setPatchDraft({});
                       setSimResult(null);
@@ -217,7 +224,7 @@ export function EvolutionStudioPage() {
                 </div>
 
                 <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-                  <Panel className="xl:col-span-4" title="8 大可演化策略域">
+                  <Panel className="xl:col-span-4" title={`${ov.domains.length} 个可演化策略域`}>
                     <div className="divide-y divide-line">
                       {activeDomainCatalog.map((d) => {
                         const active = d.domain === currentDomainObj?.domain;
@@ -226,6 +233,7 @@ export function EvolutionStudioPage() {
                             key={d.domain}
                             type="button"
                             onClick={() => {
+                              if (active) return;
                               setSelectedDomain(d.domain);
                               setPatchDraft({});
                               setSimResult(null);
@@ -260,10 +268,15 @@ export function EvolutionStudioPage() {
                     meta={currentDomainObj ? `当前版本 ${currentDomainObj.version_id}` : ""}
                     actions={
                       currentDomainObj && (
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {hasDraft && (
+                            <Button size="sm" onClick={() => { setPatchDraft({}); setSimResult(null); }}>
+                              清空草稿
+                            </Button>
+                          )}
                           <Button
                             size="sm"
-                            disabled={Object.keys(patchDraft).length === 0 || simulateMut.isPending}
+                            disabled={!canSubmit}
                             onClick={() => simulateMut.mutate()}
                           >
                             <FlaskConical className="h-3.5 w-3.5" />
@@ -272,9 +285,7 @@ export function EvolutionStudioPage() {
                           <Button
                             size="sm"
                             variant="primary"
-                            disabled={
-                              Object.keys(patchDraft).length === 0 || createPropMut.isPending
-                            }
+                            disabled={!canSubmit}
                             onClick={() => createPropMut.mutate()}
                           >
                             生成进化提案
@@ -309,7 +320,18 @@ export function EvolutionStudioPage() {
                   >
                     {currentDomainObj && (
                       <div className="space-y-3 p-3.5">
-                        {simResult && (
+                        {currentDomainObj.domain === "market.cycle_regime" && (
+                          <p className="text-xs text-muted">
+                            周期识别阈值统一在全局基准中调整，分周期参数控制风格与仓位倍率。
+                            数值不小于 1 时每次最多调 25%，小于 1 时每次最多调 0.15。
+                          </p>
+                        )}
+                        {staleDraft && (
+                          <div className="text-xs text-warn" role="alert">
+                            生效版本已更新，请清空旧草稿后基于最新参数调整。
+                          </div>
+                        )}
+                        {simResult && !staleDraft && (
                           <div
                             className={`rounded-sm border p-2.5 text-xs ${
                               simResult.gate1_passed && simResult.gate2_passed
@@ -332,59 +354,32 @@ export function EvolutionStudioPage() {
                           </div>
                         )}
 
-                        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                          {currentDomainObj.fields.map((f) => {
-                            const isNum = f.type === "number" || f.type === "integer";
-                            const curVal = patchDraft[f.name] ?? f.current;
-                            return (
-                              <div
-                                key={f.name}
-                                className="rounded-sm border border-line bg-canvas p-2.5 text-xs"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="font-medium text-fg-strong" title={f.name}>
-                                    {labelPolicyField(f.name)}
+                        <fieldset disabled={staleDraft} className="grid min-w-0 grid-cols-1 gap-2.5 md:grid-cols-2">
+                          {currentDomainObj.fields.map((f) => (
+                            <div
+                              key={f.name}
+                              className={`min-w-0 rounded-sm border bg-canvas p-2.5 text-xs ${f.name in patchDraft ? "border-accent/60" : "border-line"}`}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-medium text-fg-strong [overflow-wrap:anywhere]" title={f.name}>
+                                  {labelPolicyField(f.name)}
+                                </span>
+                                {f.minimum != null && f.maximum != null && (
+                                  <span className="num text-2xs text-faint">
+                                    L0 [{f.minimum}, {f.maximum}]
                                   </span>
-                                  {f.minimum != null && f.maximum != null && (
-                                    <span className="num text-2xs text-faint">
-                                      L0 [{f.minimum}, {f.maximum}]
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="mt-0.5 text-2xs text-muted">{f.description}</div>
-                                {isNum ? (
-                                  <div className="mt-2 flex items-center gap-2">
-                                    <input
-                                      type="number"
-                                      step={f.type === "integer" ? 1 : 0.01}
-                                      min={f.minimum ?? undefined}
-                                      max={f.maximum ?? undefined}
-                                      value={
-                                        typeof curVal === "number" ? curVal : Number(curVal ?? 0)
-                                      }
-                                      onChange={(e) => {
-                                        const v = Number(e.target.value);
-                                        if (!Number.isNaN(v)) {
-                                          setPatchDraft((prev) => ({ ...prev, [f.name]: v }));
-                                        }
-                                      }}
-                                      className="input input-sm num w-28 text-xs"
-                                    />
-                                    <span className="num text-2xs text-faint">
-                                      默认 {String(f.default)}
-                                    </span>
-                                  </div>
-                                ) : (
-                                  <pre className="num mt-1.5 max-h-24 overflow-auto whitespace-pre-wrap rounded-xs border border-line bg-panel p-1.5 text-2xs text-muted">
-                                    {typeof curVal === "string"
-                                      ? curVal
-                                      : JSON.stringify(curVal, null, 2)}
-                                  </pre>
                                 )}
                               </div>
-                            );
-                          })}
-                        </div>
+                              <div className="mt-0.5 text-2xs text-muted">{f.description}</div>
+                              <PolicyFieldEditor
+                                field={f}
+                                draft={patchDraft[f.name]}
+                                strategies={ov.health.strategies}
+                                onChange={(value) => changePolicyField(f, value)}
+                              />
+                            </div>
+                          ))}
+                        </fieldset>
                       </div>
                     )}
                   </Panel>
@@ -403,7 +398,10 @@ export function EvolutionStudioPage() {
                     ) : (
                       <div className="divide-y divide-line text-xs">
                         {ov.versions.slice(0, 12).map((v) => {
-                          const sb = STATUS_BADGE[v.status] || STATUS_BADGE.archived;
+                          const outcome = v.metrics?.watchdog_outcome;
+                          const status = v.status === "canary" && outcome === "needs_review" ? "needs_review"
+                            : v.status === "active" && outcome === "manual_only" ? "manual_only" : v.status;
+                          const sb = STATUS_BADGE[status] || STATUS_BADGE.archived;
                           return (
                             <div
                               key={v.version_id}
@@ -423,11 +421,14 @@ export function EvolutionStudioPage() {
                                 <div className="mt-0.5 truncate text-2xs text-muted">
                                   {v.reason}
                                 </div>
+                                {typeof v.metrics?.watchdog_reason === "string" && (
+                                  <div className="mt-1 text-2xs text-muted">{v.metrics.watchdog_reason}</div>
+                                )}
                               </div>
                               {v.status !== "active" && v.status !== "canary" && (
                                 <ConfirmPopover
                                   title={`确认回滚至版本 ${v.version_id}？`}
-                                  description={`将立即覆盖 ${v.domain_label} (${v.regime_label}) 当前生效参数。`}
+                                  description={`将立即覆盖 ${v.domain_label} (${v.regime_label}) 当前参数。未完成验证的灰度版本将重新观察。`}
                                   confirmLabel="确认回滚"
                                   onConfirm={() =>
                                     rollbackMut.mutate({
@@ -488,8 +489,10 @@ export function EvolutionStudioPage() {
                     )}
                   </Panel>
                 </div>
-              </div>
-            )}{renderSeatDynamics(state)}</>
+              </fieldset>
+            )}
+            {renderSeatDynamics(state)}
+          </>
         )}
       </DataState>
 
@@ -502,7 +505,7 @@ export function EvolutionStudioPage() {
           <ShieldCheck className="h-3.5 w-3.5 text-ok" />
           <span>
             双环受控进化保障：L0 风控红线永不可越界 · Trust-Region 步长约束 · Walk-Forward
-            防过拟合 · Shadow 双轨赛马 · Canary Watchdog 劣化秒级自动回滚
+            防过拟合 · Shadow 双轨赛马 · 快环巡检灰度版本并按证据回滚
           </span>
         </span>
         <span className="inline-flex items-center gap-1 text-muted">

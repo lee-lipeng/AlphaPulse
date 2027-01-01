@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
 
+from app.core.calendar import CN_TZ
 from app.core.symbol import calc_limit_prices, get_regulatory_benchmark
 from app.engines.market_sync import MarketSyncService
 from app.engines.news_catalyst import NewsCatalystEngine
@@ -38,15 +39,15 @@ def test_limit_prices_and_regulatory_benchmarks() -> None:
 
 
 @pytest.mark.asyncio
-async def test_opt02_ex_dividend_continuity_guard(tmp_path: Path) -> None:
-    """验证增量同步时检测到重叠日复权收盘价跳变 >0.15% 时自动触发全窗口重拉校准（OPT-02）。"""
+async def test_opt02_ex_dividend_continuity_guard(tmp_path: Path, freeze_market_clock) -> None:
+    """重叠日复权收盘价变化，且完整窗口覆盖目标日，才能重校准。"""
+    freeze_market_clock(datetime(2026, 12, 16, 15, 35, tzinfo=CN_TZ))
     lake = MarketDataLake(tmp_path / "lake.duckdb", tmp_path / "parquet")
     lake.initialize()
     db = DatabaseManager(f"sqlite+aiosqlite:///{(tmp_path / 'sync.db').as_posix()}")
     await db.initialize()
 
-    d1 = date.today() - timedelta(days=5)
-    d2 = date.today() - timedelta(days=4)
+    d1, d2 = date(2026, 12, 14), date(2026, 12, 15)
     # 先在本地写入除权前的旧前复权收盘价 100.00
     lake.upsert_daily_bars(
         [
@@ -104,6 +105,16 @@ async def test_opt02_ex_dividend_continuity_guard(tmp_path: Path) -> None:
                         volume=10000.0,
                         amount=960000.0,
                     ),
+                    DailyBar(
+                        symbol=symbol,
+                        trade_date=date(2026, 12, 16),
+                        open=96.0,
+                        high=98.0,
+                        low=95.0,
+                        close=97.0,
+                        volume=10000.0,
+                        amount=970000.0,
+                    ),
                 ],
                 "mock_qfq",
             )
@@ -119,6 +130,8 @@ async def test_opt02_ex_dividend_continuity_guard(tmp_path: Path) -> None:
         closes = df["close"].to_list()
         assert closes[0] == pytest.approx(95.0)
         assert closes[1] == pytest.approx(96.0)
+        assert closes[2] == pytest.approx(97.0)
+        assert lake.get_qfq_verified_through("600519.SH") == date(2026, 12, 16)
     finally:
         await db.close()
         lake.close()

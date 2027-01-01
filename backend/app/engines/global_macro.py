@@ -34,6 +34,7 @@ from app.core.config import Settings, get_settings
 from app.core.config_center import RuntimeConfigCenter, runtime_config_center
 from app.core.crypto import SecretCipher
 from app.core.http import global_macro_http_pool
+from app.operations.scope import observing
 from app.providers.macro.base import MACRO_SERIES_CATALOG
 from app.providers.macro.domestic_em_provider import DomesticMacroMirrorProvider
 from app.providers.macro.overseas_official_provider import OverseasOfficialMacroProvider
@@ -44,6 +45,7 @@ from app.providers.macro.phase2_official_provider import (
 from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
+from app.storage.lake_macro import rate_path_from_rows
 from app.storage.models import SystemSetting
 
 from .global_macro_alerts import GlobalMacroEngineAlertsMixin
@@ -58,6 +60,20 @@ from .global_macro_common import _percentile_rank as _percentile_rank
 from .global_macro_cycle import GlobalMacroEngineCycleMixin
 from .global_macro_flows import GlobalMacroEngineFlowsMixin
 from .global_macro_liquidity import GlobalMacroEngineLiquidityMixin
+
+
+def _incomplete_sources(health: dict[str, Any]) -> list[str]:
+    """只统计本轮已执行来源，未请求的范围和命中缓存的慢频数据不计为失败。"""
+    missing = []
+    for group, reports in health.items():
+        if "ok" in reports:
+            if not reports["ok"]:
+                missing.append(group)
+            continue
+        for name, report in reports.items():
+            if isinstance(report, dict) and report.get("ok") is False:
+                missing.append(f"{group}.{name}")
+    return sorted(missing)
 
 
 class GlobalMacroEngine(
@@ -239,7 +255,7 @@ class GlobalMacroEngine(
             written_cal = 0
             written_cot = 0
             written_rp = 0
-            health: dict[str, Any] = dict(self._last_sync_health)
+            health: dict[str, Any] = {}
 
             existing_stats = await self._lake.run_async(self._lake.get_global_macro_stats)
             existing_latest = await self._lake.run_async(
@@ -302,6 +318,9 @@ class GlobalMacroEngine(
                     cal_rows.extend(res)
                     health["calendar"] = {"ok": len(res) > 0, "events": len(res), "transport": "direct"}
 
+            if not (all_series_rows or cal_rows or cot_rows):
+                self._last_sync_health.update(health)
+                raise RuntimeError("本轮宏观数据源均未返回有效记录，已保留原有数据")
             if all_series_rows:
                 written_series = await self._lake.run_async(
                     self._lake.upsert_global_macro_series, all_series_rows
@@ -326,11 +345,13 @@ class GlobalMacroEngine(
                 health["fedwatch_bootstrap"] = {"ok": True, "rows": written_rp, "source": "ust_forward_bootstrap"}
 
             self._last_sync_at = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
-            self._last_sync_health = health
+            self._last_sync_health.update(health)
+            failed = _incomplete_sources(health)
             await self._cache.delete("global_macro:overview_v1")
             stats = await self._lake.run_async(self._lake.get_global_macro_stats)
             return {
-                "ok": True,
+                "ok": not failed,
+                "unavailable_sources": failed,
                 "scope": scope,
                 "synced_at": self._last_sync_at,
                 "written_series_rows": written_series,
@@ -389,7 +410,7 @@ class GlobalMacroEngine(
         sync_in_progress = self._bg_sync_task is not None and not self._bg_sync_task.done()
 
         # 首次冷启动本地湖为空时，先快拉一次国内免代理底座并异步拉海外源，确保首屏即有真实数据
-        if stats["row_count"] == 0 and auto_bootstrap:
+        if stats["row_count"] == 0 and auto_bootstrap and not observing.get():
             try:
                 await asyncio.wait_for(self.sync_data(scope="domestic"), timeout=8.0)
             except Exception as exc:  # noqa: BLE001
@@ -434,12 +455,15 @@ class GlobalMacroEngine(
         anchors: list[dict[str, Any]] = live_anchors if isinstance(live_anchors, list) else []
         a_res: dict[str, Any] | None = a_share_res if isinstance(a_share_res, dict) else None
 
-        # 若尚未有持久化的利率路径快照但库内已有美债短端序列，即时自举并回读
+        # 冷库只有短端曲线时，查询只在内存里自举，持久化留给同步路径。
         if not rate_path_snaps.get("latest") and s_map.get("US_3M"):
             boot_rows = build_fed_rate_path_snapshots(s_map)
             if boot_rows:
-                await self._lake.run_async(self._lake.upsert_global_rate_path_snapshots, boot_rows)
-                rate_path_snaps = await self._lake.run_async(self._lake.get_global_rate_path_snapshots, "FED")
+                if observing.get():
+                    rate_path_snaps = rate_path_from_rows(boot_rows)
+                else:
+                    await self._lake.run_async(self._lake.upsert_global_rate_path_snapshots, boot_rows)
+                    rate_path_snaps = await self._lake.run_async(self._lake.get_global_rate_path_snapshots, "FED")
 
         liquidity = self._build_liquidity_panel(s_map, l_map)
         rates = self._build_rates_panel(s_map, l_map, rate_path_snaps)

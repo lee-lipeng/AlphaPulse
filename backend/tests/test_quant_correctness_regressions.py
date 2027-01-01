@@ -75,7 +75,11 @@ def test_historical_rank_and_valuation_as_of() -> None:
     bundle = [(SYMBOL, "", "", winner), ("600001.SH", "", "", flat)]
     momentum = next(s["dsl"] for s in BUILTIN_STRATEGIES if s["strategy_id"] == "builtin_low_overhead_rs_leader")
     assert eng._run_realistic_t1_validation(bundle, momentum, None, bars([4_000.] * 75))["total_signals"] == 1
-    pe = {"logic": "AND", "rules": [{"field": "pe_ttm", "op": ">", "value": 0}]}
+    # 锁定第 61 根信号，只考察该日能否读取未来估值。第 63 根本身也有完整 H10 窗口。
+    pe = {"logic": "AND", "rules": [
+        {"field": "bar_count", "op": "==", "value": 61},
+        {"field": "pe_ttm", "op": ">", "value": 0},
+    ]}
     for day, expected in [(DATES[60], 1), (DATES[62], 0)]:
         result = eng._run_realistic_t1_validation(
             bundle, pe, None, pl.DataFrame(),

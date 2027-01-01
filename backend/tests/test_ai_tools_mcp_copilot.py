@@ -36,7 +36,8 @@ class _CustomDemoTool(BaseDataTool):
     tags = ("demo",)
 
     async def execute(self, container: Any, arguments: dict[str, Any]) -> dict[str, Any]:
-        return {"echo": str(arguments.get("echo") or "ok"), "app": container.settings.app_name}
+        assert not hasattr(container, "settings") and not hasattr(container, "db")
+        return {"echo": str(arguments.get("echo") or "ok")}
 
     def summarize(self, result: dict[str, Any]) -> str:
         return f"回显 {result.get('echo')}"
@@ -68,7 +69,7 @@ def _make_stub_bars(symbol: str, count: int = 90) -> list[DailyBar]:
 def _patch_container_offline_data(container: AppContainer, monkeypatch: pytest.MonkeyPatch) -> None:
     """将核心引擎的数据抓取方法替换为确定性离线桩，确保测试 <2s 内零外网稳定通过。"""
 
-    async def _fake_spot_quotes(symbols: list[str]) -> tuple[list[QuoteSnapshot], str]:
+    async def _fake_spot_quotes(symbols: list[str], *, require_orderbook=False) -> tuple[list[QuoteSnapshot], str]:
         items: list[QuoteSnapshot] = []
         for s in symbols:
             name = "贵州茅台" if s == "600519.SH" else ("宁德时代" if s == "300750.SZ" else f"测试-{s}")
@@ -286,32 +287,10 @@ async def test_tool_registry_plugin_extensibility_and_compaction(
     await container.startup()
     _patch_container_offline_data(container, monkeypatch)
     try:
-        # 1. 验证全部核心内置工具与 14 页面映射均已就位
-        builtin_names = {t.name for t in container.tool_registry.list_definitions()}
-        assert len(builtin_names) >= 22
-        assert {
-            "search_securities",
-            "get_spot_quote",
-            "get_market_overview",
-            "get_stock_kline_analysis",
-            "get_stock_intraday_detail",
-            "get_stock_fundamentals_and_risk",
-            "get_stock_trade_plan",
-            "analyze_left_right",
-            "get_sentiment_cycle",
-            "get_auction_radar",
-            "get_anomaly_and_capital",
-            "get_intraday_strategies",
-            "get_national_etf_flow",
-            "get_news_catalyst",
-            "run_strategy_screener",
-            "get_watchlist",
-            "get_portfolio_overview",
-            "get_daily_review",
-            "get_page_snapshot",
-            "query_fuyao_mcp",
-        }.issubset(builtin_names)
-        assert len(container.tool_registry.list_page_mappings()) == 18
+        from app.operations import discover
+        builtin_names = {t.name for t in container.tool_registry.list_definitions() if t.builtin}
+        assert builtin_names == set(discover())
+        assert "get_page_snapshot" not in builtin_names
 
         # 2. 验证中文简称/拼音/代码统一解析
         sym1, _ = await resolve_symbol_or_name(container, "贵州茅台")
@@ -323,7 +302,7 @@ async def test_tool_registry_plugin_extensibility_and_compaction(
 
         # 3. 验证连板与情绪工具完整返回真实梯队、四池、龙虎榜及题材过滤
         sent_res = await container.tool_registry.execute(
-            "get_sentiment_cycle", {"include_pools": True, "theme": "AI算力"}
+            "analysis_sentiment", {"include_pools": True, "theme": "AI算力"}
         )
         assert sent_res.ok is True
         assert sent_res.data is not None
@@ -346,10 +325,10 @@ async def test_tool_registry_plugin_extensibility_and_compaction(
             )
         )
         assert container.tool_registry.get_definition("ext_demo_ping") is not None
-        assert any(t["name"] == "ext_demo_ping" for t in container.mcp_server.list_tools())
+        assert not any(t["name"] == "ext_demo_ping" for t in container.mcp_server.list_tools())
         ext_out = await container.tool_registry.execute("ext_demo_ping", {"echo": "hello"})
         assert ext_out.ok is True
-        assert ext_out.data == {"echo": "hello", "app": "AlphaPulse"}
+        assert ext_out.data == {"echo": "hello"}
 
         # 禁用后立即从 AI / MCP / REST 隐藏
         container.plugin_manager.set_enabled(PluginCategory.TOOL, "ext_demo_ping", False)
@@ -400,7 +379,7 @@ async def test_copilot_function_calling_and_dual_fallbacks(
                 if len(captured_messages) == 1:
                     assert tools is not None and 0 < len(tools) <= 15
                     names = {item["function"]["name"] for item in tools}
-                    assert {"get_sentiment_cycle", "get_stock_kline_analysis", "get_news_catalyst"} <= names
+                    assert {"analysis_sentiment", "search", "invoke", "batch"} <= names
                     assert len(names) == len(tools)
                     # 第一轮并发调用：连板情绪 + 贵州茅台 K线 + AI算力消息
                     yield {
@@ -411,13 +390,13 @@ async def test_copilot_function_calling_and_dual_fallbacks(
                             {
                                 "id": "tc_1",
                                 "type": "function",
-                                "function": {"name": "get_sentiment_cycle", "arguments": "{}"},
+                                "function": {"name": "analysis_sentiment", "arguments": "{}"},
                             },
                             {
                                 "id": "tc_2",
                                 "type": "function",
                                 "function": {
-                                    "name": "get_stock_kline_analysis",
+                                    "name": "market_kline_with_indicators",
                                     "arguments": json.dumps({"symbol": "贵州茅台"}, ensure_ascii=False),
                                 },
                             },
@@ -425,7 +404,7 @@ async def test_copilot_function_calling_and_dual_fallbacks(
                                 "id": "tc_3",
                                 "type": "function",
                                 "function": {
-                                    "name": "get_news_catalyst",
+                                    "name": "analysis_news",
                                     "arguments": json.dumps({"keyword": "AI算力"}, ensure_ascii=False),
                                 },
                             },
@@ -446,7 +425,7 @@ async def test_copilot_function_calling_and_dual_fallbacks(
         copilot_fc = CopilotAgentService(container, _NativeFcGateway(), container.tool_registry)  # type: ignore[arg-type]
         events_fc: list[dict[str, Any]] = []
         async for ev in copilot_fc.stream_chat_events(
-            question="结合今天连板数据、AI算力消息和贵州茅台帮我分析",
+            question="结合今天连板数据、AI算力消息和贵州茅台技术指标帮我分析",
             page_context="连板与情绪",
             history=[{"role": "user", "content": "上一轮问候"}, {"role": "assistant", "content": "您好"}],
             page_state={"page_id": "sentiment", "exclude_st": True},
@@ -458,7 +437,7 @@ async def test_copilot_function_calling_and_dual_fallbacks(
         tool_results = [e for e in events_fc if e["type"] == "tool_result"]
         assert len(tool_starts) == 3
         assert len(tool_results) == 3
-        assert all(r["ok"] is True for r in tool_results)
+        assert all(r["ok"] is True for r in tool_results), [(r["tool"], r["error"]) for r in tool_results]
         # 验证历史对话被正确传入
         assert any(m.get("content") == "上一轮问候" for m in captured_messages[0])
         full_reply = "".join(e["content"] for e in events_fc if e["type"] == "delta")
@@ -493,7 +472,7 @@ async def test_copilot_function_calling_and_dual_fallbacks(
         ):
             events_fb.append(ev)
 
-        assert any(e["type"] == "tool_result" and e["tool"] == "get_sentiment_cycle" and e["ok"] for e in events_fb)
+        assert any(e["type"] == "tool_result" and e["tool"] == "analysis_sentiment" and e["ok"] for e in events_fb)
         assert events_fb[-1]["type"] == "done"
         assert events_fb[-1]["mode"] == "prefetch_fallback"
 
@@ -563,19 +542,19 @@ async def test_mcp_protocol_resources_prompts_and_open_rest_gateway(
         res_list = await mcp.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
         assert res_list is not None
         uris = {r["uri"] for r in res_list["result"]["resources"]}
-        assert "alphapulse://market/sentiment" in uris
-        assert "alphapulse://market/news" in uris
+        assert "alphapulse://operations/macro_catalog" in uris
+        assert "alphapulse://operations/watchlist_alerts" not in uris
 
         res_read = await mcp.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "resources/read",
-                "params": {"uri": "alphapulse://market/sentiment"},
+                "params": {"uri": "alphapulse://operations/macro_catalog"},
             }
         )
         assert res_read is not None
-        assert "拓维信息" in res_read["result"]["contents"][0]["text"]
+        assert "US_10Y" in res_read["result"]["contents"][0]["text"]
 
         # Prompts list + get
         p_get = await mcp.handle_jsonrpc(
@@ -590,67 +569,40 @@ async def test_mcp_protocol_resources_prompts_and_open_rest_gateway(
         assert "贵州茅台" in p_get["result"]["messages"][0]["content"]["text"]
 
         # 2. HTTP Open REST Tool Gateway + API Key 鉴权验证
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             # 未带密钥应返回 401
-            r_unauth = await client.get("/api/v1/tools")
-            assert r_unauth.status_code == 401
+            r_unauth = await client.get("/api/v1/extensions")
+            assert r_unauth.status_code == 404
 
             r_rpc_unauth = await client.post(
                 "/api/v1/mcp/rpc", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}
             )
             assert r_rpc_unauth.status_code == 401
 
-            # 携带 Bearer 密钥放行
-            r_tools = await client.get("/api/v1/tools", headers=auth_headers)
+            r_tools = await client.post("/api/v1/mcp/rpc", headers=auth_headers,
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             assert r_tools.status_code == 200
-            body_tools = r_tools.json()
-            assert body_tools["count"] >= 22
-
-            r_schema = await client.get("/api/v1/tools/openai-schema", headers=auth_headers)
-            assert r_schema.status_code == 200
-            assert r_schema.json()["tools"][0]["type"] == "function"
-
-            r_pages = await client.get("/api/v1/tools/pages", headers=auth_headers)
-            assert r_pages.status_code == 200
-            assert len(r_pages.json()["items"]) == 18
-
-            # 单工具调用（X-API-Key 同样生效）
-            r_invoke = await client.post(
-                "/api/v1/tools/get_sentiment_cycle/invoke",
-                json={"arguments": {"include_pools": True}},
-                headers={"X-API-Key": "test-secret-key-999"},
-            )
-            assert r_invoke.status_code == 200
-            inv = r_invoke.json()
-            assert inv["ok"] is True
-            assert inv["data"]["ladder"][0]["stocks"][0]["name"] == "拓维信息"
-
-            # 并发批量调用
-            r_batch = await client.post(
-                "/api/v1/tools/batch",
-                json={
-                    "calls": [
-                        {"tool": "get_spot_quote", "arguments": {"symbols": ["贵州茅台"]}},
-                        {"tool": "get_news_catalyst", "arguments": {"keyword": "AI算力"}},
-                        {"tool": "get_page_snapshot", "arguments": {"page": "连板与情绪"}},
-                    ]
-                },
-                headers=auth_headers,
-            )
-            assert r_batch.status_code == 200
-            batch_body = r_batch.json()
-            assert batch_body["total"] == 3
-            assert batch_body["ok_count"] == 3
-
+            assert r_tools.json()["result"]["tools"] == mcp.list_tools()
+            assert (await client.get("/api/v1/tools", headers=auth_headers)).status_code == 404
+            assert (await client.post("/api/v1/extensions/watchlist_alerts/read",
+                headers=auth_headers, json={"arguments": {}})).status_code == 403
+            r_batch = await client.post("/api/v1/extensions/batch", headers=auth_headers,
+                json={"calls": [{"tool": "macro_catalog"}, {"tool": "macro_history",
+                    "arguments": {"series_id": "US_10Y"}}]})
+            assert r_batch.status_code == 200 and r_batch.json()["ok_count"] == 2
             # MCP HTTP 状态与通知帧 202
             r_status = await client.get("/api/v1/mcp/status")
             assert r_status.status_code == 200
             st_body = r_status.json()
             assert st_body["auth_required"] is True
             assert st_body["rpc_endpoint"] == "http://[::1]:18275/api/v1/mcp/rpc"
-            assert st_body["tools_rest_endpoint"] == "http://[::1]:18275/api/v1/tools"
+            assert st_body["tools_rest_endpoint"] == "http://[::1]:18275/api/v1/extensions"
+            examples = st_body["rest_examples"]
+            assert examples["directory"]["url"] == "http://[::1]:18275/api/v1/mcp/status"
+            assert examples["read"]["url"] == st_body["tools_rest_endpoint"] + "/market_batch_quotes/read"
+            assert examples["batch"]["url"] == st_body["tools_rest_endpoint"] + "/batch"
             assert st_body["stdio_snippet"]["mcpServers"]["alphapulse"]["args"][-1] == st_body["rpc_endpoint"]
-            assert len(st_body["resources"]) >= 10
+            assert {r["uri"] for r in st_body["resources"]} == uris
 
             r_notif = await client.post(
                 "/api/v1/mcp/rpc",
@@ -668,7 +620,7 @@ async def test_mcp_protocol_resources_prompts_and_open_rest_gateway(
                         "jsonrpc": "2.0",
                         "id": 11,
                         "method": "tools/call",
-                        "params": {"name": "get_spot_quote", "arguments": {"symbols": ["600519.SH"]}},
+                        "params": {"name": "market_batch_quotes", "arguments": {"symbols": "600519.SH"}},
                     },
                 ],
                 headers=auth_headers,
@@ -686,6 +638,7 @@ async def test_mcp_protocol_resources_prompts_and_open_rest_gateway(
             monkeypatch.setattr(container.llm_gateway, "stream_chat_round", _offline_round)
             r_sse = await client.post(
                 "/api/v1/agents/copilot/stream",
+                headers={"Origin":"http://test","X-AP-Session":"a"*48},
                 json={
                     "question": "帮我看一下今天连板天梯和贵州茅台",
                     "page_context": "连板与情绪",
@@ -807,24 +760,21 @@ async def test_tool_registry_readonly_singleflight_telemetry_and_mcp_mutation_gu
             }
         )
         assert ds_res is not None
-        ds_payload = json.loads(ds_res["result"]["contents"][0]["text"])
-        assert "providers" in ds_payload
-        scans = {p["provider_id"]: p["scan_markets"] for p in ds_payload["providers"]}
-        assert scans["tencent"] == scans["sina"] == ["SH", "SZ", "BJ"]
-        assert scans["sse"] == ["SH"] and scans["bse"] == ["BJ"]
-        assert scans["szse"] == []
-        assert "push2_cooldown" in ds_payload
-        assert "tool_runtime" in ds_payload
+        assert "error" in ds_res  # 诊断详情不再作为外部资源暴露
 
         # 4. /api/v1/mcp/status 与 /api/v1/tools 返回同步后的多源摘要与运行遥测
         app = create_app()
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             r_st = await client.get("/api/v1/mcp/status")
             assert r_st.status_code == 200
             st = r_st.json()
+            scans = {p["provider_id"]: p["scan_markets"] for p in st["data_sources_summary"]["providers"]}
+            assert scans["tencent"] == scans["sina"] == ["SH", "SZ", "BJ"]
+            assert scans["sse"] == ["SH"] and scans["bse"] == ["BJ"]
+            assert scans["szse"] == []
             assert st["data_sources_summary"]["total_count"] == len(scans)
-            labels = {p["provider_id"]: p["short_name"] for p in ds_payload["providers"]}
+            labels = {p["provider_id"]: p["short_name"] for p in st["data_sources_summary"]["providers"]}
             assert all(labels.values())
             assert {p["provider_id"]: p["short_name"] for p in st["data_sources_summary"]["providers"]} == labels
             assert {p["provider_id"]: p["scan_markets"] for p in st["data_sources_summary"]["providers"]} == scans
@@ -832,10 +782,7 @@ async def test_tool_registry_readonly_singleflight_telemetry_and_mcp_mutation_gu
             assert st["tool_runtime"]["coalesced_calls"] >= 2
             assert "fuyao_mcp" in st
 
-            r_tl = await client.get("/api/v1/tools")
-            assert r_tl.status_code == 200
-            tl = r_tl.json()
-            assert tl["gateway_runtime"]["coalesced_calls"] >= 2
+            assert (await client.get("/api/v1/tools")).status_code == 404
     finally:
         await container.shutdown()
 
@@ -940,11 +887,11 @@ async def test_copilot_reasoning_quota_synthesis_steer_stop_and_continue(
         seen_rounds: list[dict[str, Any]] = []
         multi_tool_names = [
             "get_market_overview",
-            "get_sentiment_cycle",
+            "analysis_sentiment",
             "get_anomaly_and_capital",
             "get_intraday_strategies",
-            "get_news_catalyst",
-            "get_spot_quote",
+            "analysis_news",
+            "market_batch_quotes",
         ]
 
         class _QuotaAndReasoningGateway:
@@ -966,7 +913,7 @@ async def test_copilot_reasoning_quota_synthesis_steer_stop_and_continue(
                             "id": f"tc_news_{i}",
                             "type": "function",
                             "function": {
-                                "name": "get_news_catalyst",
+                                "name": "analysis_news",
                                 "arguments": json.dumps({"keyword": f"AI算力{i}"}),
                             },
                         }
@@ -979,7 +926,7 @@ async def test_copilot_reasoning_quota_synthesis_steer_stop_and_continue(
                                 "name": multi_tool_names[i % len(multi_tool_names)],
                                 "arguments": json.dumps(
                                     {"symbols": [f"6005{10 + i}.SH"]}
-                                    if multi_tool_names[i % len(multi_tool_names)] == "get_spot_quote"
+                                    if multi_tool_names[i % len(multi_tool_names)] == "market_batch_quotes"
                                     else {"idx": i}
                                 ),
                             },
@@ -1019,7 +966,7 @@ async def test_copilot_reasoning_quota_synthesis_steer_stop_and_continue(
             )
         ]
         news_calls_executed = [
-            e for e in ev_quota if e["type"] == "tool_result" and e["tool"] == "get_news_catalyst"
+            e for e in ev_quota if e["type"] == "tool_result" and e["tool"] == "analysis_news"
         ]
         assert len(news_calls_executed) == 4
         assert any(e["type"] == "reasoning" for e in ev_quota)
@@ -1049,7 +996,7 @@ async def test_copilot_reasoning_quota_synthesis_steer_stop_and_continue(
                             {
                                 "id": "tc_only",
                                 "type": "function",
-                                "function": {"name": "get_sentiment_cycle", "arguments": "{}"},
+                                "function": {"name": "analysis_sentiment", "arguments": "{}"},
                             }
                         ],
                         "finish_reason": "tool_calls",
@@ -1099,7 +1046,7 @@ async def test_copilot_reasoning_quota_synthesis_steer_stop_and_continue(
                             {
                                 "id": "tc_s1",
                                 "type": "function",
-                                "function": {"name": "get_sentiment_cycle", "arguments": "{}"},
+                                "function": {"name": "analysis_sentiment", "arguments": "{}"},
                             }
                         ],
                         "finish_reason": "tool_calls",
@@ -1167,7 +1114,7 @@ async def test_copilot_reasoning_quota_synthesis_steer_stop_and_continue(
             async for ev in copilot_cont.stream_chat_events(
                 question="分析茅台",
                 continue_from="第一部分：茅台当前处于强势区，",
-                cached_tool_context=[{"tool": "get_spot_quote", "label": "实时报价", "summary": "现价1688"}],
+                cached_tool_context=[{"tool": "market_batch_quotes", "label": "实时报价", "summary": "现价1688"}],
             )
         ]
         assert any("第一部分：茅台当前处于强势区" in str(m.get("content") or "") for m in cont_msgs[0])
@@ -1200,7 +1147,7 @@ async def test_copilot_reasoning_quota_synthesis_steer_stop_and_continue(
         # 验证 HTTP 控制路由返回规范响应
         app = create_app()
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             r_steer = await client.post(
                 "/api/v1/agents/copilot/runs/nonexistent_run/steer",
                 json={"message": "补充分析半导体"},

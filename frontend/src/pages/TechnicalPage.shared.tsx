@@ -3,7 +3,18 @@ import { Check, ChevronLeft, ChevronRight, Copy } from "lucide-react";
 import { type MainOverlayMode, type SubIndicatorMode } from "../components/charts/CandlestickWorkspace";
 import { hasActiveOverlay } from "../stores/overlayStack";
 import { toast } from "../stores/toast";
-import type { KlinePeriod } from "../types/market";
+import type { IntradayTicksResponse, KlinePeriod } from "../types/market";
+
+export function TickSourceNote({ tape }: { tape: IntradayTicksResponse }) {
+  const source = tape.source === "tencent" ? "腾讯" : tape.source === "eastmoney" ? "东财" : tape.source;
+  return (
+    <div className="mb-1 text-2xs text-faint" title={tape.note}>
+      {tape.data_status === "reported"
+        ? `${source} · ${tape.trade_date} · 分笔可能合并成交`
+        : `${source} · 仅供参考，未披露交易日和成交额`}
+    </div>
+  );
+}
 
 const BarReplayTrainer = lazy(() =>
   import("../components/widgets/BarReplayTrainer").then((m) => ({

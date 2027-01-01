@@ -2,7 +2,24 @@
 
 from typing import Any
 
-from app.schemas.response import ResponsePayload
+from pydantic import BaseModel, Field
+
+from app.schemas.market import GetStockRiskRadarResponse
+from app.schemas.response import CategoryKey, ResponsePayload
+
+
+class HoldingsPeriod(ResponsePayload):
+    report_period: str | None = None
+    period_short: str | None = None
+    announce_date: str | None = None
+    total_mv_yi: float | None = None
+    record_count: int | None = None
+    stock_count: int | None = None
+    increase_count: int | None = None
+    decrease_count: int | None = None
+    new_count: int | None = None
+    unchanged_count: int | None = None
+    by_category_mv_yi: dict[CategoryKey, float] | None = None
 
 
 class GetTrendOverviewResponse(ResponsePayload):
@@ -42,6 +59,9 @@ class GetMarketCycleResonanceResponse(ResponsePayload):
 
 
 class GetLeftRightAnalysisResponse(ResponsePayload):
+    price_session: str | None = None
+    price_timestamp: str | None = None
+    price_basis: str | None = None
     symbol: str | None = None
     name: str | None = None
     theme: str | None = None
@@ -56,7 +76,7 @@ class GetLeftRightAnalysisResponse(ResponsePayload):
     right_side: dict[str, Any] | None = None
     metrics: dict[str, Any] | None = None
     radar: list[dict[str, Any]] | None = None
-    risk_radar: None | dict[str, Any] = None
+    risk_radar: GetStockRiskRadarResponse | None = None
     position_sizing: None | dict[str, Any] = None
     order_book: None | dict[str, Any] = None
 
@@ -76,26 +96,72 @@ class GetNationalEtfOverviewResponse(ResponsePayload):
     volume_analysis: None | dict[str, Any] = None
     index_aggregates: None | list[dict[str, Any]] = None
     etf_matrix: list[dict[str, Any]] | None = None
-    focus_series: list[dict[str, Any]] | None = None
-    focus_index_series: None | list[dict[str, Any]] = None
-    all_broad_series: None | list[dict[str, Any]] = None
+    focus_series: list[dict[str, Any]] | None = Field(None, json_schema_extra={"chronological": True})
+    focus_index_series: None | list[dict[str, Any]] = Field(None, json_schema_extra={"chronological": True})
+    all_broad_series: None | list[dict[str, Any]] = Field(None, json_schema_extra={"chronological": True})
     intervention_monitor: dict[str, Any] | None = None
     deep_analysis: None | dict[str, Any] = None
     national_holdings: list[dict[str, Any]] | None = None
     report_periods: None | list[str] = None
     active_report_period: None | str = None
-    holdings_timeline: None | list[dict[str, Any]] = None
+    holdings_timeline: list[HoldingsPeriod] | None = None
     holder_categories: list[str] | None = None
 
 
+class NewsStats(BaseModel):
+    total: int | None = None
+    S: int | None = None
+    A: int | None = None
+    B: int | None = None
+    C: int | None = None
+    bullish: int | None = None
+    bearish: int | None = None
+    neutral: int | None = None
+    matched: int | None = None
+    hidden_noise: int | None = None
+    all_dedup_total: int | None = None
+
+
+class NewsStock(BaseModel):
+    symbol: str
+    name: str | None = None
+    theme: str | None = None
+    price: float | None = None
+    pct_chg: float | None = None
+    ret_3m: float | None = None
+    is_limit_up: bool | None = None
+    is_20cm: bool | None = None
+
+
+class NewsArticleItem(BaseModel):
+    """资讯与行情关联的公开字段，来源附加的链接和调试信息不进入页面快照。"""
+
+    id: int | None = None
+    source: str | None = None
+    category: str | None = None
+    is_noise: bool | None = None
+    impact_hint: str | None = None
+    title: str
+    content: str | None = None
+    importance: str | None = None
+    sentiment: str | None = None
+    sentiment_score: float | None = None
+    symbols: list[str] | None = None
+    themes: list[str] | None = None
+    published_at: str | None = None
+    live_symbols: list[NewsStock] | None = None
+    hot_mapped_stocks: list[NewsStock] | None = None
+
+
 class GetNewsFeedResponse(ResponsePayload):
-    stats: dict[str, Any] | None = None
-    source_counts: None | dict[str, Any] = None
-    category_counts: None | dict[str, Any] = None
+    stats: NewsStats | None = None
+    source_counts: dict[CategoryKey, int] | None = None
+    category_counts: dict[CategoryKey, int] | None = None
     available_sources: None | list[str] = None
     available_categories: None | list[str] = None
-    items: list[dict[str, Any]]
+    items: list[NewsArticleItem]
     updated_at: str | None = None
+    matched_by: str | None = None
 
 
 class ListScreenerStrategiesResponse(ResponsePayload):
@@ -193,6 +259,60 @@ class CalculatePositionSizeResponse(ResponsePayload):
     warnings: list[str] | None = None
 
 
+class CorrelatedPair(ResponsePayload):
+    sym_a: str
+    name_a: str
+    sym_b: str
+    name_b: str
+    corr: float
+
+
+class FactorExposure(ResponsePayload):
+    series_id: str
+    label: str
+    sample_days: int
+    corr: float
+    unit_label: str
+    impact_pct_per_unit: float
+    direction: str
+
+
+class StressScenario(ResponsePayload):
+    scenario_id: str
+    name: str
+    est_pnl_pct: float
+    est_pnl_yuan: float
+    severity: str
+    description: str
+
+
+class MacroStressTest(ResponsePayload):
+    available: bool
+    reason: str | None = None
+    factor_exposures: list[FactorExposure]
+    stress_scenarios: list[StressScenario]
+    dominant_bet: str | None = None
+    hedge_suggestions: list[str] | None = None
+
+
+class PortfolioQuantRisk(ResponsePayload):
+    method: str | None = None
+    window_days: int | None = None
+    history_coverage_pct: float | None = None
+    portfolio_heat_pct: float | None = None
+    total_risk_yuan: float | None = None
+    heat_level: str | None = None
+    stop_missing_count: int | None = None
+    per_position_heat: list[dict[str, Any]] | None = None
+    daily_vol_pct: float | None = None
+    var_95_pct: float | None = None
+    portfolio_beta: float | None = None
+    correlation_matrix: dict[str, Any] | None = None
+    high_corr_pairs: list[CorrelatedPair] | None = None
+    progressive_exposure: dict[str, Any] | None = None
+    macro_stress_test: MacroStressTest | None = None
+
+
 class GetSimulatedPortfolioResponse(ResponsePayload):
     total_capital: int | float | None = None
     total_market_value: int | float | None = None
@@ -207,7 +327,7 @@ class GetSimulatedPortfolioResponse(ResponsePayload):
     discipline_warnings: list[str] | None = None
     exit_coach: None | list[dict[str, Any]] = None
     concentration_report: None | dict[str, Any] = None
-    quant_risk: None | dict[str, Any] = None
+    quant_risk: PortfolioQuantRisk | None = None
     compliance_note: str | None = None
 
 
@@ -230,7 +350,7 @@ class UpsertSimulatedPositionResponse(ResponsePayload):
     discipline_warnings: list[str] | None = None
     exit_coach: None | list[dict[str, Any]] = None
     concentration_report: None | dict[str, Any] = None
-    quant_risk: None | dict[str, Any] = None
+    quant_risk: PortfolioQuantRisk | None = None
     compliance_note: str | None = None
 
 
@@ -248,7 +368,7 @@ class PatchSimulatedPositionResponse(ResponsePayload):
     discipline_warnings: list[str] | None = None
     exit_coach: None | list[dict[str, Any]] = None
     concentration_report: None | dict[str, Any] = None
-    quant_risk: None | dict[str, Any] = None
+    quant_risk: PortfolioQuantRisk | None = None
     compliance_note: str | None = None
 
 
@@ -266,7 +386,7 @@ class DeleteSimulatedPositionResponse(ResponsePayload):
     discipline_warnings: list[str] | None = None
     exit_coach: None | list[dict[str, Any]] = None
     concentration_report: None | dict[str, Any] = None
-    quant_risk: None | dict[str, Any] = None
+    quant_risk: PortfolioQuantRisk | None = None
     compliance_note: str | None = None
 
 
@@ -284,7 +404,7 @@ class UpdatePortfolioCapitalResponse(ResponsePayload):
     discipline_warnings: list[str] | None = None
     exit_coach: None | list[dict[str, Any]] = None
     concentration_report: None | dict[str, Any] = None
-    quant_risk: None | dict[str, Any] = None
+    quant_risk: PortfolioQuantRisk | None = None
     compliance_note: str | None = None
 
 

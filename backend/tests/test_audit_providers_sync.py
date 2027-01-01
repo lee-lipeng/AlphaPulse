@@ -794,6 +794,8 @@ async def test_w1_20_universe_cache_key_by_day_and_premarket_persist_skip(
         monkeypatch.setattr(router, "fetch_spot_quotes", _fake_spot)
         monkeypatch.setattr("app.engines.universe.trading_calendar.is_market_live", lambda _now=None: False)
 
+        # 固定为收盘后，午休有独立的缓存分区。
+        monkeypatch.setattr("app.engines.universe.trading_calendar.get_session",lambda _now=None:MarketSession.POST_MARKET)
         # 交易日 d1 写入缓存
         monkeypatch.setattr("app.engines.universe.trading_calendar.effective_data_trading_day", lambda _now=None: d1)
         q1, _ = await uni.get_market_snapshot()

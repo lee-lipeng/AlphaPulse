@@ -51,7 +51,7 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
       collapsible
       panelId="mcp-ecosystem"
       title="统一数据工具 · 双向 MCP 协议与开放接口中心"
-      meta={`共享 ${tools.length} 项全站数据工具 · MCP ${mcpStatus?.protocol_version || "2024-11-05"} (HTTP/Stdio) + Open REST Gateway${
+      meta={`${mcpStatus?.tools?.length ?? 0} 项 MCP 工具 · ${mcpStatus?.extension_tools?.length ?? 0} 项 REST 扩展 · MCP ${mcpStatus?.protocol_version || "2024-11-05"} (HTTP/Stdio) + Open REST Gateway${
         dsSummary ? ` · ${dsSummary.healthy_count}/${dsSummary.total_count} 数据源就绪` : ""
       }`}
       actions={
@@ -70,7 +70,7 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
             loading={busyKey === "batch"}
             disabled={Boolean(busyKey && busyKey !== "batch")}
             onClick={() => void runBatchRegression()}
-            title="通过 POST /api/v1/tools/batch 并发验证 3 项核心工具"
+            title="通过 POST /api/v1/extensions/batch 并发验证 3 项核心工具"
           >
             {busyKey !== "batch" && <Layers className="h-3 w-3" />}
             批量并发试调
@@ -190,7 +190,7 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
               <Segmented<"rest" | "mcp">
                 size="sm"
                 value={protocolMode}
-                onChange={setProtocolMode}
+                onChange={(mode) => { setProtocolMode(mode); setToolCatFilter("ALL"); }}
                 options={[
                   { value: "rest", label: "Open REST 试调" },
                   { value: "mcp", label: "MCP RPC 试调" },
@@ -205,8 +205,12 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
             </div>
           </div>
 
+          {protocolMode === "rest" && mcpStatus?.extension_access === false && (
+            <p className="text-xs text-muted">设置有效的接入密钥后可查看 REST 扩展。</p>
+          )}
           <div className="flex flex-wrap gap-1">
-            {Object.entries(TOOL_CATEGORY_LABELS).map(([catKey, catLabel]) => {
+            {Array.from(new Set(["ALL", ...tools.map(t => t.category || "market")])).map((catKey) => {
+              const catLabel = TOOL_CATEGORY_LABELS[catKey] || catKey;
               const count =
                 catKey === "ALL"
                   ? tools.length
@@ -252,7 +256,7 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
                         {TOOL_CATEGORY_LABELS[t.category || "market"] || t.category}
                       </span>
                       {t.builtin === false && (
-                        <span className="tag border-accent/50 text-2xs text-accent">外部插件</span>
+                        <span className="tag border-accent/50 text-2xs text-accent">只读扩展 · REST</span>
                       )}
                       {rt && rt.calls > 0 && (
                         <span
@@ -274,7 +278,7 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
                       size="sm"
                       variant={isEditing ? "primary" : "default"}
                       onClick={() => openToolEditor(t)}
-                      title="打开参数调试弹窗（含 Schema 字段说明与双协议实时响应）"
+                      title="查看参数说明并调试可用接口"
                     >
                       <SlidersHorizontal className="h-3 w-3" />
                       调参

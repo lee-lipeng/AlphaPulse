@@ -109,7 +109,7 @@ export function DecisionReplayPanel({
 
   const timingGateQuery = useQuery({
     queryKey: ["evolution-timing-gate-compact"],
-    queryFn: ({ signal }) => api.getEvolutionTimingGate(30, { signal }),
+    queryFn: ({ signal }) => api.getEvolutionTimingGate(undefined, { signal }),
     enabled: !embeddedInEvolution,
     staleTime: 45_000,
   });

@@ -9,8 +9,8 @@ AlphaPulse 官方 **Magpie (`yetone/magpie`)** 生态 Agent 插件。
 
 ## 工作原理
 
-1. 本插件将 Magpie 的本地网关地址（默认 `http://127.0.0.1:3425/v1`）、鉴权 Key 与当前选定模型自动写入 `~/.alphapulse/llm.json`。
-2. AlphaPulse 后端实时监听 `~/.alphapulse/llm.json` 文件变更，毫秒级热重载 LiteLLM 客户端路由配置。
+1. 本插件将 Magpie 的本地网关地址（默认 `http://127.0.0.1:3425/v1`）、鉴权 Key 与当前选定模型自动写入 `~/.alphapulse-v1/llm-v1.json`。
+2. AlphaPulse 后端实时监听 `~/.alphapulse-v1/llm-v1.json` 文件变更，热重载 LiteLLM 客户端路由配置。
 3. 所有请求均携带 `User-Agent: alphapulse/<version> litellm`，便于 Magpie 识别流量与统计用量。
 
 ## 使用方式

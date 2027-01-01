@@ -27,7 +27,7 @@ class DirectProviderUpdate(BaseModel):
 
 
 class LLMConfigUpdateRequest(BaseModel):
-    """更新 `~/.alphapulse/llm.json` 的请求模型。"""
+    """更新 `~/.alphapulse-v1/llm-v1.json` 的请求模型。"""
 
     gateway_mode: Literal["magpie", "litellm_direct"] = "litellm_direct"
     api_base: str = "http://127.0.0.1:3425/v1"
@@ -67,7 +67,7 @@ async def get_llm_config() -> dict[str, Any]:
 
 @router.put("/config", response_model=responses.UpdateLlmConfigResponse, response_model_exclude_unset=True)
 async def update_llm_config(req: LLMConfigUpdateRequest) -> dict[str, Any]:
-    """保存 LLM 网关配置至 `~/.alphapulse/llm.json`（保留未修改的既有加密密钥）。"""
+    """保存 LLM 网关配置至 `~/.alphapulse-v1/llm-v1.json`（保留未修改的既有加密密钥）。"""
     c = get_container()
     old = c.llm_config_mgr.current
 

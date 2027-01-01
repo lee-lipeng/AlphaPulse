@@ -1,4 +1,3 @@
-import type { StrategyBacktestSnapshot } from "./marketMacroIndicators";
 import type { IntradayGateStatus, IntradayRegimeMode } from "./marketIntraday";
 import type { LhbSeatProfile, HighRecognitionWatchItem } from "./marketSectorReplay";
 
@@ -459,11 +458,11 @@ export interface BlacklistItem {
   created_at: string;
 }
 
-export interface CompareGroupPreset {
+export type CompareGroupPreset = {
   id: string;
   name: string;
   symbols: string[];
-}
+};
 
 export interface RedlineProjectionRow {
   offset_label: string;
@@ -561,48 +560,33 @@ export interface BigNoodleItem {
   noodle_tag: string;
 }
 
-export interface CopilotSavedStrategyCardData {
-  strategy_id: string;
-  name: string;
-  category: string;
-  description: string;
-  dsl: {
-    logic: "AND" | "OR";
-    rules: Array<{ field: string; op: string; value: number }>;
-  };
-  source: "custom";
-  library_type?: "custom";
-  library_label?: string;
-  origin?: "manual" | "nl_screener" | "ai_assistant";
-  origin_label?: string;
-  nl_prompt?: string;
-  readable_rules?: string;
-  backtest_summary?: StrategyBacktestSnapshot | null;
-  updated?: boolean;
-}
+
+export type CopilotActionRef = Pick<CopilotActionCardData, "card_id" | "expires">;
 
 export interface CopilotActionCardData {
+  approval?: string;
+  result?: { job_id?: string; pending_job?: import("../lib/apiClient").JobTicket } & Partial<import("../lib/apiClient").JobTicket>;
   card_id: string;
-  action_type:
-    | "set_watchlist_alert"
-    | "update_position_stop_target"
-    | "add_battle_plan"
-    | "set_gate_override"
-    | "add_blacklist"
-    | "update_lhb_branch_label"
-    | "rollback_policy_version"
-    | "batch_add_watchlist"
-    | "adopt_trade_plan"
-    | "upsert_simulated_position"
-    | "record_trade_journal"
-    | "save_daily_review_note"
-    | "delete_custom_strategy";
-  symbol: string;
-  name: string;
-  live_price: number | null;
+  operation: string;
   title: string;
-  summary: string;
-  payload: Record<string, unknown>;
+  revision: number;
+  status: "pending" | "rejected" | "committed";
+  expires: number;
+  invalidates: string[];
+  changes: {
+    target: string;
+    fields: Record<string, {
+      label: string;
+      before: unknown;
+      after: unknown;
+      changed: boolean;
+      editable: boolean;
+      kind: "number" | "text";
+      nullable: boolean;
+      allow_blank?: boolean;
+      choices?: string[];
+    }>;
+  };
 }
 
 export interface ShadowLogItem {

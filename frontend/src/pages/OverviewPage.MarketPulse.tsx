@@ -26,6 +26,7 @@ import {
 import { downloadApiFile, api } from "../lib/api";
 import {
   formatAmount,
+  formatQuoteAmount,
   formatMarketCapYi,
   formatPct,
   formatPrice,
@@ -60,6 +61,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
     handlePinDynamicStock, handleCreateWatchlistGroup, handleDeleteWatchlistGroup,
     handleBatchImportWatchlist, handleWatchFileChange, handleDeleteWatchlist,
   } = state;
+  const activeWatchQuery = activeDynamicGroup ? dynamicGroupItemsQuery : watchlistQuery;
   return (<>
 
       {/* 10 大核心宽基指数 Fey 微光矩阵 */}
@@ -250,11 +252,10 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                   {activeDynamicGroupLive.library_type === "custom" ? "自定义" : "模块"}
                 </span>
                 <span className="num whitespace-nowrap text-muted">
-                  命中 <strong className="text-fg-strong">{activeDynamicGroupLive.last_matched_count}</strong>/
-                  {activeDynamicGroupLive.last_scanned_count}
-                  {activeDynamicGroupLive.last_refreshed_at
-                    ? ` · ${activeDynamicGroupLive.last_refreshed_at.slice(11)}`
-                    : ""}
+                  {activeDynamicGroupLive.last_refreshed_at ? (
+                    <>命中 <strong className="text-fg-strong">{activeDynamicGroupLive.last_matched_count}</strong>/
+                      {activeDynamicGroupLive.last_scanned_count} · {activeDynamicGroupLive.last_refreshed_at.slice(11, 19)}</>
+                  ) : "待刷新"}
                 </span>
                 {!activeDynamicGroupLive.strategy_exists && (
                   <span className="shrink-0 rounded-xs border border-danger/45 bg-danger/10 px-1 py-0.2 text-[10px] text-danger">
@@ -375,9 +376,13 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             />
           )}
 
-          {(activeDynamicGroup ? dynamicGroupItemsQuery.isLoading && sortedRows.length === 0 : watchlistQuery.isLoading && liveWatchlist.length === 0) ? (
-            <SkeletonTable rows={6} cols={7} />
-          ) : watchViewMode === "gallery" ? (
+          <DataState
+            loading={activeWatchQuery.isLoading && sortedRows.length === 0}
+            error={activeWatchQuery.data ? null : activeWatchQuery.error}
+            onRetry={() => void activeWatchQuery.refetch()}
+            skeleton={<SkeletonTable rows={6} cols={7} />}
+          >
+          {watchViewMode === "gallery" ? (
             <WatchlistGalleryGrid
               rows={sortedRows}
               sparkMap={watchSparkMap}
@@ -440,7 +445,9 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                   {sortedRows.length === 0 ? (
                     <tr>
                       <td colSpan={8} className="py-10 text-center text-faint">
-                        {activeDynamicGroupLive
+                        {activeDynamicGroupLive && !activeDynamicGroupLive.last_refreshed_at
+                          ? "当前条件尚无扫描结果，可在任务中心查看进度或点击「立即刷新」重试。"
+                          : activeDynamicGroupLive
                           ? `当前策略「${activeDynamicGroupLive.strategy_name}」在「${activeDynamicGroupLive.universe_scope_label}」中暂无满足条件的标的，可切换股票池或点击上方「立即刷新」。`
                           : (
                             <>
@@ -558,7 +565,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                           </td>
                           <td className="num text-right text-fg">
                             <MicroBar value={q?.amount} max={maxAmount} tone="accent">
-                              {formatAmount(q?.amount)}
+                              {formatQuoteAmount(q, true)}
                             </MicroBar>
                           </td>
                           <td className="num hidden text-right text-muted @[880px]:table-cell">
@@ -631,6 +638,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
               </table>
             </div>
           )}
+          </DataState>
         </section>
 
         {/* 全市场 5300+ 流光分布光谱与黄白线剪刀差 */}
@@ -649,11 +657,41 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             />
           </div>
 
+          {distTab === "full" && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2 text-2xs text-muted">
+              <span
+                className="num min-w-0 flex-1"
+                role="status"
+                aria-label="涨跌统计口径"
+                title={breadthDist?.no_trade_note}
+              >
+                {breadthDist?.snapshot_count ? (
+                  <>
+                    股票快照 {breadthDist.snapshot_count} 只
+                    {breadthDist.exclude_st && ` · 剔除 ST ${breadthDist.excluded_st_count} 只`}
+                    {breadthDist.exclude_bse && ` · 剔除北交所 ${breadthDist.excluded_bse_count} 只`}
+                    {` · 无成交 ${breadthDist.no_trade_count} 只`}
+                    {breadthDist.invalid_quote_count > 0 && ` · 行情无效 ${breadthDist.invalid_quote_count} 只`}
+                    {` · 计入 ${breadthDist.sample_count} 只`}
+                  </>
+                ) : breadthQuery.isLoading ? "正在获取股票快照…" : "暂无可用股票快照"}
+              </span>
+              <label className="inline-flex shrink-0 cursor-pointer items-center gap-1 hover:text-fg">
+                <input
+                  type="checkbox"
+                  checked={excludeStBreadth}
+                  onChange={(e) => setExcludeStBreadth(e.target.checked)}
+                  className="h-3 w-3 accent-accent"
+                />
+                剔除 ST
+              </label>
+            </div>
+          )}
           {distTab === "full" && breadthDist && breadthDist.sample_count > 0 ? (
             <div className="space-y-3 p-3.5">
               <div className="grid grid-cols-3 gap-2 border-b border-line pb-2.5 text-xs">
                 <div>
-                  <div className="text-faint">全市场中位数</div>
+                  <div className="text-faint">样本中位数</div>
                   <div
                     className={`num mt-0.5 text-lg font-semibold ${trendClass(
                       breadthDist.median_pct
@@ -666,7 +704,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                   <div className="inline-flex items-center gap-1 text-faint">
                     <span>黄白线剪刀差</span>
                     <Tooltip
-                      content={`全市场等权涨跌幅（黄线 ${formatPct(
+                      content={`样本等权涨跌幅（黄线 ${formatPct(
                         breadthDist.yellow_white_scissors.yellow_line_pct
                       )}）减去上证加权指数涨跌幅（白线 ${formatPct(
                         breadthDist.yellow_white_scissors.white_line_pct
@@ -686,11 +724,13 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                     <span>前5%拥挤度</span>
                     <Tooltip
                       align="right"
-                      content="成交额排名前 5% 的个股占全市场总成交额比重。超过 45% 往往意味着资金高度抱团少数核心票，需警惕拥挤瓦解与流动性虹吸。"
+                      content="成交额排名前 5% 的个股占样本总成交额的比重。样本不足 20 只或成交额缺失时不计算。"
                     />
                   </div>
                   <div className="num mt-0.5 text-lg font-semibold text-fg-strong">
-                    {breadthDist.crowding.top5_pct_turnover_share.toFixed(1)}%
+                    {breadthDist.crowding.top5_pct_turnover_share == null
+                      ? "—"
+                      : `${breadthDist.crowding.top5_pct_turnover_share.toFixed(1)}%`}
                   </div>
                 </div>
               </div>
@@ -750,19 +790,15 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                         (不含ST · ST涨停 {breadthDist.st_limit_up_count})
                       </span>
                     )}{" "}
-                    · 炸板 <strong className="num text-accent">{breadthDist.broken_board_count}</strong> ·
+                    · 触板未封 <strong className="num text-accent">{breadthDist.broken_board_count}</strong> ·
                     跌停 <strong className="num down">{breadthDist.limit_down_count}</strong> · 大面{" "}
                     <strong className="num text-warn">{breadthDist.big_drawdown_count}</strong>
                   </span>
-                  <label className="inline-flex cursor-pointer items-center gap-1 text-2xs text-faint hover:text-fg">
-                    <input
-                      type="checkbox"
-                      checked={excludeStBreadth}
-                      onChange={(e) => setExcludeStBreadth(e.target.checked)}
-                      className="h-3 w-3 accent-accent"
-                    />
-                    剔除ST
-                  </label>
+                </div>
+                <div className="mt-1 text-2xs text-faint">
+                  {breadthDist.limit_pool_matched_count
+                    ? `东财专题池核对 ${breadthDist.limit_pool_matched_count} 只，分布按行情快照统计`
+                    : "涨跌停与触板状态按行情快照统计"}
                 </div>
                 <div className="mt-1 text-faint">
                   {breadthDist.yellow_white_scissors.structure_label}
@@ -773,9 +809,9 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             <div className="p-4 text-center text-xs text-faint">
               {breadthQuery.isLoading ? (
                 <div className="py-12">正在聚合全市场 5300+ 涨跌分布…</div>
-              ) : breadthQuery.isError ? (
+              ) : breadthQuery.isError || breadthDist?.data_status === "unavailable" ? (
                 <div className="space-y-2 py-10">
-                  <div className="text-muted">全市场涨跌分布暂不可用</div>
+                  <div className="text-muted">{breadthDist?.snapshot_count ? "筛选后没有可统计的股票" : "全市场涨跌分布暂不可用"}</div>
                   <Button size="sm" onClick={() => void breadthQuery.refetch()}>
                     重新获取
                   </Button>

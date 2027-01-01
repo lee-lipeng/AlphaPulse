@@ -120,7 +120,7 @@ export function SettingsPage() {
                     <code className="num text-muted">integrations/magpie-plugin-alphapulse</code>
                     。在 Magpie 中切换模型会自动写入{" "}
                     <code className="num text-muted">
-                      {llmCfg?.config_path || "~/.alphapulse/llm.json"}
+                      {llmCfg?.config_path || "~/.alphapulse-v1/llm-v1.json"}
                     </code>{" "}
                     并热重载。
                   </>

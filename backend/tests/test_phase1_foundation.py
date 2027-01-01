@@ -78,8 +78,8 @@ async def test_phase1_runtime_config_center_hot_override_and_persistence(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_phase1_duckdb_concurrent_read_cursor_and_30_table_health(tmp_path: Path) -> None:
-    """DuckDB 并发只读游标池无报错且健康看板覆盖全部 30 张数据湖表。"""
+async def test_phase1_duckdb_concurrent_read_cursor_and_all_table_health(tmp_path: Path) -> None:
+    """DuckDB 并发只读游标池无报错且健康看板覆盖全部数据湖表。"""
     lake = MarketDataLake(tmp_path / "lake.duckdb", tmp_path / "parquet")
     lake.initialize()
     try:
@@ -87,10 +87,16 @@ async def test_phase1_duckdb_concurrent_read_cursor_and_30_table_health(tmp_path
             lake.run_read_async(lake.get_health_dashboard, force_refresh=True),
             lake.run_read_async(lake.get_health_dashboard, force_refresh=True),
         )
-        assert dash1["table_count"] == 30
-        assert dash2["table_count"] == 30
+        expected = {row[0] for row in lake.conn.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND table_type = 'BASE TABLE'"
+        ).fetchall()}
+        for dash in (dash1, dash2):
+            assert dash["table_count"] == len(expected)
+            assert {t["table"] for t in dash["tables"]} == expected
         tbl_names = {t["table"] for t in dash1["tables"]}
         assert {
+            "daily_equity_turnover",
+            "daily_execution_bars",
             "lhb_seat_history",
             "lhb_seat_profiles_dynamic",
             "intraday_candidate_features",
@@ -101,8 +107,8 @@ async def test_phase1_duckdb_concurrent_read_cursor_and_30_table_health(tmp_path
         lake.close()
 
 
-def test_phase1_pagination_and_v2_envelope_negotiation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """标准分页与 X-Api-Envelope: v2 自动信封协商 + X-Request-ID / X-Response-Time-Ms 响应头。"""
+def test_phase1_pagination_and_single_response_contract(monkeypatch: pytest.MonkeyPatch) -> None:
+    """标准分页与 X-Api-Envelope: v2 不再参与协商 + X-Request-ID / X-Response-Time-Ms 响应头。"""
     from app.core.config import get_settings
     from app.main import create_app
 
@@ -115,17 +121,17 @@ def test_phase1_pagination_and_v2_envelope_negotiation(monkeypatch: pytest.Monke
     monkeypatch.delenv("ALPHAPULSE_EXTERNAL_API_KEY", raising=False)
     try:
         app = create_app()
-        client = TestClient(app)
+        client = TestClient(app,client=("127.0.0.1",1234))
+        assert client.get("/api/v1/system/runtime-config").status_code == 403
+        client.headers.update({"Origin":"http://testserver","X-AP-Session":"a"*48})
         resp = client.get("/api/v1/system/runtime-config", headers={"X-Api-Envelope": "v2"})
         assert resp.status_code == 200
         assert "X-Request-ID" in resp.headers
         assert "X-Response-Time-Ms" in resp.headers
         body = resp.json()
-        assert body["ok"] is True
-        assert body["code"] == "OK"
-        assert "effective" in body["data"]
-        assert body["meta"]["request_id"] == resp.headers["X-Request-ID"]
-        assert "X-Api-Envelope" in resp.headers["vary"]
+        assert "effective" in body
+        assert "X-Api-Envelope" not in resp.headers.get("vary", "")
+        assert body == client.get("/api/v1/system/runtime-config").json()
         assert int(resp.headers["content-length"]) == len(resp.content)
         assert "effective" in client.get("/api/v1/system/runtime-config").json()
     finally:

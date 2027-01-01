@@ -128,7 +128,7 @@ export function useChartModel({
   );
 
   // IND-05 轻量画线工具与按 symbol+period 本地持久化
-  const drawingStorageKey = symbol ? `alphapulse.drawings.${symbol}.${period}` : "";
+  const drawingStorageKey = symbol ? `alphapulse.v1.drawings.${symbol}.${period}` : "";
   const [drawTool, setDrawTool] = useState<DrawingToolMode>("none");
   const [pendingPoint, setPendingPoint] = useState<DrawingPoint | null>(null);
   const [drawings, setDrawings] = useState<SavedDrawing[]>(() =>

@@ -19,7 +19,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
-from sqlalchemy import desc, or_, select
+from sqlalchemy import case, desc, or_, select
 
 from app.ai.base_agent import BaseAnalystAgent
 from app.ai.gateway import LLMGatewayService
@@ -28,6 +28,7 @@ from app.core.config_center import RuntimeConfigCenter, runtime_config_center
 from app.core.plugin_manager import PluginCategory, PluginManager
 from app.core.policy_bindings import typed_policy
 from app.core.policy_models import AiDebateTextPolicy
+from app.core.returns import adjusted_return_pct
 from app.core.symbol import normalize_symbol
 from app.engines.etf_national import NationalEtfEngine
 from app.engines.news_catalyst import NewsCatalystEngine
@@ -41,6 +42,7 @@ from app.storage.models import AiResearchReport
 
 if TYPE_CHECKING:
     from app.core.policy_registry import PolicyRegistry
+    from app.engines.evolution.market_pulse import MarketPulseService
     from app.engines.lhb_dynamics import LhbDynamicsEngine
 
 from .agents_calibration import MultiAgentResearchServiceCalibrationMixin
@@ -76,9 +78,11 @@ class MultiAgentResearchService(
         policy_registry: PolicyRegistry | None = None,
         lhb_dynamics_engine: LhbDynamicsEngine | None = None,
         runtime_config: RuntimeConfigCenter | None = None,
+        market_pulse: MarketPulseService | None = None,
     ) -> None:
         self._runtime_config = runtime_config or runtime_config_center
         self._policy = policy_registry
+        self._market_pulse = market_pulse
         self._lhb_dynamics = lhb_dynamics_engine
         self._llm = llm_gateway
         self._short_term = short_term
@@ -235,16 +239,27 @@ class MultiAgentResearchService(
 
         # v5.0 注入动态 Text-Policy 审校准则、顺指数周期纲领与 5 角色真实权重
         from app.ai.runtime import DeterministicFactCritic, PromptRegistry, SharedBlackboard
+        from app.engines.evolution.engine_common import cycle_guidance
 
         pol_reg = getattr(self, "_policy", None)
+        pulse_service = getattr(self, "_market_pulse", None)
+        pulse = await pulse_service.snapshot() if pulse_service else None
         debate_pol = pol_reg.get_policy("ai.debate_policy") if pol_reg is not None else None
         debate_pol_cfg = typed_policy(debate_pol, AiDebateTextPolicy)
+        shift = pulse.risk_shift_pct / 100 if pulse and pulse.status == "active" else 0.0
         role_weights = {
-            "技术结构": float(debate_pol_cfg.w_technical),
+            "技术结构": round(debate_pol_cfg.w_technical - shift, 8),
             "资金与龙虎榜": float(debate_pol_cfg.w_capital_lhb),
             "基本面估值": float(debate_pol_cfg.w_fundamental),
             "宏观与周期": float(debate_pol_cfg.w_macro_cycle),
-            "空头风控审计": float(debate_pol_cfg.w_bear_risk_audit),
+            "空头风控审计": round(debate_pol_cfg.w_bear_risk_audit + shift, 8),
+        }
+        guidance = cycle_guidance(pol_reg)
+        dossier["debate_context"] = {
+            "regime": pol_reg.current_regime if pol_reg is not None else "ALL",
+            "cycle_guidance": guidance,
+            "role_weights": role_weights,
+            "market_pulse": pulse.model_dump() if pulse else None,
         }
         blackboard = SharedBlackboard(
             topic=f"{dossier['symbol']} {dossier['name']}",
@@ -255,13 +270,15 @@ class MultiAgentResearchService(
         )
         playbook_hint = str((debate_pol.regime_playbook_hint if debate_pol is not None else "") or "")
         evo_rules = list((debate_pol.evolution_guidelines if debate_pol is not None else []) or [])
-        policy_injection = ""
+        policy_injection = f"\n【生效周期偏好】{guidance}\n" if guidance else ""
         if playbook_hint or evo_rules:
-            rules_txt = "\n".join(f"  - {g}" for g in evo_rules[:6])
-            policy_injection = (
+            rules_txt = "\n".join(f"  - {g}" for g in evo_rules[-6:])
+            policy_injection += (
                 f"\n【当前周期行动纲领】{playbook_hint}\n"
                 + (f"【历史误判演化审校铁律】\n{rules_txt}\n" if rules_txt else "")
             )
+        if pulse and pulse.status not in ("disabled", "closed"):
+            policy_injection += f"\n【盘中大盘修正】{pulse.agent_context()}\n"
 
         async def _run_debater(side: str, title: str, instruction: str, fb: str) -> tuple[str, str, str, str]:
             if not use_llm:
@@ -409,6 +426,9 @@ class MultiAgentResearchService(
 
         if risk_block:
             parsed_verdict.update(verdict="红灯风险回避", stance="avoid", confidence=None)
+        if pulse and pulse.status not in ("disabled", "closed"):
+            note = "量化模式仅展示参考。" if chief_mode in ("quant", "quant_fallback") else ""
+            chief_text = f"> **盘中大盘修正** {pulse.agent_context()}{note}\n\n{chief_text}"
         anchors = dossier.get("data_anchors") or {}
         if anchors:
             lines = [
@@ -478,6 +498,7 @@ class MultiAgentResearchService(
                 "confidence": confidence,
                 "price_basis": dossier.get("price_basis", "unknown"),
                 "data_anchors": dossier.get("data_anchors") or {},
+                "debate_context": dossier.get("debate_context"),
             }
             md_to_store = report_md if len(report_md) <= 6000 else f"{report_md[:5900]}\n\n> {DISCLAIMER}"
             async with self._db.session() as sess:
@@ -567,31 +588,25 @@ class MultiAgentResearchService(
         if self._db is None or self._lake is None:
             return {"checked": 0, "updated": 0}
 
+        completed = trading_calendar.latest_completed_trading_day()
         async with self._db.read_session() as sess:
-            stmt = select(AiResearchReport).order_by(desc(AiResearchReport.id)).limit(
-                max(1, min(int(limit), 500))
-            )
+            stmt = select(AiResearchReport)
             if not force_recalculate:
-                stmt = (
-                    select(AiResearchReport)
-                    .where(
-                        or_(
-                            AiResearchReport.ret_t3.is_(None),
-                            AiResearchReport.ret_t5.is_(None),
-                            AiResearchReport.ret_t10.is_(None),
-                        )
-                    )
-                    .order_by(desc(AiResearchReport.id))
-                    .limit(max(1, min(int(limit), 500)))
-                )
+                # 未到期的新报告不能占满批次。周末归档以此前交易日为基准，优先补齐学习所需的 T+5。
+                due = {
+                    n: (getattr(AiResearchReport, f"ret_t{n}").is_(None)
+                        & (AiResearchReport.trade_date < trading_calendar.add_trading_days(completed, 1 - n).isoformat()))
+                    for n in (3, 5, 10)
+                }
+                stmt = stmt.where(or_(*due.values())).order_by(case((due[5], 0), else_=1))
+            stmt = stmt.order_by(desc(AiResearchReport.id)).limit(max(1, min(int(limit), 500)))
             pending = (await sess.execute(stmt)).scalars().all()
         if not pending:
             return {"checked": 0, "updated": 0}
 
-        completed = trading_calendar.latest_completed_trading_day()
+
         reference: dict[int, tuple[str, str, dict[int, str]]] = {}
         session_keys: list[tuple[str, str]] = []
-        legacy: list[tuple[AiResearchReport, str]] = []
         for row in pending:
             try:
                 dossier = json.loads(row.dossier_json or "{}")
@@ -603,8 +618,8 @@ class MultiAgentResearchService(
                 continue
             anchor_td = anchor_day.isoformat()
             if not basis:
-                legacy.append((row, anchor_td))
-                continue
+                # 旧报告按锚定日收盘价计算，也必须精确命中目标交易日。
+                basis = "qfq_close"
             if basis not in ("raw_quote", "qfq_close"):
                 continue  # a quote without a verified exchange date cannot anchor a return
             all_h_dates = self._compute_horizon_dates(anchor_day, completed)
@@ -625,30 +640,19 @@ class MultiAgentResearchService(
                 continue
             basis, anchor_td, dates = reference[row.id]
             base_bar = exact.get((row.symbol, anchor_td))
-            if base_bar is None or not base_bar[3] or base_bar[3] <= 0:
+            if base_bar is None:
                 continue
-            reference_price = (row.base_price if basis == "raw_quote" else base_bar[2]) * base_bar[3]
-            if reference_price <= 0:
-                continue
+            price = row.base_price if basis == "raw_quote" else base_bar[2]
             row_patch: dict[str, float] = {}
             for horizon, target in dates.items():
                 bar = exact.get((row.symbol, target))
-                if bar and bar[3] and bar[3] > 0:
-                    val = round((bar[2] * bar[3] / reference_price - 1.0) * 100.0, 2)
-                    if force_recalculate or getattr(row, f"ret_t{horizon}") is None:
-                        if getattr(row, f"ret_t{horizon}") != val:
-                            row_patch[f"ret_t{horizon}"] = val
+                if bar:
+                    val = adjusted_return_pct(price, base_bar[3], bar[2], bar[3])
+                    if val is not None and getattr(row, f"ret_t{horizon}") != val:
+                        row_patch[f"ret_t{horizon}"] = val
             if row_patch:
                 patches[row.id] = row_patch
 
-        series_map: dict[str, list[tuple[str, float]]] = {}
-        if legacy:
-            symbols = sorted({r.symbol for r, _ in legacy})
-            earliest = min(anchor_td for _, anchor_td in legacy)
-            series_map = await self._lake.run_async(
-                self._lake.get_qfq_closes_from_date, symbols, earliest
-            )
-        _backfill_legacy_returns(completed, force_recalculate, legacy, patches, series_map)
 
         updated = 0
         if patches:
@@ -669,31 +673,3 @@ class MultiAgentResearchService(
                     updated += 1
 
         return {"checked": len(pending), "updated": updated}
-
-
-def _backfill_legacy_returns(
-    completed,
-    force_recalculate: bool,
-    legacy: list[tuple[AiResearchReport, str]],
-    patches: dict[int, dict[str, float]],
-    series_map: dict[str, list[tuple[str, float]]],
-) -> None:
-    for r, anchor_td in legacy:
-        series = series_map.get(r.symbol)
-        if not series:
-            continue
-        # 优先使用锚定交易日的前复权收盘作为基价（解决周末归档无 K 线与分红除息跨期错算）
-        same_day_px = next((px for d, px in series if d == anchor_td), None)
-        ref_px = same_day_px if (same_day_px and same_day_px > 0) else 0.0
-        if ref_px <= 0:
-            continue
-        after_closes = [px for d, px in series if anchor_td < d <= completed.isoformat()]
-        row_patch = patches.get(r.id, {})
-        for horizon, idx in ((3, 2), (5, 4), (10, 9)):
-            if len(after_closes) > idx:
-                val = round((after_closes[idx] / ref_px - 1.0) * 100.0, 2)
-                cur_v = getattr(r, f"ret_t{horizon}")
-                if (force_recalculate and cur_v != val) or cur_v is None:
-                    row_patch[f"ret_t{horizon}"] = val
-        if row_patch:
-            patches[r.id] = row_patch

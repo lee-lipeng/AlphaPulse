@@ -1,13 +1,13 @@
 """多策略选股工厂、扩展因子库与 A 股 T+1 真实摩擦回测引擎（OPT-16 & OPT-17）。
 
 核心升级（v2.1）：
-1. OPT-16 因子库扩容至 22 项核心高胜率因子：
+1. OPT-16 可视化因子与多条件选股：
    - 新增横截面欧奈尔 RPS(20/60)、换手率、总市值、动态市盈率 PE-TTM、市净率 PB、口袋支点(Pocket Pivot)、筹码90%集中度、获利盘比例；
    - 新增标准选股前置过滤开关（剔除 ST/*ST、剔除北交所、剔除低流动性股、剔除红灯排雷股），全数据湖扫描放开至 5500+ 容量。
 2. OPT-17 A 股真实交易规则回测验证：
    - 采用 T+1 开盘价入场（自动识别并剔除 T+1 一字涨停无法买入信号）；
    - 严格执行 T+1 锁定期，出场日若一字跌停封死无法卖出则顺延至首个开板日收盘成交；
-   - 扣除真实交易摩擦（股票卖出印花税 0.05% + 双向佣金 0.04% + 滑点 0.10% = 0.19%；ETF 自动豁免印花税）；
+   - 按运行配置估算佣金、滑点、卖出印花税（ETF 免印花税）；
    - 输出扣费净收益、毛收益、相对沪深300超额 Alpha、盈亏比及大盘行情环境三切片表现。
 """
 from __future__ import annotations
@@ -41,8 +41,7 @@ from app.providers.router import DataRouter
 from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
-from app.storage.listings import ListingFact, current_episode
-from app.storage.models import CustomStrategy
+from app.storage.models import CustomStrategy, DynamicWatchlistGroup
 from app.strategies.base import BaseStrategy
 
 if TYPE_CHECKING:
@@ -51,6 +50,14 @@ if TYPE_CHECKING:
 from .screener_common import BUILTIN_STRATEGIES as BUILTIN_STRATEGIES
 from .screener_common import DSL_FIELD_CATALOG as DSL_FIELD_CATALOG
 from .screener_common import MULTIFACTOR_PRESETS as MULTIFACTOR_PRESETS
+from .screener_common import selection_order
+from .screener_factors import (
+    FLOW_FIELDS,
+    HISTORY_FIELDS,
+    MARKET_FIELDS,
+    market_factors,
+    requested_fields,
+)
 from .screener_scoring import ScreenerEngineScoringMixin
 from .screener_validation import ScreenerEngineValidationMixin
 
@@ -192,6 +199,16 @@ class ScreenerEngine(
             },
         }
 
+    @staticmethod
+    async def _clear_subscriptions(sess, strategy_id: str) -> None:
+        from app.engines.dynamic_watchlist import clear_group_matches
+
+        groups = await sess.scalars(
+            select(DynamicWatchlistGroup).where(DynamicWatchlistGroup.strategy_id == strategy_id)
+        )
+        for group in groups:
+            clear_group_matches(group)
+
     async def save_custom_strategy(self, payload: dict[str, Any]) -> dict[str, Any]:
         raw_sid = str(payload.get("strategy_id") or "").strip()
         if raw_sid.startswith("builtin_"):
@@ -241,6 +258,10 @@ class ScreenerEngine(
                 sess.add(row)
             else:
                 is_update = True
+                if json.loads(row.dsl_json) != dsl:
+                    # 旧快照属于旧规则。仅改名称等元数据时才允许沿用。
+                    row.backtest_summary_json = ""
+                    await self._clear_subscriptions(sess, sid)
                 row.name = name
                 row.category = category
                 row.description = description
@@ -281,6 +302,8 @@ class ScreenerEngine(
             res = await sess.execute(
                 delete(CustomStrategy).where(CustomStrategy.strategy_id == strategy_id)
             )
+            if res.rowcount:
+                await self._clear_subscriptions(sess, strategy_id)
             return (res.rowcount or 0) > 0
 
     async def run_screen(
@@ -313,7 +336,6 @@ class ScreenerEngine(
         strategy_desc = ""
 
         if custom_dsl is not None:
-            self._validate_dsl(custom_dsl)
             dsl = custom_dsl
         elif strategy_id:
             builtin = next(
@@ -345,9 +367,11 @@ class ScreenerEngine(
 
         if dsl is None and plugin_strategy is None:
             raise ValueError(f"未找到指定策略: {strategy_id}")
+        if dsl is not None:
+            self._validate_dsl(dsl)
 
         universe = await self._resolve_universe(
-            universe_scope, exclude_st=exclude_st, exclude_bse=exclude_bse
+            universe_scope, exclude_st=exclude_st and not run_backtest, exclude_bse=exclude_bse
         )
         syms = [s for s, _, _ in universe]
         if not syms:
@@ -365,63 +389,29 @@ class ScreenerEngine(
                 "validation": None,
             }
 
-        # 大池通过一次 DuckDB 列式查询加载日线，并复用全市场快照。
-        if len(syms) > 80:
-            async def _fetch_fast_quotes() -> tuple[list[Any], str]:
-                if self._universe is not None:
-                    snaps, src = await self._universe.get_market_snapshot()
-                    if snaps:
-                        return snaps, src
-                return [], "local_duckdb"
-
-            (quotes, source), batch_bars, bench_df = await asyncio.gather(
-                _fetch_fast_quotes(),
-                asyncio.to_thread(self._lake.get_daily_bars_batch, syms, 220),
-                self._load_benchmark_bars(),
-            )
-            qmap = {q.symbol: q for q in quotes}
-            empty = pl.DataFrame()
-            dfs = [batch_bars.get(s, empty) for s in syms]
-        else:
-            sem = asyncio.Semaphore(16)
-
-            async def _guarded_bars(sym: str) -> pl.DataFrame:
-                async with sem:
-                    return await self._load_bars(sym, sync_if_missing=True)
-
-            quotes_tuple, dfs, bench_df = await asyncio.gather(
-                self._router.fetch_spot_quotes(syms),
-                asyncio.gather(*[_guarded_bars(s) for s in syms]),
-                self._load_benchmark_bars(),
-            )
-            quotes, source = quotes_tuple
-            qmap = {q.symbol: q for q in quotes}
-
-        raw_snaps = await self._scan_current_rows(universe, dfs, qmap, exclude_st)
-
-        # V4 批量注入相对沪深300的 20 日超额收益（RS）与本地 5 日主力净流入
-        bench_ret_20d = 0.0
-        if not bench_df.is_empty() and len(bench_df) >= 21:
-            b_closes = bench_df["close"].to_list()
-            if b_closes[-21] and float(b_closes[-21]) > 0:
-                bench_ret_20d = (float(b_closes[-1]) / float(b_closes[-21]) - 1.0) * 100.0
-        cap_map = await asyncio.to_thread(
-            self._lake.get_latest_capital_flows_batch,
-            [x[0] for x in raw_snaps],
-            5,
+        raw_snaps, dfs, bench_df, source = await self._scan_current_rows(
+            universe, exclude_st, requested_fields(dsl)
         )
+
         matched_rows = await asyncio.to_thread(
-            self._match_rows, raw_snaps, bench_ret_20d, cap_map, dsl, plugin_strategy
+            self._match_rows, raw_snaps, dsl, plugin_strategy
         )
 
         validation = None
         if run_backtest:
+            # 先在历史行情中抽样，不能用今天的 ST、股价或实时快照剔除过去可选的证券。
+            bundles = [
+                (sym, name, theme, df)
+                for (sym, name, theme), df in zip(universe, dfs, strict=True)
+                if len(df) >= 61
+            ]
             validation = await asyncio.to_thread(
-                self._validate_sampled_bundles, raw_snaps, dsl, plugin_strategy, bench_df
+                self._validate_sampled_bundles, bundles, dsl, plugin_strategy, bench_df, exclude_st
             )
 
         return {
-            "as_of": trading_calendar.effective_data_trading_day().isoformat(),
+            "as_of": (raw_snaps[0][-1].get("signal_date") if raw_snaps else None)
+            or trading_calendar.effective_data_trading_day().isoformat(),
             "source": source,
             "universe_scope": universe_scope,
             "strategy_id": strategy_id or "adhoc_dsl",
@@ -440,42 +430,80 @@ class ScreenerEngine(
         dfs: list[pl.DataFrame],
         qmap: dict[str, Any],
         exclude_st: bool,
-        periods: dict[str, list[ListingFact]] | None = None,
+        fields: set[str] | None = None,
+        bench_df: pl.DataFrame | None = None,
     ) -> list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]]:
-        day = trading_calendar.today_cn()
+        market = (
+            market_factors(bench_df)
+            if bench_df is not None and (fields is None or fields & MARKET_FIELDS or "rs_excess_20d" in fields)
+            else {}
+        )
+        # 昨日涨停、首板和连板需要按当时的 ST 状态回溯，不能把今日证券简称套到全段。
+        load_history = getattr(getattr(self, "_lake", None), "get_valuations_history_batch", None)
+        history = (
+            load_history([s for s, _, _ in universe])
+            if load_history and (exclude_st or fields is None or fields & HISTORY_FIELDS)
+            else {}
+        )
+        load_flows = getattr(getattr(self, "_lake", None), "get_capital_flows_history_batch", None)
+        active_dfs = [self._traded_bars(df) for df in dfs]
+        flows = {}
+        if load_flows and (fields is None or fields & FLOW_FIELDS):
+            since = min(
+                (str(df["trade_date"][-5])[:10] for df in active_dfs if len(df) >= 25 and "trade_date" in df.columns),
+                default=None,
+            )
+            if since:
+                flows = load_flows([s for s, _, _ in universe], start_date=since)
         raw_snaps: list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]] = []
-        for (sym, name, theme), df in zip(universe, dfs, strict=False):
-            df = current_episode(df, (periods or {}).get(sym, ()), day)
+        for (sym, name, theme), original, df in zip(universe, dfs, active_dfs, strict=False):
             if df.is_empty() or len(df) < 25:
                 continue
             spot = qmap.get(sym)
+            stamp = self._quote_time(spot)
+            if stamp and "trade_date" in original.columns and stamp.date().isoformat() < str(original["trade_date"][-1])[:10]:
+                spot = None
             if exclude_st and ("ST" in name.upper() or (spot and "ST" in spot.name.upper())):
                 continue
+            if not self._has_trade(spot):
+                if "trade_date" in original.columns and original["trade_date"][-1] != df["trade_date"][-1]:
+                    # 最新已知日没有成交，不能把停牌前一日旧信号作为当日命中。
+                    continue
+                spot = None
             # 过滤面值退市红灯股（股价 < 1.5 元）
             cur_px = spot.price if (spot and spot.price > 0) else float(df["close"][-1])
             if cur_px < 1.5 and normalize_symbol(sym).board != MarketBoard.ETF:
                 continue
-            snap = self._extract_factor_snapshot(sym, name, theme, df, spot)
+            snap = self._extract_factor_snapshot(
+                sym, name, theme, df, spot, fields=fields, market=market,
+                valuation_history=history.get(sym, ()), flow_history=flows.get(sym, ()),
+            )
+            if exclude_st and history.get(sym):
+                latest = next((v for d, v in reversed(history[sym]) if d <= snap["signal_date"]), None)
+                if latest and latest.get("is_st"):
+                    continue
             raw_snaps.append((sym, name, theme, df, snap))
 
-        self._assign_cross_sectional_rps([x[4] for x in raw_snaps])
-        return raw_snaps
+        # 日期基准在 ST、低价和预热过滤前确定。即使自选池全部停牌，也不能把旧日当成今天。
+        observed = max(
+            (str(df["trade_date"][-1])[:10] for df in dfs if len(df) and "trade_date" in df.columns),
+            default="",
+        )
+        if bench_df is not None and not bench_df.is_empty():
+            observed = max(observed, str(bench_df["trade_date"][-1])[:10])
+        latest = self._latest_quote_time(qmap)
+        if latest is not None:
+            observed = max(observed, latest.date().isoformat())
+        current = self._assign_cross_sectional_rps([x[4] for x in raw_snaps], observed)
+        # 过期快照也不能通过不含 RPS 的其他条件或多因子缺项重加权入选。
+        return [row for row in raw_snaps if row[-1]["signal_date"] == current]
 
     def _match_rows(
         self,
         raw_snaps: list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]],
-        bench_ret_20d: float,
-        cap_map: dict[str, dict[str, Any]],
         dsl: dict[str, Any] | None,
         plugin_strategy: BaseStrategy | None,
     ) -> list[dict[str, Any]]:
-        for sym, _, _, _, snap in raw_snaps:
-            snap["rs_excess_20d"] = round(float(snap.get("ret_20d") or 0.0) - bench_ret_20d, 2)
-            cf = cap_map.get(sym)
-            if cf:
-                snap["main_net_5d_wan"] = cf["main_net_5d_wan"]
-                snap["main_net_ratio"] = cf["main_net_ratio"]
-
         matched_rows: list[dict[str, Any]] = []
 
         for sym, _, theme, _, snap in raw_snaps:
@@ -510,20 +538,21 @@ class ScreenerEngine(
                     }
                 )
 
-        matched_rows.sort(key=lambda x: (x["score"], x["rps20"], x["ret_20d"]), reverse=True)
+        matched_rows.sort(key=selection_order)
         return matched_rows
 
     def _validate_sampled_bundles(
         self,
-        raw_snaps: list[tuple[str, str, str, pl.DataFrame, dict[str, Any]]],
+        bundles: list[tuple[str, str, str, pl.DataFrame]],
         dsl: dict[str, Any] | None,
         plugin_strategy: BaseStrategy | None,
         bench_df: pl.DataFrame,
+        exclude_st: bool = True,
     ) -> dict[str, Any]:
-        sampled_bundles = self.select_stratified_bundles(
-            [(sym, name, theme, df) for sym, name, theme, df, _ in raw_snaps], target_size=640
+        sampled_bundles = self.select_stratified_bundles(bundles, target_size=640)
+        return self._run_realistic_t1_validation(
+            sampled_bundles, dsl, plugin_strategy, bench_df, exclude_st=exclude_st
         )
-        return self._run_realistic_t1_validation(sampled_bundles, dsl, plugin_strategy, bench_df)
 
     # =========================================================================
     # P1-3：多因子复合打分选股（Rank 百分位 / 去极值 Z-Score + 申万行业中性化）
@@ -547,6 +576,8 @@ class ScreenerEngine(
             direction = str(f.get("direction") or "desc").strip().lower()
             if field not in allowed_fields:
                 raise ValueError(f"不支持的多因子字段: {field}")
+            if not math.isfinite(weight):
+                raise ValueError(f"因子 {field} 的权重必须是有限数值")
             if weight <= 0:
                 continue
             if direction not in ("asc", "desc"):
@@ -661,7 +692,7 @@ class ScreenerEngine(
             comp_score = round(weighted_sum / covered_w, 1)
             contribs.sort(key=lambda c: c["std_score"] * c["weight_pct"], reverse=True)
             reasons = [
-                f"{c['label'].split(' ')[0]}={c['raw_value']}({c['std_score']:.0f}分)"
+                f"{c['label'].split(' (')[0]}={c['raw_value']:.5g}({c['std_score']:.0f}分)"
                 for c in contribs[:3]
             ]
             ranked_out.append(
@@ -689,7 +720,7 @@ class ScreenerEngine(
                 }
             )
 
-        ranked_out.sort(key=lambda x: (x["score"], x["rps20"], x["ret_20d"]), reverse=True)
+        ranked_out.sort(key=selection_order)
         return ranked_out[: max(1, min(int(top_n), 120))]
 
     async def run_multifactor_score(

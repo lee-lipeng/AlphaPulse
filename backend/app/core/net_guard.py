@@ -61,6 +61,14 @@ def validate_outbound_url(
     return cleaned
 
 
+def check_ui_key(ui_key: str | None, external_key: str | None, value: str | None) -> bool:
+    """交互密钥必须独立设置，不能复用公开查询的凭据。"""
+    expected = (ui_key or "").strip()
+    return bool(expected) and expected != (external_key or "").strip() and hmac.compare_digest(
+        expected.encode(), (value or "").encode()
+    )
+
+
 def check_external_api_key(
     expected_key: str | None,
     authorization: str | None = None,

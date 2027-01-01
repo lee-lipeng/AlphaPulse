@@ -5,6 +5,7 @@ import { api } from "../../lib/api";
 import { buildChartTooltip, getDynamicChartPalette } from "../../lib/chartTheme";
 import { toast } from "../../stores/toast";
 import type {
+  BacktestExitRule as ExitRule,
   BacktestHeatmapResponse,
   BacktestWalkForwardResponse,
   PortfolioEquityPoint,
@@ -14,7 +15,6 @@ import type {
   StrategyDsl,
 } from "../../types/market";
 
-type ExitRule = "none" | "close_below_ma20" | "close_below_ma10" | "rsi_overbought_80";
 type LabTab = "single" | "heatmap" | "walk_forward" | "factor_ic";
 
 interface FactorIcItem {
@@ -284,22 +284,25 @@ export function useStrategyBacktestPanelState({
   }, [strategySignature, strategyId, strategyLabel]);
 
   const mutation = useMutation({
-    mutationFn: (override?: { stopLoss?: number; holdDays?: number }) =>
+    onMutate: () => strategySignature,
+    mutationFn: (override?: { stopLoss?: number; holdDays?: number; fixed?: boolean }) =>
       api.runStrategyBacktest({
         strategy_id: strategyId === "adhoc_dsl" ? null : strategyId || null,
         custom_dsl: customDsl || null,
         custom_name: strategyLabel || null,
         days: Number(days) || 180,
-        max_positions: Number(maxPositions) || 5,
-        stop_loss_pct: override?.stopLoss ?? (Number(stopLossPct) || -6),
-        trailing_trigger_pct: Number(trailingTriggerPct) || 8,
-        trailing_drawdown_pct: Number(trailingDrawdownPct) || 5,
+        max_positions: override?.fixed ? 10 : Number(maxPositions) || 5,
+        stop_loss_pct: override?.fixed ? undefined : override?.stopLoss ?? (Number(stopLossPct) || -6),
+        trailing_trigger_pct: override?.fixed ? undefined : Number(trailingTriggerPct) || 8,
+        trailing_drawdown_pct: override?.fixed ? undefined : Number(trailingDrawdownPct) || 5,
         max_hold_days: override?.holdDays ?? (Number(maxHoldDays) || 10),
-        use_market_gate: useMarketGate,
-        use_macro_vix_gate: useMacroVixGate,
-        exit_indicator_rule: exitRule,
+        fixed_horizon_only: override?.fixed ?? false,
+        use_market_gate: override?.fixed ? false : useMarketGate,
+        use_macro_vix_gate: override?.fixed ? false : useMacroVixGate,
+        exit_indicator_rule: override?.fixed ? "none" : exitRule,
       }),
-    onSuccess: (res) => {
+    onSuccess: (res, _options, submitted) => {
+      if (submitted !== prevTargetRef.current.sig) return;
       setResult(res);
       if (res.status !== "ok") toast.info(res.message || "样本不足");
       else toast.ok(`组合回测完成：${res.strategy_name}`);
@@ -308,6 +311,7 @@ export function useStrategyBacktestPanelState({
   });
 
   const heatmapMutation = useMutation({
+    onMutate: () => strategySignature,
     mutationFn: () =>
       api.runBacktestHeatmap({
         strategy_id: strategyId === "adhoc_dsl" ? null : strategyId || null,
@@ -318,9 +322,11 @@ export function useStrategyBacktestPanelState({
         trailing_trigger_pct: Number(trailingTriggerPct) || 8,
         trailing_drawdown_pct: Number(trailingDrawdownPct) || 5,
         use_market_gate: useMarketGate,
+        use_macro_vix_gate: useMacroVixGate,
         exit_indicator_rule: exitRule,
       }),
-    onSuccess: (res) => {
+    onSuccess: (res, _options, submitted) => {
+      if (submitted !== prevTargetRef.current.sig) return;
       setHeatmapRes(res);
       if (res.status !== "ok") toast.info(res.message || "样本不足");
       else toast.ok("二维参数敏感性热力图扫描完成");
@@ -329,6 +335,7 @@ export function useStrategyBacktestPanelState({
   });
 
   const wfMutation = useMutation({
+    onMutate: () => strategySignature,
     mutationFn: () =>
       api.runBacktestWalkForward({
         strategy_id: strategyId === "adhoc_dsl" ? null : strategyId || null,
@@ -340,9 +347,11 @@ export function useStrategyBacktestPanelState({
         trailing_trigger_pct: Number(trailingTriggerPct) || 8,
         trailing_drawdown_pct: Number(trailingDrawdownPct) || 5,
         use_market_gate: useMarketGate,
+        use_macro_vix_gate: useMacroVixGate,
         exit_indicator_rule: exitRule,
       }),
-    onSuccess: (res) => {
+    onSuccess: (res, _options, submitted) => {
+      if (submitted !== prevTargetRef.current.sig) return;
       setWfRes(res);
       if (res.status !== "ok") toast.info(res.message || "样本不足");
       else toast.ok("Walk-Forward 样本外滚动检验完成");

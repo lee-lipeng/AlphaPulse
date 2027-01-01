@@ -27,7 +27,7 @@ from app.storage.lake import MarketDataLake
 
 
 class _StubRouter:
-    async def fetch_spot_quotes(self, symbols: list[str]) -> tuple[list[QuoteSnapshot], str]:
+    async def fetch_spot_quotes(self, symbols: list[str], *, require_orderbook=False) -> tuple[list[QuoteSnapshot], str]:
         return [
             QuoteSnapshot(
                 symbol=s,
@@ -157,14 +157,14 @@ async def test_nl_to_dsl_compiler_and_multi_agent_dag(tmp_path: Path) -> None:
 
         list_resp = await mcp_srv.handle_jsonrpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-        assert {"get_spot_quote", "analyze_left_right", "run_strategy_screener"}.issubset(tool_names)
+        assert {"market_batch_quotes", "market_search_securities", "macro_catalog"} <= tool_names
 
         call_resp = await mcp_srv.handle_jsonrpc(
             {
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "get_spot_quote", "arguments": {"symbols": ["688981.SH"]}},
+                "params": {"name": "market_batch_quotes", "arguments": {"symbols": "688981.SH"}},
             }
         )
         assert call_resp["result"]["isError"] is False

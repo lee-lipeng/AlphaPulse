@@ -25,6 +25,7 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
     setInspectorOpen, inspectorTab, setInspectorTab,
   } = controls;
   const [replayOpen, setReplayOpen] = useState(false);
+  const [turnoverSymbol, setTurnoverSymbol] = useState("");
   const [redlineOpen, setRedlineOpen] = useState(false);
   const [themeModalConcept, setThemeModalConcept] = useState("");
   const [adoptingPlan, setAdoptingPlan] = useState(false);
@@ -589,6 +590,7 @@ export function useTechnicalWorkspaceState({ symbol, controls }: {
     setSubChart, subChart2, setSubChart2, showChipFlame, setShowChipFlame, splitView, setSplitView,
     secondaryPeriod, setSecondaryPeriod, tapeTab, setTapeTab, inspectorOpen, setInspectorOpen,
     inspectorTab, setInspectorTab, replayOpen, setReplayOpen, redlineOpen, setRedlineOpen,
+    turnoverSymbol, setTurnoverSymbol,
     themeModalConcept, setThemeModalConcept, adoptingPlan, quickStopEdit, setQuickStopEdit,
     quickTargetEdit, setQuickTargetEdit, savingHoldingLevels, capitalEditedRef, sizerEditedRef,
     alertAbove, setAlertAbove, alertBelow, setAlertBelow, sizerCapital, setSizerCapital,

@@ -300,6 +300,7 @@ export interface McpToolCatalogItem {
   read_only?: boolean;
   access_level?: string;
   builtin?: boolean;
+  mcp_exposed: boolean;
   runtime?: McpToolRuntimeMetric | null;
   inputSchema: Record<string, unknown>;
 }
@@ -377,12 +378,13 @@ export interface McpStatusResponse {
   supported_protocol_versions?: string[];
   rpc_endpoint: string;
   tools_rest_endpoint?: string;
-  openai_schema_endpoint?: string;
   auth_required?: boolean;
   data_sources_summary?: McpDataSourcesSummary;
   tool_runtime?: McpGatewayRuntimeSummary;
   fuyao_mcp?: McpFuyaoLocalStatus;
   tools: McpToolCatalogItem[];
+  extension_access: boolean;
+  extension_tools: McpToolCatalogItem[];
   resources?: McpResourceItem[];
   resource_templates?: McpResourceTemplateItem[];
   prompts?: McpPromptItem[];

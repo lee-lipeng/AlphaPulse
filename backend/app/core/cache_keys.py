@@ -25,6 +25,11 @@ class CacheKeys:
     SENTIMENT_LADDER_WITH_ST = "short_term:sentiment_ladder:with_st"
     FOUR_POOLS_AK = "short_term:ak_four_pools"
 
+    @classmethod
+    def four_pools(cls, trade_date: str, session: str) -> str:
+        """四池数据不能跨交易日，也不能将盘前和午间的长缓存带入连续竞价。"""
+        return f"{cls.FOUR_POOLS_AK}:{trade_date}:{session}"
+
     # --- 盘中策略与板块联动 ---
     INTRADAY_OVERVIEW_PREFIX = "intraday:overview:"
     REPLAY_PREFIX = "replay:"
@@ -79,6 +84,7 @@ class CacheKeys:
         total = 0
         for p in (
             cls.INTRADAY_OVERVIEW_PREFIX,
+            "intraday:gate:last",
             cls.REPLAY_PREFIX,
             cls.FUSION_PREFIX,
             cls.ADVISOR_PREFIX,

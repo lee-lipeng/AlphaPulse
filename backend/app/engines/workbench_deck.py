@@ -103,18 +103,15 @@ async def build_command_deck(container: AppContainer) -> dict[str, Any]:
     cache_key = f"workbench:command_deck:{trading_calendar.effective_data_trading_day()}:{session.value}"
     ttl = 12.0 if is_live else 180.0
 
-    def _has_valid_breadth(res: dict[str, Any]) -> bool:
-        br = res.get("breadth") or {}
-        return br.get("max_board") is not None and br.get("up_count") is not None and (
-            (br.get("up_count") or 0) + (br.get("down_count") or 0)
-        ) > 0
+    def _has_sentiment(res: dict[str, Any]) -> bool:
+        return (res.get("sentiment") or {}).get("max_board") is not None
 
     return await container.cache.get_or_swr(
         cache_key,
         lambda: _build_command_deck_core(container, session),
         ttl_seconds=ttl,
         stale_ttl_seconds=1800.0,
-        validator=_has_valid_breadth,
+        validator=_has_sentiment,
     )
 
 
@@ -128,15 +125,6 @@ async def _build_command_deck_core(
             return await asyncio.wait_for(query_core_indices(container), timeout=3.5)
         except Exception:  # noqa: BLE001
             return {"items": [], "source": "unavailable"}
-
-    async def _safe_breadth() -> dict[str, Any]:
-        try:
-            return await asyncio.wait_for(
-                container.universe_engine.get_market_breadth_distribution(exclude_st=True),
-                timeout=6.0,
-            )
-        except Exception:  # noqa: BLE001
-            return {}
 
     async def _safe_intraday() -> dict[str, Any]:
         try:
@@ -175,9 +163,8 @@ async def _build_command_deck_core(
         except Exception:  # noqa: BLE001
             return {}
 
-    indices_res, breadth_res, intraday_res, pf_res, watch_alerts, fusion_res, sent_temp = await asyncio.gather(
+    indices_res, intraday_res, pf_res, watch_alerts, fusion_res, sent_temp = await asyncio.gather(
         _safe_indices(),
-        _safe_breadth(),
         _safe_intraday(),
         _safe_portfolio(),
         _safe_watchlist_alerts(container),
@@ -248,18 +235,9 @@ async def _build_command_deck_core(
         "gate": intraday_res.get("gate"),
         "tilt_alert": intraday_res.get("tilt_alert"),
         "indices": (indices_res.get("items") or [])[:4],
-        "breadth": {
-            "up_count": breadth_res.get("up_count"),
-            "down_count": breadth_res.get("down_count"),
-            "flat_count": breadth_res.get("flat_count"),
-            "median_pct_chg": breadth_res.get("median_pct_chg"),
-            "total_amount_yi": breadth_res.get("total_amount_yi"),
-            "limit_up_count": sent_temp.get("limit_up_count")
-            if sent_temp.get("limit_up_count") is not None
-            else breadth_res.get("limit_up_count"),
-            "limit_down_count": sent_temp.get("limit_down_count")
-            if sent_temp.get("limit_down_count") is not None
-            else breadth_res.get("limit_down_count"),
+        # 涨跌分布只由页面的筛选查询提供，驾驶舱不再带一份可能不同步的股票计数。
+        "sentiment": {
+            "exclude_st": True,
             "max_board": sent_temp.get("max_continuous_board")
             if sent_temp.get("max_continuous_board") is not None
             else sent_temp.get("max_board"),

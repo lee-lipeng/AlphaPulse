@@ -1,4 +1,4 @@
-"""V3.0 Sprint 4 实战交易建议与风控决策引擎（ADVICE-01 ~ 04）。
+"""实战交易建议与风控决策引擎（ADVICE-01 ~ 04）。
 
 职责边界：
 - 100% 确定性本地量化规则引擎，绝不伪造数据，绝不接入任何实盘自动下单接口；
@@ -17,6 +17,7 @@ from sqlalchemy import desc, select
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.policy_bindings import typed_policy
 from app.core.policy_models import TradeAdvisorPolicy
+from app.operations.scope import observing
 
 if TYPE_CHECKING:
 
@@ -36,6 +37,7 @@ from app.storage.models import (
     SecurityConcept,
 )
 
+from .intraday_strategy_common import gate_cache_lifetime
 from .trade_advisor_checklist import TradeAdvisorEngineChecklistMixin
 from .trade_advisor_common import _STYLE_BUCKETS as _STYLE_BUCKETS
 from .trade_advisor_common import classify_theme_lifecycle as classify_theme_lifecycle
@@ -208,10 +210,10 @@ class TradeAdvisorEngine(
         )
         if cache_key:
             ttl = 15.0 if trading_calendar.is_market_live(dt) else 60.0
-            await self._cache.set(cache_key, plan, ttl_seconds=ttl)
+            await self._cache.set(cache_key, plan, ttl_seconds=ttl, max_ttl_seconds=gate_cache_lifetime(gate))
 
         # v4.1 静默记录可行动买卖点作战卡至统一决策台账（供盘后走势回放与因果复盘）
-        pm = getattr(self, "_postmortem", None)
+        pm = None if observing.get() else getattr(self, "_postmortem", None)
         if pm is not None and plan.get("verdict_code") in ("core_focus", "aggressive_core", "pullback_only"):
             try:
                 pz = plan.get("pullback_zone") or [None, None]
@@ -228,7 +230,7 @@ class TradeAdvisorEngine(
                     theme=industry,
                     direction="buy",
                     verdict_label=str(plan.get("verdict_label") or ""),
-                    confidence_score=min(95.0, max(52.0, float(plan.get("gate_score") or 55.0) + (12.0 if is_core else 4.0))),
+                    confidence_score=min(95.0, max(52.0, float(plan["gate_score"]) + (12.0 if is_core else 4.0))),
                     ref_price=float(plan.get("current_price") or 0.0),
                     entry_low=float(pz[0]) if pz and pz[0] else None,
                     entry_high=float(pz[1]) if pz and len(pz) > 1 and pz[1] else None,
@@ -594,7 +596,7 @@ class TradeAdvisorEngine(
         results.sort(key=lambda x: (priority_order.get(x["priority"], 9), -abs(x["pnl_pct"])))
 
         # v4.1 静默记录 P0/P1 紧急卖点/止盈预警，用于盘后校验「成功避险 vs 卖飞率」
-        pm = getattr(self, "_postmortem", None)
+        pm = None if observing.get() else getattr(self, "_postmortem", None)
         if pm is not None:
             for item in results:
                 if item.get("priority") not in ("P0", "P1") or not item.get("alerts"):

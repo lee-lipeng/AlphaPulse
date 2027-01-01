@@ -34,6 +34,13 @@ export function OverviewPage() {
     globalMacroStrip, autoSync, breadthQuery, breadthDist, macro, portfolio, ws, refreshAll, handleTriggerEodSync,
     handleSaveCapital, anyFetching,
   } = state;
+  const coverage = autoSync?.coverage;
+  const needsHistory = coverage && coverage.breadth_date < coverage.target_date
+    && coverage.breadth_sample_count < coverage.breadth_required_count;
+  const historyProgress = needsHistory
+    ? `${coverage.breadth_sample_count}/${coverage.breadth_required_count} 只`
+    : "";
+  const syncing = syncingEod || autoSync?.state === "syncing";
 
   return (
     <div className="space-y-4">
@@ -41,11 +48,14 @@ export function OverviewPage() {
         title="行情首页"
         meta={
           <span className="inline-flex flex-wrap items-center gap-2">
-            <span>数据源：{Array.from(new Set(liveIndices.map((q) => q.source).filter(Boolean))).join(" / ") || indicesQuery.data?.source || ws.source || "—"}</span>
+            <span>指数源 {Array.from(new Set(liveIndices.map((q) => q.source).filter(Boolean))).join(" / ") || indicesQuery.data?.source || ws.source || "—"}</span>
             {breadthDist && breadthDist.sample_count > 0 && (
               <>
                 <span className="text-line-strong">·</span>
-                <span className="num">全市场样本 {breadthDist.sample_count} 只</span>
+                <span className="num">
+                  涨跌样本 {breadthDist.sample_count} 只（{breadthDist.st_scope}）
+                </span>
+                <span className="num">{breadthDist.source} · {breadthDist.as_of}</span>
               </>
             )}
           </span>
@@ -54,38 +64,56 @@ export function OverviewPage() {
         <button
           type="button"
           onClick={() => void handleTriggerEodSync()}
-          disabled={syncingEod || autoSync?.state === "syncing"}
-          className="inline-flex h-7 items-center gap-1.5 rounded-sm border border-line bg-panel px-2.5 text-xs text-muted transition-colors hover:border-line-hover hover:text-fg-strong disabled:opacity-75"
+          disabled={syncing}
+          className="relative inline-flex h-7 items-center gap-1.5 overflow-hidden rounded-sm border border-line bg-panel px-2.5 text-xs text-muted transition-colors hover:border-line-hover hover:text-fg-strong disabled:opacity-75"
           title={
             autoSync
               ? [
-                  "系统于启动、收盘后及每30分钟自动补齐入库，无需手动操作（点击可立即复检）",
-                  `· 指数日线：${autoSync.coverage.indices_date || "待同步"}`,
+                  "启动、收盘后及每 30 分钟自动复检。点击可立即补齐市场宽度所需的历史日线。",
+                  `· 核心指数齐备日期：${autoSync.coverage.indices_date || "待同步"}`,
+                  ...(autoSync.coverage.missing_indices.length
+                    ? [`· ${autoSync.latest_closed_day} 缺少指数：${autoSync.coverage.missing_indices.join("、")}`]
+                    : []),
                   `· 全市场日线：${autoSync.coverage.daily_bars_full_date || "待同步"} (${autoSync.coverage.daily_bars_target_count} 只)`,
                   `· 市场宽度：${autoSync.coverage.breadth_date || "待同步"}`,
+                  ...(coverage?.breadth_required_count
+                    ? [`· 宽度有效样本：${coverage.breadth_sample_count} 只，至少需 ${coverage.breadth_required_count} 只（每只 ≥ ${coverage.breadth_min_bars} 根日线）`]
+                    : []),
                   `· 情绪周期：${autoSync.coverage.sentiment_date || "待同步"}`,
+                  "以下数据按各自公布时间更新",
                   `· 宽基 ETF：${autoSync.coverage.etf_date || "待同步"}`,
+                  `· 期权多空：${autoSync.coverage.options_date || "待同步"}`,
+                  `· 宏观估值：${autoSync.coverage.macro_date || "待同步"}`,
+                  ...(!syncing && autoSync.last_error ? [`上次同步：${autoSync.last_error}`] : []),
                 ].join("\n")
               : "系统后台自动同步全市场行情数据"
           }
         >
-          {syncingEod || autoSync?.state === "syncing" ? (
+          {syncing ? (
             <>
               <RefreshCw className="h-3 w-3 animate-spin text-accent" />
               <span className="text-fg">
-                自动同步中{autoSync?.current_step ? ` · ${autoSync.current_step}` : "…"}
+                {autoSync?.current_step || "同步中…"}
+                {historyProgress && <span className="num"> · {historyProgress}</span>}
               </span>
             </>
           ) : autoSync?.all_fresh ? (
             <>
               <CheckCircle2 className="h-3 w-3 text-[var(--color-ok)]" />
-              <span className="num">数据已自动同步 · {autoSync.latest_closed_day.slice(5)}</span>
+              <span className="num">核心行情已同步 · {autoSync.latest_closed_day.slice(5)}</span>
             </>
           ) : (
             <>
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-warn)]" />
-              <span>自动补齐待更新</span>
+              <span className="num">{historyProgress ? `宽度样本 ${historyProgress} · 补齐` : "自动补齐待更新"}</span>
             </>
+          )}
+          {needsHistory && (
+            <span
+              aria-hidden="true"
+              className="absolute bottom-0 left-0 h-0.5 bg-accent transition-[width]"
+              style={{ width: `${100 * coverage.breadth_sample_count / coverage.breadth_required_count}%` }}
+            />
           )}
         </button>
         <AutoRefreshControl
@@ -98,7 +126,11 @@ export function OverviewPage() {
 
       {/* v4.0 交易时钟智能驾驶舱主控卡：随盘前/竞价/盘中/尾盘/盘后动态切换核心决策焦点 */}
       <ErrorBoundary resetKey="command-deck">
-        <CommandDeckHero refetchInterval={intervalMs} breadthFallback={breadthDist} breadthLoading={breadthQuery.isFetching} />
+        <CommandDeckHero
+          refetchInterval={intervalMs}
+          breadth={breadthDist}
+          breadthLoading={breadthQuery.isFetching}
+        />
       </ErrorBoundary>
 
       {/* v5.0 首屏减负：将外盘锚 / 全球宏观 / 六层共振 / 周期共振灯 / 跨日深研收束为单行态势摘要条（默认折叠，让 10 大指数与自选首屏直达） */}

@@ -1,6 +1,7 @@
 import {
   Bell,
   Bot,
+  ChevronDown,
   Columns2,
   Compass,
   Layers,
@@ -14,9 +15,10 @@ import {
 } from "lucide-react";
 import { type MainOverlayMode, type SubIndicatorMode } from "../components/charts/CandlestickWorkspace";
 import { Button, FreshnessBadge, NumberInput, Segmented, Select, SplitPrice, StockAvatar, TickCell } from "../components/ui/primitives";
-import { boardLabel, formatAmount, formatPct, formatPrice, formatSigned, trendClass } from "../lib/format";
+import { boardLabel, formatAmount, formatPct, formatQuoteAmount, formatPrice, formatSigned, trendClass } from "../lib/format";
 import { toast } from "../stores/toast";
 import type { KlinePeriod } from "../types/market";
+import { EquityTurnovers } from "./EquityTurnovers";
 import { resolveResonancePeriod, StockHeaderNav } from "./TechnicalPage.shared";
 import type { useTechnicalWorkspaceState } from "./TechnicalPage.state";
 
@@ -28,8 +30,10 @@ export function renderToolbar(state: NonNullable<ReturnType<typeof useTechnicalW
     klineQuery, data, isCurrentData, fundamentals, currentSymbol, canEditAlert, q, liveQuote,
     displayName, watchlistId, watchlistItems, recentSecurities, handleForceSync, handleToggleWatchlist, handleSetPriceAlert,
     risk, priceDigits, pctCls, upLimit, isAtLimitUp, sealAmountYuan, sealToAmountPct, sealToCircPct,
-    resonance, riskSemanticColor,
+    resonance, riskSemanticColor, turnoverSymbol, setTurnoverSymbol,
   } = state;
+  const showTurnovers = turnoverSymbol === currentSymbol;
+  const canInspect = !!q?.turnover_scope || (isCurrentData && ["main", "chinext", "star", "bse"].includes(data?.board ?? ""));
   return (<>
       {/* Fey Atelier 沉浸式精简个股头部（大号弱化小数报价 + 分组下拉收敛主副图，大幅释放 K 线高度） */}
       <section
@@ -125,9 +129,20 @@ export function renderToolbar(state: NonNullable<ReturnType<typeof useTechnicalW
                 >
                   {formatSigned(q.change, priceDigits)} ({formatPct(q.pct_chg)})
                 </span>
-                <span className="num whitespace-nowrap text-xs text-muted">
-                  额 {formatAmount(q.amount)}
-                </span>
+                {canInspect ? (
+                  <button
+                    type="button"
+                    aria-label="查看盘后成交分项"
+                    aria-expanded={showTurnovers}
+                    aria-controls={showTurnovers ? "equity-turnovers" : undefined}
+                    onClick={() => setTurnoverSymbol(showTurnovers ? "" : currentSymbol)}
+                    className="num inline-flex items-center gap-0.5 whitespace-nowrap text-xs text-muted hover:text-accent"
+                    title={q.after_hours ? `盘后定价 ${q.after_hours.amount.toLocaleString("zh-CN")} 元，查看成交分项` : "查看成交分项"}
+                  >
+                    {formatQuoteAmount(q)}
+                    <ChevronDown className={`h-3 w-3 ${showTurnovers ? "rotate-180" : ""}`} />
+                  </button>
+                ) : <span className="num whitespace-nowrap text-xs text-muted">{formatQuoteAmount(q)}</span>}
                 {q.turnover_rate != null && q.turnover_rate > 0 && (
                   <span className="num whitespace-nowrap text-xs text-muted">
                     换 {q.turnover_rate.toFixed(2)}%
@@ -185,6 +200,7 @@ export function renderToolbar(state: NonNullable<ReturnType<typeof useTechnicalW
           </div>
         </div>
 
+        {showTurnovers && canInspect && <EquityTurnovers key={currentSymbol} symbol={currentSymbol} />}
         {/* 标准十维看盘报价条（DATA-COMP-01：今开/最高/最低/均价/涨停/跌停/量比/振幅/总市值/流通市值） */}
         {q && (
           <div className="grid grid-cols-5 gap-x-3 gap-y-1 bg-canvas/35 px-3.5 py-1.5 text-2xs [&>div]:whitespace-nowrap @[880px]/main:grid-cols-10">

@@ -1,27 +1,46 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import statistics
 from collections import Counter
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from typing import Any
 
 import httpx
 from loguru import logger
 from sqlalchemy import delete, select
 
+from app.core.cache_keys import CacheKeys
 from app.core.calendar import CN_TZ, MarketSession, trading_calendar
 from app.core.http import Push2CooldownGuard, push2_cooldown_guard, shared_http_pool
-from app.core.symbol import MarketBoard, calc_limit_prices, normalize_symbol
+from app.core.symbol import MarketBoard, normalize_symbol
 from app.providers.base import QuoteSnapshot
 from app.storage.models import SecurityConcept
 
-from .short_term_pools import limit_state
+from .short_term_pools import PRICE_TOLERANCE, LimitState, limit_state
 from .universe_common import (
     CURATED_CONCEPT_SEEDS,
     HISTOGRAM_BUCKETS,
     is_noise_concept,
 )
+
+_NO_TRADE_NOTE = "无成交表示行情中成交量和成交额均未报正值，仅凭行情无法确认停牌。"
+
+
+@dataclass(slots=True)
+class _BreadthSample:
+    """快照中的股票按 ST、北交所、无成交、无效行情的顺序排除，每只股票只计入一个原因。"""
+
+    is_live: bool
+    active: list[QuoteSnapshot] = field(default_factory=list)
+    snapshot_count: int = 0
+    excluded_st_count: int = 0
+    excluded_bse_count: int = 0
+    no_trade_count: int = 0
+    invalid_quote_count: int = 0
+    st_limit_up_count: int = 0
 
 
 class MarketUniverseEngineBreadthMixin:
@@ -31,45 +50,60 @@ class MarketUniverseEngineBreadthMixin:
         exclude_bse: bool = False,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """计算全市场 11 档涨跌分布、涨跌幅中位数、真实涨跌停家数、黄白线剪刀差与成交集中度（OPT-09 / OPT-10 / DATA-FIX-05）。"""
+        """计算行情快照的 11 档涨跌分布、涨跌幅中位数、涨跌停家数、黄白线剪刀差与成交集中度。"""
         session = trading_calendar.get_session()
         day = trading_calendar.effective_data_trading_day()
         cache_key = f"universe:distribution:{exclude_st}:{exclude_bse}:{day}:{session.value}"
         is_live = trading_calendar.is_market_live()
 
         async def _load_pools() -> dict[str, Any] | None:
-            if exclude_bse:
+            # 9:25 前有效交易日仍是昨天，不能把昨日专题池套在今日试盘上。
+            if exclude_bse or session in (MarketSession.AUCTION_CANCEL, MarketSession.AUCTION_LOCKED):
                 return None
-            cached_ak = await self._cache.get_stale("short_term:ak_four_pools")
+            td_fmt = day.strftime("%Y%m%d")
+            key = CacheKeys.four_pools(td_fmt, session.value)
+            cached_ak = None if force_refresh else await self._cache.get(key)
             if cached_ak is None:
                 get_prov = getattr(self._router, "get_provider", None)
                 em_prov = get_prov("eastmoney") if callable(get_prov) else None
                 if em_prov is not None and hasattr(em_prov, "fetch_four_pools_fast"):
                     try:
-                        td_fmt = trading_calendar.effective_data_trading_day().strftime("%Y%m%d")
                         fast_ak = await asyncio.wait_for(
                             em_prov.fetch_four_pools_fast(td_fmt, {}), timeout=2.2
                         )
                         if fast_ak.get("limit_up") or fast_ak.get("prev_limit_up"):
                             ak_ttl = 30.0 if is_live else 300.0
-                            await self._cache.set(
-                                "short_term:ak_four_pools",
-                                fast_ak,
-                                ttl_seconds=ak_ttl,
-                                stale_ttl_seconds=900.0,
-                            )
+                            await self._cache.set(key, fast_ak, ttl_seconds=ak_ttl)
                             cached_ak = fast_ak
                     except Exception:  # noqa: BLE001
                         cached_ak = None
             return cached_ak
 
+        async def _load_sh_pct() -> float | None:
+            # 指数缺失只影响黄白线比较，不能让整批股票失效或把缺失填成平盘。
+            try:
+                indices, _ = await asyncio.wait_for(self._router.fetch_spot_quotes(["000001.SH"]), timeout=3.5)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("涨跌分布暂缺上证指数 {}", type(exc).__name__)
+                return None
+            now = datetime.now(CN_TZ)
+            for q in indices:
+                if q.symbol != "000001.SH" or not _valid_quote(q):
+                    continue
+                ts = q.exchange_timestamp
+                if ts is None or ts.tzinfo is None or ts.astimezone(CN_TZ).date() != day or ts > now:
+                    continue
+                if is_live and (now - ts).total_seconds() > 90:
+                    continue
+                if trading_calendar.is_post_close_of_day() and not q.has_closing_price_for(day):
+                    continue
+                return round(q.pct_chg, 2)
+            return None
+
         async def _compute() -> dict[str, Any]:
-            (quotes, source), (indices, _), cached_ak = await asyncio.gather(
-                self.get_market_snapshot(force_refresh=force_refresh),
-                self._router.fetch_spot_quotes(["000001.SH"]),
-                _load_pools(),
+            (quotes, source), sh_pct, cached_ak = await asyncio.gather(
+                self.get_market_snapshot(force_refresh=force_refresh), _load_sh_pct(), _load_pools(),
             )
-            sh_pct = next((q.pct_chg for q in indices if q.symbol == "000001.SH"), 0.0)
             return await asyncio.to_thread(
                 self._summarize_distribution, quotes, source, sh_pct, cached_ak, exclude_st, exclude_bse,
             )
@@ -82,51 +116,62 @@ class MarketUniverseEngineBreadthMixin:
 
     @staticmethod
     def _summarize_distribution(
-        quotes: list[QuoteSnapshot], source: str, sh_pct: float, cached_ak: dict[str, Any] | None,
+        quotes: list[QuoteSnapshot], source: str, sh_pct: float | None, cached_ak: dict[str, Any] | None,
         exclude_st: bool, exclude_bse: bool,
     ) -> dict[str, Any]:
         """纯计算移至工作线程，缓存与网络仍在事件循环操作。"""
-        if not quotes:
+        sample = _filter_active_quotes(quotes, exclude_st, exclude_bse)
+        active = sample.active
+        scope = {
+            "st_scope": "剔除 ST" if exclude_st else "含 ST",
+            "snapshot_count": sample.snapshot_count,
+            "exclude_st": exclude_st,
+            "excluded_st_count": sample.excluded_st_count,
+            "exclude_bse": exclude_bse,
+            "excluded_bse_count": sample.excluded_bse_count,
+            "no_trade_note": _NO_TRADE_NOTE,
+            "no_trade_count": sample.no_trade_count,
+            "invalid_quote_count": sample.invalid_quote_count,
+            "sample_count": len(active),
+        }
+        if not active:
+            reason = "筛选后无有效样本" if sample.snapshot_count else "全市场快照暂不可用"
             return {
+                **scope,
                 "data_status": "unavailable",
-                "source": "unavailable",
-                "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
-                "sample_count": 0,
-                "suspended_count": 0,
+                "source": source if sample.snapshot_count else "unavailable",
+                "limit_pool_matched_count": 0,
+                "as_of": "行情时间未核实",
                 "up_count": 0,
                 "flat_count": 0,
                 "down_count": 0,
-                "up_ratio": 0.0,
-                "total_amount_yi": 0.0,
-                "median_pct": 0.0,
-                "median_pct_chg": 0.0,
-                "equal_weight_pct": 0.0,
+                "up_ratio": None,
+                "total_amount_yi": None,
+                "median_pct": None,
+                "median_pct_chg": None,
+                "equal_weight_pct": None,
                 "white_line_pct": sh_pct,
-                "yellow_line_pct": 0.0,
-                "scissors_diff": 0.0,
-                "structure_label": "全市场快照暂不可用",
+                "yellow_line_pct": None,
+                "scissors_diff": None,
+                "structure_label": reason,
                 "yellow_white_scissors": {
-                    "white_line_pct": round(sh_pct, 2),
-                    "yellow_line_pct": 0.0,
-                    "scissors_diff": 0.0,
-                    "structure_label": "全市场快照暂不可用",
+                    "white_line_pct": sh_pct,
+                    "yellow_line_pct": None,
+                    "scissors_diff": None,
+                    "structure_label": reason,
                 },
                 "limit_up_count": 0,
                 "broken_board_count": 0,
                 "limit_down_count": 0,
                 "big_drawdown_count": 0,
-                "top5_pct_turnover_share": 0.0,
+                "top5_pct_turnover_share": None,
                 "crowding_warning": "",
                 "crowding": {
-                    "top5_pct_turnover_share": 0.0,
+                    "top5_pct_turnover_share": None,
                     "crowding_warning": "",
                 },
                 "buckets": [{"label": b, "count": 0} for b in HISTOGRAM_BUCKETS],
             }
-
-        active, is_live, st_lu_cnt, suspended_count = _filter_active_quotes(
-            quotes, exclude_st, exclude_bse
-        )
 
         bucket_counts = {b: 0 for b in HISTOGRAM_BUCKETS}
         up_cnt = 0
@@ -141,6 +186,10 @@ class MarketUniverseEngineBreadthMixin:
         pcts: list[float] = []
         amounts: list[float] = []
 
+        today = trading_calendar.effective_data_trading_day()
+        now = datetime.now(CN_TZ)
+        pools = _pool_evidence(cached_ak)
+        matched = 0
         for q in active:
             pct = float(q.pct_chg)
             pcts.append(pct)
@@ -157,7 +206,11 @@ class MarketUniverseEngineBreadthMixin:
             if intraday_dd >= 10.0:
                 big_drawdown_cnt += 1
 
-            is_lu, is_ld, is_zb = limit_state(q)
+            # 每只股票只按本次报价进入一档。专题池逐证券核对，不能把不同时点的总数拼入分布。
+            state = limit_state(q)
+            if _matches_pool(q, pools.get(q.symbol), state, today, now, sample.is_live):
+                matched += 1
+            is_lu, is_ld, is_zb = state
             if is_ld or pct <= -7.0:
                 nuclear_drop_cnt += 1
             if is_zb and is_ld:
@@ -191,13 +244,15 @@ class MarketUniverseEngineBreadthMixin:
                 bucket_counts["<-7%"] += 1
 
         n_total = len(active)
-        up_ratio = round(up_cnt / n_total * 100.0, 1) if n_total else 0.0
-        median_pct = round(statistics.median(pcts), 2) if pcts else 0.0
-        eq_pct = round(sum(pcts) / n_total, 2) if n_total else 0.0
+        up_ratio = round(up_cnt / n_total * 100.0, 1)
+        median_pct = round(statistics.median(pcts), 2)
+        eq_pct = round(sum(pcts) / n_total, 2)
 
         # 黄白线剪刀差：黄线（全市场等权平均涨幅） - 白线（上证总市值加权涨幅）
-        scissors = round(eq_pct - sh_pct, 2)
-        if scissors >= 0.85:
+        scissors = round(eq_pct - sh_pct, 2) if sh_pct is not None else None
+        if scissors is None:
+            structure_label = "上证指数行情未核实，无法比较黄白线"
+        elif scissors >= 0.85:
             structure_label = "题材中小盘显著占优（黄线大幅跑赢白线）"
         elif scissors <= -0.85:
             structure_label = "权重护盘拉指数、个股分化承压（赚指数不赚钱）"
@@ -209,10 +264,11 @@ class MarketUniverseEngineBreadthMixin:
             structure_label = "大小盘结构均衡震荡"
 
         # OPT-10 成交额前 5% 头部吸金拥挤度计算
-        total_amt = sum(amounts)
-        top5_share = 0.0
+        # 只有成交量的股票可计涨跌，但样本总成交额和集中度无法由不完整的金额求得。
+        total_amt = sum(amounts) if all(amounts) else None
+        top5_share = None
         crowding_warning = ""
-        if total_amt > 0 and n_total >= 20:
+        if total_amt and n_total >= 20:
             sorted_amts = sorted(amounts, reverse=True)
             top_k = max(1, int(n_total * 0.05))
             top5_share = round(sum(sorted_amts[:top_k]) / total_amt * 100.0, 1)
@@ -221,12 +277,6 @@ class MarketUniverseEngineBreadthMixin:
             elif top5_share >= 39.0:
                 crowding_warning = f"前5%大成交股成交占比 {top5_share}%（资金向核心容量票集中）"
 
-        # 对齐连板情绪官方四池（冷启动未缓存时并发 ~80ms 预热一次），确保首页(/)任何时刻冷/热加载均与情绪页(/sentiment)零偏差
-        lu_cnt, ld_cnt, zb_cnt = _reconcile_official_pools(
-            active, cached_ak, exclude_st, exclude_bse, bucket_counts, lu_cnt, ld_cnt, zb_cnt
-        )
-
-        today = trading_calendar.effective_data_trading_day()
         observed_times = [
             ts.astimezone(CN_TZ) for q in active
             if (ts := q.exchange_timestamp) is not None and ts.tzinfo is not None
@@ -234,38 +284,38 @@ class MarketUniverseEngineBreadthMixin:
         oldest_observed = min(observed_times, default=None)
         last_observed = max(observed_times, default=None)
         fresh = (
-            is_live and oldest_observed is not None and len(observed_times) == len(active)
+            sample.is_live and oldest_observed is not None and len(observed_times) == len(active)
+            and last_observed is not None and last_observed <= now
             and oldest_observed.date() == today
-            and 0 <= (datetime.now(CN_TZ) - oldest_observed).total_seconds() <= 90
+            and (now - oldest_observed).total_seconds() <= 90
         )
         payload = {
+            **scope,
             "data_status": "live" if fresh else "cached",
             "source": source,
             "as_of": last_observed.strftime("%Y-%m-%d %H:%M:%S") if last_observed else "行情时间未核实",
-            "sample_count": n_total,
             "market_counts": dict(Counter(q.symbol.rsplit(".", 1)[-1] for q in active)),
             "source_counts": dict(Counter(q.source or source for q in active)),
-            "suspended_count": suspended_count,
             "up_count": up_cnt,
             "flat_count": flat_cnt,
             "down_count": down_cnt,
             "up_ratio": up_ratio,
-            "total_amount_yi": round(total_amt / 1e8, 2),
+            "total_amount_yi": round(total_amt / 1e8, 2) if total_amt is not None else None,
             "median_pct": median_pct,
             "median_pct_chg": median_pct,
             "equal_weight_pct": eq_pct,
-            "white_line_pct": round(sh_pct, 2),
+            "white_line_pct": sh_pct,
             "yellow_line_pct": eq_pct,
             "scissors_diff": scissors,
             "structure_label": structure_label,
             "yellow_white_scissors": {
-                "white_line_pct": round(sh_pct, 2),
+                "white_line_pct": sh_pct,
                 "yellow_line_pct": eq_pct,
                 "scissors_diff": scissors,
                 "structure_label": structure_label,
             },
-            "exclude_st": exclude_st,
-            "st_limit_up_count": st_lu_cnt,
+            "st_limit_up_count": sample.st_limit_up_count,
+            "limit_pool_matched_count": matched,
             "limit_up_count": lu_cnt,
             "broken_board_count": zb_cnt,
             "limit_down_count": ld_cnt,
@@ -299,6 +349,11 @@ class MarketUniverseEngineBreadthMixin:
                 } else "skipped_intraday",
             }
         trade_dt = trading_calendar.effective_data_trading_day()
+        if self._market_sync is not None and self._db is not None:
+            try:
+                await self._market_sync.ensure_directory_for_close(trade_dt)
+            except Exception as exc:
+                logger.warning("当日证券名单更新失败，尝试最近一次在市名单 {}", type(exc).__name__)
         quotes, source = await self.get_market_snapshot(force_refresh=True, require_settled=True)
         quotes = list({q.symbol: q for q in quotes if q.is_final_for(trade_dt)}.values())
         if not quotes:
@@ -314,7 +369,9 @@ class MarketUniverseEngineBreadthMixin:
         val_rows: list[dict[str, Any]] = []
 
         for q in quotes:
-            is_susp = q.volume <= 0 and q.amount <= 0
+            if not _valid_quote(q):
+                continue
+            no_trade = not q.has_trade_data
             val_rows.append(
                 {
                     "symbol": q.symbol,
@@ -330,10 +387,10 @@ class MarketUniverseEngineBreadthMixin:
                     "total_mv": q.total_mv,
                     "circ_mv": q.circ_mv,
                     "is_st": "ST" in q.name.upper(),
-                    "is_suspended": is_susp,
+                    "no_trade": no_trade,
                 }
             )
-            if not is_susp and q.open > 0 and q.high > 0 and q.low > 0 and q.price > 0:
+            if not no_trade and q.open > 0 and q.high > 0 and q.low > 0 and q.price > 0:
                 bar_rows.append(
                     {
                         "symbol": q.symbol,
@@ -353,24 +410,50 @@ class MarketUniverseEngineBreadthMixin:
         prev_td = trading_calendar.previous_trading_day(trade_dt)
         quoted_prev = {q.symbol: q.prev_close for q in quotes}
 
-        def _persist() -> tuple[int, int]:
+        def _persist() -> tuple[int, int, int, list[str]]:
             prior = self._lake.get_session_close_map(prev_td)
-            compatible = [
-                row for row in bar_rows
-                if (sym := row["symbol"]) not in prior
-                or (
-                    quoted_prev[sym] > 0
-                    and abs(prior[sym] - quoted_prev[sym]) / quoted_prev[sym] < 0.0015
-                )
-            ]
-            return (
-                self._lake.upsert_daily_bars(compatible, keep_existing=True),
-                self._lake.upsert_valuation_snapshots(val_rows),
-            )
+            eligible = []
+            mismatches = []
+            for row in bar_rows:
+                if not self._lake.valid_daily_bar(row) or row["volume"] <= 0 or row["amount"] <= 0:
+                    continue
+                sym = row["symbol"]
+                base = quoted_prev[sym]
+                # 昨收不连续时，只有覆盖原历史窗口的前复权数据可以更新日线。
+                if sym in prior and not (base > 0 and abs(prior[sym] - base) / base < 0.0015):
+                    mismatches.append(sym)
+                else:
+                    eligible.append(row)
+            if not eligible:
+                return 0, 0, 0, mismatches
+            written, corrected = self._lake.upsert_settled_equities(eligible, trade_dt)
+            return written, corrected, len(eligible), mismatches
 
-        n_bars, n_vals = await self._lake.run_async(_persist)
+        n_bars, corrected, eligible, mismatches = await self._lake.run_async(_persist)
+        rebased: set[str] = set()
+        if mismatches and self._market_sync is not None:
+            waiting = set(mismatches)
+            rebased = await self._market_sync.settle_dividend_closes(
+                [row for row in bar_rows if row["symbol"] in waiting], prev_td, quoted_prev,
+            )
+            n_bars += len(rebased)
+            eligible += len(rebased)
+            mismatches = sorted(waiting - rebased)
+        no_trade_count = sum(row["no_trade"] for row in val_rows)
+        invalid = len(quotes) - eligible - no_trade_count - len(mismatches)
+        # 无一根可写或可复用的有效日线时不能凭估值报成功，也不能覆盖上次已核验的快照。
+        n_vals = await self._lake.run_async(self._lake.upsert_valuation_snapshots, val_rows) if eligible else 0
+        # 盘后分项与历史 K 线分开归档。补充披露失败不能撤销已验证的收盘交易。
+        turnover_rows = []
+        turnover_changes = 0
+        if eligible and any(q.turnover_scope is not None for q in quotes):
+            turnover_rows = await self._router.fetch_turnovers([q for q in quotes if _valid_quote(q)], trade_dt)
+            turnover_changes = await self._lake.run_async(
+                self._lake.upsert_equity_turnovers, trade_dt, turnover_rows,
+            )
         logger.info(
-            f"[OPT-01 收盘全量落湖] {trade_dt}: 写入日K {n_bars} 只, 估值截面 {n_vals} 只 [source={source}]"
+            f"[收盘快照] {trade_dt} 新增日线 {n_bars} 只，校准量额 {corrected} 只，估值 {n_vals} 只，无成交 {no_trade_count} 只，"
+            f"行情无效 {invalid} 只，昨收基准不一致 {len(mismatches)} 只 [source={source}]"
         )
         return {
             "trade_date": str(trade_dt),
@@ -378,7 +461,18 @@ class MarketUniverseEngineBreadthMixin:
             "synced_valuations": n_vals,
             "persisted_bars": n_bars,
             "persisted_valuations": n_vals,
-            "source": source,
+            "existing_bars": eligible - n_bars,
+            "corrected_turnovers": corrected,
+            "turnover_changes": turnover_changes,
+            "turnover_counts": dict(Counter(r.segment for r in turnover_rows)),
+            "rebased_count": len(rebased),
+            "rebased_symbols": sorted(rebased)[:20],
+            "no_trade_note": _NO_TRADE_NOTE,
+            "no_trade_count": no_trade_count,
+            "invalid_bar_count": invalid,
+            "reference_mismatch_count": len(mismatches),
+            "reference_mismatch_symbols": sorted(mismatches)[:20],
+            "source": source if eligible else "unavailable",
         }
 
     async def sync_security_concepts(
@@ -524,71 +618,63 @@ class MarketUniverseEngineBreadthMixin:
         }
 
 
-def _filter_active_quotes(quotes: list[QuoteSnapshot], exclude_st: bool, exclude_bse: bool):
-    is_live = trading_calendar.is_market_live()
-    active: list[QuoteSnapshot] = []
-    suspended_count = 0
-    st_lu_cnt = 0
+def _valid_quote(q: QuoteSnapshot) -> bool:
+    """拒绝无价、无昨收、非有限数和负量额，避免无效报价混入平盘或交易统计。"""
+    return (
+        q.price > 0 and q.prev_close > 0 and q.amount >= 0 and q.volume >= 0
+        and all(math.isfinite(x) for x in (q.price, q.prev_close, q.pct_chg, q.volume, q.amount))
+    )
 
+
+def _filter_active_quotes(quotes: list[QuoteSnapshot], exclude_st: bool, exclude_bse: bool) -> _BreadthSample:
+    sample = _BreadthSample(is_live=trading_calendar.is_market_live())
     for q in quotes:
         q_board = normalize_symbol(q.symbol).board
         if q_board in (MarketBoard.ETF, MarketBoard.INDEX):
             continue
+        sample.snapshot_count += 1
         is_st_q = "ST" in q.name.upper()
-        if is_st_q and q.prev_close > 0 and q.price > 0:
-            st_up, _ = calc_limit_prices(q.prev_close, q.symbol, q.name)
-            if st_up > 0 and q.price >= st_up - 0.004 and float(q.pct_chg) > 0:
-                st_lu_cnt += 1
+        valid = _valid_quote(q)
+        if is_st_q and valid and q.has_trade_data and limit_state(q).limit_up:
+            sample.st_limit_up_count += 1
         if exclude_st and is_st_q:
+            sample.excluded_st_count += 1
             continue
         if exclude_bse and q_board == MarketBoard.BSE:
+            sample.excluded_bse_count += 1
             continue
-        # 交易时段内成交量为 0 且今开为 0 视为停牌
-        if (is_live or q.open == 0) and q.volume <= 0 and q.amount <= 0:
-            suspended_count += 1
-            continue
-        active.append(q)
-    return active, is_live, st_lu_cnt, suspended_count
+        if not q.has_trade_data and q.volume == q.amount == 0:
+            sample.no_trade_count += 1
+        elif not valid:
+            sample.invalid_quote_count += 1
+        else:
+            sample.active.append(q)
+    return sample
 
 
-def _reconcile_official_pools(
-    active: list[QuoteSnapshot],
-    cached_ak: dict[str, Any] | None,
-    exclude_st: bool,
-    exclude_bse: bool,
-    bucket_counts,
-    lu_cnt,
-    ld_cnt,
-    zb_cnt,
-):
-    if not exclude_bse:
-        if isinstance(cached_ak, dict) and cached_ak.get("limit_up"):
+def _pool_evidence(pools: dict[str, Any] | None) -> dict[str, dict[str, float]]:
+    """只保留有代码和有效现价的东财专题池记录。"""
+    by_symbol: dict[str, dict[str, float]] = {}
+    if not pools:
+        return by_symbol
+    for category in ("limit_up", "limit_down", "broken"):
+        for row in pools.get(category) or []:
+            if not isinstance(row, dict) or not isinstance(symbol := row.get("symbol"), str):
+                continue
+            price = row.get("price")
+            if type(price) in (int, float) and price > 0:
+                by_symbol.setdefault(symbol, {})[category] = price
+    return by_symbol
 
-            def _non_st(rows_p: list[dict[str, Any]]) -> list[dict[str, Any]]:
-                if not exclude_st:
-                    return rows_p
-                return [x for x in rows_p if "ST" not in str(x.get("name") or "").upper()]
 
-            ak_lu = {x["symbol"] for x in _non_st(cached_ak.get("limit_up") or [])}
-            ak_zb = {x["symbol"] for x in _non_st(cached_ak.get("broken") or [])}
-            ak_dt = {x["symbol"] for x in _non_st(cached_ak.get("limit_down") or [])}
-            for q in active:
-                if normalize_symbol(q.symbol).board != MarketBoard.BSE:
-                    continue
-                is_lu, is_ld, is_zb = limit_state(q)
-                if is_lu:
-                    ak_lu.add(q.symbol)
-                if is_zb:
-                    ak_zb.add(q.symbol)
-                if is_ld:
-                    ak_dt.add(q.symbol)
-            lu_delta = len(ak_lu) - lu_cnt
-            ld_delta = len(ak_dt) - ld_cnt
-            lu_cnt = len(ak_lu)
-            zb_cnt = len(ak_zb - ak_lu)
-            ld_cnt = len(ak_dt)
-            bucket_counts["涨停"] = lu_cnt
-            bucket_counts[">7%"] = max(0, bucket_counts[">7%"] - lu_delta)
-            bucket_counts["跌停"] = ld_cnt
-            bucket_counts["<-7%"] = max(0, bucket_counts["<-7%"] - ld_delta)
-    return lu_cnt, ld_cnt, zb_cnt
+def _matches_pool(
+    q: QuoteSnapshot, prices: dict[str, float] | None, state: LimitState, day: date, now: datetime, live: bool,
+) -> bool:
+    """代码、行情时间、现价与触板状态全部吻合才算核对成功。"""
+    if not prices or not (ts := q.exchange_timestamp) or ts.tzinfo is None:
+        return False
+    if ts.astimezone(CN_TZ).date() != day or ts > now or (live and (now - ts).total_seconds() > 90):
+        return False
+    if any(abs(price - q.price) > PRICE_TOLERANCE for price in prices.values()):
+        return False
+    return state == LimitState("limit_up" in prices, "limit_down" in prices, "broken" in prices)

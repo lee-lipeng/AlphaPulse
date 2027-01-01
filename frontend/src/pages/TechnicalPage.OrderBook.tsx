@@ -4,7 +4,7 @@ import { StockDerivativesPanel } from "../components/widgets/StockDerivativesPan
 import { Kv, Segmented } from "../components/ui/primitives";
 import { formatAmount, formatPct, formatPrice, trendClass } from "../lib/format";
 import { toast } from "../stores/toast";
-import { ViewportLazyMount } from "./TechnicalPage.shared";
+import { TickSourceNote, ViewportLazyMount } from "./TechnicalPage.shared";
 import type { useTechnicalWorkspaceState } from "./TechnicalPage.state";
 
 export function renderOrderBook(state: NonNullable<ReturnType<typeof useTechnicalWorkspaceState>>) {
@@ -24,17 +24,17 @@ export function renderOrderBook(state: NonNullable<ReturnType<typeof useTechnica
   };
   return (<>{data && (
             <div className="grid grid-cols-1 gap-4 @[760px]/main:grid-cols-3">
-              {/* 五档实时盘口 / 分时逐笔大单流切换卡（DATA-COMP-02） */}
+              {/* 五档实时盘口 / 分时分笔成交流切换卡（DATA-COMP-02） */}
               <div className="panel">
                 <div className="panel-head flex-wrap gap-1.5 py-1.5">
                   <Segmented<"orderbook" | "ticks">
                     size="sm"
-                    ariaLabel="盘口与逐笔切换"
+                    ariaLabel="盘口与分笔切换"
                     value={tapeTab}
                     onChange={setTapeTab}
                     options={[
                       { value: "orderbook", label: "五档盘口" },
-                      { value: "ticks", label: "逐笔大单" },
+                      { value: "ticks", label: "分笔成交" },
                     ]}
                   />
                   {tapeTab === "orderbook" ? (
@@ -51,7 +51,7 @@ export function renderOrderBook(state: NonNullable<ReturnType<typeof useTechnica
                     </span>
                   ) : (
                     <span className="num panel-meta">
-                      {ticksQuery.data?.items.length ? `${ticksQuery.data.items.length}笔` : "实时"}
+                      {ticksQuery.data?.items.length ? `${ticksQuery.data.items.length}条` : "—"}
                     </span>
                   )}
                 </div>
@@ -59,20 +59,18 @@ export function renderOrderBook(state: NonNullable<ReturnType<typeof useTechnica
                   <div className="px-2.5 py-2 text-xs">
                     {ticksQuery.data && ticksQuery.data.items.length > 0 ? (
                       <>
-                        <div className="mb-1.5 flex items-center justify-between border-b border-line pb-1 text-2xs">
-                          <span className="text-muted">
-                            大买{" "}
-                            <strong className="num up">
-                              {formatAmount(ticksQuery.data.large_buy_amount)}
-                            </strong>
-                          </span>
-                          <span className="text-muted">
-                            大卖{" "}
-                            <strong className="num down">
-                              {formatAmount(ticksQuery.data.large_sell_amount)}
-                            </strong>
-                          </span>
-                        </div>
+                        <TickSourceNote tape={ticksQuery.data} />
+                        {ticksQuery.data.large_net_amount != null && (
+                          <div className="mb-1.5 flex flex-wrap items-center justify-between border-b border-line pb-1 text-2xs">
+                            <span className="text-faint" title={ticksQuery.data.note}>单条 ≥100万</span>
+                            <span className="text-muted">
+                              大买 <strong className="num up">{formatAmount(ticksQuery.data.large_buy_amount)}</strong>
+                            </span>
+                            <span className="text-muted">
+                              大卖 <strong className="num down">{formatAmount(ticksQuery.data.large_sell_amount)}</strong>
+                            </span>
+                          </div>
+                        )}
                         <div className="max-h-[228px] space-y-0.5 overflow-y-auto pr-1">
                           {ticksQuery.data.items.slice(0, 40).map((tk, idx) => (
                             <div
@@ -87,7 +85,7 @@ export function renderOrderBook(state: NonNullable<ReturnType<typeof useTechnica
                             >
                               <span className="num text-faint">
                                 {tk.time}
-                                {tk.is_after_hours || tk.time >= "15:05:00" ? " 后" : ""}
+                                {tk.is_after_hours ? " 后" : ""}
                               </span>
                               <span
                                 className={`num font-medium ${trendClass(
@@ -104,7 +102,7 @@ export function renderOrderBook(state: NonNullable<ReturnType<typeof useTechnica
                                     }`}
                                   />
                                 )}
-                                {tk.volume_lots}手
+                                {tk.volume_lots === 0 ? "不足1" : tk.volume_lots}手
                               </span>
                               <span
                                 className={`num w-4 text-right font-semibold ${
@@ -120,8 +118,8 @@ export function renderOrderBook(state: NonNullable<ReturnType<typeof useTechnica
                     ) : (
                       <div className="py-6 text-center text-xs text-faint">
                         {ticksQuery.isLoading
-                          ? "加载逐笔成交明细…"
-                          : "当前暂无公开逐笔成交明细（指数或休市数据源未下发）"}
+                          ? "加载分笔成交明细…"
+                          : ticksQuery.data?.note ?? "暂时无法取得分笔明细"}
                       </div>
                     )}
                   </div>

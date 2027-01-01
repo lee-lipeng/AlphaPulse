@@ -9,6 +9,7 @@ from sqlalchemy import desc, select
 
 from app.ai.runtime import AgentRuntime
 from app.core.calendar import CN_TZ, trading_calendar
+from app.core.evolution_config import MIN_PAIRED_DAYS, PAIRED_CANARY_DAYS
 from app.core.policy_registry import (
     AiDebateTextPolicy,
     IntradayRegimeGatePolicy,
@@ -19,7 +20,9 @@ from app.core.policy_registry import (
 from app.engines.evolution.replay_evaluator import (
     _filter_candidates_under_policy,
 )
+from app.storage.evolution_state import EvolutionConflict, update_pending_proposal
 from app.storage.models import (
+    DecisionSignalRecord,
     EvolutionProposal,
     IntradaySignalLog,
     PolicyVersion,
@@ -29,6 +32,7 @@ from app.storage.models import (
 
 from .analyst import EvolutionAnalystAgent
 from .domain_replay import DOMAINS
+from .feedback import changed_strategy_ids, mature_signals, unverified_matrix_fields
 
 
 class EvolutionEngineShadowsMixin:
@@ -52,6 +56,21 @@ class EvolutionEngineShadowsMixin:
 
         for prop in running:
             evaluated += 1
+            initial = json.loads(prop.backtest_evidence_json or "{}")
+            baseline = json.loads(prop.guardrail_report_json or "{}").get("proposal_base_version") or initial.get("baseline_version")
+            if self._policy.get_policy_meta(prop.domain, prop.regime)["version_id"] != baseline:
+                reason = "观察期间生效版本已变更或原始基准缺失，停止旧版本对比，请基于最新参数重新提案"
+                try:
+                    async with self._db.session() as sess:
+                        await update_pending_proposal(sess, prop, status="rejected", user_feedback=reason)
+                except EvolutionConflict:
+                    continue
+                await self._log_audit(
+                    actor="shadow_promoter", action_type="proposal_rejected", domain=prop.domain, regime=prop.regime,
+                    proposal_id=prop.proposal_id, summary=reason,
+                )
+                rejected.append(prop.proposal_id)
+                continue
             patch = json.loads(prop.candidate_patch_json or "{}")
             start_d = prop.shadow_start_date or today_str
             evidence = {}
@@ -59,9 +78,15 @@ class EvolutionEngineShadowsMixin:
             # 对盘中策略矩阵记录逐日 Shadow 账本
             if prop.domain == "intraday.strategy_matrix":
                 dataset = await self._replay.load_replay_dataset(regime=prop.regime, days=30)
-                window_rows = [r for r in dataset if r["trade_date"] >= start_d]
                 champ_pol = self._policy.get_policy(prop.domain, prop.regime).model_dump()
                 cand_pol = _deep_merge(champ_pol, patch)
+                diff = initial.get("diff") or json.loads(prop.guardrail_report_json or "{}").get("diff") or {}
+                affected = changed_strategy_ids(diff, cooled=cand_pol.get("cooled_strategies"))
+                window_rows = [
+                    r for r in dataset if start_d < r["trade_date"] < today_str
+                    and (affected is None or r["strategy_id"] in affected)
+                ]
+                evidence["unsupported_fields"] = unverified_matrix_fields(diff)
                 champ_hits = _filter_candidates_under_policy(window_rows, champ_pol)
                 shad_hits = _filter_candidates_under_policy(window_rows, cand_pol)
                 champ_m = self._replay.compute_metrics(champ_hits)
@@ -110,6 +135,8 @@ class EvolutionEngineShadowsMixin:
                 )
                 evidence = {k: sim[k] for k in ("baseline_version", "evidence_mode", "evidence_passed", "oos_sign_p",
                             "oos_folds", "horizon_counts", "unsupported_fields", "verdict") if k in sim}
+                if sim.get("evidence_mode") == "lhb_trajectory_ic_replay" and sim.get("champion_ic") is None:
+                    evidence["evidence_mode"] = "cold_start_shadow_required"
                 champ_m = sim.get("champion") or {"sample_count": 0, "risk_adjusted_score": 0.0, "avg_t1_close_pct": 0.0}
                 shad_m = sim.get("candidate") or {"sample_count": 0, "risk_adjusted_score": 0.0, "avg_t1_close_pct": 0.0}
 
@@ -123,11 +150,14 @@ class EvolutionEngineShadowsMixin:
                 if trading_calendar.is_trading_day(cur_d):
                     elapsed_days += 1
 
+            target_days = max(
+                prop.shadow_target_days, MIN_PAIRED_DAYS if initial.get("paired_shadow_required") else 2
+            )
             shadow_samples = int(shad_m.get("sample_count") or 0)
             shadow_metrics = {
                 "evaluated_at": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
                 "elapsed_days": elapsed_days,
-                "target_days": prop.shadow_target_days,
+                "target_days": target_days,
                 "champion": champ_m,
                 "shadow": shad_m,
                 "portfolio": portfolio,
@@ -141,52 +171,45 @@ class EvolutionEngineShadowsMixin:
             }
 
             new_status = "shadow_running"
-            if elapsed_days >= prop.shadow_target_days and evidence.get("evidence_mode") != "cold_start_shadow_required":
-                has_real_edge = shadow_samples >= 3 and shadow_metrics["delta_score"] > 0.0
-                if evidence.get("evidence_mode") == "paired_daily_replay" and not evidence["evidence_passed"]:
+            mode = evidence.get("evidence_mode")
+            if elapsed_days >= target_days and mode != "cold_start_shadow_required":
+                if mode in ("paired_daily_replay", "lhb_trajectory_ic_replay") and not evidence["evidence_passed"]:
                     new_status = "rejected"
-                    rejected.append(prop.proposal_id)
-                elif shadow_samples == 0:
-                    # 0 样本域仅进入人工审批，严禁空转自动晋升
-                    new_status = "awaiting_approval"
-                    promoted_to_approval.append(prop.proposal_id)
-                elif shadow_metrics["delta_score"] >= 0.0:
-                    if (
-                        has_real_edge
-                        and portfolio["passed"]
-                        and self._policy.autonomy_level == "lv3_bounded_auto"
-                        and prop.tier == "L1"
-                        and prop.risk_level != "high"
-                    ):
-                        act = await self._policy.activate_patch(
-                            domain=prop.domain,
-                            regime=prop.regime,
-                            patch=patch,
-                            actor="shadow_promoter",
-                            reason=f"Shadow 赛马胜出自动灰度生效（delta={shadow_metrics['delta_score']:+.2f}）：{prop.title}",
-                            proposal_id=prop.proposal_id,
-                            metrics=shadow_metrics,
-                            canary_days=5,
-                        )
-                        new_status = "canary_active"
-                        auto_activated.append(prop.proposal_id)
-                        async with self._db.session() as sess:
-                            p_row = await sess.get(EvolutionProposal, prop.proposal_id)
-                            if p_row is not None:
-                                p_row.activated_version_id = act["version_id"]
-                    else:
-                        new_status = "awaiting_approval"
-                        promoted_to_approval.append(prop.proposal_id)
+                elif shadow_samples > 0 and shadow_metrics["delta_score"] < 0:
+                    new_status = "rejected"
+                elif (
+                    shadow_samples >= 3 and shadow_metrics["delta_score"] > 0
+                    and portfolio["passed"] and not evidence.get("unsupported_fields")
+                    and self._policy.autonomy_level == "lv3_bounded_auto"
+                    and prop.tier == "L1" and prop.risk_level != "high"
+                ):
+                    new_status = "canary_active"
                 else:
-                    new_status = "rejected"
-                    rejected.append(prop.proposal_id)
+                    new_status = "awaiting_approval"
 
-            async with self._db.session() as sess:
-                p_row = await sess.get(EvolutionProposal, prop.proposal_id)
-                if p_row is not None:
-                    p_row.shadow_metrics_json = json.dumps(shadow_metrics, ensure_ascii=False)
-                    p_row.status = new_status
-                    p_row.updated_at = datetime.now(UTC)
+            # 统计结果只能在对应状态真正提交后计数。旧请求不能覆盖人工驳回或后来的影子评估。
+            try:
+                if new_status == "canary_active":
+                    await self._policy.activate_patch(
+                        domain=prop.domain, regime=prop.regime, patch=patch, actor="shadow_promoter",
+                        reason=f"Shadow 赛马胜出自动灰度生效（delta={shadow_metrics['delta_score']:+.2f}）：{prop.title}",
+                        proposal_id=prop.proposal_id, proposal_revision=prop.updated_at,
+                        metrics=shadow_metrics, expected_version_id=baseline,
+                        canary_days=PAIRED_CANARY_DAYS if initial.get("paired_shadow_required") else 5,
+                    )
+                    auto_activated.append(prop.proposal_id)
+                    continue
+                async with self._db.session() as sess:
+                    await update_pending_proposal(
+                        sess, prop, status=new_status, shadow_metrics_json=json.dumps(shadow_metrics, ensure_ascii=False),
+                        shadow_target_days=target_days,
+                    )
+            except EvolutionConflict:
+                continue
+            if new_status == "awaiting_approval":
+                promoted_to_approval.append(prop.proposal_id)
+            elif new_status == "rejected":
+                rejected.append(prop.proposal_id)
 
         return {
             "evaluated": evaluated,
@@ -196,8 +219,9 @@ class EvolutionEngineShadowsMixin:
         }
 
     async def run_canary_watchdog(self) -> dict[str, Any]:
-        """Gate 4 观察期看门狗：监测所有 Canary 策略版本实盘反馈，劣化则秒级自动回滚，满期稳健则转正。"""
-        today_str = datetime.now(CN_TZ).date().isoformat()
+        """快环巡检灰度版本，按激活后的反馈决定回滚、继续观察或转正。"""
+        completed = trading_calendar.latest_completed_trading_day()
+        today_str = completed.isoformat()
         rolled_back: list[dict[str, Any]] = []
         graduated: list[str] = []
 
@@ -207,86 +231,97 @@ class EvolutionEngineShadowsMixin:
             ).scalars().all()
 
         for cv in canaries:
-            act_utc = cv.activated_at or datetime.now(UTC)
-            act_naive = act_utc.replace(tzinfo=None)
-            # 严格因果边界：仅评估版本激活时间之后新产生的实盘信号，绝不把激活前的旧亏损错算给新版本
-            degraded_trigger = False
-            reason = ""
+            if cv.activated_at is None:
+                continue
+            act_utc = cv.activated_at
+            activated = act_utc.replace(tzinfo=UTC).astimezone(CN_TZ)
+            expired = bool(cv.canary_until_date and today_str >= cv.canary_until_date)
+            outcome = "needs_review"
+            uncovered = []
+            reason = "观察期已满，激活后独立证据不足，保留灰度待复核"
             if cv.domain in DOMAINS and self._policy.ledger is not None:
-                start = act_utc.replace(tzinfo=UTC).astimezone(CN_TZ).date() + timedelta(days=1)
+                start = activated.date() + timedelta(days=1)
                 rows = await self._policy.ledger.load(cv.domain, cv.regime, 90, start.isoformat())
                 parent = self._policy.default_payload(cv.domain, cv.regime)
                 if cv.parent_version_id and not cv.parent_version_id.startswith("default:"):
                     async with self._db.read_session() as sess:
-                        previous = await sess.scalar(select(PolicyVersion).where(PolicyVersion.version_id == cv.parent_version_id))
-                    if previous is None:
+                        previous = await sess.get(PolicyVersion, cv.parent_version_id)
+                    if previous is None or previous.domain != cv.domain or previous.regime != cv.regime:
+                        logger.warning(f"灰度版本 {cv.version_id} 无匹配父版本，暂停自动裁决")
                         continue
                     parent.update(json.loads(previous.payload_json))
                 trial = parent | json.loads(cv.payload_json)
-                comparison = await self._replay.compare_observations(cv.domain, rows, parent, trial)
-                if not comparison["evidence_passed"]:
-                    reverse = await self._replay.compare_observations(cv.domain, rows, trial, parent)
-                    if not reverse["evidence_passed"]:
-                        continue
-                    degraded_trigger = True
-                    reason = "激活后按日配对验证显著劣于父版本，触发自动回滚"
+                comparison = await self._replay.compare_observations(cv.domain, rows, parent, trial, independent=True)
+                mode = comparison["evidence_mode"]
+                if mode == "manual_only" and cv.created_by == "user":
+                    outcome = "manual_only"
+                elif mode == "paired_daily_replay":
+                    if comparison["evidence_passed"]:
+                        outcome, reason = "supported", "激活后独立观察期按日配对验证通过"
+                    else:
+                        reverse = await self._replay.compare_observations(cv.domain, rows, trial, parent, independent=True)
+                        if reverse["evidence_passed"]:
+                            outcome, reason = "rollback", "激活后按日配对验证显著劣于父版本，触发自动回滚"
+                        else:
+                            outcome, reason = "no_degradation", "独立观察样本达标，未检出显著劣化，未证明优于父版本"
             elif cv.domain in ("intraday.strategy_matrix", "intraday.regime_gate"):
+                start = activated.date()
+                if activated.hour >= 15:
+                    start = trading_calendar.add_trading_days(start, 1)
+                query = mature_signals(start.isoformat(), completed, cv.regime, only_version_regime=True).where(
+                    IntradaySignalLog.created_at > act_utc,
+                    IntradaySignalLog.created_at <= datetime.now(UTC),
+                )
+                if cv.domain == "intraday.strategy_matrix":
+                    # 旧记录仅能按激活时间隔离。新记录需匹配实际触发版本，防止延迟入库串样。
+                    query = query.where(
+                        DecisionSignalRecord.policy_version_id.is_(None)
+                        | (DecisionSignalRecord.policy_version_id == "")
+                        | (DecisionSignalRecord.policy_version_id == cv.version_id)
+                    )
+                    diff = json.loads(cv.diff_json or "{}")
+                    uncovered = unverified_matrix_fields(diff)
+                    affected = changed_strategy_ids(diff, cooled=json.loads(cv.payload_json).get("cooled_strategies"))
+                    if affected is not None:
+                        query = query.where(IntradaySignalLog.strategy_id.in_(affected))
+                        if not affected and uncovered and cv.created_by == "user":
+                            outcome = "manual_only"
                 async with self._db.read_session() as sess:
-                    post_sigs = (
-                        await sess.execute(
-                            select(IntradaySignalLog)
-                            .where(
-                                IntradaySignalLog.created_at > act_naive,
-                                IntradaySignalLog.t1_close_ret_pct.is_not(None),
-                            )
-                            .order_by(desc(IntradaySignalLog.trade_date))
-                            .limit(30)
-                        )
-                    ).scalars().all()
-                if len(post_sigs) >= 5:
-                    avg_ret = sum(float(s.t1_close_ret_pct or 0.0) for s in post_sigs) / len(post_sigs)
-                    wr = sum(1 for s in post_sigs if float(s.t1_close_ret_pct or 0.0) > 0) / len(post_sigs) * 100.0
+                    returns = (await sess.scalars(
+                        query.with_only_columns(IntradaySignalLog.t1_close_ret_pct)
+                        .order_by(desc(IntradaySignalLog.trade_date), desc(IntradaySignalLog.triggered_at),
+                                  desc(IntradaySignalLog.id))
+                        .limit(30)
+                    )).all()
+                if len(returns) >= self._policy.adaptation.min_samples:
+                    avg_ret = sum(returns) / len(returns)
+                    wr = sum(value > 0 for value in returns) / len(returns) * 100.0
                     if avg_ret <= -2.5 or (wr < 28.0 and avg_ret <= -1.2):
-                        degraded_trigger = True
-                        reason = f"Canary 观察期劣化（近 {len(post_sigs)} 笔均收 {avg_ret:+.2f}% / 胜率 {wr:.0f}%），触发自动回滚"
+                        outcome = "rollback"
+                        reason = f"观察期劣化（近 {len(returns)} 笔均收 {avg_ret:+.2f}% / 胜率 {wr:.0f}%），触发自动回滚"
+                    else:
+                        outcome, reason = "no_degradation", f"激活后 {len(returns)} 笔已兑现信号未触发回滚线"
+            elif cv.created_by == "user":
+                outcome = "manual_only"
 
-            if degraded_trigger:
-                rb = await self._policy.rollback_to_version(
-                    domain=cv.domain,
-                    regime=cv.regime,
-                    target_version_id=cv.parent_version_id,
-                    actor="canary_watchdog",
-                    reason=reason,
-                )
+            if uncovered and outcome != "manual_only":
+                reason += "。持仓做 T 或撤单提醒未经开仓收益验证，需人工核对"
+            if outcome == "rollback":
+                try:
+                    rb = await self._policy.rollback_to_version(
+                        domain=cv.domain, regime=cv.regime, target_version_id=cv.parent_version_id,
+                        actor="canary_watchdog", reason=reason, expected_version_id=cv.version_id,
+                        expected_activated_at=cv.activated_at,
+                    )
+                except EvolutionConflict:
+                    continue
                 rolled_back.append(rb)
-                if cv.proposal_id:
-                    async with self._db.session() as sess:
-                        p_row = await sess.get(EvolutionProposal, cv.proposal_id)
-                        if p_row is not None:
-                            p_row.status = "rolled_back"
-                            p_row.updated_at = datetime.now(UTC)
-            elif cv.canary_until_date and today_str >= cv.canary_until_date:
-                # 观察期满且无回撤异常，正式晋升为 stable active
-                async with self._db.session() as sess:
-                    v_row = await sess.get(PolicyVersion, cv.version_id)
-                    if v_row is not None:
-                        v_row.status = "active"
-                    if cv.proposal_id:
-                        p_row = await sess.get(EvolutionProposal, cv.proposal_id)
-                        if p_row is not None and p_row.status == "canary_active":
-                            p_row.status = "stable_active"
-                            p_row.updated_at = datetime.now(UTC)
-                self._policy.mark_canary_graduated(cv.domain, cv.regime, cv.version_id)
-                graduated.append(cv.version_id)
-                await self._log_audit(
-                    actor="canary_watchdog",
-                    action_type="canary_graduated",
-                    domain=cv.domain,
-                    regime=cv.regime,
-                    to_version=cv.version_id,
-                    proposal_id=cv.proposal_id,
-                    summary=f"版本 {cv.version_id} 通过观察期考核，正式转为稳定生效版本",
-                )
+            elif expired:
+                if outcome == "manual_only":
+                    reason = "人工批准的观察期结束，当前参数缺少可用的自动对照，效果未经实证"
+                changed = await self._policy.settle_canary(cv, outcome=outcome, reason=reason)
+                if changed and outcome != "needs_review":
+                    graduated.append(cv.version_id)
 
         return {"checked": len(canaries), "rolled_back": rolled_back, "graduated": graduated}
 
@@ -301,13 +336,20 @@ class EvolutionEngineShadowsMixin:
         force: bool = False,
     ) -> dict[str, Any]:
         """执行慢环深度进化周期：因果复盘时机门控 → 靶向反事实寻优 + 席位生态进化 + Text-Policy 迭代。"""
+        # 收盘落湖可能晚于定时回填。先补齐当天成熟研报，再生成复盘台账和慢环归因。
+        if self._agents is not None:
+            try:
+                await self._agents.backfill_research_report_returns(limit=200)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"慢环研报回填失败，仅使用已兑现研报: {exc}")
         regime_info = await self._regime.detect_and_sync(persist=True)
         active_regime = str(regime_info["regime"])
-        health = await self.get_strategy_health_attribution(days=45)
+        config = self._policy.adaptation
         lhb_radar = await self._lhb.get_drift_and_darkhorse_alerts(limit=10)
         timing_gate = await self._postmortem.evaluate_evolution_timing_gate(
-            days=45, regime_info=regime_info, auto_sync=True
+            days=config.lookback_days, regime_info=regime_info, auto_sync=True
         )
+        health = await self.get_strategy_health_attribution(days=config.lookback_days)
         drifted_seats = lhb_radar.get("drift_alerts") or []
         darkhorses = lhb_radar.get("darkhorse_branches") or []
         lhb_suggestions = [
@@ -350,6 +392,19 @@ class EvolutionEngineShadowsMixin:
             }
 
         created_proposals: list[dict[str, Any]] = []
+        # 所有轨道共用待处理列表。以实际灰度版本为准，避免已被替换的旧提案长期阻塞。
+        async with self._db.read_session() as sess:
+            pending = set((await sess.execute(
+                select(EvolutionProposal.domain, EvolutionProposal.regime)
+                .where(EvolutionProposal.status.in_(("shadow_running", "awaiting_approval")))
+            )).all())
+            canaries = await sess.execute(
+                select(PolicyVersion.domain, PolicyVersion.regime, PolicyVersion.metrics_json)
+                .where(PolicyVersion.status == "canary")
+            )
+            # 证据不足的过期灰度仍生效并继续巡检，但不再无限阻止恢复或替代提案。
+            pending.update((domain, reg) for domain, reg, metrics in canaries
+                           if json.loads(metrics or "{}").get("watchdog_outcome") != "needs_review")
         dom_cause = (timing_gate.get("dominant_root_cause") or {}).get("code")
         postmortem_banner = (
             f"\n\n---\n**深度因果与反滞后校验**：{timing_gate['headline']}（滞后风险分 "
@@ -360,9 +415,11 @@ class EvolutionEngineShadowsMixin:
         strat_pol = self._policy.get_policy("intraday.strategy_matrix", regime=active_regime)
         assert isinstance(strat_pol, IntradayStrategyMatrixPolicy)
 
-        await self._propose_stop_adjustment(
-            active_regime, created_proposals, dom_cause, postmortem_banner
-        )
+        target_domain = "intraday.regime_gate" if dom_cause == "REGIME_MISMATCH" else "advisor.trade_plan"
+        if (target_domain, active_regime) not in pending:
+            await self._propose_stop_adjustment(
+                active_regime, created_proposals, dom_cause, postmortem_banner
+            )
 
         # 对追高/席位陷阱或通用场景：运行盘中策略矩阵反事实 OOS + 参数高原筛选
         candidate_patches: list[tuple[str, dict[str, Any], str]] = []
@@ -393,6 +450,8 @@ class EvolutionEngineShadowsMixin:
         best_sim: dict[str, Any] | None = None
         best_tuple: tuple[str, dict[str, Any], str] | None = None
         best_delta = 0.4
+        if ("intraday.strategy_matrix", active_regime) in pending:
+            candidate_patches.clear()
         for title, patch, rationale in candidate_patches:
             sim = await self._replay.simulate_policy_patch(
                 domain="intraday.strategy_matrix",
@@ -431,7 +490,7 @@ class EvolutionEngineShadowsMixin:
         mistakes = pf_fb.get("top_mistake_tags") or []
         drifted_seats = lhb_radar.get("drift_alerts") or []
 
-        if misses or mistakes or drifted_seats:
+        if (misses or mistakes or drifted_seats) and ("ai.debate_policy", active_regime) not in pending:
             rejected_notes: list[str] = []
             try:
                 async with self._db.read_session() as sess:
@@ -459,6 +518,8 @@ class EvolutionEngineShadowsMixin:
                     ctx = {
                         "regime": regime_info["regime_label"],
                         "bull_misses": misses[:4],
+                        "bull_miss_pct": config.bull_miss_pct,
+                        "market_misses_excluded": ai_cal["market_misses"],
                         "top_mistakes": mistakes[:3],
                         "drifted_seats": [
                             {"branch": d["branch_name"], "archetype": d["inferred_archetype"], "js": d["drift_js_divergence"]}
@@ -505,19 +566,30 @@ class EvolutionEngineShadowsMixin:
                     )
                 elif misses:
                     new_guideline = (
-                        f"近期出现 {len(misses)} 例 AI 偏多研报 T+5 回撤超 3%，当前周期须强化量价背离与空头证伪位审计权重。"
+                        f"近期 {ai_cal['bull_miss_count']} 例看多研报 T+5 收益不高于 {config.bull_miss_pct:g}%，"
+                        "当前周期须强化量价背离与空头证伪位审计。"
                     )
 
+        synergy_report = await self._synergy_hub.build_full_synergy_report(
+            lhb_drift_count=len(drifted_seats),
+            regime=active_regime,
+            days=config.lookback_days,
+            calibration=ai_cal,
+        )
         if new_guideline and new_guideline not in debate_pol.evolution_guidelines:
-            updated_rules = [*debate_pol.evolution_guidelines[-9:], new_guideline]
+            updated_rules = [*debate_pol.evolution_guidelines[-11:], new_guideline]
+            # 每个策略域同轮仅出一份提案。合并有配对证据的权重建议，避免被文字准则遮蔽。
+            weight_hypothesis = next(
+                (h for h in synergy_report["hypotheses"] if h["domain"] == "ai.debate_policy"), {}
+            )
             prop_tp = await self.create_proposal(
                 domain="ai.debate_policy",
                 regime=active_regime,
-                patch={"evolution_guidelines": updated_rules},
+                patch={"evolution_guidelines": updated_rules, **weight_hypothesis.get("patch", {})},
                 title=f"[认知进化] 新增多智能体辩论反思铁律 ({active_regime})",
                 diagnosis_md=(
-                    f"基于近期 {len(misses)} 例研报误判、{len(mistakes)} 类高频错题与 {len(drifted_seats)} 个席位漂移告警，"
-                    f"提炼新审校准则：\n\n> {new_guideline}"
+                    f"基于近期 {ai_cal['bull_miss_count']} 例研报误判、{len(mistakes)} 类高频错题与 {len(drifted_seats)} 个席位漂移告警，"
+                    f"提炼新审校准则：\n\n> {new_guideline}\n\n{weight_hypothesis.get('rationale', '')}"
                 ),
                 trigger_source="slow_schedule",
                 risk_level="low",
@@ -525,20 +597,10 @@ class EvolutionEngineShadowsMixin:
             created_proposals.append(prop_tp)
 
         # --- 轨道 C（AEE v5.0）：跨模块协同假设自动提案（交割单MAE/因子IC/席位漂移/AI权重） ---
-        synergy_report = await self._synergy_hub.build_full_synergy_report(
-            lhb_drift_count=len(drifted_seats),
-            regime=active_regime,
-            days=45,
-        )
         reports, candidates = await EvolutionAnalystAgent(self._policy, self._replay, self._llm).analyze(active_regime)
         synergy_report["domain_replay"] = reports
         synergy_report["hypotheses"] = candidates + (synergy_report.get("hypotheses") or [])
         existing_domains = {p.get("domain") for p in created_proposals}
-        async with self._db.read_session() as sess:
-            pending = set((await sess.execute(
-                select(EvolutionProposal.domain, EvolutionProposal.regime)
-                .where(EvolutionProposal.status.in_(("shadow_running", "awaiting_approval", "canary_active")))
-            )).all())
         for hyp in synergy_report.get("hypotheses") or []:
             if (hyp["domain"], hyp["regime"]) in pending:
                 continue

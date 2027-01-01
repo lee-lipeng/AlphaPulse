@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from loguru import logger
@@ -15,7 +15,8 @@ from app.core.symbol import (
     normalize_symbol,
     normalize_theme_name,
 )
-from app.engines.sector_linkage import _bar_field, _extract_hhmm
+from app.engines.sector_linkage_common import _bar_field, _extract_hhmm, minute_reference_price
+from app.operations.scope import observing
 from app.storage.models import (
     LimitUpDailyRecord,
 )
@@ -149,7 +150,7 @@ class SentimentReplayEngineGenesMixin:
 
         gene_rows, as_of = await self._lake.run_async(_compute_sync)
         written = 0
-        if gene_rows:
+        if gene_rows and not observing.get():
             written = await self._lake.run_async(self._lake.upsert_stock_gene_snapshot, gene_rows)
         return {"as_of": as_of, "computed": len(gene_rows), "written": written}
 
@@ -317,16 +318,47 @@ class SentimentReplayEngineGenesMixin:
         return radar_rows[:24]
 
     # =========================================================================
-    # 5. 盘后核心梯队 1m 分时自动归档（修复 count=260 与 dict 解析）
+    # 5. 盘后核心梯队 1m 分时自动归档
     # =========================================================================
     async def archive_eod_focus_1m_bars(
         self, trade_date_str: str | None = None, max_symbols: int = 160
     ) -> dict[str, Any]:
         dt_now = datetime.now(CN_TZ)
-        td_str = (trade_date_str or trading_calendar.effective_data_trading_day(dt_now).isoformat())[:10]
+        effective = trading_calendar.effective_data_trading_day(dt_now)
+        target = date.fromisoformat(trade_date_str) if trade_date_str else effective
+        if target > effective or not trading_calendar.is_trading_day(target):
+            raise ValueError("请选择已开市的交易日")
+        td_str = target.isoformat()
+        historical = target != effective
         focus_syms: list[str] = ["000001.SH", "399001.SZ", "399006.SZ"]
+        finalized = historical or target < dt_now.date() or trading_calendar.is_post_close_of_day(dt_now)
+        if finalized:
+            focus_syms.extend(await self._lake.run_async(
+                self._lake.list_unfinished_focus_symbols, td_str, max_symbols,
+            ))
+        q_map = {}
+        if historical:
+            # 历史回补只使用当日池及当日成交额，避免以今日热股倒推昨日观察池。
+            async with self._db.read_session() as session:
+                symbols = await session.scalars(
+                    select(LimitUpDailyRecord.symbol)
+                    .where(LimitUpDailyRecord.trade_date == td_str)
+                    .order_by(LimitUpDailyRecord.amount.desc(), LimitUpDailyRecord.symbol)
+                    .limit(105)
+                )
+                focus_syms.extend(symbols)
 
-        if self._short_term is not None:
+            def historical_leaders():
+                with self._lake.read_cursor() as conn:
+                    rows = conn.execute(
+                        "SELECT symbol FROM daily_bars WHERE trade_date = ? AND amount > 0 "
+                        "ORDER BY amount DESC, symbol LIMIT 40",
+                        [target],
+                    ).fetchall()
+                return [row[0] for row in rows]
+
+            focus_syms.extend(await self._lake.run_async(historical_leaders))
+        elif self._short_term is not None:
             try:
                 sl = await self._short_term.get_sentiment_and_ladder(exclude_st=True)
                 pools = sl.get("pools") or {}
@@ -340,7 +372,8 @@ class SentimentReplayEngineGenesMixin:
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"盘后分时归档读取四池跳过: {exc}")
 
-        q_map = await self._linkage._ensure_quote_map()
+        if not historical:
+            q_map = await self._linkage._ensure_quote_map()
         if q_map:
             top_amt = sorted(q_map.values(), key=lambda q: q.amount, reverse=True)[:40]
             focus_syms.extend(q.symbol for q in top_amt)
@@ -353,34 +386,28 @@ class SentimentReplayEngineGenesMixin:
             is_idx = sym in ("000001.SH", "399001.SZ", "399006.SZ", "000688.SH")
             async with sem:
                 try:
-                    bars, _ = await asyncio.wait_for(
-                        self._router.fetch_period_bars(sym, period="1m", count=260, is_index=is_idx),
-                        timeout=6.0,
+                    request = (
+                        self._router.fetch_historical_minutes(sym, target, is_index=is_idx)
+                        if historical
+                        else self._router.fetch_period_bars(sym, period="1m", count=260, is_index=is_idx)
                     )
+                    bars, _ = await asyncio.wait_for(request, timeout=7.0)
                 except Exception:  # noqa: BLE001
                     return []
             if not bars:
                 return []
-            day_dates = sorted(
-                {
-                    str(_bar_field(b, "time", "")).strip().replace("T", " ")[:10]
-                    for b in bars
-                    if _bar_field(b, "time")
-                }
-            )
-            target_d = td_str if td_str in day_dates else (day_dates[-1] if day_dates else td_str)
-            q = q_map.get(sym)
-            prev_close = float(q.prev_close) if (q and q.prev_close > 0) else 0.0
             filtered = [
                 b
                 for b in bars
-                if str(_bar_field(b, "time", "")).strip().replace("T", " ")[:10] == target_d
+                if str(_bar_field(b, "time", "")).strip().replace("T", " ")[:10] == td_str
                 and float(_bar_field(b, "close", 0.0) or 0.0) > 0
             ]
             if not filtered:
                 return []
+            q = q_map.get(sym)
+            prev_close = minute_reference_price(filtered[0], q.prev_close if q else 0.0)
             if prev_close <= 0:
-                prev_close = float(_bar_field(filtered[0], "open", 0.0) or _bar_field(filtered[0], "close", 0.0))
+                return []
 
             cum_vol = 0.0
             cum_amt = 0.0
@@ -409,7 +436,7 @@ class SentimentReplayEngineGenesMixin:
                     vwap_px = c_px
                 pct = round((c_px - prev_close) / prev_close * 100.0, 2) if prev_close > 0 else 0.0
                 by_hhmm[hhmm] = {
-                    "trade_date": target_d,
+                    "trade_date": td_str,
                     "symbol": sym,
                     "hhmm": hhmm,
                     "open": round(o_px, 4),
@@ -419,9 +446,12 @@ class SentimentReplayEngineGenesMixin:
                     "volume": round(vol, 2),
                     "amount": round(amt, 2),
                     "vwap": round(vwap_px, 4),
+                    "prev_close": prev_close,
                     "pct_chg": pct,
                 }
-            return [by_hhmm[k] for k in sorted(by_hhmm.keys())]
+            if finalized and "15:00" not in by_hhmm:
+                return []
+            return [by_hhmm[k] for k in sorted(by_hhmm)]
 
         batches = await asyncio.gather(*[_pull_1m(s) for s in unique_syms])
         for b in batches:
@@ -434,7 +464,14 @@ class SentimentReplayEngineGenesMixin:
         logger.info(
             f"[盘后分时归档] trade_date={td_str} 扫描 {len(unique_syms)} 标的，归档 {written} 条 1m 分时"
         )
-        return {"trade_date": td_str, "symbols": len(unique_syms), "bars_written": written}
+        archived = sum(bool(batch) for batch in batches)
+        return {
+            "trade_date": td_str,
+            "symbols": len(unique_syms),
+            "archived_symbols": archived,
+            "missing_symbols": [sym for sym, rows in zip(unique_syms, batches, strict=True) if not rows],
+            "bars_written": written,
+        }
 
     # =========================================================================
     # 6. 盘后分时联动复盘总成 + 六维核心观察池（并发加速 + 30s 缓存）
@@ -451,7 +488,7 @@ class SentimentReplayEngineGenesMixin:
         is_historical = target_td != effective_td
         clean_req_concept = normalize_theme_name(concept.strip()) if concept else ""
 
-        replay_cache_key = f"replay:post_market:{target_td}:{clean_req_concept}"
+        replay_cache_key = f"replay:post_market:{target_td}:{observing.get()}:{clean_req_concept}"
         if now is None:
             ttl = (
                 600.0
@@ -549,6 +586,16 @@ class SentimentReplayEngineGenesMixin:
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"读取历史 {target_td} 涨跌停记录失败: {exc}")
 
+        async def _seats_for_day():
+            candidates = dragon_tiger
+            if lhb_date != target_td or not candidates:
+                if not self._short_term:
+                    return {}
+                candidates, disclosed = await self._short_term.get_lhb_seat_candidates(date.fromisoformat(target_td))
+                if disclosed != target_td:
+                    return {}
+            return await self.sync_and_profile_lhb_seats(candidates, target_td, max_stocks=12)
+
         (
             sec_timeline_raw,
             sent_timeline,
@@ -563,7 +610,7 @@ class SentimentReplayEngineGenesMixin:
             self._linkage.sync_hot_rank(now=dt_now, force=False)
             if not is_historical
             else self._lake.run_async(self._lake.get_hot_rank_daily, target_td, 100),
-            self.sync_and_profile_lhb_seats(dragon_tiger, lhb_date, max_stocks=12),
+            _seats_for_day(),
             self._linkage._fetch_dual_sector_flows(ind_map),
             self._lake.run_async(self._lake.list_focus_bar_dates, 30),
             self._linkage._ensure_quote_map(),
@@ -634,7 +681,7 @@ class SentimentReplayEngineGenesMixin:
         return {
             "as_of": dt_now.isoformat(timespec="seconds"),
             "trade_date": target_td,
-            "lhb_trade_date": lhb_date,
+            "lhb_trade_date": target_td if lhb_profiles else "",
             "is_historical": is_historical,
             "available_replay_dates": sorted({target_td, *available_replay_dates}, reverse=True)[:30],
             "sentiment": sentiment_summary,

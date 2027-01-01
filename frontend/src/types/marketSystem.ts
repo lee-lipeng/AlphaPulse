@@ -94,14 +94,8 @@ export interface CommandDeckResponse {
     detail: string;
   } | null;
   indices: QuoteSnapshot[];
-  breadth: {
-    up_count?: number;
-    down_count?: number;
-    flat_count?: number;
-    median_pct_chg?: number;
-    total_amount_yi?: number;
-    limit_up_count?: number;
-    limit_down_count?: number;
+  sentiment: {
+    exclude_st: boolean;
     max_board?: number | null;
     broken_board_rate?: number | null;
     prev_zt_premium?: number | null;
@@ -515,11 +509,16 @@ export interface AutoSyncStatusResponse {
   coverage: {
     target_date: string;
     indices_date: string;
+    missing_indices: string[];
     daily_bars_full_date: string;
     daily_bars_target_count: number;
     breadth_date: string;
+    breadth_sample_count: number;
+    breadth_required_count: number;
+    breadth_min_bars: number;
     sentiment_date: string;
     etf_date: string;
     options_date: string;
+    macro_date: string;
   };
 }

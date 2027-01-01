@@ -21,6 +21,7 @@ from sqlalchemy import delete, select
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.config_center import RuntimeConfigCenter, runtime_config_center
+from app.operations.scope import observing
 
 if TYPE_CHECKING:
 
@@ -119,9 +120,9 @@ class AutomationAlertEngine(
 
     async def _ensure_builtin_alert_rules(self) -> list[AlertRule]:
         """初始化并返回零配置盘中动态结构预警规则（并发加锁 + 冲突容错，杜绝首次访问 409）。"""
-        if not self._builtin_rules_seeded:
+        if not self._builtin_rules_seeded and not observing.get():
             async with self._seed_rules_lock:
-                if not self._builtin_rules_seeded:
+                if not self._builtin_rules_seeded and not observing.get():
                     from sqlalchemy.exc import IntegrityError
 
                     try:
@@ -356,7 +357,7 @@ class AutomationAlertEngine(
         threshold: float = 0.0,
         enabled: bool = True,
         cooldown_minutes: int = 30,
-        note: str = "",
+        note: str | None = None,
     ) -> dict[str, Any]:
         """新增或更新一条复合结构预警规则（支持修改阈值、启停开关与冷却时间）。"""
         await self._ensure_builtin_alert_rules()
@@ -384,7 +385,7 @@ class AutomationAlertEngine(
                     threshold=float(threshold),
                     enabled=bool(enabled),
                     cooldown_minutes=max(1, int(cooldown_minutes)),
-                    note=note.strip(),
+                    note=(note or "").strip(),
                     created_at=now_dt,
                     updated_at=now_dt,
                 )
@@ -394,7 +395,7 @@ class AutomationAlertEngine(
                 row.threshold = float(threshold)
                 row.enabled = bool(enabled)
                 row.cooldown_minutes = max(1, int(cooldown_minutes))
-                if note.strip():
+                if note is not None:
                     row.note = note.strip()
                 row.updated_at = now_dt
                 await sess.flush()

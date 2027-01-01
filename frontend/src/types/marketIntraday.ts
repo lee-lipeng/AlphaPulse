@@ -19,6 +19,10 @@ export interface IntradayGateStatus {
   session: string;
   mode: IntradayRegimeMode;
   gate_score: number;
+  unadjusted_gate_score?: number;
+  index_adjustment?: number;
+  index_quote_as_of?: string;
+  index_expires_at?: number;
   broken_board_rate: number;
   up_ratio: number;
   median_pct: number;

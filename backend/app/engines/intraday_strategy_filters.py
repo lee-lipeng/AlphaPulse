@@ -14,6 +14,7 @@ from app.core.lazy_import import lazy_module
 if TYPE_CHECKING:
     import numpy as np
 
+    from app.engines.evolution.market_pulse import MarketPulse
 else:
     np = lazy_module("numpy")
 from app.core.symbol import MarketBoard, normalize_symbol
@@ -21,6 +22,7 @@ from app.engines.technical import TechnicalEngine
 from app.engines.universe import StockMicroMetrics
 from app.providers.base import QuoteSnapshot
 from app.storage.models import (
+    COMPARE_GROUPS_KEY,
     CorporateAnnouncement,
     IntradaySignalAction,
     IntradaySignalLog,
@@ -109,7 +111,7 @@ class IntradayStrategyEngineFiltersMixin:
         return out
 
     async def add_blacklist(
-        self, raw_symbol: str, *, name: str = "", reason: str = "", days: int = 5
+        self, raw_symbol: str, *, name: str = "", reason: str | None = None, days: int = 5
     ) -> dict[str, Any]:
         """将标的加入全局黑名单（默认屏蔽 5 个自然日，传 days=0 表示永久）。"""
         sym = normalize_symbol(raw_symbol).standard
@@ -126,7 +128,7 @@ class IntradayStrategyEngineFiltersMixin:
                 existing = SymbolBlacklistItem(
                     symbol=sym,
                     name=name.strip() or sym,
-                    reason=reason.strip()[:200] or "手动拉黑降噪",
+                    reason=reason.strip()[:200] if reason is not None else "手动拉黑降噪",
                     expires_date=exp_str,
                     created_at=datetime.now(UTC),
                 )
@@ -134,7 +136,7 @@ class IntradayStrategyEngineFiltersMixin:
             else:
                 if name.strip():
                     existing.name = name.strip()
-                if reason.strip():
+                if reason is not None:
                     existing.reason = reason.strip()[:200]
                 existing.expires_date = exp_str
         await self._cache.invalidate_prefix("intraday:overview:")
@@ -151,6 +153,9 @@ class IntradayStrategyEngineFiltersMixin:
             await self._cache.invalidate_prefix("intraday:overview:")
         return ok
 
+    def has_live_signal(self, signal_id: str, trade_date: str, symbol: str) -> bool:
+        return signal_id.startswith(f"{trade_date}:") and self._emitted_signals.get(signal_id) == symbol
+
     async def set_signal_action(
         self,
         signal_id: str,
@@ -163,23 +168,17 @@ class IntradayStrategyEngineFiltersMixin:
         """记录或清除某条盘中信号的人工处置状态（ignored / entered / watching / clear）。"""
         td = trade_date_str or trading_calendar.effective_data_trading_day().isoformat()
         std_sym = normalize_symbol(symbol).standard if symbol else ""
-        from sqlalchemy import delete as sa_delete
         async with self._db.session() as sess:
-            if action == "clear":
-                await sess.execute(
-                    sa_delete(IntradaySignalAction).where(
-                        IntradaySignalAction.trade_date == td,
-                        IntradaySignalAction.signal_id == signal_id,
-                    )
-                )
-                return {"signal_id": signal_id, "action": "clear", "trade_date": td}
             row = await sess.scalar(
                 select(IntradaySignalAction).where(
                     IntradaySignalAction.trade_date == td,
                     IntradaySignalAction.signal_id == signal_id,
                 )
             )
-            if row is None:
+            if action == "clear":
+                if row is not None:
+                    await sess.delete(row)
+            elif row is None:
                 row = IntradaySignalAction(
                     trade_date=td,
                     signal_id=signal_id,
@@ -203,7 +202,7 @@ class IntradayStrategyEngineFiltersMixin:
             {"id": "my_holdings", "name": "实盘持仓对照", "symbols": []},
         ]
         async with self._db.read_session() as sess:
-            row = await sess.get(SystemSetting, self._COMPARE_GROUPS_KEY)
+            row = await sess.get(SystemSetting, COMPARE_GROUPS_KEY)
             if not row or not row.value:
                 return default_groups
             try:
@@ -228,10 +227,10 @@ class IntradayStrategyEngineFiltersMixin:
                     continue
             cleaned.append({"id": gid, "name": gname, "symbols": syms})
         async with self._db.session() as sess:
-            row = await sess.get(SystemSetting, self._COMPARE_GROUPS_KEY)
+            row = await sess.get(SystemSetting, COMPARE_GROUPS_KEY)
             val_str = json.dumps(cleaned, ensure_ascii=False)
             if row is None:
-                sess.add(SystemSetting(key=self._COMPARE_GROUPS_KEY, value=val_str, updated_at=datetime.now(UTC)))
+                sess.add(SystemSetting(key=COMPARE_GROUPS_KEY, value=val_str, updated_at=datetime.now(UTC)))
             else:
                 row.value = val_str
                 row.updated_at = datetime.now(UTC)
@@ -256,7 +255,7 @@ class IntradayStrategyEngineFiltersMixin:
         return ts_str
 
     async def _hydrate_today_triggers(self, td_str: str) -> None:
-        """从 SQLite 恢复当日已持久化的首次触发时间与触发价，确保进程重启后首触价与触发后涨幅依然精确。"""
+        """从业务库恢复当日已持久化的首次触发时间与触发价，确保进程重启后首触价与触发后涨幅依然精确。"""
         hydrated_set = getattr(self, "_hydrated_trigger_dates", None)
         if hydrated_set is None:
             self._hydrated_trigger_dates = set()
@@ -488,8 +487,15 @@ class IntradayStrategyEngineFiltersMixin:
         anom = await self._short_term.get_anomaly_and_capital_flow(now=now)
         macro = await self._macro.get_macro_overview()
         deriv = await self._load_derivatives_pulse_safe()
-        base_gate = self._evaluate_gate_from_inputs(sent_pack, dist, anom, macro, deriv=deriv, now=now)
+        base_gate = self._evaluate_gate_from_inputs(
+            sent_pack, dist, anom, macro, deriv=deriv, now=now,
+            pulse=await self._index_snapshot(now),
+        )
         return await self._apply_four_layer_overlay_safe(base_gate, now=now)
+
+    async def _index_snapshot(self, now: datetime | None) -> MarketPulse | None:
+        service = getattr(self, "_market_pulse", None)
+        return await service.snapshot(now) if service is not None else None
 
     def _evaluate_gate_from_inputs(
         self,
@@ -500,6 +506,7 @@ class IntradayStrategyEngineFiltersMixin:
         deriv: dict[str, Any] | None = None,
         now: datetime | None = None,
         observation: dict[str, Any] | None = None,
+        pulse: MarketPulse | None = None,
     ) -> dict[str, Any]:
         s_obj = sent_pack.get("sentiment") or {}
         liq = anom.get("liquidity_overview") or {}
@@ -547,9 +554,13 @@ class IntradayStrategyEngineFiltersMixin:
             option_oi_pcr=d_obj.get("oi_pcr"),
             option_net_gex_yi=d_obj.get("net_gex_yi"),
             cffex_im_net_chg=d_obj.get("cffex_im_net_chg"),
+            index_adjustment=pulse.gate_adjustment if has_market_inputs and pulse and pulse.status == "active" else 0.0,
             now=now,
         )
         result = self.gate.evaluate(**inputs, gate_policy=gate_policy)
+        if pulse and result.get("index_adjustment"):
+            result["index_quote_as_of"] = pulse.as_of
+            result["index_expires_at"] = pulse.expires_at
         if observation is not None and has_market_inputs:
             observation.update({key: value for key, value in inputs.items() if key != "now"})
             observation["timestamp"] = result["as_of"]

@@ -23,9 +23,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ALPHAPULSE_ENV=production \
     ALPHAPULSE_HOST=0.0.0.0 \
     ALPHAPULSE_PORT=18000 \
-    ALPHAPULSE_DATA_DIR=/app/data \
-    ALPHAPULSE_PLUGINS_DIR=/app/plugins \
-    ALPHAPULSE_HOME_DIR=/app/home
+    ALPHAPULSE_V1_DATA_DIR=/app/data \
+    ALPHAPULSE_V1_PLUGINS_DIR=/app/plugins \
+    ALPHAPULSE_V1_HOME_DIR=/app/home
 
 RUN apt-get update && apt-get install -y --no-install-recommends tzdata ca-certificates gosu \
     && rm -rf /var/lib/apt/lists/* \
@@ -40,10 +40,10 @@ RUN sed -i 's/\r$//' /usr/local/bin/docker-entrypoint.sh \
 
 COPY --from=builder --chown=alphapulse:alphapulse /app/backend/.venv /app/backend/.venv
 COPY --from=builder --chown=alphapulse:alphapulse /app/backend/app /app/backend/app
-COPY --chown=alphapulse:alphapulse plugins /app/plugins
+COPY --chown=alphapulse:alphapulse plugins /app/backend/app/_bundled_plugins
 
-RUN mkdir -p /app/data/lake/parquet /app/home \
-    && chown alphapulse:alphapulse /app /app/backend /app/data /app/data/lake /app/data/lake/parquet /app/home
+RUN mkdir -p /app/data/lake-v1/parquet /app/home \
+    && chown alphapulse:alphapulse /app /app/backend /app/data /app/data/lake-v1 /app/data/lake-v1/parquet /app/home
 
 EXPOSE 18000
 

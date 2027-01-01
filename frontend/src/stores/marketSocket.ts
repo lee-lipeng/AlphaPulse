@@ -8,8 +8,15 @@ import { isOlderQuote } from "../lib/quoteTime";
  */
 
 import { create } from "zustand";
-import { buildWsUrl, getExternalApiKey } from "../lib/env";
+import { buildWsUrl, getExternalApiKey, getInteractionKey } from "../lib/env";
+import { parseBackendTimestampMs } from "../lib/format";
 import type { QuoteSnapshot } from "../types/market";
+
+export interface LiveAlertMetric {
+  label: string;
+  value: string;
+  trend?: string;
+}
 
 export interface LiveAlertEvent {
   id: string;
@@ -17,8 +24,12 @@ export interface LiveAlertEvent {
   priority: string;
   title: string;
   summary: string;
+  markdown_body?: string;
+  metrics?: LiveAlertMetric[];
   tags?: string[];
   action_url?: string;
+  action_label?: string;
+  channel_name?: string;
   created_at: string;
 }
 
@@ -64,7 +75,7 @@ function playAlertChime(priority: string) {
   }
 }
 
-const ALERT_WATERMARK_KEY = "alphapulse.alerts_watermark.v1";
+const ALERT_WATERMARK_KEY = "alphapulse.v1.alerts_watermark.v1";
 
 interface AlertWatermark {
   clearedBeforeMs: number;
@@ -110,11 +121,32 @@ function extractAlertLogId(id: string): number {
   return m ? Number(m[1]) || 0 : 0;
 }
 
+function alertDedupKey(item: Pick<LiveAlertEvent, "topic" | "title" | "created_at">): string {
+  const ts = parseBackendTimestampMs(item.created_at);
+  const minuteBucket = Number.isFinite(ts)
+    ? String(Math.floor(ts / 60_000))
+    : (item.created_at || "").slice(0, 16);
+  return `${item.topic}|${item.title}|${minuteBucket}`;
+}
+
+function mergeAlertDetails(existing: LiveAlertEvent, incoming: LiveAlertEvent): LiveAlertEvent {
+  return {
+    ...existing,
+    summary: existing.summary || incoming.summary,
+    markdown_body: existing.markdown_body || incoming.markdown_body,
+    metrics: existing.metrics && existing.metrics.length > 0 ? existing.metrics : incoming.metrics,
+    tags: existing.tags && existing.tags.length > 0 ? existing.tags : incoming.tags,
+    action_url: existing.action_url || incoming.action_url,
+    action_label: existing.action_label || incoming.action_label,
+    channel_name: existing.channel_name || incoming.channel_name,
+  };
+}
+
 function maxAlertCursor(items: LiveAlertEvent[]): { maxMs: number; maxLogId: number } {
   let maxMs = 0;
   let maxLogId = 0;
   for (const item of items) {
-    const ts = Date.parse(item.created_at || "");
+    const ts = parseBackendTimestampMs(item.created_at);
     if (Number.isFinite(ts) && ts > maxMs) maxMs = ts;
     const lid = extractAlertLogId(item.id);
     if (lid > maxLogId) maxLogId = lid;
@@ -126,7 +158,7 @@ function isAlertAtOrBefore(item: LiveAlertEvent, beforeMs: number, maxLogId: num
   const lid = extractAlertLogId(item.id);
   if (lid > 0 && maxLogId > 0 && lid <= maxLogId) return true;
   if (beforeMs > 0) {
-    const ts = Date.parse(item.created_at || "");
+    const ts = parseBackendTimestampMs(item.created_at);
     if (!Number.isFinite(ts) || ts <= beforeMs) return true;
   }
   return false;
@@ -176,9 +208,12 @@ export const useMarketSocketStore = create<MarketSocketState>((set) => ({
   hydrateAlerts: (items) =>
     set((prev) => {
       if (!items.length) return prev;
-      const seen = new Set(
-        prev.alerts.map((a) => `${a.topic}|${a.title}|${(a.created_at || "").slice(0, 16)}`)
-      );
+      const existingByKey = new Map<string, number>();
+      const updatedPrev = [...prev.alerts];
+      let enriched = false;
+      for (let i = 0; i < updatedPrev.length; i += 1) {
+        existingByKey.set(alertDedupKey(updatedPrev[i]), i);
+      }
       const fresh: LiveAlertEvent[] = [];
       for (const item of items) {
         if (
@@ -186,14 +221,33 @@ export const useMarketSocketStore = create<MarketSocketState>((set) => ({
         ) {
           continue;
         }
-        const key = `${item.topic}|${item.title}|${(item.created_at || "").slice(0, 16)}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
+        const key = alertDedupKey(item);
+        const hitIdx = existingByKey.get(key);
+        if (hitIdx !== undefined) {
+          if (hitIdx >= 0) {
+            const nextMerged = mergeAlertDetails(updatedPrev[hitIdx], item);
+            if (
+              nextMerged.summary !== updatedPrev[hitIdx].summary ||
+              nextMerged.markdown_body !== updatedPrev[hitIdx].markdown_body ||
+              nextMerged.action_url !== updatedPrev[hitIdx].action_url ||
+              nextMerged.action_label !== updatedPrev[hitIdx].action_label
+            ) {
+              updatedPrev[hitIdx] = nextMerged;
+              enriched = true;
+            }
+          }
+          continue;
+        }
+        existingByKey.set(key, -1);
         fresh.push(item);
       }
-      if (!fresh.length) return prev;
-      const merged = [...prev.alerts, ...fresh]
-        .sort((a, b) => Date.parse(b.created_at || "") - Date.parse(a.created_at || ""))
+      if (!fresh.length && !enriched) return prev;
+      const merged = [...updatedPrev, ...fresh]
+        .sort(
+          (a, b) =>
+            (parseBackendTimestampMs(b.created_at) || 0) -
+            (parseBackendTimestampMs(a.created_at) || 0)
+        )
         .slice(0, MAX_ALERTS_KEPT);
       const unreadFreshCount = fresh.filter(
         (item) => !isAlertAtOrBefore(item, alertWatermark.readBeforeMs, alertWatermark.readMaxLogId)
@@ -404,11 +458,15 @@ function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   window.clearTimeout(reconnectTimer);
 
-  const url = buildWsUrl("/ws/market");
-  const key = getExternalApiKey();
-  const token = btoa(Array.from(new TextEncoder().encode(key), (byte) => String.fromCharCode(byte)).join(""))
-    .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-  const socket = token ? new WebSocket(url, ["alphapulse", `auth.${token}`]) : new WebSocket(url);
+  const url = buildWsUrl("/ws/v1/market");
+  const protocols = ["alphapulse"];
+  for (const [prefix, value] of [["auth", getExternalApiKey()], ["ui", getInteractionKey()]]) {
+    if (!value) continue;
+    const token = btoa(Array.from(new TextEncoder().encode(value), (byte) => String.fromCharCode(byte)).join(""))
+      .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+    protocols.push(`${prefix}.${token}`);
+  }
+  const socket = protocols.length > 1 ? new WebSocket(url, protocols) : new WebSocket(url);
   ws = socket;
   lastSentKey = "";
 
@@ -436,8 +494,11 @@ function connect() {
         priority?: string;
         title?: string;
         summary?: string;
+        markdown_body?: string;
+        metrics?: LiveAlertMetric[];
         tags?: string[];
         action_url?: string;
+        action_label?: string;
         created_at?: string;
       };
     };
@@ -465,8 +526,12 @@ function connect() {
         priority: data.data.priority || "P2",
         title: data.data.title || "盘中实时预警",
         summary: data.data.summary || "",
-        tags: data.data.tags,
-        action_url: data.data.action_url,
+        markdown_body: data.data.markdown_body || "",
+        metrics: Array.isArray(data.data.metrics) ? data.data.metrics : undefined,
+        tags: Array.isArray(data.data.tags) ? data.data.tags : undefined,
+        action_url: data.data.action_url || "",
+        action_label: data.data.action_label || "",
+        channel_name: "实时推送",
         created_at: data.data.created_at || new Date().toISOString(),
       });
     }

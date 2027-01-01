@@ -15,7 +15,9 @@ from datetime import datetime
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.symbol import (
+    CHINEXT_PREFIX,
     CORE_INDICES,
+    STAR_PREFIXES,
     Exchange,
     MarketBoard,
     NormalizedSymbol,
@@ -52,6 +54,7 @@ class TdxNativeProvider(
     provider_id = "tdx"
     short_name = "通达信"
     has_exchange_time = False
+    index_volume_step = 10_000
     scan_limit = 120
     display_name = "通达信券商主站直连 (TCP 7709 · 2026协议)"
     description = "适配 2026-09 新版 tdxlevel 二进制 TCP 协议与桌面端仿射复权，免疫 HTTP 反爬封锁"
@@ -309,7 +312,7 @@ class TdxNativeProvider(
                 pos += 29
                 code = code_b.decode("ascii", errors="ignore").strip("\x00")
                 if len(code) == 6 and code.isdigit() and code.startswith(
-                    ("000", "001", "002", "003", "300", "301", "600", "601", "603", "605", "688", "689")
+                    ("000", "001", "002", "003", CHINEXT_PREFIX, "600", "601", "603", "605", *STAR_PREFIXES)
                 ):
                     try:
                         norm = normalize_symbol(code)

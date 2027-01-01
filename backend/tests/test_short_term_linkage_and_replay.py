@@ -156,6 +156,9 @@ class _DummyRouter:
     def get_provider(self, name: str):
         return self._em if name == "eastmoney" else None
 
+    async def fetch_lhb_details(self, symbol, trade_date):
+        return await self._em.fetch_lhb_seat_details_fast(symbol, trade_date.isoformat()), "eastmoney"
+
     async def fetch_spot_quotes(self, symbols):
         return [], "mock"
 
@@ -718,8 +721,5 @@ def test_copilot_tools_and_openapi_registered() -> None:
     registry = AlphaPulseToolRegistry(None)  # type: ignore[arg-type]
     register_builtin_tools(registry)
     tool_names = {t.name for t in registry.list_definitions()}
-    assert {
-        "get_sector_linkage_compare",
-        "get_intraday_sector_radar",
-        "get_post_market_sentiment_replay",
-    }.issubset(tool_names)
+    assert {"intraday_sector_linkage_compare", "intraday_sector_intraday_radar"} <= tool_names
+    assert "get_post_market_sentiment_replay" not in tool_names  # 旧路径隐式同步

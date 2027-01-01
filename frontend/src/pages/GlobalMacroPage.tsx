@@ -35,6 +35,8 @@ import { fmtVal, fmtSigned, riskColorClass } from "./GlobalMacroPage.state";
 import { renderMacroSignals } from "./GlobalMacroPage.MacroSignals";
 import { useGlobalMacroPageState } from "./GlobalMacroPage.state";
 
+import { MacroHistory } from "./MacroHistory";
+
 export function GlobalMacroPage() {
   const state = useGlobalMacroPageState();
   const { activeTab, showNetworkPanel, setShowNetworkPanel, proxyDraft, setProxyDraft, fredKeyDraft,
@@ -97,6 +99,7 @@ export function GlobalMacroPage() {
           海外通道
         </Button>
       </PageHeader>
+      <MacroHistory />
 
       {/* 可选独立海外代理与 FRED Key 抽屉面板 */}
       {showNetworkPanel && (

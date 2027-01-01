@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.calendar import CN_TZ
+from app.core.symbol import CHINEXT_PREFIX, STAR_PREFIXES
 
 SOURCE_LABELS: dict[str, str] = {
     "intraday_strategy": "盘中策略雷达",
@@ -33,6 +34,7 @@ SOURCE_LABELS: dict[str, str] = {
 
 OUTCOME_LABELS: dict[str, str] = {
     "pending": "走势待确认",
+    "t0_observation": "做 T 仅观察",
     "win": "顺势兑现盈利",
     "faded_win": "冲高回落未兑现",
     "stopped_rebound": "洗盘打损后反包",
@@ -131,9 +133,9 @@ def _fmt_cn_dt(dt: datetime | None) -> str:
 def _benchmark_index_for_symbol(symbol: str) -> str:
     """根据个股板块自动匹配对应基准宽基指数，避免用上证50衡量创业板/科创板超额收益。"""
     s = str(symbol or "").upper()
-    if s.startswith(("300", "301")):
+    if s.startswith(CHINEXT_PREFIX):
         return "399006.SZ"
-    if s.startswith(("688", "002", "003")):
+    if s.startswith((*STAR_PREFIXES, "002", "003")):
         return "000852.SH"
     return "000001.SH"
 
@@ -173,6 +175,18 @@ def classify_decision_outcome_and_cause(
             "root_cause_label": "",
             "is_structural_flaw": False,
             "postmortem_md": "交易日尚未走完，待次日及后续 K 线收盘后自动回填真实走势并执行深度因果复盘。",
+        }
+
+    if direction == "t0":
+        return {
+            "outcome_status": "t0_observation",
+            "stop_then_rebound": False,
+            "excess_alpha_t1": None,
+            "excess_alpha_t3": None,
+            "root_cause_code": None,
+            "root_cause_label": "",
+            "is_structural_flaw": False,
+            "postmortem_md": "缺少同日反向成交和费用证据，仅记录后续价格变化，不按次日收盘价判断做 T 盈亏。",
         }
 
     alpha_t1 = round(ret_t1_close - index_ret_t1, 2) if index_ret_t1 is not None else None
@@ -337,9 +351,9 @@ def compute_lag_risk_assessment(
     # 1) 大盘周期拐点 & 切换稳态检测
     hist = sorted(regime_history, key=lambda x: str(x.get("trade_date") or ""))
     cur_reg = str(current_regime_info.get("regime") or "ALL")
-    cur_conf = float(current_regime_info.get("confidence") or 0.65)
+    cur_conf = float(current_regime_info["confidence"]) if current_regime_info.get("confidence") is not None else 0.65
     cur_vol = float(current_regime_info.get("volume_ratio_ma5") or 1.0)
-    cur_idx_score = float(current_regime_info.get("index_trend_score") or 50.0)
+    cur_idx_score = current_regime_info.get("index_trend_score")
 
     if len(hist) >= 3:
         last3_regs = [str(h.get("regime") or "") for h in hist[-3:]]
@@ -349,9 +363,9 @@ def compute_lag_risk_assessment(
             reasons.append(
                 f"近 3 个交易日大盘周期发生切换（{' → '.join(last3_regs)}），新周期尚未稳态，此时改方案易追尾滞后"
             )
-    if len(hist) >= 6:
-        early_idx = sum(float(h.get("index_trend_score") or 50.0) for h in hist[-8:-3]) / max(1, len(hist[-8:-3]))
-        recent_idx = sum(float(h.get("index_trend_score") or 50.0) for h in hist[-3:]) / 3.0
+    if len(hist) >= 6 and all(h.get("index_trend_score") is not None for h in hist[-8:]):
+        early_idx = sum(float(h["index_trend_score"]) for h in hist[-8:-3]) / len(hist[-8:-3])
+        recent_idx = sum(float(h["index_trend_score"]) for h in hist[-3:]) / 3.0
         slope = recent_idx - early_idx
         if early_idx < 44.0 and slope >= 9.0 and cur_vol >= 1.10:
             score += 26.0
@@ -365,7 +379,7 @@ def compute_lag_risk_assessment(
             reasons.append(
                 f"指数由强转弱拐点初现（指数分 {early_idx:.1f} → {recent_idx:.1f}），按前期强势样本放宽参数存在高位接盘滞后风险"
             )
-    elif cur_reg == "BEAR_DEFENSIVE" and cur_idx_score >= 48.0 and cur_vol >= 1.20:
+    elif cur_reg == "BEAR_DEFENSIVE" and cur_idx_score is not None and cur_idx_score >= 48.0 and cur_vol >= 1.20:
         score += 20.0
         is_inflection_point = True
         reasons.append("当前处于防守周期边际放量修复临界点，新方案须防范反转滞后")

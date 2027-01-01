@@ -18,14 +18,15 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import Counter, defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from loguru import logger
 from sqlalchemy import desc, select
 
-from app.core.calendar import CN_TZ
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.policy_registry import REGIME_LABELS, PolicyRegistry
+from app.operations.scope import observing
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
 from app.storage.models import (
@@ -232,13 +233,15 @@ class DecisionPostMortemEngine(
         auto_sync: bool = True,
     ) -> dict[str, Any]:
         """查询买卖点复盘台账（含统计摘要与错因分布），支持按复盘单日或近 N 日查看。"""
-        if auto_sync:
+        if auto_sync and not observing.get():
             try:
                 await self.sync_and_backfill_decisions(days=max(days, 30))
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"自动同步决策复盘跳过: {exc}")
 
-        cutoff = (datetime.now(CN_TZ).date() - timedelta(days=max(7, int(days)) * 2)).isoformat()
+        cutoff = trading_calendar.add_trading_days(
+            trading_calendar.effective_data_trading_day(), 1 - max(7, int(days))
+        ).isoformat()
         async with self._db.read_session() as sess:
             stmt = select(DecisionSignalRecord).order_by(
                 desc(DecisionSignalRecord.trade_date),
@@ -257,7 +260,8 @@ class DecisionPostMortemEngine(
             rows = (await sess.execute(stmt.limit(max(10, min(limit, 200))))).scalars().all()
 
         items = [self._serialize_record(r) for r in rows]
-        closed = [x for x in items if x["outcome_status"] != "pending"]
+        closed_count = sum(x["outcome_status"] != "pending" for x in items)
+        closed = [x for x in items if x["outcome_status"] != "pending" and x["direction"] != "t0"]
         wins = [x for x in closed if x["outcome_status"] in ("win", "saved_drawdown")]
         deviations = [
             x for x in closed if x["outcome_status"] in ("loss", "faded_win", "stopped_rebound", "sold_early")
@@ -274,7 +278,7 @@ class DecisionPostMortemEngine(
                 {"source_engine": se, "source_label": x["source_label"], "total": 0, "closed": 0, "wins": 0},
             )
             slot["total"] += 1
-            if x["outcome_status"] != "pending":
+            if x["outcome_status"] != "pending" and x["direction"] != "t0":
                 slot["closed"] += 1
                 if x["outcome_status"] in ("win", "saved_drawdown"):
                     slot["wins"] += 1
@@ -286,8 +290,8 @@ class DecisionPostMortemEngine(
             "filter_trade_date": trade_date,
             "summary": {
                 "total_records": len(items),
-                "closed_records": len(closed),
-                "pending_records": len(items) - len(closed),
+                "closed_records": closed_count,
+                "pending_records": len(items) - closed_count,
                 "win_count": len(wins),
                 "deviation_count": len(deviations),
                 "win_rate_pct": round(len(wins) / len(closed) * 100.0, 1) if closed else None,
@@ -317,7 +321,7 @@ class DecisionPostMortemEngine(
         auto_sync: bool = True,
     ) -> dict[str, Any]:
         """执行全系统「深度错因复盘 + 反滞后性检验 + 5 维进化必要度时机门控」诊断。"""
-        if auto_sync:
+        if auto_sync and not observing.get():
             try:
                 await self.sync_and_backfill_decisions(days=days)
             except Exception as exc:  # noqa: BLE001
@@ -336,16 +340,20 @@ class DecisionPostMortemEngine(
                 "recent_history": [],
             }
 
-        cutoff = (datetime.now(CN_TZ).date() - timedelta(days=max(14, int(days)) * 2)).isoformat()
+        completed = trading_calendar.latest_completed_trading_day()
+        cutoff = trading_calendar.add_trading_days(completed, 1 - max(7, int(days))).isoformat()
         async with self._db.read_session() as sess:
             rows = (
                 await sess.execute(
                     select(DecisionSignalRecord)
                     .where(
                         DecisionSignalRecord.trade_date >= cutoff,
+                        DecisionSignalRecord.trade_date < completed.isoformat(),
                         DecisionSignalRecord.outcome_status != "pending",
+                        DecisionSignalRecord.direction != "t0",
                     )
-                    .order_by(desc(DecisionSignalRecord.trade_date), desc(DecisionSignalRecord.id))
+                    .order_by(desc(DecisionSignalRecord.trade_date), desc(DecisionSignalRecord.triggered_at),
+                              desc(DecisionSignalRecord.id))
                     .limit(400)
                 )
             ).scalars().all()
@@ -391,7 +399,9 @@ class DecisionPostMortemEngine(
         by_strategy_causes: dict[str, dict[str, Any]] = {}
         by_sid: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for d in closed:
-            if d["source_engine"] == "intraday_strategy":
+            if d["source_engine"] == "intraday_strategy" and d["ret_t1_close"] is not None and (
+                regime_info.get("regime") == "ALL" or d["regime_at_trigger"] == regime_info.get("regime")
+            ):
                 by_sid[d["strategy_code"]].append(d)
         for sid, srows in by_sid.items():
             s_devs = [x for x in srows if x["outcome_status"] in ("loss", "faded_win", "stopped_rebound")]

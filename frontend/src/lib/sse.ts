@@ -6,7 +6,7 @@
  * - 若底层连接意外中断且未收到终止事件，兜底通知 `onStreamEnd` 杜绝 UI 永久卡死在 streaming 状态。
  */
 
-import { buildApiUrl, getExternalApiKey } from "./env";
+import { buildApiUrl, getExternalApiKey, interactionHeaders, reportAccess } from "./env";
 
 export interface SSEConsumeOptions {
   path: string;
@@ -61,9 +61,11 @@ export async function consumeSSEStream({
   try {
     const apiKey = getExternalApiKey();
     resp = await fetch(buildApiUrl(path), {
+      redirect: "error",
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        ...interactionHeaders(),
         ...(apiKey ? { "X-API-Key": apiKey } : {}),
       },
       body: JSON.stringify(body),
@@ -75,6 +77,7 @@ export async function consumeSSEStream({
     return;
   }
 
+  reportAccess(resp);
   if (!resp.ok || !resp.body) {
     let errMsg = `HTTP ${resp.status}`;
     try {

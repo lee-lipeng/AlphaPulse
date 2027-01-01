@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
-import { getExternalApiKey } from "../lib/env";
 import { THEME_CATALOG, useSettings } from "../stores/settings";
 import { toast } from "../stores/toast";
+import type { ProviderHealthItem } from "../types/market";
 
 const CAPABILITY_LABELS: Record<string, string> = {
   spot_quote: "实时快照",
@@ -54,8 +54,9 @@ export function useSettingsPageState() {
   const refreshOverrides = useSettings((s) => s.refreshOverrides);
   const setRefreshOverride = useSettings((s) => s.setRefreshOverride);
 
-  const [fuyaoKey, setFuyaoKey] = useState("");
-  const [externalApiKey, setExternalApiKeyState] = useState(() => getExternalApiKey());
+  // 各数据源 API Key 草稿按 provider_id 隔离，避免多源配置时互相覆盖
+  const [providerKeyDrafts, setProviderKeyDrafts] = useState<Record<string, string>>({});
+  const [editingKeyProviderId, setEditingKeyProviderId] = useState<string | null>(null);
   const [gatewayMode, setGatewayMode] = useState<"magpie" | "litellm_direct">("litellm_direct");
   const [magpieUrl, setMagpieUrl] = useState("http://127.0.0.1:3425");
   const [defaultModel, setDefaultModel] = useState("deepseek/deepseek-chat");
@@ -90,6 +91,13 @@ export function useSettingsPageState() {
   const healthQuery = useQuery({
     queryKey: ["system-health"],
     queryFn: ({ signal }) => api.getSystemHealth({ signal }),
+  });
+
+  const providersQuery = useQuery({
+    queryKey: ["system-providers"],
+    queryFn: ({ signal }) => api.getProviders({ signal }),
+    enabled: settingsTab === "data",
+    retry: false,
   });
 
   const llmQuery = useQuery({
@@ -139,8 +147,18 @@ export function useSettingsPageState() {
           );
         }
       } else if (kind === "eod") {
-        await api.triggerLakeSyncEod();
-        toast.ok("今日全市场收盘快照与主力资金同步完成");
+        const { result } = await api.triggerLakeSyncEod();
+        const summary = [
+          `${result.trade_date} 新增 ${result.persisted_bars} 条日线，更新 ${result.persisted_valuations} 条估值快照`,
+          result.existing_bars && `已有 ${result.existing_bars} 条日线`,
+          result.corrected_turnovers && `其中校准 ${result.corrected_turnovers} 条量额`,
+          result.rebased_count && `完成分红复权核验 ${result.rebased_count} 只`,
+          result.no_trade_count && `无成交 ${result.no_trade_count} 只`,
+          result.invalid_bar_count && `行情无效 ${result.invalid_bar_count} 只`,
+          result.reference_mismatch_count && `昨收基准待核验 ${result.reference_mismatch_count} 只`,
+        ].filter(Boolean).join("，");
+        if (result.reference_mismatch_count || result.invalid_bar_count) toast.info(summary);
+        else toast.ok(summary);
       } else {
         const res = await api.syncOptionsData(15);
         toast.ok(
@@ -249,24 +267,77 @@ export function useSettingsPageState() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [saveLLMConfig, settingsTab, hydratedLlm]);
 
-  const handleSaveFuyao = async (e: React.FormEvent) => {
+  const setProviderKeyDraft = useCallback((providerId: string, value: string) => {
+    setProviderKeyDrafts((prev) => ({ ...prev, [providerId]: value }));
+  }, []);
+
+  const toggleProviderKeyEditor = useCallback((providerId: string) => {
+    setEditingKeyProviderId((prev) => (prev === providerId ? null : providerId));
+  }, []);
+
+  const closeProviderKeyEditor = useCallback(() => {
+    setEditingKeyProviderId(null);
+  }, []);
+
+  const handleSaveProviderKey = async (provider: ProviderHealthItem, e: React.FormEvent) => {
     e.preventDefault();
-    if (!fuyaoKey.trim()) {
-      toast.error("请输入同花顺·扶摇 API Key");
+    const rawKey = (providerKeyDrafts[provider.provider_id] || "").trim();
+    if (!rawKey) {
+      toast.error(`请输入 ${provider.name} API Key`);
       return;
     }
-    setBusyAction("fuyao");
+    setBusyAction(`provider-key:${provider.provider_id}`);
     try {
-      await api.updateProviderConfig("fuyao", {
+      const res = await api.updateProviderConfig(provider.provider_id, {
         enabled: true,
-        priority: 10,
-        api_key: fuyaoKey.trim(),
+        priority: provider.priority,
+        api_key: rawKey,
       });
-      setFuyaoKey("");
-      await healthQuery.refetch();
-      toast.ok("同花顺·扶摇 API Key 已加密保存并激活");
+      if (res.providers) {
+        queryClient.setQueryData(["system-providers"], { items: res.providers });
+      }
+      setProviderKeyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[provider.provider_id];
+        return next;
+      });
+      setEditingKeyProviderId(null);
+      await Promise.all([
+        healthQuery.refetch(),
+        queryClient.invalidateQueries({ queryKey: ["mcp-status"] }),
+      ]);
+      toast.ok(`${provider.name} API Key 已加密保存并热生效`);
     } catch (err) {
-      toast.error((err as Error).message || "保存扶摇 Key 失败");
+      toast.error((err as Error).message || `保存 ${provider.name} API Key 失败`);
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleClearProviderKey = async (provider: ProviderHealthItem) => {
+    setBusyAction(`provider-key:${provider.provider_id}`);
+    try {
+      const res = await api.updateProviderConfig(provider.provider_id, {
+        enabled: provider.enabled,
+        priority: provider.priority,
+        api_key: "",
+      });
+      if (res.providers) {
+        queryClient.setQueryData(["system-providers"], { items: res.providers });
+      }
+      setProviderKeyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[provider.provider_id];
+        return next;
+      });
+      setEditingKeyProviderId(null);
+      await Promise.all([
+        healthQuery.refetch(),
+        queryClient.invalidateQueries({ queryKey: ["mcp-status"] }),
+      ]);
+      toast.ok(`已清除 ${provider.name} API Key`);
+    } catch (err) {
+      toast.error((err as Error).message || `清除 ${provider.name} API Key 失败`);
     } finally {
       setBusyAction("");
     }
@@ -318,6 +389,7 @@ export function useSettingsPageState() {
       const res = await api.syncSecurities();
       toast.ok(`证券目录同步完成：${res.synced} 只标的（${res.source}）`);
       void healthQuery.refetch();
+      void providersQuery.refetch();
     } catch (err) {
       toast.error((err as Error).message || "同步证券目录失败");
     } finally {
@@ -325,7 +397,7 @@ export function useSettingsPageState() {
     }
   };
 
-  const providers = healthQuery.data?.providers || [];
+  const providers = providersQuery.data?.items || healthQuery.data?.providers || [];
   const llmCfg = llmQuery.data?.config ?? null;
   const presets = llmQuery.data?.presets || [];
   const [reloadingPlugins, setReloadingPlugins] = useState(false);
@@ -364,13 +436,14 @@ export function useSettingsPageState() {
   return { queryClient, theme, setTheme, quoteColorMode, setQuoteColorMode, customQuoteColors, setCustomQuoteColors,
     resetCustomQuoteColors, hexDrafts, setHexDrafts, activeThemeMeta, density, setDensity,
     showBottomTape, setShowBottomTape, autoRefresh, setAutoRefresh, tickFlash, setTickFlash, refreshOverrides, setRefreshOverride,
-    fuyaoKey, setFuyaoKey, externalApiKey, setExternalApiKeyState, gatewayMode, setGatewayMode,
+    providerKeyDrafts, setProviderKeyDraft, editingKeyProviderId, toggleProviderKeyEditor, closeProviderKeyEditor,
+    providersQuery, gatewayMode, setGatewayMode,
     magpieUrl, setMagpieUrl, defaultModel, setDefaultModel, fastModel, setFastModel, reasoningModel,
     setReasoningModel, setKeyDraft, setBaseDraft, magpieModels, manualModelInput, setManualModelInput,
     hydratedLlm, busyAction, setBusyAction, settingsTab, setSettingsTab, backupPass, setBackupPass,
     restorePass, setRestorePass, restoreMode, setRestoreMode, backupFileRef, healthQuery,
     llmQuery, diagnosticsQuery, lakeHealth, diagnostics, handleLakeAction, toMagpieModelValue,
-    providerPrefix, directKey, directBase, saveLLMConfig, handleSaveFuyao, handleProbeMagpie,
+    providerPrefix, directKey, directBase, saveLLMConfig, handleSaveProviderKey, handleClearProviderKey, handleProbeMagpie,
     handleTestLLM, handleSyncSecurities, providers, llmCfg, presets, reloadingPlugins,
     plugins, pluginLoadErrors, pluginsDir, invalidateAfterPluginChange, handleReloadPlugins,
     overrideCount,

@@ -3,7 +3,8 @@
 from typing import Any
 
 from app.schemas.common import PageMeta
-from app.schemas.response import ResponsePayload
+from app.schemas.lhb import DynamicSeatProfile, SeatForecast, SeatRelationship, SeatTrajectory
+from app.schemas.response import CategoryKey, ResponsePayload
 
 
 class ReplayMetrics(ResponsePayload):
@@ -13,11 +14,50 @@ class ReplayMetrics(ResponsePayload):
     trading_days: int | None = None
 
 
+class ProposalEvidence(ResponsePayload):
+    as_of: str | None = None
+    domain: str | None = None
+    regime: str | None = None
+    baseline_version: str | None = None
+    evidence_mode: str | None = None
+    gate1_passed: bool | None = None
+    gate2_passed: bool | None = None
+    evidence_passed: bool | None = None
+    paired_shadow_required: bool | None = None
+    requires_manual_approval: bool | None = None
+    requires_shadow: bool | None = None
+    unsupported_fields: list[str] | None = None
+    sample_count: int | None = None
+    changed_samples: int | None = None
+    champion: ReplayMetrics | None = None
+    candidate: ReplayMetrics | None = None
+    oos_sign_p: float | None = None
+    horizon_counts: dict[CategoryKey, int] | None = None
+    diff: dict[str, Any] | None = None
+    oos_folds: list[dict[str, Any]] | None = None
+    verdict: str | None = None
+
+
 class ProposalItem(ResponsePayload):
     proposal_id: str
     domain: str
     regime: str
     status: str
+    trigger_source: str | None = None
+    domain_label: str | None = None
+    regime_label: str | None = None
+    title: str | None = None
+    tier: str | None = None
+    risk_level: str | None = None
+    candidate_patch: dict[str, Any] | None = None
+    guardrail_report: dict[str, Any] | None = None
+    backtest_evidence: ProposalEvidence | None = None
+    shadow_metrics: dict[str, Any] | None = None
+    shadow_start_date: str | None = None
+    shadow_target_days: int | None = None
+    activated_version_id: str | None = None
+    created_at: str | None = None
+    updated_at: str | None = None
 
 
 class VersionItem(ResponsePayload):
@@ -26,25 +66,26 @@ class VersionItem(ResponsePayload):
     regime: str
 
 
+class AuditMetadata(ResponsePayload):
+    candidate_backfilled: int | None = None
+    shadow_evaluated: int | None = None
+    watchdog_rolled_back: list[dict[str, Any]] | None = None
+    gate1_passed: bool | None = None
+    gate2_passed: bool | None = None
+
+
 class AuditItem(ResponsePayload):
     id: int
     action_type: str
     actor: str
-
-
-class GetEvolutionOverviewResponse(ResponsePayload):
-    as_of: str | None = None
-    governance: dict[str, Any] | None = None
-    summary_counts: dict[str, Any] | None = None
-    regime: dict[str, Any] | None = None
-    health: dict[str, Any] | None = None
-    timing_gate: None | dict[str, Any] = None
-    decision_summary: None | dict[str, Any] = None
-    domains: list[dict[str, Any]] | None = None
-    proposals: list[ProposalItem] | None = None
-    versions: list[VersionItem] | None = None
-    audit_events: list[AuditItem] | None = None
-    lhb_radar: dict[str, Any] | None = None
+    domain: str | None = None
+    regime: str | None = None
+    from_version: str | None = None
+    to_version: str | None = None
+    proposal_id: str | None = None
+    summary: str | None = None
+    metadata: AuditMetadata | None = None
+    created_at: str | None = None
 
 
 class GetMarketCycleRegimeResponse(ResponsePayload):
@@ -65,13 +106,43 @@ class GetMarketCycleRegimeResponse(ResponsePayload):
     index_details: list[dict[str, Any]] | None = None
     aligned_decision: dict[str, Any] | None = None
     recent_history: list[dict[str, Any]] | None = None
+    market_pulse: dict[str, Any] | None = None
+
+
+class GetLhbDriftRadarResponse(ResponsePayload):
+    as_of: str | None = None
+    total_profiled_branches: int | float | None = None
+    drift_alerts: list[DynamicSeatProfile] | None = None
+    darkhorse_branches: list[DynamicSeatProfile] | None = None
+    graph_highlights: list[SeatRelationship] | None = None
+
+
+class GetEvolutionOverviewResponse(ResponsePayload):
+    as_of: str | None = None
+    governance: dict[str, Any] | None = None
+    summary_counts: dict[str, Any] | None = None
+    regime: GetMarketCycleRegimeResponse | None = None
+    health: dict[str, Any] | None = None
+    timing_gate: None | dict[str, Any] = None
+    decision_summary: None | dict[str, Any] = None
+    domains: list[dict[str, Any]] | None = None
+    proposals: list[ProposalItem] | None = None
+    versions: list[VersionItem] | None = None
+    audit_events: list[AuditItem] | None = None
+    lhb_radar: GetLhbDriftRadarResponse | None = None
 
 
 class GetStrategyHealthResponse(ResponsePayload):
+    scored_samples: int | None = None
+    lookback_days: int | None = None
+    as_of: str | None = None
+    current_regime_label: str | None = None
+    degraded_count: int | None = None
     health_score: int | float | None = None
     current_regime: str | None = None
     strategies: list[dict[str, Any]] | None = None
     portfolio_feedback: dict[str, Any] | None = None
+    ai_research_calibration: dict[str, Any] | None = None
 
 
 class ListPolicyDomainsResponse(ResponsePayload):
@@ -86,7 +157,7 @@ class SimulatePolicyPatchResponse(ResponsePayload):
     paired_shadow_required: bool | None = None
     evidence_passed: bool | None = None
     oos_sign_p: float | None = None
-    horizon_counts: dict[str, int] | None = None
+    horizon_counts: dict[CategoryKey, int] | None = None
     champion: ReplayMetrics | None = None
     candidate: ReplayMetrics | None = None
     domain: str | None = None
@@ -107,6 +178,7 @@ class ListEvolutionProposalsResponse(ResponsePayload):
 
 
 class CreateEvolutionProposalResponse(ResponsePayload):
+    simulation: SimulatePolicyPatchResponse | None = None
     proposal_id: str | None = None
     trigger_source: str | None = None
     domain: str | None = None
@@ -119,7 +191,7 @@ class CreateEvolutionProposalResponse(ResponsePayload):
     diagnosis_md: str | None = None
     candidate_patch: dict[str, Any] | None = None
     guardrail_report: dict[str, Any] | None = None
-    backtest_evidence: dict[str, Any] | None = None
+    backtest_evidence: ProposalEvidence | None = None
     shadow_metrics: dict[str, Any] | None = None
     status: str | None = None
     shadow_start_date: None | str = None
@@ -160,12 +232,100 @@ class UpdateGovernanceSettingsResponse(ResponsePayload):
     autonomy_level: str | None = None
     daily_token_budget: int | float | None = None
     current_regime: str | None = None
+    adaptation: dict[str, bool | int | float] | None = None
 
 
 class TriggerFastAdaptationCycleResponse(ResponsePayload):
+    health_score: float | None = None
+    applied_defensive_version: str | None = None
+    skipped_by_causal_guard: list[dict[str, str]] | None = None
     as_of: str | None = None
     created_proposals: list[str] | None = None
     watchdog: dict[str, Any] | None = None
+
+
+class DecisionReplayContext(ResponsePayload):
+    """各策略在信号触发时实际记录的指标，未产生的指标保持缺失。"""
+
+    dist_vwap_pct: float | None = None
+    vwap: float | None = None
+    gate_score: float | None = None
+    lhb_p_dump: float | None = None
+    lhb_p_lock: float | None = None
+    breakout_price: float | None = None
+    risk_reward_ratio: float | None = None
+    pnl_pct: float | None = None
+    max_pnl_pct: float | None = None
+    bias5: float | None = None
+    left_score: float | None = None
+    right_score: float | None = None
+    bias20: float | None = None
+    rsi14: float | None = None
+    rr_ratio: float | None = None
+    above_vwap_ratio: float | None = None
+    entry_zone: str | None = None
+    stop_rule: str | None = None
+    role: str | None = None
+    status: str | None = None
+    stance: str | None = None
+    engine_mode: str | None = None
+    gate_mode: str | None = None
+    t1_risk: str | None = None
+    stop_mode: str | None = None
+    trend_stage: str | None = None
+    safety_level: str | None = None
+    theme_position: str | None = None
+    priority: str | None = None
+
+
+class DecisionReplayItem(ResponsePayload):
+    id: int
+    decision_id: str
+    trade_date: str
+    triggered_at: str
+    source_engine: str
+    source_label: str
+    strategy_code: str
+    strategy_name: str
+    symbol: str
+    name: str
+    theme: str
+    direction: str
+    verdict_label: str
+    confidence_score: float
+    ref_price: float
+    entry_low: float | None
+    entry_high: float | None
+    stop_loss_price: float | None
+    target_price: float | None
+    regime_at_trigger: str
+    regime_label: str
+    policy_version_id: str
+    reasons: list[str]
+    context_snapshot: DecisionReplayContext
+    ret_t1_open: float | None
+    ret_t1_high: float | None
+    ret_t1_low: float | None
+    ret_t1_close: float | None
+    ret_t3_close: float | None
+    ret_t5_close: float | None
+    mfe_pct: float | None
+    mae_pct: float | None
+    hit_stop_loss: bool
+    hit_target: bool
+    stop_then_rebound: bool
+    index_ret_t1: float | None
+    index_ret_t3: float | None
+    excess_alpha_t1: float | None
+    excess_alpha_t3: float | None
+    outcome_status: str
+    outcome_label: str
+    root_cause_code: str | None
+    root_cause_label: str
+    is_structural_flaw: bool
+    postmortem_md: str
+    eval_horizon_days: int
+    created_at: str
 
 
 class ListDecisionSignalsReplayResponse(ResponsePayload):
@@ -174,7 +334,7 @@ class ListDecisionSignalsReplayResponse(ResponsePayload):
     summary: dict[str, Any] | None = None
     by_source: list[dict[str, Any]] | None = None
     root_cause_counts: list[dict[str, Any]] | None = None
-    items: list[dict[str, Any]]
+    items: list[DecisionReplayItem]
 
 
 class SyncAndBackfillDecisionsResponse(ResponsePayload):
@@ -212,7 +372,7 @@ class TriggerSlowEvolutionCycleResponse(ResponsePayload):
 class ListLhbSeatDynamicsProfilesResponse(ResponsePayload):
     count: int | float
     regime: str | None = None
-    items: list[dict[str, Any]]
+    items: list[DynamicSeatProfile]
 
 
 class GetEvolutionSynergyReportResponse(ResponsePayload):
@@ -226,44 +386,36 @@ class GetEvolutionSynergyReportResponse(ResponsePayload):
 
 class GetLhbBranchDeepProfileResponse(ResponsePayload):
     branch_name: str | None = None
-    profile: dict[str, Any] | None = None
-    by_regime: dict[str, Any] | None = None
-    partners: list[dict[str, Any]] | None = None
-    recent_trajectories: list[dict[str, Any]] | None = None
+    profile: DynamicSeatProfile | None = None
+    by_regime: dict[CategoryKey, DynamicSeatProfile] | None = None
+    partners: list[SeatRelationship] | None = None
+    recent_trajectories: list[SeatTrajectory] | None = None
 
 
-class GetStockLhbForecastResponse(ResponsePayload):
-    symbol: str | None = None
-    trade_date: str | None = None
-    regime: str | None = None
-    has_lhb_data: bool | None = None
-    action_probs: None | dict[str, Any] = None
-    sell_pressure_prob: None | int | float = None
-    hold_support_prob: None | int | float = None
-    dominant_action: None | str = None
-    dominant_label: str | None = None
-    risk_level: str | None = None
-    dynamics_score_adj: int | float | None = None
-    expected_t1_open_pct: None | int | float = None
-    expected_t1_high_pct: None | int | float = None
-    expected_t1_fade_pct: None | int | float = None
-    alliances: list[dict[str, Any]] | None = None
-    toxic_pairs: list[dict[str, Any]] | None = None
-    golden_pairs: list[dict[str, Any]] | None = None
-    drift_warnings: None | list[str] = None
-    seat_breakdowns: list[dict[str, Any]] | None = None
-    tactical_counterplay: str | None = None
+class GetStockLhbForecastResponse(SeatForecast):
+    """个股次日走势预测，与分时和短线接口共用席位契约。"""
 
 
-class GetLhbDriftRadarResponse(ResponsePayload):
-    as_of: str | None = None
-    total_profiled_branches: int | float | None = None
-    drift_alerts: list[dict[str, Any]] | None = None
-    darkhorse_branches: list[dict[str, Any]] | None = None
-    graph_highlights: list[dict[str, Any]] | None = None
+class LhbSyncResult(ResponsePayload):
+    trade_date: str
+    status: str
+    stocks: int
+    rows: int
+    expected_stocks: int | None = None
+    missing_symbols: list[str] | None = None
+    summary_only: dict[str, str] | None = None
+    listing_source: str | None = None
+    seat_sources: dict[str, str] | None = None
+
+
+class LhbHistoryResult(ResponsePayload):
+    checked_missing: int
+    synced_dates: list[str]
+    incomplete_dates: list[str]
+    rows_inserted: int
 
 
 class SyncAndRebuildLhbDynamicsResponse(ResponsePayload):
-    sync: dict[str, Any] | None = None
-    hydrate: dict[str, Any] | None = None
+    sync: LhbSyncResult
+    hydrate: LhbHistoryResult | None = None
     rebuild: dict[str, Any] | None = None

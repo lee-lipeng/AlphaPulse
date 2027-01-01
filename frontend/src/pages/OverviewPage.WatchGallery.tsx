@@ -19,7 +19,7 @@ import {
   TickCell,
 } from "../components/ui/primitives";
 import {
-  formatAmount,
+  formatQuoteAmount,
   formatPct,
   priceDigitsOf,
   trendClass,
@@ -223,7 +223,7 @@ export function WatchlistFilterBar({
                     动态
                   </span>
                   <span className="max-w-[120px] truncate">{dg.name}</span>
-                  <span className="num">({dg.last_matched_count})</span>
+                  <span className="num">({dg.last_refreshed_at ? dg.last_matched_count : "待刷新"})</span>
                 </button>
               );
             })}
@@ -491,7 +491,7 @@ export function WatchlistGalleryGrid({
                   <SplitPrice value={q?.price} digits={digits} className="text-lg font-medium" />
                 </TickCell>
                 <div className="num mt-1 flex items-center gap-2 text-2xs text-faint">
-                  <span>额 {formatAmount(q?.amount)}</span>
+                  <span>{formatQuoteAmount(q)}</span>
                   {q?.turnover_rate != null && q.turnover_rate > 0 && (
                     <span>换 {q.turnover_rate.toFixed(1)}%</span>
                   )}

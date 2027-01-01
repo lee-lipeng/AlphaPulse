@@ -3,13 +3,15 @@ from __future__ import annotations
 import json
 import time
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime
 from typing import Any
 
 from loguru import logger
 from sqlalchemy import desc, select
 
-from app.core.calendar import CN_TZ, trading_calendar
+from app.core.calendar import trading_calendar
+from app.core.returns import positive_price
+from app.storage.evolution_state import intraday_decision
 from app.storage.models import (
     AiResearchReport,
     DailyBattlePlanItem,
@@ -17,10 +19,8 @@ from app.storage.models import (
     IntradaySignalLog,
 )
 
-from .postmortem_common import (
-    _benchmark_index_for_symbol,
-    classify_decision_outcome_and_cause,
-)
+from .feedback import BenchmarkCloses, benchmark_return, load_benchmark_closes
+from .postmortem_common import classify_decision_outcome_and_cause
 
 
 class DecisionPostMortemEngineBackfillMixin:
@@ -43,7 +43,9 @@ class DecisionPostMortemEngineBackfillMixin:
 
     async def _sync_and_backfill_decisions_unlocked(self, *, days: int = 45) -> dict[str, Any]:
         """无锁内部实现：增量同步买卖点台账并仅对实际变化记录回写 SQLite。"""
-        cutoff = (datetime.now(CN_TZ).date() - timedelta(days=max(10, int(days)) * 2)).isoformat()
+        completed = trading_calendar.latest_completed_trading_day()
+        completed_td = completed.isoformat()
+        cutoff = trading_calendar.add_trading_days(completed, 1 - max(7, int(days))).isoformat()
         synced_new = 0
 
         # 1) 同步 IntradaySignalLog / DailyBattlePlanItem / AiResearchReport 历史与当日决策
@@ -60,9 +62,11 @@ class DecisionPostMortemEngineBackfillMixin:
             sig_rows = (
                 await sess.execute(
                     select(IntradaySignalLog)
-                    .where(IntradaySignalLog.trade_date >= cutoff)
-                    .order_by(desc(IntradaySignalLog.trade_date), desc(IntradaySignalLog.id))
-                    .limit(500)
+                    .outerjoin(DecisionSignalRecord, DecisionSignalRecord.decision_id == "intraday:" + IntradaySignalLog.signal_id)
+                    .where(
+                        IntradaySignalLog.trade_date >= cutoff,
+                        DecisionSignalRecord.id.is_(None),
+                    )
                 )
             ).scalars().all()
             bp_rows = (
@@ -81,21 +85,6 @@ class DecisionPostMortemEngineBackfillMixin:
                     .limit(120)
                 )
             ).scalars().all()
-
-        # 读取 DuckDB 历史大盘周期映射，准确回填历史信号当日对应的顺指数周期
-        regime_by_date: dict[str, str] = {}
-        try:
-            def _load_regimes() -> dict[str, str]:
-                with self._lake.read_cursor() as conn:
-                    rows = conn.execute(
-                        "SELECT CAST(trade_date AS VARCHAR), regime FROM regime_history_daily WHERE trade_date >= CAST(? AS DATE)",
-                        [cutoff],
-                    ).fetchall()
-                return {str(r[0])[:10]: str(r[1]) for r in rows}
-
-            regime_by_date = await self._lake.run_async(_load_regimes)
-        except Exception:  # noqa: BLE001
-            regime_by_date = {}
 
         # 读取 DuckDB intraday_candidate_features 附加盘中上下文（lhb_p_dump / gate_score）
         feat_ctx_map: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -123,7 +112,8 @@ class DecisionPostMortemEngineBackfillMixin:
                     }
                 return out
 
-            feat_ctx_map = await self._lake.run_async(_load_feat_ctx)
+            if sig_rows:
+                feat_ctx_map = await self._lake.run_read_async(_load_feat_ctx)
         except Exception:  # noqa: BLE001
             feat_ctx_map = {}
 
@@ -137,44 +127,7 @@ class DecisionPostMortemEngineBackfillMixin:
             existing_ids.add(did)
             td = str(s.trade_date)[:10]
             fctx = feat_ctx_map.get((td, str(s.strategy_id), str(s.symbol))) or {}
-            reg_val = fctx.get("regime") or regime_by_date.get(td) or self._policy.current_regime
-            direction = "t0" if s.strategy_id == "strat_07_holding_t0" else "buy"
-            ctx = {
-                "dist_vwap_pct": round(float(s.dist_vwap_pct or 0.0), 2),
-                "vwap": round(float(s.vwap or 0.0), 3),
-                "entry_zone": s.entry_zone,
-                "stop_rule": s.stop_rule,
-                "gate_score": fctx.get("gate_score"),
-                "lhb_p_dump": fctx.get("lhb_p_dump"),
-                "lhb_p_lock": fctx.get("lhb_p_lock"),
-            }
-            to_insert.append(
-                DecisionSignalRecord(
-                    decision_id=did,
-                    trade_date=td,
-                    triggered_at=str(s.triggered_at or ""),
-                    source_engine="intraday_strategy",
-                    strategy_code=str(s.strategy_id),
-                    strategy_name=str(s.strategy_name or s.strategy_id),
-                    symbol=str(s.symbol),
-                    name=str(s.name or s.symbol),
-                    theme=str(s.theme or ""),
-                    direction=direction,
-                    verdict_label=f"{s.strategy_name}{(' · ' + s.sub_tag) if s.sub_tag else ''}"[:120],
-                    confidence_score=round(float(s.confidence_score or 60.0), 1),
-                    ref_price=round(float(s.trigger_price), 3),
-                    stop_loss_price=float(s.stop_loss_price) if s.stop_loss_price else None,
-                    regime_at_trigger=str(reg_val),
-                    reasons_json=s.reasons_json or "[]",
-                    context_snapshot_json=json.dumps(ctx, ensure_ascii=False),
-                    ret_t1_open=s.t1_open_ret_pct,
-                    ret_t1_high=s.t1_high_ret_pct,
-                    ret_t1_close=s.t1_close_ret_pct,
-                    outcome_status="pending",
-                    created_at=s.created_at or now_utc,
-                    updated_at=now_utc,
-                )
-            )
+            to_insert.append(intraday_decision(s, fctx))
 
         for b in bp_rows:
             if b.entry_price is None or float(b.entry_price) <= 0:
@@ -203,7 +156,7 @@ class DecisionPostMortemEngineBackfillMixin:
                     entry_low=round(float(b.entry_price), 3),
                     stop_loss_price=float(b.stop_loss) if b.stop_loss else None,
                     target_price=float(b.target_price) if b.target_price else None,
-                    regime_at_trigger=regime_by_date.get(td) or self._policy.current_regime,
+                    regime_at_trigger="ALL",
                     reasons_json=json.dumps(reasons_bp[:4], ensure_ascii=False),
                     context_snapshot_json=json.dumps({"role": b.role, "status": b.status}, ensure_ascii=False),
                     outcome_status="pending",
@@ -212,7 +165,7 @@ class DecisionPostMortemEngineBackfillMixin:
                 )
             )
 
-        self._append_report_decisions(existing_ids, now_utc, regime_by_date, rep_rows, to_insert)
+        self._append_report_decisions(existing_ids, now_utc, rep_rows, to_insert)
 
         if to_insert:
             async with self._db.session() as sess:
@@ -220,7 +173,6 @@ class DecisionPostMortemEngineBackfillMixin:
             synced_new = len(to_insert)
 
         # 2) 从 DuckDB daily_bars（含复权因子）与 index_daily_bars 批量回填未完成 T+5 评估、pending 或缺指数基准的记录
-        completed_td = trading_calendar.latest_completed_trading_day().isoformat()
         async with self._db.read_session() as sess:
             pending_rows = (
                 await sess.execute(
@@ -241,73 +193,71 @@ class DecisionPostMortemEngineBackfillMixin:
             return {"synced_new": synced_new, "backfilled": 0}
 
         stock_syms = sorted({r.symbol for r in pending_rows})
-        idx_syms = ["000001.SH", "399006.SZ", "000852.SH"]
         min_td = min(r.trade_date for r in pending_rows)
 
         def _load_bars() -> tuple[
             dict[str, list[tuple[str, float, float, float, float, float]]],
-            dict[str, list[tuple[str, float]]],
+            BenchmarkCloses,
         ]:
             with self._lake.read_cursor() as conn:
                 ph_s = ", ".join(["?"] * len(stock_syms))
                 s_rows = conn.execute(
                     f"""
                     SELECT symbol, CAST(trade_date AS VARCHAR), open, high, low, close,
-                           COALESCE(NULLIF(adj_factor, 0), 1.0) AS adj_f
+                           adj_factor
                     FROM daily_bars
-                    WHERE symbol IN ({ph_s}) AND trade_date >= CAST(? AS DATE) - INTERVAL 10 DAY
+                    WHERE symbol IN ({ph_s}) AND trade_date BETWEEN ? AND ?
                     ORDER BY symbol, trade_date ASC
                     """,
-                    [*stock_syms, min_td],
-                ).fetchall()
-                ph_i = ", ".join(["?"] * len(idx_syms))
-                i_rows = conn.execute(
-                    f"""
-                    SELECT symbol, CAST(trade_date AS VARCHAR), close
-                    FROM index_daily_bars
-                    WHERE symbol IN ({ph_i}) AND trade_date >= CAST(? AS DATE) - INTERVAL 10 DAY
-                    ORDER BY symbol, trade_date ASC
-                    """,
-                    [*idx_syms, min_td],
+                    [*stock_syms, min_td, completed_td],
                 ).fetchall()
             stock_mp: dict[str, list[tuple[str, float, float, float, float, float]]] = defaultdict(list)
             for sym_s, td_s, op, hi, lo, cl, adj_f in s_rows:
                 stock_mp[str(sym_s)].append(
                     (
                         str(td_s)[:10],
-                        float(op or 0.0),
-                        float(hi or 0.0),
-                        float(lo or 0.0),
-                        float(cl or 0.0),
-                        float(adj_f or 1.0),
+                        op if positive_price(op) else 0.0,
+                        hi if positive_price(hi) else 0.0,
+                        lo if positive_price(lo) else 0.0,
+                        cl if positive_price(cl) else 0.0,
+                        adj_f if positive_price(adj_f) else 0.0,
                     )
                 )
-            idx_mp: dict[str, list[tuple[str, float]]] = defaultdict(list)
-            for sym_i, td_i, cl_i in i_rows:
-                if cl_i and float(cl_i) > 0:
-                    idx_mp[str(sym_i)].append((str(td_i)[:10], float(cl_i)))
-            return stock_mp, idx_mp
+            return stock_mp, load_benchmark_closes(self._lake, min_td, completed_td, stock_syms)
 
-        bars_map, idx_bars_map = await self._lake.run_async(_load_bars)
+        bars_map, idx_bars_map = await self._lake.run_read_async(_load_bars)
 
         updated_cnt = 0
         async with self._db.session() as sess:
             for item in pending_rows:
                 rec = await sess.get(DecisionSignalRecord, item.id)
-                if rec is None or rec.ref_price <= 0:
+                if rec is None or not positive_price(rec.ref_price):
                     continue
                 blist = bars_map.get(rec.symbol) or []
-                future_raw = [b for b in blist if b[0] > rec.trade_date][:5]
+                # 停牌、缺行情时只使用连续已走完的交易日，不把下一条可用日线当成 T+1。
+                expected = date.fromisoformat(rec.trade_date)
+                future_raw = []
+                for bar in blist:
+                    if bar[0] <= rec.trade_date:
+                        continue
+                    expected = trading_calendar.add_trading_days(expected, 1)
+                    if bar[0] != expected.isoformat() or bar[4] <= 0 or bar[5] <= 0:
+                        break
+                    future_raw.append(bar)
+                    if len(future_raw) == 5:
+                        break
                 if not future_raw and rec.ret_t1_close is None:
                     continue
 
                 ref_px = float(rec.ref_price)
                 if future_raw:
                     # 按触发日与未来交易日复权因子比值换算，杜绝分红除息把正常除息误判为大跌/打止损
-                    base_adj = next((b[5] for b in reversed(blist) if b[0] <= rec.trade_date and b[5] > 0), 1.0)
+                    base_adj = next((b[5] for b in blist if b[0] == rec.trade_date and b[5] > 0), None)
+                    if base_adj is None:
+                        continue
                     future: list[tuple[str, float, float, float, float]] = []
                     for td_f, op_f, hi_f, lo_f, cl_f, adj_f in future_raw:
-                        ratio = (adj_f / base_adj) if (base_adj > 0 and adj_f > 0) else 1.0
+                        ratio = adj_f / base_adj
                         future.append((td_f, op_f * ratio, hi_f * ratio, lo_f * ratio, cl_f * ratio))
 
                     _, o1, h1, l1, c1 = future[0]
@@ -347,12 +297,8 @@ class DecisionPostMortemEngineBackfillMixin:
                     horizon_days = max(1, rec.eval_horizon_days)
 
                 # 计算同期基准宽基指数收益（从 index_daily_bars 精确读取，真实剥离大盘贝塔）
-                idx_sym = _benchmark_index_for_symbol(rec.symbol)
-                idx_bars = idx_bars_map.get(idx_sym) or idx_bars_map.get("000001.SH") or []
-                idx_base = next((b[1] for b in reversed(idx_bars) if b[0] <= rec.trade_date and b[1] > 0), None)
-                idx_fut = [b for b in idx_bars if b[0] > rec.trade_date][:5]
-                idx_t1 = round((idx_fut[0][1] / idx_base - 1.0) * 100.0, 2) if (idx_base and idx_fut and idx_fut[0][1] > 0) else None
-                idx_t3 = round((idx_fut[2][1] / idx_base - 1.0) * 100.0, 2) if (idx_base and len(idx_fut) >= 3 and idx_fut[2][1] > 0) else None
+                idx_t1 = benchmark_return(idx_bars_map, rec.symbol, rec.trade_date, 1)
+                idx_t3 = benchmark_return(idx_bars_map, rec.symbol, rec.trade_date, 3)
 
                 try:
                     reasons_l = json.loads(rec.reasons_json or "[]")
@@ -441,7 +387,6 @@ class DecisionPostMortemEngineBackfillMixin:
         self,
         existing_ids,
         now_utc,
-        regime_by_date: dict[str, str],
         rep_rows,
         to_insert: list[DecisionSignalRecord],
     ) -> None:
@@ -449,10 +394,14 @@ class DecisionPostMortemEngineBackfillMixin:
             if float(r.base_price or 0.0) <= 0:
                 continue
             stance = "neutral"
+            report_regime = None
             try:
                 dj = json.loads(r.dossier_json or "{}")
                 if isinstance(dj, dict):
                     stance = str(dj.get("stance") or "neutral")
+                    context = dj.get("debate_context")
+                    if isinstance(context, dict):
+                        report_regime = context.get("regime")
             except json.JSONDecodeError:
                 pass
             if stance not in ("bullish", "bearish", "avoid"):
@@ -478,7 +427,7 @@ class DecisionPostMortemEngineBackfillMixin:
                     verdict_label=str(r.verdict or stance)[:120],
                     confidence_score=74.0,
                     ref_price=round(float(r.base_price), 3),
-                    regime_at_trigger=regime_by_date.get(td) or self._policy.current_regime,
+                    regime_at_trigger=report_regime or "ALL",
                     reasons_json=json.dumps([f"多智能体辩论裁决：{r.verdict}"], ensure_ascii=False),
                     context_snapshot_json=json.dumps(
                         {"stance": stance, "engine_mode": r.engine_mode}, ensure_ascii=False

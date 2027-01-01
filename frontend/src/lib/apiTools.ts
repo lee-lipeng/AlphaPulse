@@ -1,3 +1,4 @@
+import { operations } from "./operations.generated";
 import type { AutomationStatusResponse, BlacklistItem, CompareGroupPreset, FuyaoMcpProbeResponse, IntradayOverviewResponse, IntradaySignalHistoryResponse, IntradayStrategySignal, McpStatusResponse, OptionsOverviewResponse, PersonalBriefResponse, PreMarketPlanResponse, ShadowLogItem, StructuralAlertRuleItem } from "../types/market";
 import { requestJson, type RequestOptions } from "./apiClient";
 
@@ -23,30 +24,13 @@ export const toolsApi = {
       ...opts,
     }),
 
-  listDataTools: (
-    params?: { category?: string; page?: string; tag?: string },
-    opts?: RequestOptions
-  ) => {
-    const qs = new URLSearchParams();
-    if (params?.category) qs.set("category", params.category);
-    if (params?.page) qs.set("page", params.page);
-    if (params?.tag) qs.set("tag", params.tag);
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return requestJson<{
-      count: number;
-      total_registered: number;
-      categories: Record<string, number>;
-      items: McpStatusResponse["tools"];
-    }>(`/api/v1/tools${suffix}`, opts);
-  },
-
   invokeDataTool: (
     toolName: string,
     args: Record<string, unknown> = {},
     opts?: RequestOptions
   ) =>
     requestJson<import("../types/market").DataToolInvokeResponse>(
-      `/api/v1/tools/${encodeURIComponent(toolName)}/invoke`,
+      `/api/v1/extensions/${encodeURIComponent(toolName)}/read`,
       {
         method: "POST",
         body: JSON.stringify({ arguments: args }),
@@ -60,7 +44,7 @@ export const toolsApi = {
     maxConcurrency = 6,
     opts?: RequestOptions
   ) =>
-    requestJson<import("../types/market").DataToolBatchInvokeResponse>("/api/v1/tools/batch", {
+    requestJson<import("../types/market").DataToolBatchInvokeResponse>("/api/v1/extensions/batch", {
       method: "POST",
       body: JSON.stringify({ calls, max_concurrency: maxConcurrency }),
       timeoutMs: 45_000,
@@ -69,7 +53,7 @@ export const toolsApi = {
 
   // === 定时自动推送与盘中价格预警调度 ===
   getAutomationStatus: (opts?: RequestOptions) =>
-    requestJson<AutomationStatusResponse>("/api/v1/notify/automation", opts),
+    operations.notify_automation_status<AutomationStatusResponse>({}, opts),
 
   updateAutomationConfig: (patch: Partial<AutomationStatusResponse["config"]>) =>
     requestJson<{ saved: boolean; config: AutomationStatusResponse["config"] }>(
@@ -94,10 +78,7 @@ export const toolsApi = {
     ),
 
   listAlertRules: (opts?: RequestOptions) =>
-    requestJson<{ items: StructuralAlertRuleItem[]; count: number }>(
-      "/api/v1/notify/alert-rules",
-      opts
-    ),
+    operations.notify_list_alert_rules<{ items: StructuralAlertRuleItem[]; count: number }>({}, opts),
 
   upsertAlertRule: (payload: {
     rule_type: string;
@@ -107,10 +88,7 @@ export const toolsApi = {
     cooldown_minutes?: number;
     note?: string;
   }) =>
-    requestJson<{ saved: boolean; rule: StructuralAlertRuleItem }>("/api/v1/notify/alert-rules", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    operations.notify_upsert_alert_rule<{ saved: boolean; rule: StructuralAlertRuleItem }>(payload),
 
   deleteAlertRule: (ruleId: number) =>
     requestJson<{ deleted: boolean; id: number }>(`/api/v1/notify/alert-rules/${ruleId}`, {
@@ -118,52 +96,36 @@ export const toolsApi = {
     }),
 
   previewPersonalBrief: (opts?: RequestOptions) =>
-    requestJson<PersonalBriefResponse>("/api/v1/notify/personal-brief", {
-      timeoutMs: 25_000,
-      ...opts,
-    }),
+    operations.notify_preview_personal_brief<PersonalBriefResponse>({}, { timeoutMs: 25_000, ...opts }),
 
   // === v2.2 盘中红绿灯总闸门与七大实战策略台 ===
-  getIntradayOverview: (strategyId?: string, excludeSt = true, opts?: RequestOptions) => {
-    const qs = new URLSearchParams();
-    if (strategyId) qs.set("strategy_id", strategyId);
-    qs.set("exclude_st", String(excludeSt));
-    return requestJson<IntradayOverviewResponse>(`/api/v1/intraday/overview?${qs.toString()}`, {
-      timeoutMs: 30_000,
-      ...opts,
-    });
-  },
+  getIntradayOverview: (strategyId?: string, excludeSt = true, opts?: RequestOptions) =>
+    operations.intraday_overview<IntradayOverviewResponse>({ strategy_id: strategyId || undefined, exclude_st: excludeSt }, { timeoutMs: 30_000, ...opts }),
 
   getHoldingTSignals: (opts?: RequestOptions) =>
-    requestJson<{
+    operations.intraday_holding_t_signals<{
       as_of: string;
       gate_mode?: string;
       positions_count: number;
       signals: IntradayStrategySignal[];
       note?: string;
-    }>("/api/v1/intraday/holding-t-signals", opts),
+    }>({}, opts),
 
   getSealRadar: (onlyWatchAndHeld = false, opts?: RequestOptions) =>
-    requestJson<{
+    operations.intraday_seal_radar<{
       as_of: string;
       gate_mode: string;
       only_watch_and_held: boolean;
       quality_pool: IntradayStrategySignal[];
       decay_alerts: IntradayOverviewResponse["seal_decay_radar"];
-    }>(`/api/v1/intraday/seal-radar?only_watch_and_held=${onlyWatchAndHeld}`, opts),
+    }>({ only_watch_and_held: onlyWatchAndHeld }, opts),
 
-  getIntradaySignalHistory: (strategyId?: string, days = 20, opts?: RequestOptions) => {
-    const qs = new URLSearchParams({ days: String(days) });
-    if (strategyId) qs.set("strategy_id", strategyId);
-    return requestJson<IntradaySignalHistoryResponse>(
-      `/api/v1/intraday/signal-history?${qs.toString()}`,
-      opts
-    );
-  },
+  getIntradaySignalHistory: (strategyId?: string, days = 20, opts?: RequestOptions) =>
+    operations.intraday_signal_history<IntradaySignalHistoryResponse>({ days, strategy_id: strategyId || undefined }, opts),
 
   // === v5.0 盘中临盘覆写总控条、信号处置、全局黑名单与自定义联盯分组 ===
   getIntradayOverride: (opts?: RequestOptions) =>
-    requestJson<import("../types/market").IntradayLiveOverride>("/api/v1/intraday/override", opts),
+    operations.intraday_live_override<import("../types/market").IntradayLiveOverride>({}, opts),
 
   updateIntradayOverride: (payload: {
     gate_mode_override?: "auto" | "OFFENSIVE" | "STRUCTURAL_DIVERGENCE" | "DEFENSIVE_FREEZE";
@@ -193,19 +155,13 @@ export const toolsApi = {
       blacklist_days?: number;
     }
   ) =>
-    requestJson<Record<string, unknown>>(
-      `/api/v1/intraday/signals/${encodeURIComponent(signalId)}/action`,
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
+    operations.intraday_act_on_intraday_signal({ ...payload, signal_id: signalId }),
 
   listBlacklist: (opts?: RequestOptions) =>
-    requestJson<{ count: number; items: BlacklistItem[] }>("/api/v1/intraday/blacklist", opts),
+    operations.intraday_list_intraday_blacklist<{ count: number; items: BlacklistItem[] }>({}, opts),
 
   addBlacklist: (payload: { symbol: string; name?: string; reason?: string; days?: number }) =>
-    requestJson<{ saved: boolean; item: BlacklistItem }>("/api/v1/intraday/blacklist", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    operations.intraday_add_intraday_blacklist<{ saved: boolean; item: BlacklistItem }>(payload),
 
   removeBlacklist: (symbol: string) =>
     requestJson<{ deleted: boolean; symbol: string }>(
@@ -214,31 +170,23 @@ export const toolsApi = {
     ),
 
   getCompareGroups: (opts?: RequestOptions) =>
-    requestJson<{ groups: CompareGroupPreset[] }>("/api/v1/intraday/compare-groups", opts),
+    operations.intraday_compare_groups<{ groups: CompareGroupPreset[] }>({}, opts),
 
   saveCompareGroups: (groups: CompareGroupPreset[]) =>
-    requestJson<{ saved: boolean; groups: CompareGroupPreset[] }>(
-      "/api/v1/intraday/compare-groups",
-      { method: "PUT", body: JSON.stringify({ groups }) }
-    ),
+    operations.intraday_save_intraday_compare_groups<{ saved: boolean; groups: CompareGroupPreset[] }>({ groups }),
 
   listProposalShadowLogs: (proposalId: string, limit = 120, opts?: RequestOptions) =>
-    requestJson<{
+    operations.evolution_list_proposal_shadow_logs<{
       proposal_id: string;
       count: number;
       champion_count: number;
       shadow_count: number;
       items: ShadowLogItem[];
-    }>(`/api/v1/evolution/proposals/${encodeURIComponent(proposalId)}/shadow-logs?limit=${limit}`, opts),
+    }>({ proposal_id: proposalId, limit }, opts),
 
   // === OPT-25 盘前作战图（08:45–09:25） ===
-  getPreMarketPlan: (tradeDate?: string, opts?: RequestOptions) => {
-    const qs = tradeDate ? `?trade_date=${encodeURIComponent(tradeDate)}` : "";
-    return requestJson<PreMarketPlanResponse>(`/api/v1/short-term/pre-market-plan${qs}`, {
-      timeoutMs: 30_000,
-      ...opts,
-    });
-  },
+  getPreMarketPlan: (tradeDate?: string, opts?: RequestOptions) =>
+    operations.short_term_pre_market_plan<PreMarketPlanResponse>({ trade_date: tradeDate || undefined }, { timeoutMs: 30_000, ...opts }),
 
   // === 每日股票期权、中金所机构多空单与个股衍生品联合分析 ===
   getOptionsOverview: (
@@ -250,17 +198,12 @@ export const toolsApi = {
       focusBroker?: string;
     } = {},
     opts?: RequestOptions
-  ) => {
-    const qs = new URLSearchParams();
-    if (params.underlying) qs.set("underlying", params.underlying);
-    if (params.cffexVar) qs.set("cffex_var", params.cffexVar);
-    if (params.expiryMonth) qs.set("expiry_month", params.expiryMonth);
-    if (params.windowDays != null) qs.set("window_days", String(params.windowDays));
-    if (params.focusBroker) qs.set("focus_broker", params.focusBroker);
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return requestJson<OptionsOverviewResponse>(`/api/v1/options/overview${suffix}`, {
-      timeoutMs: 35_000,
-      ...opts,
-    });
-  },
+  ) =>
+    operations.options_overview<OptionsOverviewResponse>({
+      underlying: params.underlying || undefined,
+      cffex_var: params.cffexVar || undefined,
+      expiry_month: params.expiryMonth || undefined,
+      window_days: params.windowDays,
+      focus_broker: params.focusBroker || undefined,
+    }, { timeoutMs: 35_000, ...opts }),
 };

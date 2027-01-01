@@ -43,7 +43,7 @@ async def market(tmp_path):
 def test_batch_bars_order_nulls_and_adjustment(market):
     lake, _ = market
     lake.conn.execute("""
-        INSERT INTO daily_bars VALUES
+        INSERT INTO daily_bars (symbol, trade_date, open, high, low, close, volume, amount, pct_chg, turnover_rate, adj_factor) VALUES
           ('600519.SH', '2026-12-09', 8.00007, 9, 7, 8, 10, 100, NULL, NULL, .5),
           ('600519.SH', '2026-12-10', 8.00007, 9, 7, 8, 10, 100, NULL, NULL, .5),
           ('600519.SH', '2026-12-11', 4, 5, 3, 4, 10, 100, 1.0, NULL, NULL),
@@ -115,6 +115,14 @@ async def test_synthetic_timestamp_does_not_trigger_a_price_alert(alert_engine):
     out = await engine.run_watchlist_price_alerts(now=NOW)
     assert out["quote_unavailable_symbols"] == [SYMBOL]
     notifier.dispatch.assert_not_awaited()
+
+
+async def test_alert_note_omitted_and_explicitly_cleared(alert_engine):
+    engine, *_ = alert_engine
+    args = {"rule_type": "market_systemic_risk", "threshold": 80.0}
+    await engine.upsert_alert_rule(**args, note="复核")
+    assert (await engine.upsert_alert_rule(**args))["note"] == "复核"
+    assert (await engine.upsert_alert_rule(**args, note=""))["note"] == ""
 
 
 async def test_systemic_threshold_uses_persisted_value(alert_engine):

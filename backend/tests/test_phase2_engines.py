@@ -38,15 +38,21 @@ class _MockShortTermQuoteProvider(BaseDataProvider):
     async def fetch_security_list(self) -> list[SecurityInfo]:
         themes = ["半导体/芯片", "人工智能", "人形机器人"]
         out: list[SecurityInfo] = []
-        for idx in range(520):
-            code = f"{600000 + idx:06d}"
+        # 离线行情源也要达到全市场目录的最小覆盖要求。
+        codes = [
+            *((f"{600000+i:06d}", "SH") for i in range(1700)),
+            *((f"{i+1:06d}", "SZ") for i in range(2200)),
+            *((f"{920000+i:06d}", "BJ") for i in range(300)),
+        ]
+        codes[1] = ("688981", "SH")
+        for idx, (code, exchange) in enumerate(codes):
             out.append(
                 SecurityInfo(
-                    symbol=f"{code}.SH",
+                    symbol=f"{code}.{exchange}",
                     code=code,
                     name=f"测试{idx:03d}",
-                    exchange="SH",
-                    board="main",
+                    exchange=exchange,
+                    board="star" if code == "688981" else "bse" if exchange == "BJ" else "main",
                     industry=themes[idx % len(themes)],
                     is_st=False,
                     is_index=False,
@@ -56,9 +62,11 @@ class _MockShortTermQuoteProvider(BaseDataProvider):
 
     async def fetch_spot_quotes(self, symbols: list[str]) -> list[QuoteSnapshot]:
         out: list[QuoteSnapshot] = []
-        for idx, s in enumerate(symbols):
-            # 第一只触板后回落一分钱，第二只真实封板。同时校验两个池的边界。
-            pct = (9.98, 10.0)[idx] if idx < 2 else round(4.2 - (idx % 9) * 0.9, 2)
+        for i, s in enumerate(symbols):
+            # 用固定证券构造主板炸板与科创板封板，目录排序和请求分批不影响断言。
+            idx = {"600000.SH": 0, "688981.SH": 1}.get(s, i + 2)
+            limit_pct = 20.0 if s.startswith(("30", "688", "689")) else 10.0
+            pct = (9.98, limit_pct)[idx] if idx < 2 else round(4.2 - (idx % 9) * 0.9, 2)
             prev = 50.0 + idx
             price = round(prev * (1.0 + pct / 100.0), 2)
             open_p = round(prev * (1.0 + (pct * 0.45) / 100.0), 2)
@@ -69,7 +77,7 @@ class _MockShortTermQuoteProvider(BaseDataProvider):
                     price=price,
                     prev_close=prev,
                     open=open_p,
-                    high=round(prev * 1.1, 2) if idx < 2 else round(max(price, open_p) * 1.015, 2),
+                    high=round(prev * (1 + limit_pct / 100), 2) if idx < 2 else round(max(price, open_p) * 1.015, 2),
                     low=round(min(price, open_p) * 0.985, 2),
                     change=round(price - prev, 2),
                     pct_chg=pct,
@@ -209,7 +217,7 @@ async def test_phase2_short_term_endpoints_e2e(
     app = create_app()
     transport = ASGITransport(app=app)
     try:
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             # 1. FR-01 集合竞价两阶段雷达
             r_auc = await client.get("/api/v1/short-term/auction")
             assert r_auc.status_code == 200
@@ -220,10 +228,10 @@ async def test_phase2_short_term_endpoints_e2e(
 
             # 2. FR-02 & FR-03 盘中异动与主力资金全景
             r_anom = await client.get("/api/v1/short-term/anomaly-capital")
-            assert r_anom.status_code == 200
+            assert r_anom.status_code == 200, r_anom.text
             anom = r_anom.json()
             assert anom["liquidity_overview"]["predicted_full_day_amount"] > 0
-            assert "post_northbound_macro" in anom
+            assert anom["post_northbound_macro"]["offshore_rmb_ref"] == "7.2100"
             assert len(anom["sector_flows"]) > 0
             assert len(anom["anomalies"]) > 0
 
@@ -242,9 +250,19 @@ async def test_phase2_short_term_endpoints_e2e(
                 "混沌轮动期",
             }
             assert len(sent["ladder"]) > 0
-            assert [row["price"] for row in sent["pools"]["limit_up"]] == [56.10]
-            assert [row["price"] for row in sent["pools"]["broken"]] == [54.99]
+            assert [(row["symbol"], row["price"]) for row in sent["pools"]["limit_up"]] == [("688981.SH", 61.20)]
+            assert [(row["symbol"], row["price"]) for row in sent["pools"]["broken"]] == [("600000.SH", 54.99)]
             assert len(sent["dragon_tiger"]) > 0
+            assert sent["history"]==[]
+            assert container.lake.get_sentiment_by_date(date(2026,11,24)) is None
+            from app.operations.jobs import Worker
+            ticket=await client.post("/api/v1/short-term/sentiment-ladder/refresh")
+            assert ticket.status_code==202
+            assert await Worker(container).step()
+            job=(await client.get("/api/v1/jobs/"+ticket.json()["job_id"])).json()
+            assert job["status"]=="succeeded",job
+            sent=job["result"]
+            assert (await client.get("/api/v1/short-term/sentiment-ladder")).json()["history"]==sent["history"]
             assert [(row["trade_date"], row["source"]) for row in sent["history"]] == [
                 ("2026-11-24", "live_eod")
             ]

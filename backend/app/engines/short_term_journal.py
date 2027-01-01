@@ -294,7 +294,8 @@ class ShortTermEngineJournalMixin:
                     "auction_min_amount_wan", "entry_trigger", "entry_price", "stop_loss",
                     "target_price", "position_pct", "invalidation_rule", "status", "notes", "sort_order",
                 ):
-                    if field_name in payload and payload[field_name] is not None:
+                    # 和行内编辑一致，省略的字段保持不变，显式 null 清空可选价位。
+                    if field_name in payload:
                         setattr(row, field_name, payload[field_name])
                 row.updated_at = datetime.now(UTC)
             return {"id": row.id, "trade_date": row.trade_date, "symbol": row.symbol, "status": row.status}

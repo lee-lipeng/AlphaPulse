@@ -25,7 +25,7 @@ from app.providers.base import OrderBookLevel, QuoteSnapshot
 from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
-from app.storage.models import DailyReviewSnapshot, LimitUpDailyRecord
+from app.storage.models import DailyReviewSnapshot, LimitUpDailyRecord, Security
 
 
 class _StubRouter:
@@ -102,6 +102,17 @@ async def _build_env(tmp_path: Path, quotes: list[QuoteSnapshot]) -> dict[str, A
     cipher = SecretCipher(tmp_path / "master.key")
     notifier = NotifierDispatcher(pm, db, cipher)
     universe = MarketUniverseEngine(router, lake, db, None, cache)  # type: ignore[arg-type]
+    # 这些离线策略场景的全部证券由夹具定义，生产目录冷启动另有真实阈值测试。
+    async def fixture_directory(exclude_bse=False):
+        rows = await universe._local_equities()
+        if not rows:
+            rows = [
+                Security(symbol=q.symbol, name=q.name, board="main", industry="")
+                for q in router._quotes
+            ]
+        return [row for row in rows if not exclude_bse or row.board != "bse"]
+
+    universe.get_equity_directory = fixture_directory
     short_term = ShortTermEngine(
         router,  # type: ignore[arg-type]
         lake,
@@ -251,7 +262,7 @@ async def test_review_push_api_keeps_selected_date_and_omits_notes_by_default(
     try:
         await engine._upsert_review_snapshot(review["trade_date"], review, [])
         await engine.save_review_note(review["trade_date"], "不可默认推送的私人笔记")
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             url = "/api/v1/short-term/review"
             response = await client.post(url + "/push", json={"trade_date": review["trade_date"]})
             assert response.status_code == 200, response.text
@@ -629,7 +640,6 @@ async def test_intraday_regime_gate_and_strategies(tmp_path: Path) -> None:
     final_quotes = _frame_quotes(4)
     env = await _build_env(tmp_path, final_quotes)
     try:
-        from app.storage.models import Security
 
         async with env["db"].session() as sess:
             for sym, nm, board in (
@@ -854,7 +864,6 @@ async def test_opt24_industry_rrg_and_crowding(tmp_path: Path) -> None:
     """Phase 4（OPT-24）：验证行业宽度、近60日成交拥挤度预警与 ECharts RRG 四象限5日拖尾轨迹。"""
     from app.engines.technical import TechnicalEngine
     from app.engines.trend_sides import TrendAndSidesEngine
-    from app.storage.models import Security
 
     env = await _build_env(tmp_path, [])
     try:

@@ -9,10 +9,13 @@ from typing import Any
 from sqlalchemy import desc, select
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.core.returns import adjusted_return_pct, positive_price, valid_return
 from app.core.symbol import MarketBoard, normalize_symbol, normalize_theme_name
 from app.engines.trade_advisor import classify_theme_lifecycle
 from app.engines.universe import StockMicroMetrics
+from app.operations.scope import observing
 from app.providers.base import QuoteSnapshot
+from app.storage.evolution_state import intraday_decision
 from app.storage.models import (
     IntradaySignalLog,
     PortfolioPosition,
@@ -201,45 +204,59 @@ class IntradayStrategyEngineHistoryMixin:
         if not trading_calendar.is_trading_day(dt.date()):
             return {"skipped": True, "reason": "非交易日"}
 
-        await self.backfill_signal_realizations()
-        ov = await self.get_overview(strategy_id="strat_05_tail_t1", exclude_st=True, now=dt)
-        top5 = ov["signals_by_strategy"]["strat_05_tail_t1"][:5]
-        saved = await self._persist_signal_logs(ov["trade_date"], top5)
+        if not observing.get():
+            await self.backfill_signal_realizations()
+        async with self._overview_lock:
+            ov = await self._compute_overview_unlocked(
+                strategy_id="strat_05_tail_t1", exclude_st=True, now=dt, capture_features=True
+            )
+            top5 = ov["signals_by_strategy"]["strat_05_tail_t1"][:5]
+            saved = await self._persist_signal_logs(ov["trade_date"], top5, context=ov.get("_signal_context"))
         return {"trade_date": ov["trade_date"], "recorded": saved}
 
-    async def _persist_signal_logs(self, trade_date_str: str, signals: list[dict[str, Any]]) -> int:
+    async def _persist_signal_logs(
+        self, trade_date_str: str, signals: list[dict[str, Any]], *, context: dict[str, Any] | None = None
+    ) -> int:
         if not signals:
             return 0
+        # 尾盘任务和分钟采样可能同时命中，只写入首次触发的记录。
+        unique = {}
+        for signal in signals:
+            unique.setdefault(signal["signal_id"], signal)
         count = 0
-        async with self._db.session() as sess:
-            for sig in signals:
-                sid_key = sig["signal_id"]
-                existing = await sess.scalar(
-                    select(IntradaySignalLog).where(IntradaySignalLog.signal_id == sid_key)
-                )
-                if existing is None:
-                    sess.add(
-                        IntradaySignalLog(
-                            signal_id=sid_key,
-                            trade_date=trade_date_str,
-                            strategy_id=sig["strategy_id"],
-                            strategy_name=sig["strategy_name"],
-                            sub_tag=sig["sub_tag"],
-                            triggered_at=sig["triggered_at"],
-                            symbol=sig["symbol"],
-                            name=sig["name"],
-                            theme=sig["theme"],
-                            trigger_price=float(sig.get("trigger_price") or sig["price"]),
-                            vwap=float(sig["vwap"]),
-                            dist_vwap_pct=float(sig["dist_vwap_pct"]),
-                            confidence_score=float(sig["confidence_score"]),
-                            entry_zone=sig["entry_zone"],
-                            stop_loss_price=sig.get("stop_loss_price"),
-                            stop_rule=sig["stop_rule"],
-                            reasons_json=json.dumps(sig.get("reasons") or [], ensure_ascii=False),
-                            updated_at=datetime.now(UTC),
-                        )
+        async with self._signal_write_lock, self._db.session() as sess:
+            existing = set((await sess.scalars(
+                select(IntradaySignalLog.signal_id).where(IntradaySignalLog.signal_id.in_(list(unique)))
+            )).all())
+            for sid_key, sig in unique.items():
+                if sid_key not in existing:
+                    row = IntradaySignalLog(
+                        signal_id=sid_key,
+                        trade_date=trade_date_str,
+                        strategy_id=sig["strategy_id"],
+                        strategy_name=sig["strategy_name"],
+                        sub_tag=sig["sub_tag"],
+                        triggered_at=sig["triggered_at"],
+                        symbol=sig["symbol"],
+                        name=sig["name"],
+                        theme=sig["theme"],
+                        trigger_price=float(sig.get("trigger_price") or sig["price"]),
+                        vwap=float(sig["vwap"]),
+                        dist_vwap_pct=float(sig["dist_vwap_pct"]),
+                        confidence_score=float(sig["confidence_score"]),
+                        entry_zone=sig["entry_zone"],
+                        stop_loss_price=sig.get("stop_loss_price"),
+                        stop_rule=sig["stop_rule"],
+                        reasons_json=json.dumps(sig.get("reasons") or [], ensure_ascii=False),
+                        updated_at=datetime.now(UTC),
                     )
+                    sess.add(row)
+                    forecast = sig.get("lhb_next_day_forecast") or {}
+                    sess.add(intraday_decision(row, {
+                        **(context or {}),
+                        "lhb_p_dump": forecast.get("sell_pressure_prob"),
+                        "lhb_p_lock": forecast.get("hold_support_prob"),
+                    }))
                     count += 1
         return count
 
@@ -274,7 +291,7 @@ class IntradayStrategyEngineHistoryMixin:
                     session += timedelta(days=1)
                 else:
                     continue
-                if session > completed or row.trigger_price <= 0:
+                if session > completed or not positive_price(row.trigger_price):
                     continue
                 target = session.isoformat()
                 due.append((row.id, row.symbol, row.trade_date, float(row.trigger_price), target))
@@ -285,20 +302,17 @@ class IntradayStrategyEngineHistoryMixin:
 
             # 在释放数据库会话后再执行 DuckDB 批量行情读取，避免慢分析队列拖垮 SQLite 连接池
             bars = await self._lake.run_async(self._lake.get_session_prices, sessions)
-            updates: dict[int, tuple[float, float, float]] = {}
+            updates: dict[int, tuple[float | None, float | None, float]] = {}
             for row_id, sym, td_s, trig_px, target in due:
                 signal_bar = bars.get((sym, td_s))
                 next_bar = bars.get((sym, target))
                 if signal_bar is None or next_bar is None:
                     continue
-                trigger_adj, next_adj = signal_bar[3], next_bar[3]
-                if not trigger_adj or trigger_adj <= 0 or not next_adj or next_adj <= 0:
-                    continue
-                base = trig_px * trigger_adj
                 t1_o, t1_h, t1_c = (
-                    round((px * next_adj / base - 1.0) * 100.0, 2) for px in next_bar[:3]
+                    adjusted_return_pct(trig_px, signal_bar[3], px, next_bar[3]) for px in next_bar[:3]
                 )
-                updates[row_id] = (t1_o, t1_h, t1_c)
+                if t1_c is not None:
+                    updates[row_id] = (t1_o, t1_h, t1_c)
 
             if not updates:
                 return 0
@@ -327,7 +341,8 @@ class IntradayStrategyEngineHistoryMixin:
         self, strategy_id: str | None = None, days: int = 20
     ) -> dict[str, Any]:
         """查询盘中策略历史信号归档与 T+1 冲高/收盘胜率统计。"""
-        await self.backfill_signal_realizations()
+        if not observing.get():
+            await self.backfill_signal_realizations()
         cutoff = (date.today() - timedelta(days=max(days * 2, 14))).isoformat()
         async with self._db.read_session() as sess:
             stmt = (
@@ -340,9 +355,9 @@ class IntradayStrategyEngineHistoryMixin:
                 stmt = stmt.where(IntradaySignalLog.strategy_id == strategy_id)
             rows = (await sess.execute(stmt)).scalars().all()
 
-        realized = [r for r in rows if r.t1_calculation_version >= 1 and r.t1_close_ret_pct is not None]
-        high_rets = [float(r.t1_high_ret_pct or 0.0) for r in realized]
-        close_rets = [float(r.t1_close_ret_pct or 0.0) for r in realized]
+        realized = [r for r in rows if r.t1_calculation_version >= 1 and valid_return(r.t1_close_ret_pct)]
+        high_rets = [r.t1_high_ret_pct for r in realized if valid_return(r.t1_high_ret_pct)]
+        close_rets = [float(r.t1_close_ret_pct) for r in realized]
         win_cnt = sum(1 for v in close_rets if v > 0)
         high_win_cnt = sum(1 for v in high_rets if v >= 1.5)
 
@@ -353,8 +368,8 @@ class IntradayStrategyEngineHistoryMixin:
                 "total_signals": len(rows),
                 "realized_count": len(realized),
                 "t1_close_win_rate": round(win_cnt / len(realized) * 100.0, 1) if realized else 0.0,
-                "t1_high_1_5_win_rate": round(high_win_cnt / len(realized) * 100.0, 1) if realized else 0.0,
-                "avg_t1_high_ret_pct": round(sum(high_rets) / len(realized), 2) if realized else 0.0,
+                "t1_high_1_5_win_rate": round(high_win_cnt / len(high_rets) * 100.0, 1) if high_rets else 0.0,
+                "avg_t1_high_ret_pct": round(sum(high_rets) / len(high_rets), 2) if high_rets else 0.0,
                 "avg_t1_close_ret_pct": round(sum(close_rets) / len(realized), 2) if realized else 0.0,
             },
             "items": [
@@ -373,9 +388,9 @@ class IntradayStrategyEngineHistoryMixin:
                     "dist_vwap_pct": r.dist_vwap_pct,
                     "confidence_score": r.confidence_score,
                     "stop_loss_price": r.stop_loss_price,
-                    "t1_open_ret_pct": r.t1_open_ret_pct if r.t1_calculation_version >= 1 else None,
-                    "t1_high_ret_pct": r.t1_high_ret_pct if r.t1_calculation_version >= 1 else None,
-                    "t1_close_ret_pct": r.t1_close_ret_pct if r.t1_calculation_version >= 1 else None,
+                    "t1_open_ret_pct": r.t1_open_ret_pct if r.t1_calculation_version >= 1 and valid_return(r.t1_open_ret_pct) else None,
+                    "t1_high_ret_pct": r.t1_high_ret_pct if r.t1_calculation_version >= 1 and valid_return(r.t1_high_ret_pct) else None,
+                    "t1_close_ret_pct": r.t1_close_ret_pct if r.t1_calculation_version >= 1 and valid_return(r.t1_close_ret_pct) else None,
                     "reasons": json.loads(r.reasons_json or "[]"),
                 }
                 for r in rows

@@ -4,20 +4,22 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from functools import cache
 from typing import Any
 
 from loguru import logger
-from sqlalchemy import delete, event, select, text
+from sqlalchemy import event, inspect, select, text
 from sqlalchemy.ext.asyncio import (
+    AsyncConnection,
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
 
+from app import SCHEMA_EPOCH
 from app.core.symbol import CORE_INDICES, normalize_symbol
-from app.storage.models import Base, Security, SystemSetting, WatchlistItem
+from app.storage.models import Base, LhbBranchLabel, Security, SystemSetting, WatchlistItem
 
 # 首次冷启动预置代表性标的与宽基 ETF，保证离线/首次打开即可搜索与体验
 _SEED_SECURITIES: list[tuple[str, str, str]] = [
@@ -65,10 +67,20 @@ class DatabaseManager:
         self._database_url = database_url
         self.memory_indexed = False
         self._engine: AsyncEngine | None = None
+        self._primary: AsyncConnection | None = None
         self._session_factory: async_sessionmaker[AsyncSession] | None = None
 
     async def initialize(self) -> None:
-        """创建引擎、建表并注入初始种子数据。"""
+        """建表或创建种子失败时，也要释放数据库连接和已持有的实例锁。"""
+        if self._engine is not None:
+            raise RuntimeError("业务数据库已初始化")
+        try:
+            await self._initialize()
+        except BaseException:
+            await self.close()
+            raise
+
+    async def _initialize(self) -> None:
         is_sqlite = self._database_url.startswith("sqlite")
         is_sqlite_memory = is_sqlite and (
             ":memory:" in self._database_url or "mode=memory" in self._database_url
@@ -103,6 +115,15 @@ class DatabaseManager:
         # journal_mode=WAL 持久化于文件头，在 initialize() 中单次开启即可，避免每次建连重复加锁检查。
         if is_sqlite:
 
+            @event.listens_for(self._engine.sync_engine, "invalidate")
+            def _share_sqlite_stop(_dbapi_conn, record, _error) -> None:
+                # SQLAlchemy 终止查询时，二次取消会让强制终止与异步 close 分别调用
+                # aiosqlite.stop()。工作线程只能处理第一个停止标记，两处必须等同一个回执。
+                driver = record.driver_connection
+                stop = getattr(driver, "stop", None)
+                if callable(stop):
+                    driver.stop = cache(stop)
+
             @event.listens_for(self._engine.sync_engine, "connect")
             def _set_sqlite_pragma(dbapi_conn, _conn_record) -> None:  # type: ignore[no-untyped-def]
                 cursor = dbapi_conn.cursor()
@@ -117,92 +138,55 @@ class DatabaseManager:
             self._engine, expire_on_commit=False, class_=AsyncSession
         )
 
+        if self._engine.dialect.name == "postgresql":
+            # 不同宿主可能指向同一业务库。本地文件锁无法阻止另一主实例误恢复本机正在执行的任务。
+            # 用独立的数据库会话持锁，覆盖建表、播种、任务恢复及整个主服务生命周期。
+            self._primary = await self._engine.connect()
+            async with self._primary.begin():
+                schema = await self._primary.scalar(text("SELECT current_schema()"))
+                schemas = await self._primary.scalar(text("SELECT current_schemas(false)"))
+                if not schema or schema in {"public", "pg_catalog"} or list(schemas or []) != [schema]:
+                    raise RuntimeError("请为新版指定独立的 PostgreSQL schema")
+                acquired = await self._primary.scalar(
+                    text("SELECT pg_try_advisory_lock(hashtext('AlphaPulse.V1'), hashtext(current_schema()))")
+                )
+                if not acquired:
+                    raise RuntimeError("该 PostgreSQL schema 已被其他 AlphaPulse 主实例占用")
+
         async with self._engine.begin() as conn:
+            # 先验证数据代际，再开启 WAL、建表或写入种子，旧库不做任何升级。
+            tables = await conn.run_sync(lambda c: set(inspect(c).get_table_names()))
+            if tables:
+                if "ap_instance" not in tables or await conn.scalar(
+                    text("SELECT epoch FROM ap_instance WHERE product='AlphaPulse'")
+                ) != SCHEMA_EPOCH:
+                    raise RuntimeError("拒绝打开非 AlphaPulse V1 数据空间，请指定新的空库")
             if is_sqlite and not is_sqlite_memory:
                 await conn.execute(text("PRAGMA journal_mode=WAL;"))
+            if not tables:
+                await conn.execute(text("CREATE TABLE ap_instance (product VARCHAR(64) PRIMARY KEY, epoch INTEGER NOT NULL)"))
+                await conn.execute(
+                    text("INSERT INTO ap_instance VALUES ('AlphaPulse', :epoch)"), {"epoch": SCHEMA_EPOCH}
+                )
             await conn.run_sync(Base.metadata.create_all)
             if is_sqlite:
                 from app.storage.memory_index import ensure_memory_indexes
 
-                await self._ensure_sqlite_columns(conn)
                 self.memory_indexed = await ensure_memory_indexes(conn)
-            elif conn.dialect.name == "postgresql":
-                await self._ensure_postgres_columns(conn)
 
         await self._seed_defaults()
-        logger.info("SQLite/SQLAlchemy 业务数据库初始化完成")
-
-    @staticmethod
-    async def _ensure_sqlite_columns(conn: Any) -> None:
-        """为存量 SQLite 数据库轻量幂等补齐新增可选列，避免升级时丢弃本地数据。"""
-        migrations: list[tuple[str, str, str]] = [
-            ("trade_executions", "initial_stop_loss", "REAL"),
-            ("intraday_signal_logs", "t1_calculation_version", "INTEGER NOT NULL DEFAULT 0"),
-            ("limit_up_daily_records", "last_seal_time", "TEXT NOT NULL DEFAULT ''"),
-            ("limit_up_daily_records", "broken_count", "INTEGER NOT NULL DEFAULT 0"),
-            ("limit_up_daily_records", "board_type", "TEXT NOT NULL DEFAULT ''"),
-            ("limit_up_daily_records", "limit_up_reason", "TEXT NOT NULL DEFAULT ''"),
-            ("limit_up_daily_records", "circ_mv", "REAL NOT NULL DEFAULT 0.0"),
-            ("trade_journal_entries", "entry_pattern", "TEXT NOT NULL DEFAULT ''"),
-            ("trade_journal_entries", "market_stage", "TEXT NOT NULL DEFAULT ''"),
-            ("custom_strategies", "origin", "TEXT NOT NULL DEFAULT 'manual'"),
-            ("custom_strategies", "nl_prompt", "TEXT NOT NULL DEFAULT ''"),
-            ("custom_strategies", "backtest_summary_json", "TEXT NOT NULL DEFAULT ''"),
-        ]
-        for table, col, col_type in migrations:
-            res = await conn.execute(text(f"PRAGMA table_info({table})"))
-            existing_cols = {row[1] for row in res.fetchall()}
-            if existing_cols and col not in existing_cols:
-                await conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}"))
-                logger.info(f"SQLite 轻量迁移：已为 {table} 补齐列 {col} ({col_type})")
-
-        # 为高频复合过滤路径幂等建立复合索引，加速排雷、信号追踪、研报归档、自进化、快讯与推送日志查询
-        composite_indexes = (
-            "CREATE INDEX IF NOT EXISTS idx_corp_ann_sym_pub ON corporate_announcements (symbol, publish_date)",
-            "CREATE INDEX IF NOT EXISTS idx_corp_ann_risk_pub ON corporate_announcements (risk_level, publish_date)",
-            "CREATE INDEX IF NOT EXISTS idx_intraday_sig_date_strat ON intraday_signal_logs (trade_date, strategy_id)",
-            "CREATE INDEX IF NOT EXISTS idx_intraday_sig_sym_date ON intraday_signal_logs (symbol, trade_date)",
-            "CREATE INDEX IF NOT EXISTS idx_ai_report_sym_created ON ai_research_reports (symbol, created_at)",
-            "CREATE INDEX IF NOT EXISTS idx_trade_exec_sym_date ON trade_executions (symbol, trade_date)",
-            "CREATE INDEX IF NOT EXISTS idx_sec_index_sym ON securities (is_index, symbol)",
-            "CREATE INDEX IF NOT EXISTS idx_decision_rec_date_src ON decision_signal_records (trade_date, source_engine)",
-            "CREATE INDEX IF NOT EXISTS idx_decision_rec_status_date ON decision_signal_records (outcome_status, trade_date)",
-            "CREATE INDEX IF NOT EXISTS idx_evo_prop_status_dom ON evolution_proposals (status, domain)",
-            "CREATE INDEX IF NOT EXISTS idx_policy_ver_dom_reg_st ON policy_versions (domain, regime, status)",
-            "CREATE INDEX IF NOT EXISTS idx_news_imp_pub ON news_articles (importance, published_at)",
-            "CREATE INDEX IF NOT EXISTS idx_notify_log_ch_created ON notify_logs (channel_id, created_at)",
-        )
-        for ddl in composite_indexes:
-            await conn.execute(text(ddl))
-
-    @staticmethod
-    async def _ensure_postgres_columns(conn: Any) -> None:
-        """保持 PostgreSQL 与 SQLite 的列迁移和复合索引完全一致。"""
-        pg_migrations = (
-            "ALTER TABLE trade_executions ADD COLUMN IF NOT EXISTS initial_stop_loss DOUBLE PRECISION",
-            "ALTER TABLE intraday_signal_logs ADD COLUMN IF NOT EXISTS t1_calculation_version INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS last_seal_time TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS broken_count INTEGER NOT NULL DEFAULT 0",
-            "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS board_type TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS limit_up_reason TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE limit_up_daily_records ADD COLUMN IF NOT EXISTS circ_mv DOUBLE PRECISION NOT NULL DEFAULT 0.0",
-            "ALTER TABLE trade_journal_entries ADD COLUMN IF NOT EXISTS entry_pattern TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE trade_journal_entries ADD COLUMN IF NOT EXISTS market_stage TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE custom_strategies ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'manual'",
-            "ALTER TABLE custom_strategies ADD COLUMN IF NOT EXISTS nl_prompt TEXT NOT NULL DEFAULT ''",
-            "ALTER TABLE custom_strategies ADD COLUMN IF NOT EXISTS backtest_summary_json TEXT NOT NULL DEFAULT ''",
-            "CREATE INDEX IF NOT EXISTS idx_decision_rec_date_src ON decision_signal_records (trade_date, source_engine)",
-            "CREATE INDEX IF NOT EXISTS idx_decision_rec_status_date ON decision_signal_records (outcome_status, trade_date)",
-            "CREATE INDEX IF NOT EXISTS idx_evo_prop_status_dom ON evolution_proposals (status, domain)",
-            "CREATE INDEX IF NOT EXISTS idx_policy_ver_dom_reg_st ON policy_versions (domain, regime, status)",
-            "CREATE INDEX IF NOT EXISTS idx_news_imp_pub ON news_articles (importance, published_at)",
-            "CREATE INDEX IF NOT EXISTS idx_notify_log_ch_created ON notify_logs (channel_id, created_at)",
-        )
-        for ddl in pg_migrations:
-            await conn.execute(text(ddl))
+        logger.info("AlphaPulse V1 业务库已就绪")
 
     async def close(self) -> None:
         """释放数据库连接池。"""
+        self._session_factory = None
+        if self._primary is not None:
+            # 会话级 advisory lock 不能随连接返回池中。
+            primary, self._primary = self._primary, None
+            try:
+                await primary.invalidate()
+            finally:
+                await primary.close()
         if self._engine is not None:
             await self._engine.dispose()
             self._engine = None
@@ -232,10 +216,31 @@ class DatabaseManager:
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
         """获取异步数据库读写会话上下文（退出自动提交）。"""
+        from app.operations.scope import observing, unit_of_work
+
+        bound = unit_of_work.get()
+        if bound is not None and bound[0] is self:
+            yield bound[1]
+            await bound[1].flush()
+            return
         if self._session_factory is None:
             raise RuntimeError("DatabaseManager 尚未初始化")
         async with self._session_factory() as sess:
             try:
+                if observing.get():
+                    # 只读请求使用独立会话，禁止 ORM 写入或 DML，退出时关闭读事务。
+                    from sqlalchemy import event as sa_event
+                    def prevent_flush(*_):
+                        raise RuntimeError("查询不能写入业务库")
+                    def prevent_dml(state):
+                        if not state.is_select:
+                            raise RuntimeError("查询不能执行变更")
+                    sa_event.listen(sess.sync_session, "before_flush", prevent_flush)
+                    sa_event.listen(sess.sync_session, "do_orm_execute", prevent_dml)
+                    yield sess
+                    if sess.new or sess.dirty or sess.deleted:
+                        raise RuntimeError("查询不能修改业务记录")
+                    return
                 yield sess
                 await sess.commit()
             except Exception:
@@ -285,8 +290,16 @@ class DatabaseManager:
                         )
                     )
 
-            existing_wl = await sess.scalar(select(WatchlistItem.id).limit(1))
-            if existing_wl is None:
+                from app.engines.sentiment_replay_common import _INITIAL_EDITABLE_SEAT_SEEDS
+                from app.storage.models import WATCHLIST_GROUPS_SETTING_KEY
+
+                if not await sess.get(SystemSetting, WATCHLIST_GROUPS_SETTING_KEY):
+                    sess.add(SystemSetting(key=WATCHLIST_GROUPS_SETTING_KEY, value="[]"))
+                if await sess.scalar(select(LhbBranchLabel.id).limit(1)) is None:
+                    sess.add_all([
+                        LhbBranchLabel(branch_keyword=kw, seat_category=cat, seat_label=label, note=note, source="seed")
+                        for kw, cat, label, note in _INITIAL_EDITABLE_SEAT_SEEDS
+                    ])
                 for idx, (sym, name) in enumerate(_SEED_WATCHLIST):
                     sess.add(
                         WatchlistItem(
@@ -296,36 +309,3 @@ class DatabaseManager:
                             sort_order=idx,
                         )
                     )
-
-            # 一次性幂等迁移：将历史默认分组「核心观察 / 默认自选」平滑归并至「自选股」
-            mig_key = "watchlist_default_group_migrated_v1"
-            migrated = await sess.get(SystemSetting, mig_key)
-            if migrated is None:
-                existing_default_syms = {
-                    str(s)
-                    for s in (
-                        await sess.execute(
-                            select(WatchlistItem.symbol).where(WatchlistItem.group_name == "自选股")
-                        )
-                    ).scalars().all()
-                }
-                legacy_rows = (
-                    await sess.execute(
-                        select(WatchlistItem).where(
-                            WatchlistItem.group_name.in_(("核心观察", "默认自选"))
-                        )
-                    )
-                ).scalars().all()
-                for row in legacy_rows:
-                    if row.symbol in existing_default_syms:
-                        await sess.execute(delete(WatchlistItem).where(WatchlistItem.id == row.id))
-                    else:
-                        row.group_name = "自选股"
-                        existing_default_syms.add(row.symbol)
-                sess.add(
-                    SystemSetting(
-                        key=mig_key,
-                        value="1",
-                        updated_at=datetime.now(UTC),
-                    )
-                )

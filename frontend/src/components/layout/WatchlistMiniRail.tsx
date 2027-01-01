@@ -15,6 +15,7 @@ import { api } from "../../lib/api";
 import { evaluatePlanLiveState } from "../../lib/battlePlanEval";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { useQuickPeek } from "../../stores/quickPeek";
+import { toast } from "../../stores/toast";
 import {
   useSettings,
   WATCHLIST_RAIL_DEFAULT_WIDTH,
@@ -326,6 +327,8 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
                       void queryClient.invalidateQueries({
                         queryKey: ["dynamic-watchlist-groups"],
                       });
+                    } catch (error) {
+                      toast.error((error as Error).message || "动态分组刷新失败，请稍后重试");
                     } finally {
                       setRefreshingDyn(false);
                     }
@@ -406,7 +409,9 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
         {tab === "watch" ? (
           filteredWatchItems.length === 0 ? (
             <div className="px-3 py-8 text-center text-xs text-faint">
-              暂无自选股，可在上方搜索证券后添加
+              {activeDynamicGroup
+                ? (dynamicItemsQuery.data?.group.last_refreshed_at ? "上次扫描未命中标的" : "待刷新，可在任务中心查看进度")
+                : "暂无自选股，可在上方搜索证券后添加"}
             </div>
           ) : (
             filteredWatchItems.map((w) => {

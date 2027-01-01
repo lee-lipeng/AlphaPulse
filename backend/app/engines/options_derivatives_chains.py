@@ -7,6 +7,7 @@ from typing import Any
 from loguru import logger
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.operations.scope import observing
 
 from .options_derivatives_common import (
     _CON_OP_RE,
@@ -164,6 +165,10 @@ class OptionsDerivativesEngineChainsMixin:
                     continue
                 fetched, _ = await self._fetch_cffex_ccpm_for_date(prod, d)
                 if fetched:
+                    if observing.get():
+                        resolved_date = d.isoformat()
+                        rows = [{**r, "trade_date": resolved_date} for r in fetched]
+                        break
                     def _write_and_read(f_rows: list[dict[str, Any]], td_d: date) -> tuple[Any, Any]:
                         self._lake.upsert_cffex_inst_positions(f_rows)
                         return self._lake.get_cffex_inst_positions_by_date(prod, td_d)

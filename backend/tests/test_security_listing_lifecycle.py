@@ -5,13 +5,11 @@ from __future__ import annotations
 from datetime import date
 from types import SimpleNamespace
 
-import httpx
 import polars as pl
 import pytest
-from fastapi import FastAPI
+from execution_fixtures import job_client
 from sqlalchemy import select
 
-from app.api.v1 import market, system
 from app.engines import market_sync, screener_scoring
 from app.engines.market_sync import MarketSyncService
 from app.engines.screener import ScreenerEngine
@@ -84,33 +82,25 @@ async def test_user_api_and_current_scopes_preserve_archives(db, monkeypatch):
     async def catalog():
         return [SecurityInfo(symbol=SYM, code="300090", name="盛运退", exchange="SZ")], "cninfo"
 
-    async def feed():
+    async def feed(sources=None):
+        if sources is not None:
+            assert sources == ("szse_listed",)
+            return [], {}
         return [END], {"sse_ended": {"status": "unavailable"}, "szse_ended": {"status": "received"}}
 
     monkeypatch.setattr(market_sync, "fetch_exchange_listings", feed)
     sync = MarketSyncService(SimpleNamespace(fetch_security_list=catalog), None, db, cache)
     c = SimpleNamespace(db=db, cache=cache, market_sync=sync)
-    monkeypatch.setattr(market, "get_container", lambda: c)
-    monkeypatch.setattr(system, "get_container", lambda: c)
-    app = FastAPI()
-    app.include_router(market.router, prefix="/api/v1")
-    app.include_router(system.router, prefix="/api/v1")
     async with db.session() as sess:
         sess.add(WatchlistItem(symbol=SYM, name="盛运退", note="retain", group_name="研究"))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://local"
-    ) as client:
-
+    async with job_client(c, monkeypatch) as (client, submit):
         async def search(q, **options):
             res = await client.get("/api/v1/market/search", params={"q": q, **options})
             assert res.status_code == 200, res.text
             return res.json()["items"]
 
-        res = await client.post("/api/v1/system/sync/securities")
-        assert (
-            res.status_code == 200
-            and res.json()["listing_sources"]["sse_ended"]["status"] == "unavailable"
-        )
+        res = await submit("/api/v1/system/sync/securities")
+        assert res["listing_sources"]["sse_ended"]["status"] == "unavailable"
         for q in ["300090", "盛运退", "syt", "shengyuntui"]:
             assert not await search(q)
             hits = await search(q, include_inactive="true")
@@ -121,13 +111,13 @@ async def test_user_api_and_current_scopes_preserve_archives(db, monkeypatch):
         assert not await search("300090", as_of="2020-08-25")
         assert (await search("600519"))[0]["listing_status"] == "unknown"
 
-        async def broken():
+        async def broken(sources=None):
             raise OSError("exchange temporarily unavailable")
 
         monkeypatch.setattr(market_sync, "fetch_exchange_listings", broken)
-        res = await client.post("/api/v1/system/sync/securities")
-        assert res.status_code == 200 and res.json()["source"] == "cninfo"
-        assert res.json()["listing_sources"]["exchange_listings"]["status"] == "unavailable"
+        res = await submit("/api/v1/system/sync/securities")
+        assert res["source"] == "cninfo"
+        assert res["listing_sources"]["exchange_listings"]["status"] == "unavailable"
         assert not await search("300090")
 
     universe = MarketUniverseEngine(None, None, db, sync, cache)
@@ -195,7 +185,7 @@ async def test_portfolio_panel_keeps_pre_delisting_only(db):
         }
     )
     lake = SimpleNamespace(
-        list_mature_symbols=lambda *_: [SYM, other],
+        list_mature_symbols=lambda *_, **kw: [SYM, other],
         get_daily_bars_batch=lambda *_, **kw: {SYM: frame, other: frame},
         get_daily_bars=lambda *_, **kw: pl.DataFrame(),
         get_valuations_history_batch=lambda *_: {},

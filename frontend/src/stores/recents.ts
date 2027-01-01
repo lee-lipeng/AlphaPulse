@@ -39,7 +39,7 @@ export const useRecents = create<RecentsState>()(
         }),
     }),
     {
-      name: "alphapulse.recents",
+      name: "alphapulse.v1.recents",
       version: 1,
       migrate: (persistedState) => persistedState as RecentsState,
     }

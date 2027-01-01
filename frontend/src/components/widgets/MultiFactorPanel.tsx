@@ -18,6 +18,7 @@ import type {
   ScreenerStrategiesResponse,
 } from "../../types/market";
 import { Button, NumberInput, Segmented, Select, Switch, interactiveRowProps } from "../ui/primitives";
+import { ScreenerFactorSelect } from "./ScreenerFactorSelect";
 
 const DEFAULT_PRESETS: MultiFactorPreset[] = [
   {
@@ -188,22 +189,16 @@ export function MultiFactorPanel({
                 key={`${f.field}-${idx}`}
                 className="flex flex-wrap items-center gap-1.5 rounded-sm border border-line bg-canvas px-2 py-1"
               >
-                <Select
-                  aria-label="因子字段"
+                <ScreenerFactorSelect
+                  label="因子字段"
+                  fields={fieldCatalog}
                   value={f.field}
-                  onChange={(e) =>
+                  onSelect={({ field }) =>
                     setFactors((prev) =>
-                      prev.map((it, i) => (i === idx ? { ...it, field: e.target.value } : it))
+                      prev.map((it, i) => (i === idx ? { ...it, field } : it))
                     )
                   }
-                  className="min-w-[170px] flex-1"
-                >
-                  {fieldCatalog.map((opt) => (
-                    <option key={opt.field} value={opt.field}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </Select>
+                />
                 <Select
                   aria-label="因子方向"
                   value={f.direction}
@@ -433,7 +428,7 @@ export function MultiFactorPanel({
                           <span className={trendClass(m.pct_chg)}>{formatPct(m.pct_chg)}</span>
                         </td>
                         <td className="num whitespace-nowrap text-right text-muted">
-                          {m.rps20.toFixed(0)} / {m.rps60.toFixed(0)}
+                          {m.rps20.toFixed(0)} / {m.rps60?.toFixed(0) ?? "—"}
                         </td>
                         <td className="num text-right text-muted">{m.amount_yi.toFixed(1)}</td>
                         <td className="num text-right text-muted">

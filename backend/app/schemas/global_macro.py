@@ -2,7 +2,40 @@
 
 from typing import Any
 
+from pydantic import Field
+
 from app.schemas.response import ResponsePayload
+
+
+class CalendarEvent(ResponsePayload):
+    event_id: str | None = None
+    event_time: str | None = None
+    country: str | None = None
+    event_name: str | None = None
+    importance: str | None = None
+    previous: float | str | None = None
+    consensus: float | str | None = None
+    actual: float | str | None = None
+    surprise_z: float | None = None
+    source: str | None = None
+
+
+class CotPosition(ResponsePayload):
+    report_type: str | None = None
+    market_code: str | None = None
+    market_name: str | None = None
+    report_date: str | None = None
+    asset_class: str | None = None
+    open_interest: float | None = None
+    asset_mgr_net: float | None = None
+    lev_funds_net: float | None = None
+    managed_money_net: float | None = None
+    dealer_net: float | None = None
+    primary_net: float | None = None
+    net_chg_1w: float | None = None
+    cot_pctile_52w: float | None = None
+    cot_zscore_156w: float | None = None
+    crowding_tag: str | None = None
 
 
 class GetGlobalMacroOverviewResponse(ResponsePayload):
@@ -12,7 +45,7 @@ class GetGlobalMacroOverviewResponse(ResponsePayload):
     sync_in_progress: bool | None = None
     last_sync_at: str | None = None
     lake_stats: dict[str, Any] | None = None
-    network: dict[str, Any] | None = None
+    network: dict[str, Any] | None = Field(None, json_schema_extra={"private": True})
     banner: dict[str, Any] | None = None
     liquidity: dict[str, Any] | None = None
     rates: dict[str, Any] | None = None
@@ -20,7 +53,7 @@ class GetGlobalMacroOverviewResponse(ResponsePayload):
     flows_positioning: None | dict[str, Any] = None
     cross_asset_anchors: list[dict[str, Any]] | None = None
     playbook: dict[str, Any] | None = None
-    calendar: list[dict[str, Any]] | None = None
+    calendar: list[CalendarEvent] | None = None
     black_swan_alerts: list[dict[str, Any]] | None = None
 
 
@@ -42,20 +75,21 @@ class GetGlobalMacroSeriesResponse(ResponsePayload):
 
 class GetGlobalMacroCalendarResponse(ResponsePayload):
     count: int
-    items: list[dict[str, Any]]
+    items: list[CalendarEvent]
 
 
 class GetGlobalMacroCotResponse(ResponsePayload):
+    yen_carry_fragility: dict[str, Any] | None = None
     as_of: str | None = None
     available: bool | None = None
-    items: list[dict[str, Any]]
+    items: list[CotPosition]
 
 
 class GetGlobalMacroCotHistoryResponse(ResponsePayload):
     market_code: str | None = None
     market_name: str | None = None
     count: int | float
-    history: list[dict[str, Any]] | None = None
+    history: list[CotPosition] | None = Field(None, json_schema_extra={"chronological": True})
 
 
 class GetGlobalMacroFedwatchResponse(ResponsePayload):
@@ -64,6 +98,7 @@ class GetGlobalMacroFedwatchResponse(ResponsePayload):
 
 
 class SyncGlobalMacroResponse(ResponsePayload):
+    unavailable_sources: list[str] = Field(default_factory=list)
     ok: bool | None = None
     scope: str | None = None
     synced_at: str | None = None

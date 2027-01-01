@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from itertools import zip_longest
 from typing import Any
 
 from loguru import logger
@@ -11,6 +12,7 @@ from app.core.calendar import CN_TZ, trading_calendar
 from app.core.policy_bindings import typed_policy
 from app.core.policy_models import IntradayStrategyMatrixPolicy
 from app.core.symbol import MarketBoard, normalize_symbol, normalize_theme_name
+from app.operations.scope import observing
 from app.providers.base import QuoteSnapshot
 from app.storage.models import (
     IntradaySignalAction,
@@ -23,6 +25,7 @@ from .intraday_strategy_common import (
     DIVERGENCE_ALLOWED_STRATEGIES,
     STRATEGY_META,
     _circ_mv_yi,
+    gate_cache_lifetime,
 )
 
 
@@ -48,12 +51,24 @@ class IntradayStrategyEngineOverviewMixin:
                 cached = await self._cache.get(cache_key)
                 if cached is not None:
                     return cached
+                policy = getattr(self, "_policy", None)
+                config = getattr(policy, "adaptation", None)
+                level = getattr(policy, "autonomy_level", None)
+                regime = getattr(policy, "current_regime", None)
                 res = await self._compute_overview_unlocked(
                     strategy_id=strategy_id, exclude_st=exclude_st, now=None
                 )
+                if (
+                    config != getattr(policy, "adaptation", None)
+                    or level != getattr(policy, "autonomy_level", None)
+                    or regime != getattr(policy, "current_regime", None)
+                ):
+                    # 参数刚刚切换时，不让尚未完成的旧查询重新填充已失效的缓存。
+                    return res
                 ttl = 12.0 if trading_calendar.is_market_live() else 60.0
-                await self._cache.set(cache_key, res, ttl_seconds=ttl)
-                # 同步一份 10 分钟保底闸门快照，供个股作战卡与买前风控体检统一引用，避免回落至默认 55 分
+                lifetime = gate_cache_lifetime(res.get("gate") or {})
+                await self._cache.set(cache_key, res, ttl_seconds=ttl, max_ttl_seconds=lifetime)
+                # 保底快照最长 10 分钟，带盘中修正时仍受报价时间限制。
                 if strategy_id is None:
                     await self._cache.set(
                         "intraday:gate:last",
@@ -63,11 +78,25 @@ class IntradayStrategyEngineOverviewMixin:
                             "tilt_alert": res.get("tilt_alert"),
                         },
                         ttl_seconds=600.0,
+                        max_ttl_seconds=lifetime,
                     )
                 return res
         return await self._compute_overview_unlocked(
             strategy_id=strategy_id, exclude_st=exclude_st, now=now
         )
+
+    async def capture_live_signals(self, now: datetime) -> int:
+        """后台采样与页面读取分开，绕过只读缓存，按首次触发保留每个策略前十条信号。"""
+        if observing.get() or not trading_calendar.is_market_live(now):
+            return 0
+        async with self._overview_lock:
+            overview = await self._compute_overview_unlocked(now=now, capture_features=True)
+            signals = [
+                signal
+                for group in overview["signals_by_strategy"].values()
+                for signal in group[:10]
+            ]
+            return await self._persist_signal_logs(overview["trade_date"], signals, context=overview.get("_signal_context"))
 
     async def _compute_overview_unlocked(
         self,
@@ -75,6 +104,7 @@ class IntradayStrategyEngineOverviewMixin:
         strategy_id: str | None = None,
         exclude_st: bool = True,
         now: datetime | None = None,
+        capture_features: bool = False,
     ) -> dict[str, Any]:
         dt = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
         eff_td = trading_calendar.effective_data_trading_day(dt)
@@ -88,7 +118,7 @@ class IntradayStrategyEngineOverviewMixin:
             and not getattr(self._macro.get_macro_overview, "__name__", "").startswith("_mock")
             else self._macro.get_macro_overview()
         )
-        (quotes, quote_src), (_, ind_map), sent_pack, dist, anom, macro, auction_data = (
+        (quotes, quote_src), (_, ind_map), sent_pack, dist, anom, macro, auction_data, pulse = (
             await asyncio.gather(
                 self._universe.get_market_snapshot(),
                 self._universe.get_name_and_industry_maps(),
@@ -97,6 +127,7 @@ class IntradayStrategyEngineOverviewMixin:
                 self._short_term.get_anomaly_and_capital_flow(now=dt),
                 macro_basis_coro,
                 self._short_term.get_auction_analysis(now=dt),
+                self._index_snapshot(now),
             )
         )
         if quotes and self._universe.ring_buffer_depth == 0:
@@ -132,10 +163,13 @@ class IntradayStrategyEngineOverviewMixin:
         action_by_sig = {a.signal_id: a.action for a in act_rows}
 
         inputs: dict[str, Any] = {}
+        if pulse and pulse.expires_at and pulse.expires_at <= (now or datetime.now(CN_TZ)).timestamp():
+            pulse = None
         gate_status = self._evaluate_gate_from_inputs(
-            sent_pack, dist, anom, macro, deriv=deriv_pulse, now=dt, observation=inputs
+            sent_pack, dist, anom, macro, deriv=deriv_pulse, now=dt, observation=inputs,
+            pulse=pulse,
         )
-        if inputs and now is None and trading_calendar.is_market_live(dt):
+        if inputs and (capture_features or now is None) and trading_calendar.is_market_live(dt):
             from app.engines.evolution.ledger import observe
             await observe(self._policy, "intraday.regime_gate", [("000300.SH", "gate", inputs)])
         if not live_override.get("ignore_vix_discount"):
@@ -184,8 +218,15 @@ class IntradayStrategyEngineOverviewMixin:
 
         # 读取 PolicyRegistry 真实策略参数（彻底消除 10 个死参数脱节），并叠加临盘滑块覆盖
         policy_reg = getattr(self, "_policy", None)
+        active_regime = policy_reg.current_regime if policy_reg is not None else "ALL"
         strat_policy = policy_reg.get_policy("intraday.strategy_matrix") if policy_reg is not None else None
         strat_policy_cfg = typed_policy(strat_policy, IntradayStrategyMatrixPolicy)
+        signal_context = {}
+        if capture_features:
+            version = policy_reg.get_policy_meta("intraday.strategy_matrix", active_regime) if policy_reg else {}
+            signal_context = {
+                "regime": active_regime, "version_id": version.get("version_id"), "gate_score": gate_status.get("gate_score")
+            }
         p_max_dist_vwap = float(
             live_override["max_dist_vwap_override"]
             if live_override.get("max_dist_vwap_override") is not None
@@ -285,6 +326,7 @@ class IntradayStrategyEngineOverviewMixin:
                 td_str=td_str,
                 dt=dt,
                 locked_themes=locked_themes,
+                max_dist_vwap_pct=p_max_dist_vwap,
                 eligible_quotes=eligible_quotes,
                 micro_map=micro_map,
                 ind_map=ind_map,
@@ -381,11 +423,15 @@ class IntradayStrategyEngineOverviewMixin:
             "strat_07_holding_t0": s7_signals,
         }
 
-        # v4.0 自进化闭环联动：叠加 PolicyRegistry 周期策略倍率/冷却状态 + 龙虎榜五态次日博弈修正
-        policy_reg = getattr(self, "_policy", None)
+        # 入湖候选复用同一次策略快照和席位预测，页面查询不额外请求未命中的候选。
         lhb_dyn = getattr(self, "_lhb_dynamics", None)
-        active_regime = policy_reg.current_regime if policy_reg is not None else "ALL"
-        strat_policy = policy_reg.get_policy("intraday.strategy_matrix") if policy_reg is not None else None
+        allowed_set = set(gate_status["allowed_strategies"])
+        in_scope = allowed_set & {strategy_id} if strategy_id else allowed_set
+        observed = {
+            sid: sorted(items, key=lambda item: -item["confidence_score"])[:4]
+            for sid, items in ctx.outputs.items()
+            if capture_features and sid in in_scope
+        }
         near_misses: dict[str, list[dict[str, Any]]] = {}
         await _apply_signal_policy(
             by_strategy,
@@ -395,6 +441,8 @@ class IntradayStrategyEngineOverviewMixin:
             lhb_dyn,
             p_min_emit_conf,
             near_misses,
+            observed,
+            forecast_strategies=in_scope,
         )
 
         # 挂载人工处置标记（已忽略信号自动置后或标注，已上车标高亮）
@@ -405,17 +453,15 @@ class IntradayStrategyEngineOverviewMixin:
 
         # v4.0 盘中 Near-Miss 反事实特征快照落湖（供进化引擎毫秒级重放校验，绝不阻塞主流程）
         live_session = gate_status.get("session") in {"auction_match", "morning", "afternoon", "closing_auction"}
-        if live_session and quotes and hasattr(self._lake, "upsert_intraday_candidate_features"):
+        if capture_features and live_session and quotes and hasattr(self._lake, "upsert_intraday_candidate_features"):
             try:
                 snap_rows: list[dict[str, Any]] = []
                 for sid, sigs in by_strategy.items():
-                    if sid not in gate_status["allowed_strategies"]:
+                    if sid not in in_scope:
                         continue
                     candidates = [(sig, True) for sig in sigs[:12]]
                     candidates.extend((sig, False) for sig in near_misses.get(sid, []))
-                    observed = ctx.outputs.get(sid, [])
-                    samples = sorted(observed, key=lambda item: -item["confidence_score"])[:4]
-                    candidates.extend((sig, False) for sig in samples)
+                    candidates.extend((sig, False) for sig in observed.get(sid, []))
                     for sig, emitted in candidates:
                         sym = sig["symbol"]
                         q_obj = quote_map.get(sym)
@@ -429,7 +475,7 @@ class IntradayStrategyEngineOverviewMixin:
                                 "name": sig.get("name") or sym,
                                 "theme": sig.get("theme") or "",
                                 "regime": active_regime,
-                                "gate_score": float(gate_status.get("gate_score") or 50.0),
+                                "gate_score": gate_status.get("gate_score"),
                                 "price": float(sig.get("price") or 0.0),
                                 "pct_chg": float(sig.get("pct_chg") or 0.0),
                                 "vwap": float(sig.get("vwap") or 0.0),
@@ -465,7 +511,6 @@ class IntradayStrategyEngineOverviewMixin:
         eod_review_only = False
         replay_trade_date = td_str
         replay_timeline: list[dict[str, Any]] = []
-        allowed_set = set(gate_status["allowed_strategies"])
         blocked_counts: dict[str, int] = {}
         blocked_preview: dict[str, list[dict[str, Any]]] = {}
 
@@ -479,16 +524,13 @@ class IntradayStrategyEngineOverviewMixin:
             s7_signals = []
             seal_decay_alerts = []
         elif not is_post_or_closed:
-            live_to_log = [
-                sig
-                for sid in ALL_INTRADAY_STRATEGIES
-                for sig in by_strategy[sid][:10]
-            ]
-            if live_to_log:
-                try:
-                    await self._persist_signal_logs(td_str, live_to_log)
-                except Exception:  # noqa: BLE001
-                    pass
+            # 信号可能在下一分钟归档之前被处置，只认可已通过闸门的真实信号。
+            self._emitted_signals = {
+                key: sym for key, sym in self._emitted_signals.items() if key.startswith(f"{td_str}:")
+            }
+            self._emitted_signals.update(
+                (sig["signal_id"], sig["symbol"]) for group in by_strategy.values() for sig in group
+            )
         else:
             replay_timeline, replay_trade_date = await self._load_post_market_replay(
                 td_str=td_str, quote_map=quote_map
@@ -562,6 +604,7 @@ class IntradayStrategyEngineOverviewMixin:
         )
 
         return {
+            **({"_signal_context": signal_context} if capture_features else {}),
             "data_status": "live" if quotes else "unavailable",
             "as_of": dt.strftime("%Y-%m-%d %H:%M:%S"),
             "trade_date": td_str,
@@ -635,6 +678,27 @@ def _daily_context_symbols(
     return pre_cand_syms
 
 
+def _forecast_symbols(
+    by_strategy: dict[str, list[dict[str, Any]]],
+    observed: dict[str, list[dict[str, Any]]],
+    allowed: set[str] | None,
+) -> list[str]:
+    """优先命中，再查候选。放行策略按置信度轮流取一只，避免单策略独占名额。"""
+    selected: dict[str, None] = {}
+    for groups in (by_strategy, observed):
+        queues = [
+            sorted(sigs, key=lambda sig: -float(sig.get("confidence_score") or 0))
+            for sid, sigs in groups.items() if sigs and (allowed is None or sid in allowed)
+        ]
+        for batch in zip_longest(*queues):
+            for sig in batch:
+                if sig is not None:
+                    selected[sig["symbol"]] = None
+                if len(selected) == 30:
+                    return list(selected)
+    return list(selected)
+
+
 async def _apply_signal_policy(
     by_strategy: dict[str, list[dict[str, Any]]],
     strat_policy,
@@ -643,17 +707,20 @@ async def _apply_signal_policy(
     lhb_dyn,
     p_min_emit_conf,
     near_misses: dict[str, list[dict[str, Any]]],
+    observed: dict[str, list[dict[str, Any]]] | None = None,
+    *,
+    forecast_strategies: set[str] | None = None,
 ) -> None:
     if strat_policy is not None:
-        mult_map = (strat_policy.multipliers if strat_policy is not None else {}) or {}
+        mult_map = strat_policy_cfg.multipliers
         cooled_set = set(strat_policy_cfg.cooled_strategies or [])
         dump_w = float(strat_policy_cfg.lhb_dump_penalty_weight)
         lock_w = float(strat_policy_cfg.lhb_lock_boost_weight)
 
-        # 仅为已命中信号标的批量查询昨日龙虎榜五态预测（轻量零外网请求）
+        # 先查真实信号，再用剩余名额补候选，确保未命中样本不会挤掉风险提示。
         lhb_fc_map: dict[str, dict[str, Any]] = {}
         if lhb_dyn is not None:
-            hit_syms = list({sig["symbol"] for sigs in by_strategy.values() for sig in sigs})[:30]
+            hit_syms = _forecast_symbols(by_strategy, observed or {}, forecast_strategies)
             if hit_syms:
                 # 限制并发度为 4，防止 30 只标的瞬间扇出占满 SQLite 连接池与 DuckDB 单线程队列
                 lhb_sem = asyncio.Semaphore(4)
@@ -665,17 +732,30 @@ async def _apply_signal_policy(
                                 lhb_dyn.forecast_stock_next_day(sym, regime=active_regime),
                                 timeout=0.6,
                             )
-                            return sym, (fc if fc.get("has_lhb_data") else None)
+                            probs = fc.get("action_probs")
+                            if not fc.get("has_lhb_data") or not probs:
+                                return sym, None
+                            return sym, {
+                                "dominant_label": fc.get("dominant_label"),
+                                "risk_level": fc.get("risk_level"),
+                                "sell_pressure_prob": round(float(probs.get("dump_open", 0)) + float(probs.get("intraday_t0", 0)), 4),
+                                "hold_support_prob": round(float(probs.get("lock_hold", 0)) + float(probs.get("add_position", 0)), 4),
+                            }
                         except Exception:  # noqa: BLE001
                             return sym, None
 
                 for sym, fc in await asyncio.gather(*[_safe_fc(s) for s in hit_syms]):
                     if fc is not None:
                         lhb_fc_map[sym] = fc
+            for samples in (observed or {}).values():
+                for sample in samples:
+                    if (forecast := lhb_fc_map.get(sample["symbol"])) is not None:
+                        sample["lhb_next_day_forecast"] = forecast
 
         for sid, sigs in by_strategy.items():
             m_val = float(mult_map.get(sid, 1.0))
             is_cooled = sid in cooled_set
+            cap = strat_policy_cfg.cooled_confidence_cap if is_cooled else 99.0
             for sig in sigs:
                 base_c = float(
                     60.0 if sig.get("confidence_score") is None else sig["confidence_score"]
@@ -683,24 +763,21 @@ async def _apply_signal_policy(
                 sig["_raw_base_confidence"] = round(base_c, 1)
                 adj_c = base_c * m_val
                 if is_cooled:
-                    adj_c = min(adj_c, 62.0)
-                    sig["risk_level"] = "yellow"
+                    adj_c = min(adj_c, cap)
+                    if sig.get("risk_level") != "red":
+                        sig["risk_level"] = "yellow"
                     sig["reasons"] = [
                         f"[自进化冷却保护] 该策略在 {active_regime} 周期近期逆风（倍率 {m_val:.2f}x），已自动降权提示控制仓位",
                         *(sig.get("reasons") or []),
                     ]
                 fc = lhb_fc_map.get(sig["symbol"])
-                if fc is not None and fc.get("action_probs"):
-                    probs = fc["action_probs"]
-                    p_dump = float(probs.get("dump_open", 0.0)) + float(
-                        probs.get("intraday_t0", 0.0)
-                    )
-                    p_lock = float(probs.get("lock_hold", 0.0)) + float(
-                        probs.get("add_position", 0.0)
-                    )
+                if fc is not None:
+                    p_dump = fc["sell_pressure_prob"]
+                    p_lock = fc["hold_support_prob"]
                     if p_dump >= 0.45:
                         adj_c -= dump_w * (p_dump - 0.30)
-                        sig["risk_level"] = "yellow"
+                        if sig.get("risk_level") != "red":
+                            sig["risk_level"] = "yellow"
                         sig["reasons"] = [
                             f"[龙虎榜五态防砸警示] 席位次日核砸+做T概率 {p_dump * 100:.0f}%（{fc.get('dominant_label')}），警惕早盘冲高兑现",
                             *(sig.get("reasons") or []),
@@ -711,13 +788,9 @@ async def _apply_signal_policy(
                             *(sig.get("reasons") or []),
                             f"[龙虎榜格局共振] 买方席位次日锁仓+加仓概率 {p_lock * 100:.0f}%（{fc.get('dominant_label')}）",
                         ]
-                    sig["lhb_next_day_forecast"] = {
-                        "dominant_label": fc.get("dominant_label"),
-                        "risk_level": fc.get("risk_level"),
-                        "sell_pressure_prob": fc.get("sell_pressure_prob"),
-                        "hold_support_prob": fc.get("hold_support_prob"),
-                    }
-                sig["confidence_score"] = round(max(10.0, min(99.0, adj_c)), 1)
+                    sig["lhb_next_day_forecast"] = fc
+                # 席位加分也不能突破冷却上限，与反事实回放一致。
+                sig["confidence_score"] = round(max(10.0, min(cap, adj_c)), 1)
             # 应用 PolicyRegistry / 临盘滑块的最小置信度门槛（保留持仓做T不受最低开仓置信度误滤）
             if sid != "strat_07_holding_t0" and p_min_emit_conf > 0:
                 # 保留真实命中策略但未达到最终置信度门槛的候选，按距离门槛由近到远采样。

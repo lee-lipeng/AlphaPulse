@@ -7,12 +7,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from app.core.lazy_import import lazy_module
+from app.core.symbol import CORE_INDICES
+from app.operations.scope import lake_write
+from app.storage.lake_common import BREADTH_MIN_BARS, breadth_required_samples
 
 if TYPE_CHECKING:
     import polars as pl
 else:
     pl = lazy_module("polars")
 
+
+
+_EQUITY_COLUMNS = [
+    "symbol", "trade_date", "open", "high", "low", "close",
+    "volume", "amount", "pct_chg", "turnover_rate", "adj_factor", "turnover_settled",
+]
 
 
 class MarketDataLakeBarsMixin:
@@ -34,13 +43,9 @@ class MarketDataLakeBarsMixin:
         except (KeyError, ValueError, TypeError, OverflowError):
             return False
 
+    @lake_write
     def upsert_execution_bars(self, rows: list[dict[str, Any]], *, source: str) -> int:
-        """Store only explicitly unadjusted OHLC plus a published exchange reference.
-
-        Callers must attest the price basis, session status and source (not qfq,
-        a computed previous close, or a historical snapshot with no timestamp).
-        Reject a malformed batch instead of silently creating a coverage hole.
-        """
+        """只接受同源不复权行情、交易状态和交易所前收参考。任一行异常则整批拒绝。"""
         if not source.strip():
             raise ValueError("原始行情缺少数据来源")
         values = []
@@ -66,6 +71,7 @@ class MarketDataLakeBarsMixin:
             ).fetchone()
         return row[0] if row else None
 
+    @lake_write
     def mark_qfq_verified_through(self, symbol: str, trade_date: date) -> None:
         with self._lock:
             self.conn.execute(
@@ -77,6 +83,7 @@ class MarketDataLakeBarsMixin:
                 [symbol, trade_date],
             )
 
+    @lake_write
     def upsert_daily_bars(
         self, rows: list[dict[str, Any]], is_index: bool = False, *, keep_existing: bool = False
     ) -> int:
@@ -94,7 +101,7 @@ class MarketDataLakeBarsMixin:
             params_list = [
                 (
                     str(r["symbol"]),
-                    r["trade_date"],
+                    date.fromisoformat(str(r["trade_date"])[:10]),
                     float(r["open"]),
                     float(r["high"]),
                     float(r["low"]),
@@ -105,12 +112,26 @@ class MarketDataLakeBarsMixin:
                 )
                 for r in valid_rows
             ]
-            return self._bulk_upsert_tx(
-                table,
-                ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "pct_chg"],
-                params_list,
-                keep_existing=keep_existing,
-            )
+            with self._lock:
+                if not keep_existing and any(not row[7] for row in params_list):
+                    # 只有量价的备源可补空白日，不得冲掉有真实成交额的已结算整行。
+                    protected = set(self.conn.execute(
+                        """
+                        SELECT symbol, trade_date FROM index_daily_bars
+                        WHERE amount > 0 AND symbol IN (SELECT unnest(?))
+                            AND trade_date BETWEEN ? AND ?
+                        """,
+                        [list({r[0] for r in params_list}), min(r[1] for r in params_list),
+                         max(r[1] for r in params_list)],
+                    ).fetchall())
+                    params_list = [r for r in params_list if r[7] or r[:2] not in protected]
+                return self._bulk_upsert_tx(
+                    table,
+                    ["symbol", "trade_date", "open", "high", "low", "close", "volume", "amount", "pct_chg"],
+                    params_list,
+                    keep_existing=keep_existing,
+                )
+
         else:
             # W1-04：按批次中每个标的最新交易日量纲识别已规范为『股』的 qfq 序列，避免高分红老股历史前复权因子过大时被误乘 100
             latest_by_sym: dict[str, tuple[Any, float, float, float]] = {}
@@ -157,7 +178,7 @@ class MarketDataLakeBarsMixin:
                 params_list.append(
                     (
                         sym_str,
-                        r["trade_date"],
+                        date.fromisoformat(str(r["trade_date"])[:10]),
                         open_v,
                         high_v,
                         low_v,
@@ -171,16 +192,129 @@ class MarketDataLakeBarsMixin:
                 )
             if not params_list:
                 return 0
-            return self._bulk_upsert_tx(
-                table,
-                [
-                    "symbol", "trade_date", "open", "high", "low", "close",
-                    "volume", "amount", "pct_chg", "turnover_rate", "adj_factor",
-                ],
-                params_list,
-                keep_existing=keep_existing,
-            )
+            with self._lock:
+                if not keep_existing:
+                    # 复权回补只校准价格和因子，不能以按手取整的量和低精度金额覆盖已核实的终盘量额。
+                    need_rate = any(r[9] is None for r in params_list)
+                    previous = {
+                        (symbol, day): (volume, amount, rate, settled)
+                        for symbol, day, volume, amount, rate, settled in self.conn.execute(
+                            """
+                            SELECT symbol, trade_date, volume, amount, turnover_rate, turnover_settled
+                            FROM daily_bars
+                            WHERE (turnover_settled OR (? AND turnover_rate IS NOT NULL))
+                                AND symbol IN (SELECT unnest(?)) AND trade_date BETWEEN ? AND ?
+                            """,
+                            [need_rate, list({r[0] for r in params_list}), min(r[1] for r in params_list),
+                             max(r[1] for r in params_list)],
+                        ).fetchall()
+                    }
+                    # 换手率与前复权价格无关。备用历史源整列缺失时按标的和交易日保留原值。
+                    for i, row in enumerate(params_list):
+                        old = previous.get(row[:2])
+                        settled = bool(old and old[3])
+                        volume, amount = old[:2] if settled else row[6:8]
+                        rate = old[2] if old and row[9] is None else row[9]
+                        params_list[i] = (*row[:6], volume, amount, row[8], rate, row[10], settled)
+                return self._bulk_upsert_tx(
+                    table, _EQUITY_COLUMNS[:-1] if keep_existing else _EQUITY_COLUMNS,
+                    params_list, keep_existing=keep_existing,
+                )
 
+    @lake_write
+    def upsert_settled_equities(self, rows: list[dict[str, Any]], day: date) -> tuple[int, int]:
+        """写入已按标的核验收盘时刻和昨收的快照。同价校准量额精度，补齐缺失换手率。"""
+        if not rows:
+            return 0, 0
+        with self._lock:
+            current = {
+                r[0]: r for r in self.conn.execute(
+                    "SELECT " + ", ".join(_EQUITY_COLUMNS) + " FROM daily_bars WHERE trade_date = ?", [day],
+                ).fetchall()
+            }
+            writes = []
+            inserted = corrected = 0
+            for row in rows:
+                if row["trade_date"] != day or not self.valid_daily_bar(row):
+                    continue
+                volume, amount = row["volume"], row.get("amount")
+                if volume <= 0 or not amount or amount <= 0:
+                    continue
+                old = current.get(row["symbol"])
+                if old is None:
+                    writes.append((*[row.get(k) for k in _EQUITY_COLUMNS[:-1]], True))
+                    inserted += 1
+                    continue
+                if old[2:6] != tuple(row[k] for k in _EQUITY_COLUMNS[2:6]):
+                    continue
+                # 部分历史源按整手截断，金额用 float32。仅容许一手和单精度舍入加一元的误差。
+                if abs(old[6] - volume) > 100 or (
+                    old[7] and abs(old[7] - amount) > amount * 2**-24 + 1
+                ):
+                    continue
+                rate = old[9] if old[9] is not None else row.get("turnover_rate")
+                if old[-1]:
+                    # 已核实的收盘行只允许完全匹配的成交数据补空。
+                    if old[6:8] == (volume, amount) and old[9] is None and rate is not None:
+                        writes.append((*old[:9], rate, *old[10:]))
+                    continue
+                corrected += int(old[6:8] != (volume, amount))
+                writes.append((*old[:6], volume, amount, old[8], rate, old[10], True))
+            self._bulk_upsert_tx("daily_bars", _EQUITY_COLUMNS, writes)
+            return inserted, corrected
+
+    @lake_write
+    def settle_dividend_close(
+        self, snapshot: dict[str, Any], previous: date, reference: float, series: dict[date, dict[str, Any]],
+    ) -> bool:
+        """完整前复权序列证明现金分红时，历史四价和当日终盘原子入库，原有成交统计保持不变。"""
+        symbol, day = snapshot["symbol"], snapshot["trade_date"]
+        prices = ("open", "high", "low", "close")
+        if not (math.isfinite(reference) and reference > 0 and self.valid_daily_bar(snapshot)):
+            return False
+        if day not in series or previous not in series or series[previous]["close"] != reference:
+            return False
+        for td, bar in series.items():
+            if (
+                bar["symbol"] != symbol or bar["trade_date"] != td or not self.valid_daily_bar(bar)
+                or bar.get("adj_factor", 1.0) != 1.0
+            ):
+                return False
+        final = series[day]
+        if any(final[k] != snapshot[k] for k in prices):
+            return False
+        # 历史源可能按手、百元或单精度金额披露，真实收盘行始终采用同日快照。
+        if snapshot["volume"] <= 0 or (snapshot.get("amount") or 0) <= 0:
+            return False
+        if final["volume"] <= 0 or abs(final["volume"] - snapshot["volume"]) > 100 or (
+            final.get("amount") and abs(final["amount"] - snapshot["amount"]) > 50 + snapshot["amount"] * 2**-24
+        ):
+            return False
+        with self._lock:
+            old = self.conn.execute(
+                "SELECT " + ", ".join(_EQUITY_COLUMNS) + " FROM daily_bars WHERE symbol=? ORDER BY trade_date",
+                [symbol],
+            ).fetchall()
+            if not old or old[-1][1] != previous:
+                return False
+            change = old[-1][5] - reference
+            if change <= 0:
+                return False
+            writes = []
+            for row in old:
+                adjusted = series.get(row[1])
+                if adjusted is None or row[10] != 1.0:
+                    return False
+                # 只接受原始上游逐日给出的四价。任一日缺失、折算比例变化或基准冲突则整批暂缓。
+                values = tuple(adjusted[k] for k in prices)
+                if any(abs(before - after - change) > 1e-6 for before, after in zip(row[2:6], values, strict=True)):
+                    return False
+                writes.append((*row[:2], *values, *row[6:]))
+            writes.append((*(snapshot.get(k) for k in _EQUITY_COLUMNS[:-1]), True))
+            self._bulk_upsert_tx("daily_bars", _EQUITY_COLUMNS, writes)
+            return True
+
+    @lake_write
     def fill_missing_bar_amount(self, row: dict[str, Any], *, is_index: bool = False) -> bool:
         """原子地补同一根日K的缺失成交额，保护已存在的真实值及复权基准。"""
         if not self.valid_daily_bar(row) or not (row.get("amount") or 0) > 0:
@@ -209,6 +343,23 @@ class MarketDataLakeBarsMixin:
                 [trade_date],
             ).fetchall()
         return {symbol: float(close) for symbol, close in rows}
+
+    def get_prior_close_maps(
+        self, symbols: list[str], target: date,
+    ) -> dict[str, dict[date, float]]:
+        """批量取得目标日前的复权基准，目标日可能只有未校准的快照。"""
+        if not symbols:
+            return {}
+        with self.read_cursor() as conn:
+            rows = conn.execute(
+                "SELECT symbol, trade_date, close FROM daily_bars "
+                "WHERE symbol IN (SELECT unnest(?)) AND trade_date < ?",
+                [symbols, target],
+            ).fetchall()
+        result: dict[str, dict[date, float]] = {}
+        for symbol, day, close in rows:
+            result.setdefault(symbol, {})[day] = float(close)
+        return result
 
     def get_close_map(self, symbol: str, limit: int = 15, is_index: bool = False) -> dict[date, float]:
         """获取指定标的最近若干交易日的日期→收盘价映射（用于 OPT-02 除权跳变连续性校验）。"""
@@ -244,7 +395,7 @@ class MarketDataLakeBarsMixin:
         where_sql = " AND ".join(clauses)
         query = f"""
             SELECT * FROM (
-                SELECT * FROM {table}
+                SELECT {"*" if is_index else "* EXCLUDE (turnover_settled)"} FROM {table}
                 WHERE {where_sql}
                 ORDER BY trade_date DESC
                 LIMIT ?
@@ -438,25 +589,47 @@ class MarketDataLakeBarsMixin:
     def get_lake_freshness_summary(self, target_date: date) -> dict[str, Any]:
         """单次轻量扫描各核心行情表的最新覆盖日期，供自动入库编排器决定需要补齐的环节。"""
         with self._lock:
-            idx_dt = self.conn.execute(
-                "SELECT MAX(trade_date) FROM index_daily_bars WHERE symbol = '000001.SH'"
-            ).fetchone()
+            # 同一天必须覆盖全部核心指数。单只基准、非核心指数及未来记录都不能填补缺项。
+            index_days = self.conn.execute(
+                """
+                SELECT trade_date, LIST(DISTINCT symbol) FROM index_daily_bars
+                WHERE trade_date <= ? AND symbol IN (SELECT UNNEST(?))
+                GROUP BY trade_date
+                HAVING trade_date = ? OR COUNT(DISTINCT symbol) = ?
+                ORDER BY trade_date DESC LIMIT 2
+                """,
+                [target_date, list(CORE_INDICES), target_date, len(CORE_INDICES)],
+            ).fetchall()
+            present = set(index_days[0][1]) if index_days and index_days[0][0] == target_date else set()
+            indices_date = next(
+                (day.isoformat() for day, symbols in index_days if len(symbols) == len(CORE_INDICES)), ""
+            )
             full_bars_dt = self.conn.execute(
                 """
                 SELECT MAX(trade_date) FROM (
-                    SELECT trade_date FROM daily_bars
+                    SELECT trade_date FROM equity_daily_bars
                     GROUP BY trade_date
                     HAVING COUNT(DISTINCT symbol) >= 3500
                 ) sub
                 """
             ).fetchone()
             target_bars_cnt = self.conn.execute(
-                "SELECT COUNT(DISTINCT symbol) FROM daily_bars WHERE trade_date = ?",
+                "SELECT COUNT(DISTINCT symbol) FROM equity_daily_bars WHERE trade_date = ?",
                 [target_date],
             ).fetchone()
-            breadth_dt = self.conn.execute(
-                "SELECT MAX(trade_date) FROM market_breadth_daily"
+            turnover = self.conn.execute(
+                """
+                SELECT COUNT(DISTINCT symbol) FILTER (WHERE segment IN ('auction', 'daily_total')),
+                       COUNT(*) FILTER (WHERE segment = 'daily_total' AND symbol LIKE '%.SZ'),
+                       COUNT(DISTINCT RIGHT(symbol, 2)) FILTER (WHERE segment = 'block'),
+                       COUNT(DISTINCT symbol) FILTER (WHERE symbol LIKE '%.SZ')
+                FROM daily_equity_turnover WHERE trade_date = ?
+                """, [target_date],
             ).fetchone()
+            breadth_dt = self.conn.execute(
+                "SELECT MAX(trade_date) FROM market_breadth_daily WHERE trade_date <= ?", [target_date]
+            ).fetchone()
+            breadth_samples = self.get_breadth_sample_count(target_date)
             sent_dt = self.conn.execute(
                 """
                 SELECT MAX(trade_date) FROM sentiment_daily
@@ -473,23 +646,29 @@ class MarketDataLakeBarsMixin:
             opt_dt = self.conn.execute(
                 "SELECT MAX(trade_date) FROM option_daily_stats"
             ).fetchone()
-            macro_dt = self.conn.execute(
-                "SELECT MAX(trade_date) FROM macro_market_daily"
-            ).fetchone()
+            macro_date = self.get_latest_erp_date(target_date)
 
         def _fmt(row: Any) -> str:
             return str(row[0])[:10] if row and row[0] is not None else ""
 
         return {
             "target_date": target_date.isoformat(),
-            "indices_date": _fmt(idx_dt),
+            "indices_date": indices_date,
+            "missing_indices": [symbol for symbol in CORE_INDICES if symbol not in present],
             "daily_bars_full_date": _fmt(full_bars_dt),
             "daily_bars_target_count": int(target_bars_cnt[0]) if target_bars_cnt and target_bars_cnt[0] else 0,
+            "turnover_target_count": turnover[0],
+            "szse_total_count": turnover[1],
+            "szse_missing_total_count": turnover[3] - turnover[1],
+            "block_market_count": turnover[2],
             "breadth_date": _fmt(breadth_dt),
+            "breadth_sample_count": breadth_samples,
+            "breadth_required_count": breadth_required_samples(),
+            "breadth_min_bars": BREADTH_MIN_BARS,
             "sentiment_date": _fmt(sent_dt),
             "etf_date": _fmt(etf_dt),
             "options_date": _fmt(opt_dt),
-            "macro_date": _fmt(macro_dt),
+            "macro_date": macro_date,
         }
 
     def export_parquet_snapshot(self) -> Path:
@@ -525,21 +704,19 @@ class MarketDataLakeBarsMixin:
             return dict(cached[1])
         return self.get_stats()
 
-    def list_covered_symbols(self, limit: int = 6000) -> list[str]:
-        """列出本地 DuckDB 日 K 数据湖中已入库的所有股票/ETF 代码（OPT-01 放开至全市场容量）。"""
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT DISTINCT symbol FROM daily_bars ORDER BY symbol ASC LIMIT ?",
-                [limit],
-            ).fetchall()
-        return [str(r[0]) for r in rows if r and r[0]]
+    def list_covered_symbols(self, limit: int | None = None, *, equities_only: bool = False) -> list[str]:
+        """列出已有日线的标的，只有业务明确抽样时才限制数量。"""
+        return self.list_mature_symbols(1, limit, equities_only=equities_only)
 
-    def list_mature_symbols(self, min_bars: int = 30, limit: int = 6000) -> list[str]:
+    def list_mature_symbols(
+        self, min_bars: int = 30, limit: int | None = None, *, equities_only: bool = False,
+    ) -> list[str]:
         """列出本地拥有足够历史日 K 条数（如 ≥30 根）的标的，用于计算全市场均线宽度与选股因子。"""
+        table = "equity_daily_bars" if equities_only else "daily_bars"
         with self._lock:
             rows = self.conn.execute(
-                """
-                SELECT symbol FROM daily_bars
+                f"""
+                SELECT symbol FROM {table}
                 GROUP BY symbol
                 HAVING COUNT(*) >= ?
                 ORDER BY symbol ASC

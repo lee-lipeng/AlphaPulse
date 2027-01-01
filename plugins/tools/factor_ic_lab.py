@@ -13,9 +13,12 @@ import math
 from datetime import datetime
 from typing import Any, ClassVar
 
+from pydantic import BaseModel, Field
+
 from app.core.calendar import CN_TZ
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
 from app.engines.screener import ScreenerEngine
+from app.operations import Input
 from app.tools.base import BaseDataTool
 
 FACTOR_LABELS: dict[str, tuple[str, str]] = {
@@ -239,6 +242,38 @@ def evaluate_factors_panel(
     }
 
 
+class Request(Input):
+    forward_days: int = Field(5, ge=1, le=20, description="预测持有交易日数")
+    lookback_days: int = Field(180, ge=60, le=360, description="历史检验窗口交易日数")
+    universe_limit: int = Field(150, ge=30, le=260, description="抽样成熟标的池上限")
+
+
+class FactorReport(BaseModel):
+    factor: str
+    label: str
+    description: str
+    sample_periods: int
+    mean_rank_ic: float
+    ic_std: float
+    ic_ir: float
+    ic_positive_rate_pct: float
+    top_minus_bottom_pct: float
+    suggested_direction: str
+    verdict: str
+
+
+class Result(BaseModel):
+    available: bool
+    message: str | None = None
+    as_of: str | None = None
+    forward_days: int | None = None
+    step_days: int | None = None
+    periods_evaluated: int | None = None
+    universe_size: int | None = None
+    date_range: str | None = None
+    factors: list[FactorReport]
+
+
 class FactorIcLabTool(BaseDataTool):
     """本地单因子横截面 RankIC / IC_IR / 分组多空有效性检验插件。"""
 
@@ -251,28 +286,11 @@ class FactorIcLabTool(BaseDataTool):
         "基于本地 DuckDB 历史日线检验 6 类常见量价因子在未来 T+5/T+10 的横截面 Spearman RankIC、"
         "IC_IR 与 Top20%-Bottom20% 分组多空差，为多因子配权提供实证依据。"
     )
-    input_schema: ClassVar[dict[str, Any]] = {
-        "type": "object",
-        "properties": {
-            "forward_days": {
-                "type": "integer",
-                "description": "预测持有期交易日数（默认 5，可选 1~20）",
-                "default": 5,
-            },
-            "lookback_days": {
-                "type": "integer",
-                "description": "历史检验窗口交易日数（默认 180）",
-                "default": 180,
-            },
-            "universe_limit": {
-                "type": "integer",
-                "description": "抽样成熟标的池上限（默认 150）",
-                "default": 150,
-            },
-        },
-        "required": [],
-    }
+    input_model = Request
+    result_model = Result
     timeout_sec: ClassVar[float] = 25.0
+
+    grants = ('bars',)
 
     async def execute(self, container: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         fwd = max(1, min(20, int(arguments.get("forward_days") or 5)))

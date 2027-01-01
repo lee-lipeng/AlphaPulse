@@ -1,0 +1,95 @@
+# 专用 HTTP 入口。新增或移除须同步审查，禁止从路由枚举授予助手权限。
+
+# 删除、清除与撤回，保留页面决策
+DELETE /api/v1/global-macro/ic-debate/reports/{report_id}
+DELETE /api/v1/intraday/blacklist/{symbol}
+DELETE /api/v1/intraday/override
+DELETE /api/v1/notify/alert-rules/{rule_id}
+DELETE /api/v1/notify/channels/{channel_id}
+DELETE /api/v1/research/portfolio/executions/{exec_id}
+DELETE /api/v1/research/portfolio/{symbol}
+DELETE /api/v1/research/screener/strategies/{strategy_id}
+DELETE /api/v1/short-term/battle-plan/{item_id}
+DELETE /api/v1/short-term/journal/{entry_id}
+DELETE /api/v1/short-term/lhb-branches/labels/{label_id}
+DELETE /api/v1/system/runtime-config
+DELETE /api/v1/watchlist/dynamic-groups/{group_id}
+DELETE /api/v1/watchlist/groups/{group_name}
+DELETE /api/v1/watchlist/{item_id}
+
+# 草案审批、队列与取消，限创建会话
+GET /api/v1/actions
+GET /api/v1/actions/{ident}
+GET /api/v1/jobs
+GET /api/v1/jobs/{ident}
+POST /api/v1/actions/{ident}/confirm
+POST /api/v1/actions/{ident}/reject
+POST /api/v1/actions/{ident}/revise
+POST /api/v1/jobs/{ident}/cancel
+
+# 主服务健康与管理、密钥、备份及诊断，助手仅可读独立摘要
+GET /api/v1/ai/config
+GET /api/v1/global-macro/network-config
+GET /api/v1/system/diagnostics
+GET /api/v1/system/health
+GET /api/v1/system/plugins
+GET /api/v1/system/providers
+GET /api/v1/system/runtime-config
+PATCH /api/v1/system/plugins/{category}/{plugin_id}
+POST /api/v1/ai/magpie/probe
+POST /api/v1/ai/test
+POST /api/v1/system/backup/export
+POST /api/v1/system/backup/restore
+POST /api/v1/system/plugins/reload
+POST /api/v1/system/providers/{provider_id}/reset-breaker
+POST /api/v1/system/shutdown-prepare
+PUT /api/v1/ai/config
+PUT /api/v1/global-macro/network-config
+PUT /api/v1/system/providers/{provider_id}
+PUT /api/v1/system/runtime-config
+
+# 协议、模型流与运行控制，按各协议授权
+GET /api/v1/mcp/fuyao/probe
+GET /api/v1/mcp/status
+POST /api/v1/agents/copilot/runs/{run_id}/steer
+POST /api/v1/agents/copilot/runs/{run_id}/stop
+POST /api/v1/agents/copilot/stream
+POST /api/v1/agents/debate/stream
+POST /api/v1/ai/diagnose/stream
+POST /api/v1/extensions/batch
+POST /api/v1/extensions/{tool_name}/read
+POST /api/v1/global-macro/ic-debate/stream
+POST /api/v1/mcp/rpc
+POST /api/v1/short-term/review/ai-stream
+
+# 渠道配置、自动化与对外推送，需人工检查接收方
+GET /api/v1/notify/channels
+POST /api/v1/global-macro/alerts/check
+POST /api/v1/notify/automation/trigger/{job_name}
+POST /api/v1/notify/channels
+POST /api/v1/notify/channels/{channel_id}/test
+POST /api/v1/short-term/review/push
+PUT /api/v1/notify/automation
+PUT /api/v1/notify/channels/{channel_id}
+
+# 资金、持仓、成交和交易计划采纳，需人工核对
+GET /api/v1/research/portfolio/executions/export
+PATCH /api/v1/research/portfolio/executions/{exec_id}
+PATCH /api/v1/research/portfolio/{symbol}
+POST /api/v1/research/portfolio
+POST /api/v1/research/portfolio/executions
+POST /api/v1/research/portfolio/executions/import
+POST /api/v1/research/trade-plan/adopt
+PUT /api/v1/research/portfolio/capital
+
+# 文件传输与批量导入，需页面核对
+GET /api/v1/watchlist/export
+POST /api/v1/watchlist/import
+
+# 进化审批、周期、回滚、治理与人工风控覆写
+POST /api/v1/evolution/cycles/fast
+POST /api/v1/evolution/cycles/slow
+POST /api/v1/evolution/policies/{domain}/rollback
+POST /api/v1/evolution/proposals/{proposal_id}/decision
+PUT /api/v1/evolution/governance
+PUT /api/v1/intraday/override

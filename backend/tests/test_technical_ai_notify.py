@@ -193,3 +193,140 @@ async def test_notifier_dispatcher_cooldown_dedup(tmp_path: Path) -> None:
         assert len(rec.sent_titles) == 1
     finally:
         await db.close()
+
+
+@pytest.mark.asyncio
+async def test_notifier_dispatcher_preserves_full_alert_detail_and_migration(tmp_path: Path) -> None:
+    """验证告警详情完整广播、NotifyLog.detail_json 落库解析及存量表幂等迁移。"""
+    from sqlalchemy import select, text
+
+    from app.api.v1.notify import _parse_notify_log_detail
+    from app.core.event_bus import DomainEvent, event_bus
+    from app.storage.models import NotifyLog
+
+    db_path = tmp_path / "alert_detail.db"
+    db = DatabaseManager(f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    await db.initialize()
+    received: list[dict[str, Any]] = []
+
+    async def _capture(evt: DomainEvent) -> None:
+        received.append(dict(evt.payload))
+
+    event_bus.subscribe("alert.triggered", _capture)
+    try:
+        cipher = SecretCipher(tmp_path / ".key")
+        pm = PluginManager()
+        dispatcher = NotifierDispatcher(pm, db, cipher)
+
+        payload = NotificationPayload(
+            topic="news.breaking_s",
+            priority=NotifyPriority.P0,
+            title="突发S级催化：政策催化全文归档测试",
+            summary="这是用于列表预览的简要摘要。",
+            metrics=[
+                MetricItem(label="来源", value="财联社电报", trend="warn"),
+                MetricItem(label="题材", value="AI算力", trend="up"),
+            ],
+            markdown_body="- **关联标的**：600519.SH\n\n### 完整正文标题\n\n这是完整的未截断快讯正文内容。",
+            tags=["突发催化", "AI算力"],
+            action_url="http://localhost:5173/news",
+            action_label="查看突发催化与联动前排",
+        )
+        await dispatcher.dispatch(payload)
+
+        assert any(
+            item.get("title") == payload.title
+            and "未截断快讯正文内容" in str(item.get("markdown_body") or "")
+            and len(item.get("metrics") or []) == 2
+            and item.get("action_label") == "查看突发催化与联动前排"
+            for item in received
+        )
+
+        async with db.read_session() as sess:
+            row = (await sess.execute(select(NotifyLog).order_by(NotifyLog.id.desc()))).scalars().first()
+        assert row is not None
+        detail = _parse_notify_log_detail(row.detail_json)
+        assert detail["summary"] == payload.summary
+        assert "未截断快讯正文内容" in detail["markdown_body"]
+        assert detail["metrics"][0]["label"] == "来源"
+        assert detail["tags"] == ["突发催化", "AI算力"]
+        assert detail["action_url"] == "http://localhost:5173/news"
+        assert detail["action_label"] == "查看突发催化与联动前排"
+
+        # 兼容旧记录空 detail_json 或损坏 JSON
+        legacy = _parse_notify_log_detail("")
+        assert legacy == {
+            "summary": "",
+            "markdown_body": "",
+            "metrics": [],
+            "tags": [],
+            "action_url": "",
+            "action_label": "",
+        }
+        broken = _parse_notify_log_detail("{bad-json")
+        assert broken["markdown_body"] == ""
+
+        # 新库直接建立告警明细列，重启后校验同代数据。
+        await db.close()
+        await db.initialize()
+        assert db._engine is not None
+        async with db._engine.begin() as conn:
+            cols = {r[1] for r in (await conn.execute(text("PRAGMA table_info(notify_logs)"))).fetchall()}
+            assert "detail_json" in cols
+    finally:
+        event_bus.unsubscribe("alert.triggered", _capture)
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_intraday_news_sync_includes_full_content_in_markdown() -> None:
+    """验证盘中 S 级突发催化推送在 markdown_body 中保留完整快讯正文。"""
+    import asyncio
+    from collections import OrderedDict
+    from datetime import datetime
+
+    from app.core.calendar import CN_TZ
+    from app.engines.automation_micro import AutomationAlertEngineMicroMixin
+
+    dispatched: list[NotificationPayload] = []
+
+    class _StubNotifier:
+        async def dispatch(self, payload: NotificationPayload) -> list[dict[str, Any]]:
+            dispatched.append(payload)
+            return []
+
+    class _StubNewsEngine:
+        async def get_news_feed(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "items": [
+                    {
+                        "id": 9001,
+                        "importance": "S",
+                        "source": "财联社电报",
+                        "published_at": "2026-12-30 10:58:05",
+                        "title": "【重磅】关于推进算力基础设施高质量发展的行动计划全文发布",
+                        "content": "完整正文段落A：" + "超长内容测试" * 40 + "完整正文结尾标记XYZ",
+                        "themes": ["AI算力", "数字经济"],
+                        "symbols": ["603019.SH", "000977.SZ"],
+                    }
+                ]
+            }
+
+    class _Harness(AutomationAlertEngineMicroMixin):
+        def __init__(self) -> None:
+            self._news_sync_lock = asyncio.Lock()
+            self._seen_s_news_ids: OrderedDict[int, None] = OrderedDict()
+            self._web_base = "http://localhost:5173"
+            self._notifier = _StubNotifier()
+
+    harness = _Harness()
+    res = await harness.run_intraday_news_sync(
+        _StubNewsEngine(), now=datetime(2026, 12, 30, 10, 58, 10, tzinfo=CN_TZ)
+    )
+    assert res["s_pushed"] == 1
+    assert len(dispatched) == 1
+    sent = dispatched[0]
+    assert sent.topic == "news.breaking_s"
+    assert "完整正文结尾标记XYZ" in sent.markdown_body
+    assert "603019.SH" in sent.markdown_body
+    assert sent.action_url == "http://localhost:5173/news"

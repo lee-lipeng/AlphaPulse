@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import struct
 from datetime import date
+from itertools import product
 from typing import Any
 
 from app.core.symbol import (
@@ -46,7 +47,8 @@ class TdxNativeProviderBarsMixin:
 
     @staticmethod
     def _parse_bars_resp(resp: bytes, category: int, is_index: bool) -> list[dict[str, Any]]:
-        for head_len in (16, 18, 20, 0):
+        # 指数涨跌家数也可能形似 YYYYMMDD。按整批固定布局解析，失败才尝试无家数格式。
+        for head_len, has_counts in product((16, 18, 20, 0), (True, False) if is_index else (False,)):
             if len(resp) <= head_len + 2:
                 continue
             body = resp[head_len:]
@@ -91,12 +93,11 @@ class TdxNativeProviderBarsMixin:
                         break
                     vol_f32, amt_f32 = struct.unpack_from("<ff", body, pos)
                     pos += 8
-                    if is_index and pos + 4 <= len(body):
-                        # 兼容指数尾部 4B 涨跌家数（若紧跟下一根合法年份则自动识别是否偏移）
-                        next_d = struct.unpack_from("<I", body, pos)[0]
-                        next_y = next_d // 10000
-                        if not (1990 <= next_y <= 2035):
-                            pos += 4
+                    if has_counts:
+                        if pos + 4 > len(body):
+                            ok = False
+                            break
+                        pos += 4
                 except IndexError:
                     ok = False
                     break
@@ -108,9 +109,9 @@ class TdxNativeProviderBarsMixin:
                 pre = od + cd + pre
                 if c_p <= 0 or o_p <= 0:
                     continue
-                vol_shares = (
-                    float(vol_f32) * 100.0 if (vol_f32 == vol_f32 and vol_f32 > 0) else 0.0
-                )
+                # 通达信指数日线以万股报量。个股日线及分时沿用各自的单位。
+                unit = 10_000 if is_index and category == 9 else 100
+                vol_shares = vol_f32 * unit if math.isfinite(vol_f32) and vol_f32 > 0 else 0.0
                 amt_yuan = float(amt_f32) if (amt_f32 == amt_f32 and amt_f32 > 0) else 0.0
                 out.append(
                     {

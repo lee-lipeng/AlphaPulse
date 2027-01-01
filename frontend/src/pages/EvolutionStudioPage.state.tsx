@@ -11,6 +11,7 @@ import type {
   LhbBranchDeepProfileResponse,
   LhbStockForecast,
   PolicyDomainCatalogItem,
+  PolicyFieldMeta,
 } from "../types/evolution";
 import { type SecuritySearchResolution } from "../components/ui/primitives";
 
@@ -36,6 +37,12 @@ const POLICY_FIELD_CN: Record<string, string> = {
   fan_volume_ratio_max: "电风扇轮动量能比上限",
   bear_breadth_ma20_max: "退潮防守MA20宽度上限(%)",
   trend_breadth_ma60_min: "趋势牛MA60宽度下限(%)",
+  hysteresis_points: "周期退出缓冲分",
+  bear_sentiment_max: "退潮情绪上限",
+  bear_broken_rate_min: "退潮炸板率下限(%)",
+  hot_index_score_min: "情绪主升指数分下限",
+  hot_min_boards: "情绪主升连板高度",
+  hot_volume_ratio_min: "情绪主升量能比下限",
   regime_position_multiplier: "顺周期仓位调节倍率",
   preferred_style: "顺周期主攻风格",
   preferred_strategies: "顺周期优先策略清单",
@@ -56,7 +63,8 @@ const POLICY_FIELD_CN: Record<string, string> = {
   // 域 3：七大盘中实战策略矩阵
   multipliers: "各盘中策略动态可靠度倍率",
   cooled_strategies: "保护性冷却观察策略清单",
-  max_dist_vwap_pct: "非打板追高偏离均价上限(%)",
+  cooled_confidence_cap: "冷却策略置信度上限",
+  max_dist_vwap_pct: "追高偏离均价上限(%) · 策略 01/02/04/05，01 最高 3.8%",
   tail_min_above_vwap_ratio: "尾盘先手站稳均价时长占比",
   tail_max_ret_5m: "尾盘防偷袭5分钟最大涨速(%)",
   w2s_min_open_pct: "弱转强竞价高开下限(%)",
@@ -157,6 +165,8 @@ const STATUS_BADGE: Record<string, { label: string; cls: string }> = {
   stable_active: { label: "稳定生效", cls: "border-ok/50 text-ok" },
   active: { label: "生效中", cls: "border-ok/50 text-ok" },
   canary: { label: "观察期", cls: "border-accent/50 text-accent" },
+  needs_review: { label: "灰度待复核", cls: "border-warn/50 text-warn" },
+  manual_only: { label: "人工生效 · 未实证", cls: "border-line text-muted" },
   rejected: { label: "已驳回", cls: "border-danger/50 text-danger" },
   rolled_back: { label: "已回滚", cls: "border-danger/50 text-danger" },
   archived: { label: "历史归档", cls: "border-line text-faint" },
@@ -248,7 +258,8 @@ export function useEvolutionStudioPageState() {
   // 策略矩阵在线调参状态
   const [policyRegime, setPolicyRegime] = useState<EvolutionRegimeCode>("ALL");
   const [selectedDomain, setSelectedDomain] = useState<string>("intraday.strategy_matrix");
-  const [patchDraft, setPatchDraft] = useState<Record<string, number>>({});
+  const [patchDraft, setPatchDraft] = useState<Record<string, unknown>>({});
+  const [draftVersion, setDraftVersion] = useState("");
   const [simResult, setSimResult] = useState<Record<string, unknown> | null>(null);
 
   // 龙虎榜席位雷达与单股推演状态
@@ -299,6 +310,10 @@ export function useEvolutionStudioPageState() {
 
   const refreshAll = () => {
     void queryClient.invalidateQueries({ queryKey: ["evolution-overview"] });
+    void queryClient.invalidateQueries({ queryKey: ["evolution-regime"] });
+    void queryClient.invalidateQueries({ queryKey: ["evolution-timing-gate-compact"] });
+    void queryClient.invalidateQueries({ queryKey: ["intraday-overview"] });
+    void queryClient.invalidateQueries({ queryKey: ["evolution-synergy-report"] });
     void queryClient.invalidateQueries({ queryKey: ["evolution-policy-domains"] });
     void queryClient.invalidateQueries({ queryKey: ["evolution-lhb-profiles"] });
     void queryClient.invalidateQueries({ queryKey: ["evolution-decisions-replay"] });
@@ -345,8 +360,17 @@ export function useEvolutionStudioPageState() {
 
   const lhbRebuildMut = useMutation({
     mutationFn: () => api.syncRebuildLhbDynamics({ hydrate_history_days: 2 }),
-    onSuccess: () => {
-      toast.ok("全量龙虎榜同步与五态席位动力学重算完成");
+    onSuccess: ({ sync, hydrate }) => {
+      const coverage = `${sync.trade_date} 龙虎榜已同步 ${sync.stocks}/${sync.expected_stocks ?? sync.stocks} 只，${sync.rows} 条席位`;
+      const pending = hydrate?.incomplete_dates ?? [];
+      if (sync.status === "provider_unavailable" || sync.status === "empty") {
+        toast.info(`${sync.trade_date} 暂未取得龙虎榜明细，已用本地数据重算`);
+      } else if (sync.status !== "ok" || pending.length) {
+        const dates = pending.length ? `，待补采日期 ${pending.join("、")}` : "";
+        toast.info(`${coverage}${dates}。未完成的记录将在补采时重试`);
+      } else {
+        toast.ok(`${coverage}，席位分析已更新`);
+      }
       refreshAll();
     },
     onError: (e: Error) => toast.error(e.message || "龙虎榜重算失败"),
@@ -357,15 +381,17 @@ export function useEvolutionStudioPageState() {
       proposalId,
       decision,
       feedback,
+      shadowDays,
     }: {
       proposalId: string;
       decision: "approve" | "start_shadow" | "reject";
       feedback?: string;
-    }) => api.decideEvolutionProposal(proposalId, { decision, feedback, shadow_days: 5 }),
-    onSuccess: (res) => {
+      shadowDays?: number;
+    }) => api.decideEvolutionProposal(proposalId, { decision, feedback, shadow_days: shadowDays }),
+    onSuccess: (res, variables) => {
       const label =
         res.status === "shadow_running"
-          ? "已启动 5 日影子赛马"
+          ? `已启动 ${variables.shadowDays ?? 5} 日影子观察`
           : res.status === "canary_active"
             ? "已批准生效并进入观察期"
             : "已驳回并记录治理反馈";
@@ -390,18 +416,23 @@ export function useEvolutionStudioPageState() {
         target_version_id: targetVersionId,
         reason: "进化中心手动一键回滚",
       }),
-    onSuccess: () => {
-      toast.ok("策略参数已回滚至目标版本");
+    onSuccess: (result) => {
+      toast.ok(result.status === "canary" ? "已回滚并重新开始灰度观察" : "策略参数已回滚至目标版本");
       refreshAll();
     },
     onError: (e: Error) => toast.error(e.message || "版本回滚失败"),
   });
 
+  // 保留输入中的空行，提交时再清洗，避免输入换行时光标跳回上一条。
+  const patch = { ...patchDraft };
+  if (Array.isArray(patch.evolution_guidelines)) {
+    patch.evolution_guidelines = patch.evolution_guidelines.map((s: string) => s.trim()).filter(Boolean);
+  }
   const simulateMut = useMutation({
     mutationFn: () =>
       api.simulatePolicyPatch(selectedDomain, {
         regime: policyRegime,
-        patch: patchDraft,
+        patch,
         days: 60,
       }),
     onSuccess: (res) => {
@@ -423,12 +454,19 @@ export function useEvolutionStudioPageState() {
       api.createEvolutionProposal({
         domain: selectedDomain,
         regime: policyRegime,
-        patch: patchDraft,
+        patch,
         title: `手动调优 [${selectedDomain} / ${policyRegime}]`,
-        diagnosis_md: "用户在 AI 进化中心参数矩阵调整并经沙箱检验后发起的策略提案。",
+        diagnosis_md: "用户在 AI 进化中心参数矩阵提交的调整，验证结果见沙箱记录。",
         risk_level: "medium",
       }),
-    onSuccess: () => {
+    onSuccess: (result) => {
+      if (result.status === "rejected") {
+        const evidence = result.simulation ?? result.backtest_evidence;
+        setSimResult(evidence ?? null);
+        toast.error(String(evidence?.verdict || "参数未通过沙箱校验，提案已拦截"));
+        refreshAll();
+        return;
+      }
       toast.ok("已创建进化提案，请在提案收件箱中启动影子赛马或批准");
       setPatchDraft({});
       setSimResult(null);
@@ -469,13 +507,32 @@ export function useEvolutionStudioPageState() {
   const ov = overviewQuery.data;
 
   const activeDomainCatalog: PolicyDomainCatalogItem[] = useMemo(() => {
-    return policyDomainsQuery.data?.items ?? ov?.domains ?? [];
-  }, [policyDomainsQuery.data, ov]);
+    return policyDomainsQuery.data?.items ?? (ov?.governance.current_regime === policyRegime ? ov.domains : []);
+  }, [policyDomainsQuery.data, ov, policyRegime]);
 
   const currentDomainObj = useMemo(
     () => activeDomainCatalog.find((d) => d.domain === selectedDomain) ?? activeDomainCatalog[0],
     [activeDomainCatalog, selectedDomain]
   );
+  const hasDraft = Object.keys(patchDraft).length > 0;
+  const staleDraft = hasDraft && draftVersion !== currentDomainObj?.version_id;
+  const policyBusy = simulateMut.isPending || createPropMut.isPending || rollbackMut.isPending;
+  const canSubmit = hasDraft && !staleDraft && !policyBusy
+    && !(Array.isArray(patch.evolution_guidelines) && patch.evolution_guidelines.length > 12)
+    && !Object.values(patch.multipliers ?? {}).includes("")
+    && !currentDomainObj?.fields.some((f) => ["number", "integer"].includes(f.type) && patch[f.name] === "");
+
+  const changePolicyField = (field: PolicyFieldMeta, value: unknown) => {
+    setSimResult(null);
+    setDraftVersion(currentDomainObj?.version_id ?? "");
+    setPatchDraft((prev) => {
+      const next = { ...prev, [field.name]: value };
+      if (value === undefined || JSON.stringify(value) === JSON.stringify(field.current)) {
+        delete next[field.name];
+      }
+      return next;
+    });
+  };
 
   const filteredProposals: EvolutionProposalItem[] = useMemo(() => {
     const list = ov?.proposals ?? [];
@@ -485,6 +542,7 @@ export function useEvolutionStudioPageState() {
   return { navigate, tab, setTab, proposalFilter, setProposalFilter, rejectDraft, setRejectDraft,
     shadowLogProposalId, setShadowLogProposalId, pendingLv3Confirm, setPendingLv3Confirm,
     policyRegime, setPolicyRegime, setSelectedDomain, patchDraft, setPatchDraft, simResult,
+    changePolicyField, hasDraft, staleDraft, policyBusy, canSubmit,
     setSimResult, seatKeyword, setSeatKeyword, onlyDrifted, setOnlyDrifted, selectedBranch,
     setSelectedBranch, forecastSymInput, setForecastSymInput, forecastRes, setForecastRes,
     stockForecast, overviewQuery, lhbProfilesQuery, branchDeepQuery, shadowLogsQuery, refreshAll,

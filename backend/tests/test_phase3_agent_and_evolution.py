@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from app.ai.memory import ReflectiveMemoryService
-from app.ai.runtime import DeterministicFactCritic, DynamicToolRouter, SharedBlackboard
-from app.core.calendar import CN_TZ
+from app.ai.runtime import DeterministicFactCritic, SharedBlackboard
+from app.core.calendar import CN_TZ, trading_calendar
 from app.core.policy_registry import PolicyRegistry
 from app.engines.evolution.regime_detector import classify_market_cycle_regime
 from app.engines.evolution.replay_evaluator import _compute_signal_metrics
@@ -22,23 +22,15 @@ from app.tools.registry import AlphaPulseToolRegistry
 
 
 def test_phase3_dynamic_tool_router_slashes_schema_size_with_intent() -> None:
-    """DynamicToolRouter 将 61+ 工具按页面与意图精准裁剪至 <=18，且精准命中意图工具。"""
-    reg = AlphaPulseToolRegistry(container=None)  # type: ignore[arg-type]
+    """中文检索命中已声明的能力，初始目录受预算约束。"""
+    from app.operations.discovery import RunTools
+    reg = AlphaPulseToolRegistry(container=None)
     register_builtin_tools(reg)
-    all_tools = reg.to_openai_tools()
-    assert len(all_tools) >= 55
-
-    lhb_tools = DynamicToolRouter.select_openai_tools(
-        reg,
-        page_id="sentiment",
-        question="查一下贵州茅台最近龙虎榜游资席位次日砸盘和毒药同车概率",
-        focus_symbol="600519.SH",
-        max_tools=16,
-    )
-    assert len(lhb_tools) <= 16
-    names = {t["function"]["name"] for t in lhb_tools}
-    assert "get_stock_lhb_game_forecast" in names
-    assert "search_securities" in names
+    selected = RunTools(reg, "连板情绪与龙虎榜", "sentiment").schemas()
+    assert len(selected) <= 12
+    names = {t["function"]["name"] for t in selected}
+    assert {"analysis_sentiment", "search", "invoke", "batch"} <= names
+    assert "watchlist_alerts" not in names
 
 
 def test_phase3_fact_critic_blocks_red_flag_bullish_and_price_hallucination() -> None:
@@ -142,6 +134,24 @@ async def test_phase3_cross_module_synergy_hub_generates_multi_domain_hypotheses
     try:
         reg = PolicyRegistry(db)
         today = datetime.now(CN_TZ).date().isoformat()
+        end = trading_calendar.latest_completed_trading_day()
+        anchor = trading_calendar.add_trading_days(end, -5)
+        lake.upsert_daily_bars(
+            [
+                {
+                    "symbol": "000001.SH",
+                    "trade_date": day,
+                    "open": 3000,
+                    "high": 3000,
+                    "low": 3000,
+                    "close": 3000,
+                    "volume": 1e9,
+                    "amount": 1e11,
+                }
+                for day in (anchor, end)
+            ],
+            is_index=True,
+        )
         async with db.session() as sess:
             for i in range(6):
                 sess.add(
@@ -159,7 +169,7 @@ async def test_phase3_cross_module_synergy_hub_generates_multi_domain_hypotheses
             for i in range(6):
                 sess.add(
                     AiResearchReport(
-                        trade_date=today,
+                        trade_date=anchor.isoformat(),
                         symbol=f"00000{i}.SZ",
                         name=f"研报股{i}",
                         engine_mode="llm",
@@ -176,6 +186,37 @@ async def test_phase3_cross_module_synergy_hub_generates_multi_domain_hypotheses
         domains = {h["domain"] for h in report["hypotheses"]}
         # 应同时产出交割止损校准、席位半衰期校准与 AI 空头权重校准三大跨模块假设
         assert {"advisor.trade_plan", "lhb.seat_dynamics", "ai.debate_policy"}.issubset(domains)
+
+        # 使用同一批兑现样本验证配置真正控制提案，并且不会直接发布角色权重。
+        async def debate_proposals(**settings):
+            await reg.set_governance_settings(adaptation=settings)
+            result = await hub.build_full_synergy_report(regime="ALL", days=30)
+            return [h["patch"] for h in result["hypotheses"] if h["domain"] == "ai.debate_policy"]
+
+        assert not await debate_proposals(ai_min_samples=7)
+        assert not await debate_proposals(ai_min_samples=6, ai_mean_floor_pct=-4.0)
+        assert not await debate_proposals(ai_mean_floor_pct=-3.5, ai_risk_step_pct=0.0)
+        assert await debate_proposals(ai_risk_step_pct=1.5) == [
+            {"w_bear_risk_audit": 0.255, "w_technical": 0.205}
+        ]
+        assert reg.get_policy("ai.debate_policy", "ALL").w_bear_risk_audit == 0.24
+        # 同样亏损 3.5%，若同期宽基跌 5%，不得将市场普跌归咎于辩论角色。
+        lake.upsert_daily_bars(
+            [
+                {
+                    "symbol": "000001.SH",
+                    "trade_date": end,
+                    "open": 3000,
+                    "high": 3000,
+                    "low": 2850,
+                    "close": 2850,
+                    "volume": 1e9,
+                    "amount": 1e11,
+                }
+            ],
+            is_index=True,
+        )
+        assert not await debate_proposals(ai_risk_step_pct=3.0)
         # 校验第 9 策略域 screener.factor_weights 注册生效
         sc_pol = reg.get_policy("screener.factor_weights")
         assert abs(

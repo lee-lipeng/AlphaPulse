@@ -32,6 +32,7 @@ from loguru import logger
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.lazy_import import lazy_module
+from app.operations.scope import observing
 
 if TYPE_CHECKING:
     import numpy as np
@@ -106,16 +107,19 @@ class OptionsDerivativesEngine(
 
     async def close(self) -> None:
         """关闭底层 HTTP 连接池。"""
+        tasks = tuple(self._bg_hydration_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         await self._client.aclose()
 
     # -------------------------------------------------------------------------
     # 底层官方/公开数据抓取（并发 + 超时安全降级）
     # -------------------------------------------------------------------------
     def _recent_trading_days(self, count: int, end_date: date | None = None) -> list[date]:
-        """返回截至 end_date（默认最近交易日）的最近 N 个 A 股交易日列表（降序）。"""
-        now_cn = datetime.now(CN_TZ)
-        cursor = end_date or trading_calendar.last_trading_day(now_cn.date())
-        # 交易日盘中 16:00 前交易所尚未公布当日终盘统计，将默认最新日包含当天及前序交易日以便自动回退
+        """按收盘日期倒排，盘中回补一天时也应取到最近已收盘的日统计。"""
+        cursor = end_date or trading_calendar.latest_completed_trading_day()
         days: list[date] = []
         guard = 0
         while len(days) < count and guard < count * 4 + 20:
@@ -454,7 +458,9 @@ class OptionsDerivativesEngine(
     ) -> dict[str, Any]:
         """并发同步近 N 个交易日的 9 大股票期权统计、中金所机构多空持仓与期权龙虎榜至 DuckDB。"""
         days = max(1, min(int(backfill_days), 30))
-        target_products = [p.upper() for p in (products or list(CFFEX_PRODUCTS.keys())) if p.upper() in CFFEX_PRODUCTS]
+        target_products = list(dict.fromkeys(p.upper() for p in (products or CFFEX_PRODUCTS)))
+        if any(p not in CFFEX_PRODUCTS for p in target_products):
+            raise ValueError("不支持的中金所品种")
         trade_days = self._recent_trading_days(days)
 
         async with self._sync_lock:
@@ -512,7 +518,10 @@ class OptionsDerivativesEngine(
             latest_opt_dt, latest_cffex_dt = await self._lake.run_async(
                 lambda: (
                     self._lake.get_option_daily_stats_by_date()[0],
-                    self._lake.get_cffex_inst_positions_by_date("IF")[0],
+                    max(
+                        (self._lake.get_cffex_inst_positions_by_date(p)[0] or "" for p in target_products),
+                        default="",
+                    ) or None,
                 )
             )
             return {
@@ -546,14 +555,15 @@ class OptionsDerivativesEngine(
 
     async def _ensure_minimal_lake_hydrated(self, cffex_var: str) -> None:
         """已有本地历史统计时采用后台非阻塞静默热补；仅纯空湖首次冷启动时限时同步。"""
+        if observing.get():
+            return
         (latest_opt_date, opt_rows), (latest_cffex_date, cffex_rows) = await self._lake.run_async(
             lambda: (
                 self._lake.get_option_daily_stats_by_date(),
                 self._lake.get_cffex_inst_positions_by_date(cffex_var),
             )
         )
-        recent_days = self._recent_trading_days(2)
-        expected_min_date = recent_days[-1].isoformat() if recent_days else ""
+        expected_min_date = trading_calendar.latest_completed_trading_day().isoformat()
 
         has_opt_base = len(opt_rows) >= 5
         has_cffex_base = bool(cffex_rows)

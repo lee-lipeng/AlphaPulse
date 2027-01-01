@@ -5,7 +5,7 @@ import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import { StockHologramPanel } from "../components/widgets/StockHologramPanel";
 import { Button, DataState, NumberInput } from "../components/ui/primitives";
 import { formatAmount, formatPrice, trendClass } from "../lib/format";
-import { BarReplayTrainer, ViewportLazyMount } from "./TechnicalPage.shared";
+import { BarReplayTrainer, TickSourceNote, ViewportLazyMount } from "./TechnicalPage.shared";
 import type { useTechnicalWorkspaceState } from "./TechnicalPage.state";
 import { renderTradePlan } from "./TechnicalPage.TradePlan";
 
@@ -164,74 +164,78 @@ export function renderPriceCharts(state: NonNullable<ReturnType<typeof useTechni
                     ((ticksQuery.data.seal_history?.length ?? 0) > 0 ||
                       (ticksQuery.data.large_flow_curve?.length ?? 0) > 0) && (
                       <div className="mt-2 grid grid-cols-1 gap-2 @[680px]/main:grid-cols-2">
-                        <div className="panel px-3 py-2 text-2xs">
-                          <div className="flex items-center justify-between">
-                            <span className="font-medium text-fg-strong">盘中主动大单累计净流</span>
-                            <span
-                              className={`num font-semibold ${trendClass(
-                                ticksQuery.data.large_net_amount
-                              )}`}
-                            >
-                              净 {formatAmount(ticksQuery.data.large_net_amount)}
-                              <span className="ml-1.5 font-normal text-faint">
-                                (买 {formatAmount(ticksQuery.data.large_buy_amount)} / 卖{" "}
-                                {formatAmount(ticksQuery.data.large_sell_amount)})
+                        {ticksQuery.data.large_net_amount != null && (
+                          <div className="panel px-3 py-2 text-2xs">
+                            <div className="flex items-center justify-between">
+                              <span className="font-medium text-fg-strong" title={ticksQuery.data.note}>
+                                近 {ticksQuery.data.items.length} 条大单净额（≥100万）
                               </span>
-                            </span>
-                          </div>
-                          {(() => {
-                            const pts = ticksQuery.data.large_flow_curve || [];
-                            if (pts.length < 2) {
+                              <span
+                                className={`num font-semibold ${trendClass(
+                                  ticksQuery.data.large_net_amount
+                                )}`}
+                              >
+                                净 {formatAmount(ticksQuery.data.large_net_amount)}
+                                <span className="ml-1.5 font-normal text-faint">
+                                  (买 {formatAmount(ticksQuery.data.large_buy_amount)} / 卖{" "}
+                                  {formatAmount(ticksQuery.data.large_sell_amount)})
+                                </span>
+                              </span>
+                            </div>
+                            {(() => {
+                              const pts = ticksQuery.data.large_flow_curve || [];
+                              if (pts.length < 2) {
+                                return (
+                                  <div className="mt-2 text-faint">
+                                    当前仅有一条分笔，暂不绘制曲线
+                                  </div>
+                                );
+                              }
+                              const vals = pts.map((p) => p.cum_net_wan);
+                              const minV = Math.min(0, ...vals);
+                              const maxV = Math.max(0, ...vals);
+                              const span = Math.max(1e-6, maxV - minV);
+                              const zeroY = ((maxV - 0) / span) * 44 + 4;
+                              const poly = pts
+                                .map((p, idx) => {
+                                  const x = (idx / (pts.length - 1)) * 280;
+                                  const y = ((maxV - p.cum_net_wan) / span) * 44 + 4;
+                                  return `${x.toFixed(1)},${y.toFixed(1)}`;
+                                })
+                                .join(" ");
+                              const lastVal = vals[vals.length - 1];
                               return (
-                                <div className="mt-2 text-faint">
-                                  逐笔采样积累中（当前 {pts.length} 笔）
+                                <div className="mt-1.5">
+                                  <svg
+                                    viewBox="0 0 280 52"
+                                    className="h-[52px] w-full overflow-visible"
+                                    preserveAspectRatio="none"
+                                  >
+                                    <line
+                                      x1={0}
+                                      y1={zeroY}
+                                      x2={280}
+                                      y2={zeroY}
+                                      stroke="var(--color-line-strong)"
+                                      strokeDasharray="3 3"
+                                      strokeWidth={1}
+                                    />
+                                    <polyline
+                                      fill="none"
+                                      stroke={lastVal >= 0 ? "var(--color-up)" : "var(--color-down)"}
+                                      strokeWidth={1.8}
+                                      points={poly}
+                                    />
+                                  </svg>
+                                  <div className="num flex justify-between text-2xs text-faint">
+                                    <span>{pts[0].time.slice(0, 5)}</span>
+                                    <span>{pts[pts.length - 1].time.slice(0, 5)}</span>
+                                  </div>
                                 </div>
                               );
-                            }
-                            const vals = pts.map((p) => p.cum_net_wan);
-                            const minV = Math.min(0, ...vals);
-                            const maxV = Math.max(0, ...vals);
-                            const span = Math.max(1e-6, maxV - minV);
-                            const zeroY = ((maxV - 0) / span) * 44 + 4;
-                            const poly = pts
-                              .map((p, idx) => {
-                                const x = (idx / (pts.length - 1)) * 280;
-                                const y = ((maxV - p.cum_net_wan) / span) * 44 + 4;
-                                return `${x.toFixed(1)},${y.toFixed(1)}`;
-                              })
-                              .join(" ");
-                            const lastVal = vals[vals.length - 1];
-                            return (
-                              <div className="mt-1.5">
-                                <svg
-                                  viewBox="0 0 280 52"
-                                  className="h-[52px] w-full overflow-visible"
-                                  preserveAspectRatio="none"
-                                >
-                                  <line
-                                    x1={0}
-                                    y1={zeroY}
-                                    x2={280}
-                                    y2={zeroY}
-                                    stroke="var(--color-line-strong)"
-                                    strokeDasharray="3 3"
-                                    strokeWidth={1}
-                                  />
-                                  <polyline
-                                    fill="none"
-                                    stroke={lastVal >= 0 ? "var(--color-up)" : "var(--color-down)"}
-                                    strokeWidth={1.8}
-                                    points={poly}
-                                  />
-                                </svg>
-                                <div className="num flex justify-between text-2xs text-faint">
-                                  <span>{pts[0].time.slice(0, 5)}</span>
-                                  <span>{pts[pts.length - 1].time.slice(0, 5)}</span>
-                                </div>
-                              </div>
-                            );
-                          })()}
-                        </div>
+                            })()}
+                          </div>
+                        )}
 
                         <div className="panel px-3 py-2 text-2xs">
                           <div className="flex items-center justify-between">
@@ -386,20 +390,21 @@ export function renderPriceCharts(state: NonNullable<ReturnType<typeof useTechni
                         <span>分时明细</span>
                         <span className="num">
                           {ticksQuery.data?.items.length
-                            ? `近${Math.min(24, ticksQuery.data.items.length)}笔`
-                            : "逐笔"}
+                            ? `近${Math.min(24, ticksQuery.data.items.length)}条`
+                            : "分笔"}
                         </span>
                       </div>
                       {ticksQuery.data && ticksQuery.data.items.length > 0 ? (
                         <div className="max-h-[210px] space-y-0.5 overflow-y-auto pr-0.5">
+                          <TickSourceNote tape={ticksQuery.data} />
                           {ticksQuery.data.items.slice(0, 24).map((tk, idx) => (
                             <div
                               key={`side-tk-${tk.time}-${idx}`}
                               className="flex items-center justify-between py-0.5 text-2xs"
                             >
                               <span className="num text-faint">
-                                {tk.time.slice(0, 5)}
-                                {tk.is_after_hours || tk.time >= "15:05:00" ? "后" : ""}
+                                {tk.time}
+                                {tk.is_after_hours ? "后" : ""}
                               </span>
                               <span
                                 className={`num font-medium ${trendClass(
@@ -413,7 +418,7 @@ export function renderPriceCharts(state: NonNullable<ReturnType<typeof useTechni
                                   tk.side === "B" ? "up" : tk.side === "S" ? "down" : "text-muted"
                                 }`}
                               >
-                                {tk.volume_lots}手
+                                {tk.volume_lots === 0 ? "不足1" : tk.volume_lots}手
                                 {tk.side === "B" || tk.side === "S" ? ` ${tk.side}` : ""}
                               </span>
                             </div>
@@ -421,7 +426,7 @@ export function renderPriceCharts(state: NonNullable<ReturnType<typeof useTechni
                         </div>
                       ) : (
                         <div className="py-5 text-center text-2xs text-faint">
-                          {ticksQuery.isLoading ? "加载逐笔…" : "暂无实时逐笔明细"}
+                          {ticksQuery.isLoading ? "加载分笔…" : ticksQuery.data?.note ?? "暂时无法取得分笔明细"}
                         </div>
                       )}
                     </div>

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
+from app.ai.gateway import stream_error_message
 from app.api.sse_utils import safe_json_dumps
 from app.core.cache_keys import CacheKeys
 from app.core.request_context import RequestContext
@@ -185,5 +186,5 @@ async def generate_diagnosis_sse(
             yield f"data: {safe_json_dumps({'type': 'delta', 'content': delta})}\n\n"
         yield f"data: {safe_json_dumps({'type': 'done'})}\n\n"
     except Exception as exc:  # noqa: BLE001
-        err_evt = {"type": "error", "message": f"AI 分析流异常: {exc}"}
+        err_evt = {"type": "error", "message": f"AI 分析流异常，{stream_error_message(exc)}"}
         yield f"data: {safe_json_dumps(err_evt)}\n\n"

@@ -38,7 +38,6 @@ from app.storage.models import CorporateAnnouncement
 from .risk_radar_common import _GREEN_POSITIVE_KEYWORDS as _GREEN_POSITIVE_KEYWORDS
 from .risk_radar_common import _HTML_RE as _HTML_RE
 from .risk_radar_common import _ORG_MAP_TTL_SEC as _ORG_MAP_TTL_SEC
-from .risk_radar_common import _PORTFOLIO_CAPITAL_KEY as _PORTFOLIO_CAPITAL_KEY
 from .risk_radar_common import _RED_KEYWORDS as _RED_KEYWORDS
 from .risk_radar_common import _SAFE_NEGATIONS as _SAFE_NEGATIONS
 from .risk_radar_common import _YELLOW_KEYWORDS as _YELLOW_KEYWORDS

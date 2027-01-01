@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -230,6 +231,7 @@ async def get_json_with_host_failover(
     per_try_timeout: float = 3.2,
     max_attempts: int = 3,
     fail_fast_on_disconnect: bool = False,
+    validate: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """在多个候选 CDN 域名上自动故障转移请求 JSON 数据（含偶发连接重置微退避自愈）。"""
     clean_path = "/" + path.lstrip("/")
@@ -249,6 +251,8 @@ async def get_json_with_host_failover(
             data = resp.json()
             if not isinstance(data, dict):
                 raise ValueError("上游返回非字典 JSON")
+            if validate:
+                validate(data)
             rotator.mark_success(host)
             return data
         except Exception as exc:  # noqa: BLE001
@@ -272,6 +276,8 @@ async def get_json_with_host_failover(
         resp.raise_for_status()
         data = resp.json()
         if isinstance(data, dict):
+            if validate:
+                validate(data)
             rotator.mark_success(fallback_host)
             return data
     except Exception as exc:  # noqa: BLE001

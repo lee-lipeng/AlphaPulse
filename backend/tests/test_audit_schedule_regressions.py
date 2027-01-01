@@ -115,6 +115,76 @@ async def test_ws_resting_session_only_fetches_missing_quotes(
         await hub.unregister(cid)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hour, minute", [(11, 30), (15, 0), (15, 30)])
+async def test_ws_refreshes_first_stale_snapshot_across_resting_boundary(
+    monkeypatch: pytest.MonkeyPatch, hour: int, minute: int,
+) -> None:
+    import asyncio
+    from datetime import timedelta
+
+    from app.api import ws
+    from app.providers.base import QuoteSnapshot
+
+    cutoff = datetime(2026, 12, 14, hour, minute, tzinfo=CN_TZ)
+
+    class BoundaryClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cutoff + timedelta(seconds=5)
+
+    frames = iter([(-4, 1571, 2810500), (0, 1571, 2810500), (2, 1568, 2882500)])
+
+    async def fetch(symbols, *, require_orderbook):
+        offset, price, volume = next(frames)
+        return [QuoteSnapshot(
+            symbol=symbols[0], name="贵州茅台", price=price, prev_close=1568, volume=volume,
+            exchange_timestamp=cutoff + timedelta(seconds=offset),
+        )], "fixture"
+
+    monkeypatch.setattr(ws, "datetime", BoundaryClock)
+    monkeypatch.setattr(ws, "_BOUNDARY_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(ws, "get_container", lambda: SimpleNamespace(
+        data_router=SimpleNamespace(fetch_spot_quotes=fetch),
+    ))
+    hub = ws.MarketBroadcastHub()
+    monkeypatch.setattr(hub, "_bus_subscribed", True)
+    cid, sub = await hub.register(Mock())
+    try:
+        await hub.update_symbols(cid, ["600519.SH"])
+        received = [await asyncio.wait_for(sub.queue.get(), 1) for _ in range(3)]
+        assert [frame["items"][0]["price"] for frame in received] == [1571, 1571, 1568]
+        assert received[-1]["items"][0]["volume"] == 2882500
+        assert received[-1]["incremental"] and not received[-1]["is_live"]
+    finally:
+        await hub.unregister(cid)
+
+
+def test_ws_stops_polling_only_for_settled_quote() -> None:
+    from datetime import timedelta
+
+    from app.api.ws import _resting_boundary, _settled_snapshot
+    from app.providers.base import QuoteSnapshot
+
+    lunch = datetime(2026, 12, 14, 11, 30, tzinfo=CN_TZ)
+    close = lunch.replace(hour=15, minute=0)
+    settlement = close.replace(minute=30)
+    q = QuoteSnapshot(symbol="600519.SH", name="贵州茅台", price=1568, prev_close=1568)
+    for ts in (None, lunch.replace(tzinfo=None), lunch - timedelta(seconds=1), lunch + timedelta(days=1)):
+        q.exchange_timestamp = ts
+        assert not _settled_snapshot(q, lunch)
+    q.exchange_timestamp = lunch
+    assert _settled_snapshot(q, lunch)
+    q.exchange_timestamp = close
+    assert not _settled_snapshot(q, close)
+    assert not _settled_snapshot(q, settlement)
+    q.exchange_timestamp = settlement
+    assert _settled_snapshot(q, settlement)
+    assert _resting_boundary(settlement - timedelta(seconds=1)) == close
+    assert _resting_boundary(settlement) == settlement
+    assert _resting_boundary(settlement + timedelta(hours=16)) == settlement
+
+
 def test_quote_frame_includes_orderbook_and_session_changes() -> None:
     from app.api.ws import _ClientSub
 
@@ -148,10 +218,72 @@ def test_browser_market_socket_authentication(monkeypatch: pytest.MonkeyPatch) -
     with TestClient(app) as client:
         for value in ["auth.bad", "auth.!", "auth."]:
             with pytest.raises(WebSocketDisconnect), client.websocket_connect(
-                "/ws/market", subprotocols=["alphapulse", value]
+                "/ws/v1/market", subprotocols=["alphapulse", value]
             ):
                 pytest.fail("无效凭证不应建立连接")
-        with client.websocket_connect("/ws/market", subprotocols=["alphapulse", "auth." + token]) as socket:
+        with client.websocket_connect("/ws/v1/market", subprotocols=["alphapulse", "auth." + token]) as socket:
             assert socket.accepted_subprotocol == "alphapulse"
             socket.send_json({"action": "ping"})
             assert socket.receive_json() == {"type": "pong"}
+            assert not next(iter(hub._clients.values())).alerts
+        settings.ui_key = "independent"
+        ui = "ui." + base64.urlsafe_b64encode(settings.ui_key.encode()).decode().rstrip("=")
+        with client.websocket_connect(
+            "/ws/v1/market", subprotocols=["alphapulse", "auth." + token, ui]
+        ) as socket:
+            socket.send_json({"action": "ping"})
+            assert socket.receive_json() == {"type": "pong"}
+            assert next(iter(hub._clients.values())).alerts
+        settings.external_api_key = ""
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect("/ws/v1/market"):
+            pytest.fail("仅配置交互密钥时不可匿名订阅行情")
+        with client.websocket_connect("/ws/v1/market", subprotocols=["alphapulse", ui]) as socket:
+            assert socket.accepted_subprotocol == "alphapulse"
+        assert hub.get_stats()["active_connections"] == 0
+
+
+@pytest.mark.asyncio
+async def test_disconnected_socket_releases_slot_before_writer_cleanup(monkeypatch):
+    import asyncio
+
+    from fastapi import WebSocketDisconnect
+
+    from app.api import ws
+
+    hub = ws.MarketBroadcastHub()
+    monkeypatch.setattr(ws, "ws_hub", hub)
+    monkeypatch.setattr(ws, "get_container", lambda: SimpleNamespace(settings=None))
+    monkeypatch.setattr(hub, "_bus_subscribed", True)
+    monkeypatch.setattr(hub, "_poll_loop", AsyncMock())
+    sending = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+
+    first = True
+
+    async def receive():
+        nonlocal first
+        if first:
+            first = False
+            return '{"action":"ping"}'
+        # 等写协程进入发送，再模拟浏览器断开。
+        await sending.wait()
+        raise WebSocketDisconnect()
+
+    async def send(payload):
+        assert payload == {"type": "pong"}
+        sending.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    socket = SimpleNamespace(accept=AsyncMock(), receive_text=receive, send_json=send)
+    handler = asyncio.create_task(ws.market_websocket(socket))
+    try:
+        await asyncio.wait_for(cleaning.wait(), 2.0)
+        assert hub.get_stats()["active_connections"] == 0
+    finally:
+        release.set()
+        await asyncio.wait_for(handler, 2.0)

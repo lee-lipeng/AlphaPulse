@@ -7,7 +7,7 @@ from typing import Any
 from app.core.symbol import (
     normalize_theme_name,
 )
-from app.engines.sector_linkage import _bar_field, _extract_hhmm
+from app.engines.sector_linkage_common import _bar_field, _extract_hhmm, minute_reference_price
 from app.engines.universe import is_noise_concept
 
 
@@ -418,28 +418,18 @@ class SentimentReplayEngineSectorsMixin:
             )
             if not bars:
                 return []
-            day_dates = sorted(
-                {
-                    str(_bar_field(b, "time", "")).strip().replace("T", " ")[:10]
-                    for b in bars
-                    if _bar_field(b, "time")
-                }
-            )
-            latest_d = day_dates[-1] if day_dates else target_td
             filtered = [
                 b
                 for b in bars
-                if str(_bar_field(b, "time", "")).strip().replace("T", " ")[:10] == latest_d
+                if str(_bar_field(b, "time", "")).strip().replace("T", " ")[:10] == target_td
                 and float(_bar_field(b, "close", 0.0) or 0.0) > 0
             ]
             if not filtered:
                 return []
             q_idx = self._universe.get_latest_quotes_map().get("000001.SH")
-            ref_prev = (
-                float(q_idx.prev_close)
-                if (q_idx and q_idx.prev_close > 0)
-                else float(_bar_field(filtered[0], "open", 0.0) or _bar_field(filtered[0], "close", 0.0))
-            )
+            ref_prev = minute_reference_price(filtered[0], q_idx.prev_close if q_idx else 0.0)
+            if ref_prev <= 0:
+                return []
             by_hh: dict[str, dict[str, Any]] = {}
             for b in filtered:
                 hhmm = _extract_hhmm(str(_bar_field(b, "time", "")))

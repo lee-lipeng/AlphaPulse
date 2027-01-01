@@ -15,13 +15,13 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 35
     env:
       ALPHAPULSE_ENV: test
       ALPHAPULSE_AUTO_SYNC_ENABLED: "false"
-      ALPHAPULSE_HOME_DIR: ${{ github.workspace }}/.ci-state/home
-      ALPHAPULSE_DATA_DIR: ${{ github.workspace }}/.ci-state/data
-      ALPHAPULSE_PLUGINS_DIR: ${{ github.workspace }}/.ci-state/plugins
+      ALPHAPULSE_V1_HOME_DIR: ${{ github.workspace }}/.ci-state/home
+      ALPHAPULSE_V1_DATA_DIR: ${{ github.workspace }}/.ci-state/data
+      ALPHAPULSE_V1_PLUGINS_DIR: ${{ github.workspace }}/.ci-state/plugins
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -29,10 +29,13 @@ jobs:
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
       - name: Python source checks
         working-directory: backend
-        run: uv run --locked --python 3.12 ruff check --no-respect-gitignore app tests ../plugins ../scripts ../frontend/tests
+        run: uv run --locked --python 3.12 ruff check --no-respect-gitignore app tests scripts ../plugins ../scripts ../frontend/tests
+      - name: Check generated operation client
+        working-directory: backend
+        run: uv run --locked --python 3.12 python scripts/generate_operations.py --check
       - name: Backend tests
         working-directory: backend
-        run: uv run --locked --python 3.12 pytest -q
+        run: uv run --locked --python 3.12 pytest -q tests scripts/strategy_study/test_study.py
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version-file: frontend/.node-version
@@ -42,10 +45,45 @@ jobs:
         working-directory: frontend
         run: |
           npm ci
+          node --test tests/portfolio_archive.test.mjs tests/operation_contract.test.mjs
           npm run build
+      - name: Desktop lifecycle and runtime contracts
+        if: runner.os == 'Windows'
+        working-directory: desktop/src-tauri
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked --lib
       - name: Offline Chromium regressions
         if: runner.os == 'Linux'
         working-directory: frontend
         run: |
           uvx --python 3.12 --from playwright==1.62.0 playwright install --with-deps chromium
           uv run --python 3.12 --no-project --with playwright==1.62.0 python tests/offline_ui_regressions.py
+
+  postgres:
+    name: PostgreSQL operation contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: temporary_ci_only
+          POSTGRES_DB: operation_tests
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d operation_tests"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      ALPHAPULSE_ENV: test
+      ALPHAPULSE_AUTO_SYNC_ENABLED: "false"
+      ALPHAPULSE_TEST_POSTGRES_URL: postgresql+asyncpg://postgres:temporary_ci_only@127.0.0.1:5432/operation_tests
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - name: PostgreSQL queue, approvals and primary ownership
+        working-directory: backend
+        run: uv run --locked --python 3.12 pytest -q tests/test_operation_jobs.py tests/test_market_sync_integrity.py tests/test_backup_contract.py

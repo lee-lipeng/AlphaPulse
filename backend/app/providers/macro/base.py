@@ -245,6 +245,7 @@ MACRO_SERIES_CATALOG: dict[str, MacroSeriesSpec] = {
     "BIS_DSR_JP": MacroSeriesSpec("BIS_DSR_JP", "日本私营部门偿债率 (DSR)", "JP", "debt", "quarterly", "PCT"),
     "BIS_DSR_DE": MacroSeriesSpec("BIS_DSR_DE", "德国私营部门偿债率 (DSR)", "EU", "debt", "quarterly", "PCT"),
     "BIS_DSR_GB": MacroSeriesSpec("BIS_DSR_GB", "英国私营部门偿债率 (DSR)", "GB", "debt", "quarterly", "PCT"),
+    "US_EER_BROAD": MacroSeriesSpec("US_EER_BROAD", "美元广义名义有效汇率 (BIS)", "US", "fx", "daily", "INDEX"),
     "CN_EER_BROAD": MacroSeriesSpec("CN_EER_BROAD", "人民币广义名义有效汇率 (BIS)", "CN", "fx", "daily", "INDEX"),
     "JP_EER_BROAD": MacroSeriesSpec("JP_EER_BROAD", "日元广义名义有效汇率 (BIS)", "JP", "fx", "daily", "INDEX"),
     "EU_EER_BROAD": MacroSeriesSpec("EU_EER_BROAD", "欧元广义名义有效汇率 (BIS)", "EU", "fx", "daily", "INDEX"),

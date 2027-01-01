@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import re
 from datetime import date
-from io import BytesIO
 from typing import Any
 
 import httpx
 
 from app.core.calendar import trading_calendar
 from app.core.http import create_direct_async_client
+from app.providers.base import SecurityInfo
+from app.providers.builtin.exchange_reports import xlsx_table
 from app.storage.listings import ListingFact
 
 _FIELDS = {
@@ -22,10 +23,36 @@ _FIELDS = {
 }
 
 
-def _read_szse(content: bytes) -> list[dict[str, Any]]:
-    import pandas as pd
+_ACTIVE_REPORTS = {"SH": "sse_listed", "SZ": "szse_listed", "BJ": "bse_listed"}
 
-    return pd.read_excel(BytesIO(content), dtype=str).to_dict("records")
+
+def catalog_periods(items: list[SecurityInfo], day: date):
+    """复用完整在市目录内的上市日。补充字典只提供名称，不作为上市区间证据。"""
+    facts: list[ListingFact] = []
+    reports = {}
+    missing = []
+    for market, source in _ACTIVE_REPORTS.items():
+        rows = [item for item in items if item.exchange == market]
+        verified = [
+            ListingFact(row.symbol, row.listed_on, None, day, source)
+            for row in rows
+            if row.listing_source and row.listed_on and row.listed_on <= day
+        ]
+        if rows and len(verified) < len(rows) and source in _FIELDS:
+            missing.append(source)
+        facts.extend(verified)
+        status = "received" if len(verified) == len(rows) else "partial"
+        reports[source] = {
+            "status": status if verified else "unavailable",
+            "accepted": len(verified),
+        }
+    return facts, reports, missing
+
+
+def _read_szse(content: bytes) -> list[dict[str, Any]]:
+    rows = iter(xlsx_table(content))
+    header = next(rows, ())
+    return [dict(zip(header, row, strict=False)) for row in rows]
 
 
 def _parse(rows: list[dict[str, Any]], source: str, day: date) -> tuple[list[ListingFact], int]:
@@ -104,7 +131,9 @@ async def _fetch(client: httpx.AsyncClient, source: str) -> list[dict[str, Any]]
     return rows
 
 
-async def fetch_exchange_listings() -> tuple[list[ListingFact], dict[str, dict[str, Any]]]:
+async def fetch_exchange_listings(
+    sources: tuple[str, ...] = ("sse_ended", "szse_ended"),
+) -> tuple[list[ListingFact], dict[str, dict[str, Any]]]:
     day = trading_calendar.today_cn()
     async with create_direct_async_client(timeout_sec=6, connect_timeout_sec=2) as client:
 
@@ -115,11 +144,11 @@ async def fetch_exchange_listings() -> tuple[list[ListingFact], dict[str, dict[s
                 status = ("partial" if skipped else "received") if facts else "unavailable"
                 return facts, {"status": status, "accepted": len(facts), "rejected": skipped}
             except Exception as exc:
-                # Malformed/unsupported exchange reports do not invalidate any cached facts.
+                # 上游不可用时不得撤销已核验的历史记录。
                 return [], {"status": "unavailable", "accepted": 0, "reason": type(exc).__name__}
 
-        results = await asyncio.gather(*(collect(source) for source in _FIELDS))
+        results = await asyncio.gather(*(collect(source) for source in sources))
     return (
         [f for facts, _ in results for f in facts],
-        {source: report for source, (_, report) in zip(_FIELDS, results, strict=True)},
+        {source: report for source, (_, report) in zip(sources, results, strict=True)},
     )

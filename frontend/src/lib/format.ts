@@ -2,6 +2,8 @@
  * 金融数值格式化、A 股涨跌着色与北京时间交易时段倒计时辅助函数。
  */
 
+import type { QuoteSnapshot } from "../types/market";
+
 const EMPTY = "—";
 
 function isMissing(val: number | null | undefined): val is null | undefined {
@@ -38,6 +40,14 @@ export function formatAmount(yuan: number | null | undefined): string {
   if (abs >= 1e8) return `${snapZero(yuan / 1e8, 2).toFixed(2)}亿`;
   if (abs >= 1e4) return `${snapZero(yuan / 1e4, 1).toFixed(1)}万`;
   return snapZero(yuan, 0).toFixed(0);
+}
+
+/** 行情口径随市场而异，避免把沪深竞价额当作全天合计。 */
+export function formatQuoteAmount(quote: QuoteSnapshot | null | undefined, compact = false): string {
+  const amount = formatAmount(quote?.amount);
+  if (quote?.turnover_scope === "auction_only") return `竞价额 ${amount}`;
+  if (quote?.turnover_scope === "daily_total") return `全天额 ${amount}`;
+  return compact ? amount : `额 ${amount}`;
 }
 
 /** 成交量（股/份）格式化：自动换算 亿份 / 万份 / 份 */
@@ -183,15 +193,25 @@ export function computeSessionCountdown(
 }
 
 /**
+ * 将后端时间字符串解析为 UTC 毫秒时间戳（无时区后缀时按 UTC 解释，避免本地时区偏差 8 小时）。
+ */
+export function parseBackendTimestampMs(iso?: string | null): number {
+  if (!iso) return Number.NaN;
+  const normalized = iso.trim().replace(" ", "T");
+  if (!normalized) return Number.NaN;
+  const hasTz = /([zZ]|[+-]\d{2}:?\d{2})$/.test(normalized);
+  return Date.parse(hasTz ? normalized : `${normalized}Z`);
+}
+
+/**
  * 将后端时间字符串格式化为本地时间 "MM-DD HH:mm:ss"。
  * 后端以 UTC 存储且可能不带时区后缀，此处统一按 UTC 解析，避免显示偏差 8 小时。
  */
 export function formatLocalTime(iso: string): string {
   if (!iso) return EMPTY;
-  const normalized = iso.trim().replace(" ", "T");
-  const hasTz = /([zZ]|[+-]\d{2}:?\d{2})$/.test(normalized);
-  const d = new Date(hasTz ? normalized : `${normalized}Z`);
-  if (Number.isNaN(d.getTime())) return iso;
+  const ms = parseBackendTimestampMs(iso);
+  if (!Number.isFinite(ms)) return iso;
+  const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, "0");
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }

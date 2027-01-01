@@ -36,11 +36,11 @@ function formatBreadthAmount(yi?: number | null) {
 
 export function CommandDeckHero({
   refetchInterval,
-  breadthFallback,
+  breadth,
   breadthLoading,
 }: {
   refetchInterval: number | false;
-  breadthFallback?: MarketBreadthDistributionResponse | null;
+  breadth?: MarketBreadthDistributionResponse | null;
   breadthLoading?: boolean;
 }) {
   const navigate = useNavigate();
@@ -52,22 +52,22 @@ export function CommandDeckHero({
     staleTime: 10_000,
     // 休市时也允许冷启动缺项在全市场分布就绪后补取一次。
     refetchInterval: (query) => {
-      const br = query.state.data?.breadth;
-      return breadthFallback?.sample_count && br && br.max_board == null && query.state.dataUpdateCount < 2
+      const sentiment = query.state.data?.sentiment;
+      return breadth?.sample_count && sentiment?.max_board == null && query.state.dataUpdateCount < 2
         ? 3000 : refetchInterval;
     },
   });
 
   const d = deckQuery.data;
   // 市场快照独立于持仓、情绪等慢分项，先展示已取得的真实数据。
-  if (!d && breadthFallback?.sample_count) {
+  if (!d && breadth?.sample_count) {
     return (
       <section role="status" className="panel-hero flex flex-wrap items-center gap-3 p-4 text-xs">
         <span className="font-medium">今日涨跌概况</span>
-        <span className="num up">涨 {breadthFallback.up_count} 家</span>
-        <span className="num">平 {breadthFallback.flat_count}</span>
-        <span className="num down">跌 {breadthFallback.down_count} 家</span>
-        <span className="num">样本成交 {formatBreadthAmount(breadthFallback.total_amount_yi)}</span>
+        <span className="num up">涨 {breadth.up_count} 家</span>
+        <span className="num">平 {breadth.flat_count}</span>
+        <span className="num down">跌 {breadth.down_count} 家</span>
+        <span className="num">样本成交 {formatBreadthAmount(breadth.total_amount_yi)}</span>
         {deckQuery.isError ? (
           <Button size="sm" onClick={() => void deckQuery.refetch()} loading={deckQuery.isFetching}>
             重试驾驶舱
@@ -105,26 +105,11 @@ export function CommandDeckHero({
 
   const gate = d.gate;
   const gateStyle = gate ? GATE_BADGE[gate.mode] || GATE_BADGE.STRUCTURAL_DIVERGENCE : null;
-  const rawBr = d.breadth;
-  const hasDeckBreadth = (rawBr.up_count ?? 0) + (rawBr.down_count ?? 0) + (rawBr.flat_count ?? 0) > 0;
-  const hasBreadth = hasDeckBreadth || !!breadthFallback?.sample_count;
-  const br =
-    !breadthFallback?.sample_count
-      ? rawBr
-      : {
-          ...rawBr,
-          up_count: breadthFallback.up_count,
-          down_count: breadthFallback.down_count,
-          flat_count: breadthFallback.flat_count,
-          median_pct_chg: breadthFallback.median_pct,
-          total_amount_yi: breadthFallback.total_amount_yi ?? rawBr.total_amount_yi,
-          limit_up_count: breadthFallback.limit_up_count,
-          limit_down_count: breadthFallback.limit_down_count,
-        };
-  const upCnt = br.up_count ?? 0;
-  const downCnt = br.down_count ?? 0;
-  const totalBreadth = Math.max(1, upCnt + downCnt + (br.flat_count ?? 0));
-  const upRatioPct = Math.round((upCnt / totalBreadth) * 100);
+  const sentiment = d.sentiment;
+  const hasBreadth = !!breadth && breadth.sample_count > 0;
+  const upCnt = breadth?.up_count ?? 0;
+  const downCnt = breadth?.down_count ?? 0;
+  const upRatioPct = hasBreadth ? Math.round((upCnt / breadth.sample_count) * 100) : 0;
   const pf = d.portfolio_summary;
   const peekSignalList = d.top_signals.map((s) => ({ symbol: s.symbol, name: s.name }));
 
@@ -182,12 +167,12 @@ export function CommandDeckHero({
             <div>
               <div className="text-xs font-medium text-fg">今日涨跌概况</div>
               <div className="num mt-0.5 text-2xs text-faint">
-                样本成交 {formatBreadthAmount(br.total_amount_yi)}
+                样本成交 {formatBreadthAmount(hasBreadth ? breadth.total_amount_yi : null)}
               </div>
               {hasBreadth && (
                 <div className="num mt-2 flex items-baseline gap-2">
-                  <span className={`text-xl font-medium leading-none ${trendClass(br.median_pct_chg)}`}>
-                    {br.median_pct_chg != null ? formatPct(br.median_pct_chg) : "—"}
+                  <span className={`text-xl font-medium leading-none ${trendClass(breadth.median_pct)}`}>
+                    {breadth.median_pct != null ? formatPct(breadth.median_pct) : "—"}
                   </span>
                   <span className="text-2xs text-muted">中位</span>
                 </div>
@@ -209,10 +194,10 @@ export function CommandDeckHero({
           ) : (
             <div className="num flex items-center justify-between text-2xs text-faint">
               <span className="up">涨 {upCnt} 家</span>
-              <span>平 {br.flat_count ?? 0}</span>
+              <span>平 {breadth.flat_count ?? 0}</span>
               <span className="down">跌 {downCnt} 家</span>
               <span className="text-muted">
-                <strong className="up">{br.limit_up_count ?? 0}</strong>/<strong className="down">{br.limit_down_count ?? 0}</strong>停
+                <strong className="up">{breadth.limit_up_count ?? 0}</strong>/<strong className="down">{breadth.limit_down_count ?? 0}</strong>停
               </span>
             </div>
           )}
@@ -220,34 +205,34 @@ export function CommandDeckHero({
             type="button"
             onClick={() => navigate("/sentiment")}
             className="num flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] bg-surface/70 px-2.5 py-1.5 text-2xs transition-colors hover:bg-hover"
-            title="点击进入情绪连板梯队"
+            title="短线情绪剔除 ST，点击进入连板梯队"
           >
             <span className="text-muted">
-              最高{" "}
+              <span className="mr-1 text-faint">剔除 ST</span>最高{" "}
               <strong className="text-accent">
-                {br.max_board != null ? `${br.max_board}板` : "—"}
+                {sentiment.max_board != null ? `${sentiment.max_board}板` : "—"}
               </strong>
             </span>
             <span className="text-muted">
               封板率{" "}
               <strong
                 className={
-                  br.broken_board_rate == null
+                  sentiment.broken_board_rate == null
                     ? "text-faint"
-                    : br.broken_board_rate >= 35
+                    : sentiment.broken_board_rate >= 35
                       ? "down"
-                      : br.broken_board_rate <= 22
+                      : sentiment.broken_board_rate <= 22
                         ? "up"
                         : "text-fg"
                 }
               >
-                {br.broken_board_rate != null ? `${(100 - br.broken_board_rate).toFixed(0)}%` : "—"}
+                {sentiment.broken_board_rate != null ? `${(100 - sentiment.broken_board_rate).toFixed(0)}%` : "—"}
               </strong>
             </span>
             <span className="text-muted">
               昨板溢价{" "}
-              <strong className={trendClass(br.prev_zt_premium)}>
-                {br.prev_zt_premium != null ? formatPct(br.prev_zt_premium) : "—"}
+              <strong className={trendClass(sentiment.prev_zt_premium)}>
+                {sentiment.prev_zt_premium != null ? formatPct(sentiment.prev_zt_premium) : "—"}
               </strong>
             </span>
           </button>

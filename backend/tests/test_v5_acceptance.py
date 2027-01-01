@@ -96,16 +96,16 @@ async def test_registered_intraday_strategies_and_observation():
 
 
 def test_tool_budget_intent_and_schema_coverage():
-    from app.ai.runtime import DynamicToolRouter
     from app.main import app
+    from app.operations.discovery import RunTools
     from app.tools.builtin import register_builtin_tools
     from app.tools.registry import AlphaPulseToolRegistry
 
     registry = AlphaPulseToolRegistry(SimpleNamespace())
     register_builtin_tools(registry)
-    tools = DynamicToolRouter.select_openai_tools(registry, page_id="overview", question="龙虎榜")
-    assert len(tools) <= 15
-    assert "get_stock_lhb_game_forecast" in {t["function"]["name"] for t in tools}
+    tools = RunTools(registry, "龙虎榜连板", "overview").schemas()
+    assert len(tools) <= 12
+    assert "analysis_sentiment" in {t["function"]["name"] for t in tools}
     for path, operations in app.openapi()["paths"].items():
         for op in operations.values():
             content = op["responses"].get("200", {}).get("content", {})

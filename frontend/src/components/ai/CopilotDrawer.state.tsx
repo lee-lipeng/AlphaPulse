@@ -1,19 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useLocation } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useRightDockResize } from "../../hooks/useRightDockResize";
 import { api, streamCopilotChat } from "../../lib/api";
+import { interactionHeaders } from "../../lib/env";
 import { collectLivePageState, useCopilotContext } from "../../stores/copilotContext";
 import { COPILOT_DEFAULT_WIDTH, COPILOT_MIN_WIDTH, useSettings } from "../../stores/settings";
 import { toast } from "../../stores/toast";
-import type { CopilotProposalCardData } from "../../types/evolution";
 import type {
-  CopilotActionCardData,
-  CopilotDynamicGroupSavedCardData,
+  CopilotActionRef,
   CopilotHistoryItem,
   CopilotMessageStatus,
   CopilotQueuedMessage,
-  CopilotSavedStrategyCardData,
   CopilotSteerNote,
   CopilotToolTrace,
 } from "../../types/market";
@@ -31,10 +29,9 @@ export type CopilotEntry =
       reasoning?: string;
       steers?: CopilotSteerNote[];
       toolTraces?: CopilotToolTrace[];
-      proposalCards?: CopilotProposalCardData[];
-      actionCards?: CopilotActionCardData[];
-      savedStrategies?: CopilotSavedStrategyCardData[];
-      savedDynamicGroups?: CopilotDynamicGroupSavedCardData[];
+      view?: { id: string; expires: number; focus: string };
+      actionCards?: CopilotActionRef[];
+      hasActionHistory?: boolean;
       mode?: string;
       model?: string;
       finishReason?: string;
@@ -60,8 +57,8 @@ export interface Props {
   focusSymbol?: string;
 }
 
-export const SESSION_KEY = "alphapulse.copilot.entries.v2";
-const SESSIONS_STORAGE_KEY = "alphapulse.copilot.sessions.v1";
+const SESSIONS_STORAGE_KEY = "alphapulse.v1.copilot.sessions.v1";
+const DRAFTS_STORAGE_KEY = "alphapulse.v1.copilot.drafts";
 const MAX_SESSIONS = 15;
 const MAX_ENTRIES_PER_SESSION = 60;
 
@@ -137,8 +134,28 @@ function deriveSessionTitle(entries: CopilotEntry[], fallback: string): string {
   return fallback || "新对话";
 }
 
+type SessionDrafts = Record<string, CopilotActionRef[]>;
+
+// 共享的对话历史只标记“此处有过草案”。可操作引用按消息归档到当前标签页。
+function readSessionDrafts(): SessionDrafts {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(DRAFTS_STORAGE_KEY) || "null");
+    if (saved?.owner === interactionHeaders(false)["X-AP-Session"]) return saved.drafts ?? {};
+  } catch {
+    // 失效的会话缓存不影响阅读对话。
+  }
+  return {};
+}
+
+function liveDrafts(cards?: CopilotActionRef[]): CopilotActionRef[] {
+  if (!Array.isArray(cards)) return [];
+  return cards
+    .filter(card => typeof card?.card_id === "string" && Number.isFinite(card.expires) && card.expires * 1000 > Date.now())
+    .map(({ card_id, expires }) => ({ card_id, expires }));
+}
+
 /** 清洗从存储恢复的消息：绝不让刷新后的旧消息残留 streaming/running 状态导致永久卡在“思考中”。 */
-function sanitizeLoadedEntries(raw: unknown): CopilotEntry[] {
+function sanitizeLoadedEntries(raw: unknown, drafts: SessionDrafts): CopilotEntry[] {
   if (!Array.isArray(raw)) return [];
   const out: CopilotEntry[] = [];
   for (const item of raw) {
@@ -173,6 +190,8 @@ function sanitizeLoadedEntries(raw: unknown): CopilotEntry[] {
     out.push({
       ...rec,
       id: rec.id || makeId("asst"),
+      hasActionHistory: Boolean(rec.hasActionHistory || rec.actionCards?.length),
+      actionCards: rec.id ? liveDrafts(drafts[rec.id]) : [],
       status: resolvedStatus,
       statusMessage: undefined,
       toolTraces: traces,
@@ -201,16 +220,6 @@ function compactHistoryContent(text: string, maxChars = 4800): string {
   return `${clean.slice(0, headLen)}\n…（中间内容已精简）…\n${clean.slice(-Math.max(200, tailLen))}`;
 }
 
-export function loadSessionEntries(): CopilotEntry[] {
-  try {
-    const raw = window.sessionStorage.getItem(SESSION_KEY);
-    if (!raw) return [];
-    return sanitizeLoadedEntries(JSON.parse(raw));
-  } catch {
-    return [];
-  }
-}
-
 function loadPersistedSessions(pageContext: string, focusSymbol?: string): {
   sessions: CopilotSession[];
   activeId: string;
@@ -220,12 +229,13 @@ function loadPersistedSessions(pageContext: string, focusSymbol?: string): {
     if (raw) {
       const parsed = JSON.parse(raw) as { sessions?: CopilotSession[]; activeId?: string };
       if (Array.isArray(parsed.sessions) && parsed.sessions.length > 0) {
+        const drafts = readSessionDrafts();
         const cleaned = parsed.sessions
           .filter((s) => s && typeof s.id === "string")
           .slice(0, MAX_SESSIONS)
           .map((s) => ({
             ...s,
-            entries: sanitizeLoadedEntries(s.entries),
+            entries: sanitizeLoadedEntries(s.entries, drafts),
           }));
         if (cleaned.length > 0) {
           const validActive = cleaned.some((s) => s.id === parsed.activeId)
@@ -239,29 +249,36 @@ function loadPersistedSessions(pageContext: string, focusSymbol?: string): {
     // ignore storage errors
   }
 
-  // 平滑迁移旧版 sessionStorage 对话记录
-  const legacyEntries = loadSessionEntries();
   const initial: CopilotSession = {
     id: makeId("sess"),
-    title: deriveSessionTitle(legacyEntries, "新对话"),
+    title: "新对话",
     updatedAt: Date.now(),
     pageContext,
     focusSymbol,
-    entries: legacyEntries,
+    entries: [],
   };
   return { sessions: [initial], activeId: initial.id };
 }
 
 function savePersistedSessions(sessions: CopilotSession[], activeId: string) {
   try {
+    const drafts: SessionDrafts = {};
     const compact = sessions.slice(0, MAX_SESSIONS).map((s) => ({
       ...s,
-      entries: s.entries.slice(-MAX_ENTRIES_PER_SESSION),
+      entries: s.entries.slice(-MAX_ENTRIES_PER_SESSION).map(entry => {
+        if (entry.kind !== "message" || !entry.actionCards?.length) return entry;
+        const live = liveDrafts(entry.actionCards);
+        if (entry.id && live.length) drafts[entry.id] = live;
+        return { ...entry, hasActionHistory: true, actionCards: undefined };
+      }),
     }));
     window.localStorage.setItem(
       SESSIONS_STORAGE_KEY,
       JSON.stringify({ sessions: compact, activeId })
     );
+    sessionStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify({
+      owner: interactionHeaders(false)["X-AP-Session"], drafts,
+    }));
   } catch {
     // ignore quota errors
   }
@@ -287,12 +304,7 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
     defaultWidth: COPILOT_DEFAULT_WIDTH,
   });
   const location = useLocation();
-  const navigate = useNavigate();
   const queryClient = useQueryClient();
-
-  const [decidingPropId, setDecidingPropId] = useState<string | null>(null);
-  const [executingCardIds, setExecutingCardIds] = useState<Record<string, "busy" | "done">>({});
-  const executingCardRef = useRef<Set<string>>(new Set());
 
   const copilotRoute = useCopilotContext((s) => s.route);
   const copilotExtras = useCopilotContext((s) => s.extras);
@@ -385,191 +397,6 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
     }, 250);
     return () => window.clearInterval(t);
   }, [streaming]);
-
-  const executeCopilotActionCard = async (card: CopilotActionCardData) => {
-    if (executingCardRef.current.has(card.card_id)) return;
-    if (executingCardIds[card.card_id] === "busy" || executingCardIds[card.card_id] === "done") {
-      return;
-    }
-    executingCardRef.current.add(card.card_id);
-    setExecutingCardIds((m) => ({ ...m, [card.card_id]: "busy" }));
-    try {
-      const p = card.payload || {};
-      if (card.action_type === "set_watchlist_alert") {
-        const sym = String(p.symbol || card.symbol);
-        const wl = await api.getWatchlist();
-        const found = wl.items.find((x) => x.symbol === sym);
-        if (found) {
-          await api.updateWatchlistItem(found.id, {
-            group_name: p.group_name ? String(p.group_name) : undefined,
-            note: p.note != null ? String(p.note) : undefined,
-            alert_above: p.alert_above != null ? Number(p.alert_above) : undefined,
-            alert_below: p.alert_below != null ? Number(p.alert_below) : undefined,
-          });
-        } else {
-          await api.addWatchlist({
-            symbol: sym,
-            name: card.name,
-            group_name: p.group_name ? String(p.group_name) : "自选股",
-            note: p.note ? String(p.note) : "",
-            alert_above: p.alert_above != null ? Number(p.alert_above) : null,
-            alert_below: p.alert_below != null ? Number(p.alert_below) : null,
-          });
-        }
-        queryClient.invalidateQueries({ queryKey: ["watchlist"] });
-      } else if (card.action_type === "update_position_stop_target") {
-        const sym = String(p.symbol || card.symbol);
-        await api.patchPortfolioPosition(sym, {
-          stop_loss: p.stop_loss != null ? Number(p.stop_loss) : undefined,
-          target_price: p.target_price != null ? Number(p.target_price) : undefined,
-          thesis: p.thesis != null ? String(p.thesis) : undefined,
-        });
-        queryClient.invalidateQueries({ queryKey: ["portfolio"] });
-      } else if (card.action_type === "add_battle_plan") {
-        await api.upsertBattlePlan({
-          symbol: String(p.symbol || card.symbol),
-          name: card.name,
-          role: p.role ? String(p.role) : "核心前排",
-          auction_open_min_pct: p.auction_open_min_pct != null ? Number(p.auction_open_min_pct) : null,
-          auction_open_max_pct: p.auction_open_max_pct != null ? Number(p.auction_open_max_pct) : null,
-          entry_price: p.entry_price != null ? Number(p.entry_price) : null,
-          stop_loss: p.stop_loss != null ? Number(p.stop_loss) : null,
-          target_price: p.target_price != null ? Number(p.target_price) : null,
-          entry_trigger: p.entry_trigger ? String(p.entry_trigger) : "",
-        });
-        queryClient.invalidateQueries({ queryKey: ["battle-plan"] });
-      } else if (card.action_type === "set_gate_override") {
-        await api.updateIntradayOverride({
-          gate_mode_override:
-            (p.gate_mode_override as "auto" | "OFFENSIVE" | "STRUCTURAL_DIVERGENCE" | "DEFENSIVE_FREEZE") ||
-            "auto",
-          ignore_vix_discount: Boolean(p.ignore_vix_discount),
-          unlock_strategies: Boolean(p.unlock_strategies),
-          max_dist_vwap_override:
-            p.max_dist_vwap_override != null ? Number(p.max_dist_vwap_override) : null,
-          note: p.note ? String(p.note) : "Copilot确认覆写",
-        });
-        queryClient.invalidateQueries({ queryKey: ["intraday-overview"] });
-      } else if (card.action_type === "add_blacklist") {
-        await api.addBlacklist({
-          symbol: String(p.symbol || card.symbol),
-          name: card.name,
-          reason: p.reason ? String(p.reason) : "Copilot拉黑屏蔽",
-          days: p.days != null ? Number(p.days) : 5,
-        });
-        queryClient.invalidateQueries({ queryKey: ["intraday-overview"] });
-      } else if (card.action_type === "update_lhb_branch_label") {
-        await api.upsertLhbBranchLabel({
-          branch_keyword: String(p.branch_keyword || ""),
-          seat_category: String(p.seat_category || "locked_hot_money") as
-            | "locked_hot_money"
-            | "pioneer_hot_money"
-            | "quant_hf"
-            | "lhasa_retail"
-            | "institution"
-            | "normal_branch",
-          seat_label: String(p.seat_label || ""),
-          note: p.note ? String(p.note) : "",
-        });
-        queryClient.invalidateQueries({ queryKey: ["lhb-branch-labels"] });
-      } else if (card.action_type === "rollback_policy_version") {
-        await api.rollbackPolicyDomain(String(p.domain || ""), {
-          regime: p.regime ? String(p.regime) : "ALL",
-          target_version_id: p.target_version_id ? String(p.target_version_id) : undefined,
-          reason: p.reason ? String(p.reason) : "Copilot 确认回滚",
-        });
-        queryClient.invalidateQueries({ queryKey: ["evolution-overview"] });
-        queryClient.invalidateQueries({ queryKey: ["evolution-policies"] });
-      } else if (card.action_type === "batch_add_watchlist") {
-        const groupName = p.group_name ? String(p.group_name) : "AI精选";
-        const items = Array.isArray(p.items) ? (p.items as Array<Record<string, unknown>>) : [];
-        let added = 0;
-        let updated = 0;
-        const wl = await api.getWatchlist();
-        for (const it of items) {
-          const sym = String(it.symbol || "").trim();
-          if (!sym) continue;
-          const existing = wl.items.find(
-            (x) => x.symbol === sym && x.group_name === groupName
-          );
-          if (existing) {
-            if (it.note != null || it.alert_above != null || it.alert_below != null) {
-              await api.updateWatchlistItem(existing.id, {
-                note: it.note != null ? String(it.note) : undefined,
-                alert_above: it.alert_above != null ? Number(it.alert_above) : undefined,
-                alert_below: it.alert_below != null ? Number(it.alert_below) : undefined,
-              });
-              updated += 1;
-            }
-          } else {
-            await api.addWatchlist({
-              symbol: sym,
-              name: it.name ? String(it.name) : "",
-              group_name: groupName,
-              note: it.note ? String(it.note) : "",
-              alert_above: it.alert_above != null ? Number(it.alert_above) : null,
-              alert_below: it.alert_below != null ? Number(it.alert_below) : null,
-            });
-            added += 1;
-          }
-        }
-        queryClient.invalidateQueries({ queryKey: ["watchlist"] });
-        setExecutingCardIds((m) => ({ ...m, [card.card_id]: "done" }));
-        toast.ok(`已加入自选「${groupName}」：新增 ${added} 只${updated ? `，更新 ${updated} 只` : ""}`);
-        return;
-      } else if (card.action_type === "adopt_trade_plan") {
-        await api.adoptTradePlan({
-          symbol: String(p.symbol || card.symbol),
-          entry_price: Number(p.entry_price),
-          stop_loss: Number(p.stop_loss),
-          target_price: p.target_price != null ? Number(p.target_price) : null,
-          shares: p.shares != null ? Number(p.shares) : 0,
-          thesis: p.thesis ? String(p.thesis) : "",
-          strategy_tag: p.strategy_tag ? String(p.strategy_tag) : "AI交易计划",
-          add_to_watchlist: p.add_to_watchlist !== false,
-          add_to_portfolio: Boolean(p.add_to_portfolio),
-          record_journal: p.record_journal !== false,
-        });
-        queryClient.invalidateQueries({ queryKey: ["watchlist"] });
-        queryClient.invalidateQueries({ queryKey: ["portfolio"] });
-        queryClient.invalidateQueries({ queryKey: ["daily-review"] });
-      } else if (card.action_type === "upsert_simulated_position") {
-        await api.upsertPortfolioPosition({
-          symbol: String(p.symbol || card.symbol),
-          shares: Number(p.shares),
-          avg_cost: Number(p.avg_cost),
-          stop_loss: p.stop_loss != null ? Number(p.stop_loss) : null,
-          target_price: p.target_price != null ? Number(p.target_price) : null,
-          theme: p.theme ? String(p.theme) : "",
-          thesis: p.thesis ? String(p.thesis) : "",
-        });
-        queryClient.invalidateQueries({ queryKey: ["portfolio"] });
-      } else if (card.action_type === "record_trade_journal") {
-        await api.createJournalEntry(p);
-        queryClient.invalidateQueries({ queryKey: ["daily-review"] });
-      } else if (card.action_type === "save_daily_review_note") {
-        await api.saveReviewNote({
-          trade_date: String(p.trade_date || new Date().toISOString().slice(0, 10)),
-          user_note: String(p.user_note || ""),
-        });
-        queryClient.invalidateQueries({ queryKey: ["daily-review"] });
-      } else if (card.action_type === "delete_custom_strategy") {
-        await api.deleteCustomStrategy(String(p.strategy_id || ""));
-        queryClient.invalidateQueries({ queryKey: ["screener-strategies"] });
-      }
-      setExecutingCardIds((m) => ({ ...m, [card.card_id]: "done" }));
-      toast.ok(`已执行：${card.title}`);
-    } catch (err) {
-      setExecutingCardIds((m) => {
-        const next = { ...m };
-        delete next[card.card_id];
-        return next;
-      });
-      toast.error((err as Error).message || "执行失败");
-    } finally {
-      executingCardRef.current.delete(card.card_id);
-    }
-  };
 
   const finalizeRunningTraces = useCallback(
     (
@@ -824,50 +651,14 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
                 return { ...last, toolTraces: nextTraces };
               });
             },
-            onProposalCard: (card) => {
-              updateAssistant((last) => {
-                const prevCards = last.proposalCards || [];
-                if (prevCards.some((c) => c.proposal_id === card.proposal_id)) return last;
-                return { ...last, proposalCards: [...prevCards, card] };
-              });
+            onView: (id, expires) => {
+              updateAssistant(last => ({ ...last, view: { id, expires, focus: liveCtx.focusSymbol } }));
             },
             onActionCard: (card) => {
               updateAssistant((last) => {
                 const prevCards = last.actionCards || [];
                 if (prevCards.some((c) => c.card_id === card.card_id)) return last;
                 return { ...last, actionCards: [...prevCards, card] };
-              });
-            },
-            onStrategySaved: (strategy) => {
-              void queryClient.invalidateQueries({ queryKey: ["screener-strategies"] });
-              toast.ok(
-                strategy.updated
-                  ? `AI 助手已更新自定义策略「${strategy.name}」`
-                  : `AI 助手已自动添加至「我的自定义策略库」：${strategy.name}`
-              );
-              updateAssistant((last) => {
-                const prevList = last.savedStrategies || [];
-                const idx = prevList.findIndex((s) => s.strategy_id === strategy.strategy_id);
-                const nextList =
-                  idx >= 0
-                    ? [...prevList.slice(0, idx), strategy, ...prevList.slice(idx + 1)]
-                    : [...prevList, strategy];
-                return { ...last, savedStrategies: nextList };
-              });
-            },
-            onDynamicGroupSaved: (group) => {
-              void queryClient.invalidateQueries({ queryKey: ["dynamic-watchlist-groups"] });
-              toast.ok(
-                `已添加自选动态分组「${group.name}」· 当前命中 ${group.last_matched_count} 只`
-              );
-              updateAssistant((last) => {
-                const prevList = last.savedDynamicGroups || [];
-                const idx = prevList.findIndex((g) => g.group_id === group.group_id);
-                const nextList =
-                  idx >= 0
-                    ? [...prevList.slice(0, idx), group, ...prevList.slice(idx + 1)]
-                    : [...prevList, group];
-                return { ...last, savedDynamicGroups: nextList };
               });
             },
             onDelta: (chunk) => {
@@ -1519,12 +1310,6 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
     pageContext,
     focusSymbol,
     width,
-    navigate,
-    queryClient,
-    decidingPropId,
-    setDecidingPropId,
-    executingCardIds,
-    executeCopilotActionCard,
     sessions,
     activeSessionId,
     entries,

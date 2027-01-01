@@ -1,4 +1,4 @@
-"""集中式 WebSocket 实时行情与站内告警广播枢纽（/ws/market）。
+"""集中式 WebSocket 实时行情与站内告警广播枢纽（/ws/v1/market）。
 
 架构升级（v2.0 MarketBroadcastHub）：
 1. 合并全部在线客户端订阅的去重标的并集，后台仅由单一协程节拍拉取并向各客户端扇出切片，
@@ -20,12 +20,14 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from loguru import logger
 
+from app import WS_MARKET_PATH
 from app.api.sse_utils import sanitize_json_value
 from app.container import get_container
 from app.core.calendar import CN_TZ, MarketSession, trading_calendar
 from app.core.event_bus import DomainEvent, event_bus
-from app.core.net_guard import check_external_api_key
+from app.core.net_guard import check_external_api_key, check_ui_key
 from app.core.symbol import CORE_INDICES, normalize_symbol
+from app.providers.base import QuoteSnapshot
 from app.providers.router import AllProvidersFailedError
 
 router = APIRouter()
@@ -33,11 +35,31 @@ router = APIRouter()
 # 单实例最大并发 WebSocket 订阅连接上限与全局去重并集标的上限
 MAX_WS_CONNECTIONS = 100
 MAX_WS_UNION_SYMBOLS = 400
+_BOUNDARY_RETRY_SECONDS = 2.0
+
+
+def _resting_boundary(now: datetime) -> datetime:
+    """午休、收盘价和盘后成交量分别有独立的快照边界。"""
+    cutoff = trading_calendar.effective_quote_datetime(now)
+    settlement = cutoff.replace(hour=15, minute=30)
+    return settlement if now >= settlement else cutoff
+
+
+def _settled_snapshot(quote: QuoteSnapshot, boundary: datetime) -> bool:
+    """午休须拿到午盘末帧，收盘后仍需跟踪盘后定价交易的成交量。"""
+    if boundary.time() >= time(15):
+        return quote.is_final_for(boundary.date())
+    stamp = quote.exchange_timestamp
+    return (
+        stamp is not None and stamp.tzinfo is not None
+        and stamp.astimezone(CN_TZ).date() == boundary.date() and stamp >= boundary
+    )
 
 
 @dataclass
 class _ClientSub:
     websocket: WebSocket
+    alerts: bool = False
     symbols: list[str] = field(default_factory=lambda: list(CORE_INDICES.keys()))
     queue: asyncio.Queue[dict[str, Any]] = field(default_factory=lambda: asyncio.Queue(maxsize=32))
     last_quote_sig: dict[str, tuple[Any, ...]] = field(default_factory=dict)
@@ -105,7 +127,7 @@ class MarketBroadcastHub:
             pass
 
     async def _on_bus_alert(self, event: DomainEvent) -> None:
-        """接收站内 EventBus 告警并实时扇出至全部在线 WebSocket 客户端。"""
+        """接收站内 EventBus 告警并仅向有交互权限的连接推送。"""
         if not self._clients:
             return
         msg = {
@@ -114,13 +136,14 @@ class MarketBroadcastHub:
             "data": event.payload,
         }
         for sub in list(self._clients.values()):
-            self._enqueue_drop_oldest(sub, msg)
+            if sub.alerts:
+                self._enqueue_drop_oldest(sub, msg)
 
     def can_accept(self) -> bool:
         """只读预检连接池是否仍有余量。"""
         return len(self._clients) < MAX_WS_CONNECTIONS
 
-    async def register(self, websocket: WebSocket) -> tuple[int, _ClientSub] | None:
+    async def register(self, websocket: WebSocket, *, alerts: bool = False) -> tuple[int, _ClientSub] | None:
         """原子校验上限并登记新连接；首个连接接入时按需拉起共享轮询与事件桥接。"""
         lock, wake_event = self._ensure_loop_primitives()
         async with lock:
@@ -128,7 +151,7 @@ class MarketBroadcastHub:
                 return None
             cid = self._next_id
             self._next_id += 1
-            sub = _ClientSub(websocket=websocket)
+            sub = _ClientSub(websocket=websocket, alerts=alerts)
             self._clients[cid] = sub
             if not self._bus_subscribed:
                 event_bus.subscribe("alert.*", self._on_bus_alert)
@@ -173,9 +196,9 @@ class MarketBroadcastHub:
         c = get_container()
         _, wake_event = self._ensure_loop_primitives()
         loop = asyncio.get_running_loop()
-        idle_slot: tuple[str, MarketSession, bool] | None = None
+        idle_slot: tuple[datetime, MarketSession] | None = None
         idle_quotes: dict[str, Any] = {}
-        idle_last_attempt: dict[str, float] = {}
+        pending: dict[str, float] = {}
         try:
             while True:
                 wake_event.clear()
@@ -188,31 +211,32 @@ class MarketBroadcastHub:
                 dt = datetime.now(CN_TZ)
                 session = trading_calendar.get_session(dt)
                 is_live = trading_calendar.is_market_live(dt)
+                near_boundary = False
 
                 if is_live:
                     idle_slot = None
                     wanted = union_syms
                     quote_map: dict[str, Any] = {}
                 else:
-                    effective = trading_calendar.effective_data_trading_day(dt)
-                    # 15:00 收盘价和 15:30 盘后成交量是两个不同的静态快照。
-                    slot = (effective.isoformat(), session, dt.time() >= time(15, 30))
+                    boundary = _resting_boundary(dt)
+                    slot = (boundary, session)
                     if slot != idle_slot:
                         idle_slot = slot
                         idle_quotes.clear()
-                        idle_last_attempt.clear()
+                        pending.clear()
                     now = loop.time()
+                    # 实测首帧可能已有 15:00:00 时间戳却仍是竞价价格。短暂追帧后再降频。
+                    near_boundary = 0 <= (dt - boundary).total_seconds() < 15
+                    retry_after = _BOUNDARY_RETRY_SECONDS if near_boundary else 45.0
                     wanted = [
                         s for s in union_syms
-                        if s not in idle_quotes and now - idle_last_attempt.get(s, -90.0) >= 45.0
+                        if (s not in idle_quotes or s in pending) and now - pending.get(s, -90.0) >= retry_after
                     ]
-                    if len(idle_last_attempt) > 5_000:
+                    if len(idle_quotes) + len(pending) > 5_000:
                         subscribed = set(union_syms)
                         idle_quotes = {s: q for s, q in idle_quotes.items() if s in subscribed}
-                        idle_last_attempt = {
-                            s: t for s, t in idle_last_attempt.items() if s in subscribed
-                        }
-                    idle_last_attempt.update((s, now) for s in wanted)
+                        pending = {s: t for s, t in pending.items() if s in subscribed}
+                    pending.update((s, now) for s in wanted)
                     quote_map = idle_quotes
 
                 source = self._last_broadcast_source
@@ -221,24 +245,21 @@ class MarketBroadcastHub:
                         quotes, source = await c.data_router.fetch_spot_quotes(
                             wanted, require_orderbook=len(wanted) <= 100
                         )
-                        current_slot = trading_calendar.get_session()
-                        if current_slot != session:
+                        completed_at = datetime.now(CN_TZ)
+                        if trading_calendar.get_session(completed_at) != session or (
+                            not is_live and _resting_boundary(completed_at) != boundary
+                        ):
                             continue  # 响应跨时段时不把旧报价标记为新时段。
                         self._last_broadcast_source = source
                         rendered = {q.symbol: q.model_dump(mode="json") for q in quotes}
                         if is_live:
                             quote_map = rendered
                         else:
-                            quote_map = {**idle_quotes, **rendered}
-                            if source != "memory_last_good":
+                            idle_quotes.update(rendered)
+                            if not near_boundary and source != "memory_last_good":
                                 for q in quotes:
-                                    stamped = q.exchange_timestamp
-                                    if (
-                                        stamped is not None and stamped.tzinfo is not None
-                                        and stamped.astimezone(CN_TZ).date() == effective
-                                        and (not slot[2] or q.is_final_for(effective))
-                                    ):
-                                        idle_quotes[q.symbol] = rendered[q.symbol]
+                                    if _settled_snapshot(q, boundary):
+                                        pending.pop(q.symbol, None)
                     except AllProvidersFailedError as exc:
                         warn_msg = {"type": "warning", "message": f"行情源暂时不可用: {exc}"}
                         for sub in list(self._clients.values()):
@@ -258,11 +279,16 @@ class MarketBroadcastHub:
                     session == MarketSession.PRE_MARKET
                     and now_t >= time(9, 14, 30)
                 )
-                interval = (
-                    1.5
-                    if is_live
-                    else (2.0 if near_auction_open else (10.0 if session == MarketSession.LUNCH_BREAK else 20.0))
-                )
+                if is_live:
+                    interval = 1.5
+                elif near_boundary:
+                    interval = _BOUNDARY_RETRY_SECONDS
+                elif near_auction_open or (
+                    session == MarketSession.POST_MARKET and time(15, 29, 40) <= now_t < time(15, 30)
+                ):
+                    interval = 2.0
+                else:
+                    interval = 10.0 if session == MarketSession.LUNCH_BREAK else 20.0
                 try:
                     await asyncio.wait_for(wake_event.wait(), timeout=interval)
                 except TimeoutError:
@@ -279,7 +305,7 @@ def get_ws_hub_stats() -> dict[str, Any]:
     return ws_hub.get_stats()
 
 
-@router.websocket("/ws/market")
+@router.websocket(WS_MARKET_PATH)
 async def market_websocket(websocket: WebSocket) -> None:
     """实时行情与站内告警 WebSocket 长连接处理端点（含 Origin 防 CSWSH 与可选 API Key 鉴权）。"""
     c = get_container()
@@ -289,27 +315,47 @@ async def market_websocket(websocket: WebSocket) -> None:
     origin = (ws_headers.get("origin") or "").strip()
     if origin and settings is not None:
         allowed_origins = set(settings.cors_origins or [])
+        address = getattr(websocket, "url", None)
+        if address is not None:
+            # 同源静态服务和 Nginx 反代均可使用自定义端口。跨源部署仍需显式配置。
+            scheme = "https" if address.scheme == "wss" else "http"
+            allowed_origins.add(f"{scheme}://{address.netloc}")
         if "*" not in allowed_origins and origin not in allowed_origins:
             await websocket.close(code=1008, reason="非法 Origin 来源，拒绝 WebSocket 握手")
             return
     expected_key = (getattr(settings, "external_api_key", None) or "").strip() if settings else ""
     protocols = [p.strip() for p in ws_headers.get("sec-websocket-protocol", "").split(",")]
     browser_protocol = "alphapulse" in protocols
-    if expected_key:
-        # 浏览器不能自定义握手头。凭证只在请求子协议中传递，不回显到响应或 URL。
-        encoded = next((p[5:] for p in protocols if p.startswith("auth.")), "") if browser_protocol else ""
+
+    def browser_credential(prefix: str) -> str:
+        # 浏览器无法自定义握手头。密钥只放在请求子协议中，服务端仅回显协议名。
+        if not browser_protocol:
+            return ""
+        encoded = next((p.removeprefix(prefix) for p in protocols if p.startswith(prefix)), "")
         try:
-            browser_key = base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True).decode()
+            return base64.b64decode(encoded + "=" * (-len(encoded) % 4), altchars=b"-_", validate=True).decode()
         except (binascii.Error, ValueError):
-            browser_key = ""
+            return ""
+
+    if expected_key:
         q_token = ws_qparams.get("api_key") or ws_qparams.get("token")
         if not check_external_api_key(
             expected_key,
             authorization=ws_headers.get("authorization"),
-            x_api_key=ws_headers.get("x-api-key") or browser_key or q_token,
+            x_api_key=ws_headers.get("x-api-key") or browser_credential("auth.") or q_token,
         ):
             await websocket.close(code=1008, reason="未授权访问：请提供有效的 API Key")
             return
+    ui_key = getattr(settings, "ui_key", None)
+    interactive = check_ui_key(
+        ui_key, expected_key, ws_headers.get("x-ap-ui-key") or browser_credential("ui.")
+    )
+    if ui_key and not expected_key and not interactive:
+        await websocket.close(code=1008, reason="请提供有效的交互密钥")
+        return
+    if not ui_key and not expected_key:
+        client = getattr(websocket, "client", None)
+        interactive = bool(origin and client and client.host in {"127.0.0.1", "::1"})
     if not ws_hub.can_accept():
         await websocket.close(code=1013, reason="实时行情连接数已达服务端上限，请稍后重试")
         return
@@ -317,7 +363,7 @@ async def market_websocket(websocket: WebSocket) -> None:
         await websocket.accept(subprotocol="alphapulse")
     else:
         await websocket.accept()
-    reg = await ws_hub.register(websocket)
+    reg = await ws_hub.register(websocket, alerts=interactive)
     if reg is None:
         await websocket.close(code=1013, reason="实时行情连接数已达服务端上限，请稍后重试")
         return
@@ -364,18 +410,24 @@ async def market_websocket(websocket: WebSocket) -> None:
             logger.debug(f"WebSocket 写协程结束: {exc}")
             stop_event.set()
 
-    recv_task: asyncio.Task[None] | None = None
-    write_task: asyncio.Task[None] | None = None
+    shutdown = getattr(getattr(websocket, "state", None), "managed_shutdown", None)
+    active_tasks = [asyncio.create_task(_receiver()), asyncio.create_task(_writer())]
+    if shutdown is not None:
+        active_tasks.append(asyncio.create_task(shutdown.wait()))
     try:
-        recv_task = asyncio.create_task(_receiver())
-        write_task = asyncio.create_task(_writer())
-        await asyncio.wait({recv_task, write_task}, return_when=asyncio.FIRST_COMPLETED)
+        await asyncio.wait(active_tasks, return_when=asyncio.FIRST_COMPLETED)
     finally:
         stop_event.set()
-        active_tasks = [t for t in (recv_task, write_task) if t is not None]
         for task in active_tasks:
             if not task.done():
                 task.cancel()
-        if active_tasks:
-            await asyncio.gather(*active_tasks, return_exceptions=True)
+        # 先释放连接名额。断开后宿主可能立即取消整个请求，不能让收发协程
+        # 的清理阻塞注销。wait 只等待子任务结束，保留上层取消的来源。
         await ws_hub.unregister(cid)
+        await asyncio.wait(active_tasks)
+        if shutdown is not None and shutdown.is_set():
+            try:
+                await websocket.close(code=1001)
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                # Uvicorn 可能已在同一轮关闭连接。
+                pass

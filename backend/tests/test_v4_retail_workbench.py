@@ -44,7 +44,7 @@ from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
 from app.storage.models import PortfolioPosition, WatchlistItem
 from app.tools.builtin import register_builtin_tools
-from app.tools.registry import PAGE_TOOL_MAPPING, AlphaPulseToolRegistry
+from app.tools.registry import AlphaPulseToolRegistry
 
 
 def _make_daily_df(
@@ -660,9 +660,10 @@ async def test_portfolio_backtest_engine_t1_and_lake_health(tmp_path: Path) -> N
             is_index=True,
         )
 
-        # 验证数据湖健康体检覆盖全量 30 表与主力资金批量聚合
+        # 验证数据湖健康体检覆盖成交分项与主力资金批量聚合
         health = lake.get_health_dashboard()
-        assert len(health["tables"]) == 30
+        assert len(health["tables"]) == health["table_count"]
+        assert {"daily_equity_turnover", "capital_flow_daily"} <= {t["table"] for t in health["tables"]}
         assert health["total_symbols"] == 15
         assert health["mature_symbols_120d"] == 15
         assert health["mature_ratio_pct"] == 100.0
@@ -849,20 +850,13 @@ async def test_automation_v4_rules_derivatives_alerts_and_personal_brief(tmp_pat
 
 
 def test_v4_ai_tools_and_page_mapping_registered() -> None:
-    """验证 V4 新增 5 项工具已纳入统一工具注册表，且页面映射维持 15 页。"""
+    """业务查询与计算在受限目录中可被检索。"""
     class _DummyContainer:
         plugin_manager = None
 
     reg = AlphaPulseToolRegistry(_DummyContainer())  # type: ignore[arg-type]
     register_builtin_tools(reg)
     names = {t.name for t in reg.list_definitions()}
-    for tool_name in (
-        "get_market_cycle_resonance",
-        "run_pre_trade_checklist",
-        "get_portfolio_performance_analytics",
-        "run_strategy_backtest",
-        "get_data_lake_health",
-    ):
-        assert tool_name in names, f"缺少 V4 工具: {tool_name}"
-    assert len(PAGE_TOOL_MAPPING) >= 18
-    assert "linkage" in PAGE_TOOL_MAPPING
+    assert {"research_market_cycle_resonance", "research_run_strategy_portfolio_backtest",
+            "market_macro_market_analogues", "macro_history", "watchlist_alerts"} <= names
+    assert not any(t["name"] == "watchlist_alerts" for t in reg.to_mcp_tools())

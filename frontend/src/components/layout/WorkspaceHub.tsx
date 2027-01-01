@@ -1,3 +1,4 @@
+import { useCopilotContext } from "../../stores/copilotContext";
 /**
  * 极简机构终端 2.0 · 复合工作台导航壳（WorkspaceHub）：
  * - 通过 URL `?tab=` 持久化当前子视图，支持后退恢复与旧路由无损重定向；
@@ -61,7 +62,7 @@ export function WorkspaceHub({
 }: WorkspaceHubProps) {
   const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
-  const storageKey = `alphapulse.hubtab:${location.pathname}:${paramKey}`;
+  const storageKey = `alphapulse.v1.hubtab:${location.pathname}:${paramKey}`;
   const rawTab = searchParams.get(paramKey) || "";
   const validIds = useMemo(() => new Set(tabs.map((t) => t.id)), [tabs]);
 
@@ -77,6 +78,11 @@ export function WorkspaceHub({
 
   const activeId = validIds.has(rawTab) ? rawTab : savedTab || defaultTab;
   const activeTab = tabs.find((t) => t.id === activeId) || tabs[0];
+  useEffect(() => {
+    useCopilotContext.setState({ activeView: activeTab.id });
+    return () => useCopilotContext.setState({ activeView: "" });
+  }, [activeTab.id]);
+
   const tabbarRef = useRef<HTMLDivElement | null>(null);
   const [tabbarHeight, setTabbarHeight] = useState(41);
 

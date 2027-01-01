@@ -1,6 +1,6 @@
 # AlphaPulse 桌面客户端指南
 
-> [返回项目首页](../README.md) · [下载 v2.2.1 安装包 (Releases)](https://github.com/lee-lipeng/AlphaPulse/releases) · [生产部署指南](../docs/DEPLOYMENT.md)
+> [返回项目首页](../README.md) · [下载 v1.0.0 安装包 (Releases)](https://github.com/lee-lipeng/AlphaPulse/releases) · [生产部署指南](../docs/DEPLOYMENT.md)
 
 AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端，默认搭载 **Fey Atelier 暗夜画廊**界面（无边框自定义标题栏、`#08080c` 零闪烁首屏底色、6 套深浅金融主题）、**系统托盘盘中常驻守护**与**本地后端静默拉起/优雅回收**。
 
@@ -26,9 +26,9 @@ AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端�
    - 点击主窗口关闭按钮（`×`）默认**隐藏至系统托盘**继续执行盘中定时竞价微结构采集、10 秒高频微观与 60 秒综合风控预警、全球宏观黑天鹅巡检、盘后龙虎榜与双环自进化任务及社交推送。
    - 左键单击托盘图标唤起主窗口；右键菜单支持快速直达「显示主窗口」「盘中实战」「市场总览」「集合竞价」「复盘进化」「检查程序更新」「重启本地后端服务」与「彻底退出 AlphaPulse」。
 3. **打包态零配置通信**：
-   - 内置前端页面自动识别 Tauri WebView 宿主环境，直连本地 `http://127.0.0.1:18000` 与 `ws://127.0.0.1:18000/ws/market`。
+   - 内置前端页面自动识别 Tauri WebView 宿主环境，直连本地 `http://127.0.0.1:18000` 与 `ws://127.0.0.1:18000/ws/v1/market`。
 4. **可控程序自动更新（GitHub Releases）**：
-   - 在桌面端「系统与集成中心 → 终端外观、AI 与数据湖 → 桌面端程序自动更新」中可自主选择是否开启自动更新（默认关闭，尊重本地优先隐私；配置持久化至 `%USERPROFILE%\.alphapulse\desktop-update.json`）。
+   - 在桌面端「系统与集成中心 → 终端外观、AI 与数据湖 → 桌面端程序自动更新」中可自主选择是否开启自动更新（默认关闭，尊重本地优先隐私；配置持久化至 `%USERPROFILE%\.alphapulse-v1\desktop-update.json`）。
    - 更新源固定对接官方 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases)，开启自动更新后将自动检测最新版本并在后台静默下载与对照 `SHA256SUMS.txt` 校验完整性；就绪后在右上角提示用户安装，点击后经二次确认即自动完成 DuckDB `CHECKPOINT` 刷盘并安全覆盖升级重启，绝不打断盘中盯盘。
 
 ---
@@ -42,7 +42,7 @@ AlphaPulse 提供基于 **Tauri 2.x (Rust)** 的轻量级原生桌面客户端�
    - 前往 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases) 下载（或本机运行 `.\scripts\build-desktop.ps1` 构建）：
      - `AlphaPulse_<version>_x64-setup.exe`（**推荐**：NSIS 简体中文向导，当前用户免管理员权限安装）
      - `AlphaPulse_<version>_x64_zh-CN.msi`（WiX 简体中文 MSI 安装包）
-   - 安装完成后直接双击桌面图标启动即可，个人数据湖、数据库与自定义插件自动保存在 `%USERPROFILE%\.alphapulse\`。
+   - 安装完成后直接双击桌面图标启动即可，个人数据湖、数据库与自定义插件自动保存在 `%USERPROFILE%\.alphapulse-v1\`。
 
 ---
 
@@ -89,11 +89,11 @@ npm run check  # 仅执行 Rust 侧 cargo check 静态检查
 | 1 | 环境变量 `ALPHAPULSE_BACKEND_BIN` | 显式指定自定义外部后端路径（覆盖内置后端） |
 | 2 | 安装目录同级预解压运行时 `runtime\python.exe`（NSIS/MSI 安装期自动部署）及归档兜底 `resources/backend-runtime.tar.gz` | **全量一体安装包默认模式**：安装即就绪、首次启动零解压、免 Python/uv 开箱即用 |
 | 3 | 当前程序同级/祖先目录中的 `backend/.venv/Scripts/alphapulse.exe` | 源码工作区开发调试（`npm run dev`） |
-| 4 | 指针文件 `%USERPROFILE%\.alphapulse\backend_bin`、`%USERPROFILE%\.local\bin\alphapulse.exe` 及系统 `PATH` | 未内嵌运行时的开发/自定义后端兜底 |
+| 4 | 指针文件 `%USERPROFILE%\.alphapulse-v1\backend_bin`、`%USERPROFILE%\.local\bin\alphapulse.exe` 及系统 `PATH` | 仅调试构建自动查找。正式包缺少匹配的清单或内置运行时会提示重新安装 |
 
 > [!TIP]
 > - **复用外部后端**：若本机已有独立运行的后端监听 `127.0.0.1:18000`（如 Docker 或命令行启动），桌面端会自动复用并在退出时避免误关外部进程。
-> - **排障日志位置**：受管后端的标准输出与错误日志统一记录在 `%USERPROFILE%\.alphapulse\logs\backend.log`，遇到端口占用或启动失败时优先查阅此文件。
+> - **排障日志位置**：受管后端的标准输出与错误日志统一记录在 `%USERPROFILE%\.alphapulse-v1\logs\backend.log`，遇到端口占用或启动失败时优先查阅此文件。
 
 ---
 
@@ -119,6 +119,6 @@ npm run check  # 仅执行 Rust 侧 cargo check 静态检查
    ```bash
    bash ./scripts/build-desktop.sh
    ```
-   产物默认输出至 `desktop/src-tauri/target/release/bundle/`（macOS 为 `dmg/`、`macos/`；Linux 为 `appimage/`、`deb/`），运行期日志位于 `~/.alphapulse/logs/backend.log`。
+   产物默认输出至 `desktop/src-tauri/target/release/bundle/`（macOS 为 `dmg/`、`macos/`；Linux 为 `appimage/`、`deb/`），运行期日志位于 `~/.alphapulse-v1/logs/backend.log`。
 
 </details>

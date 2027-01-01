@@ -5,7 +5,7 @@
 2. 采用双权威真实数据源分层校准 `sentiment_daily`：
    - **一级权威源 (`official_eod`)**：近 ~18 个已收盘交易日，并发直连东财 `push2ex` 官方历史四池
      （涨停池/炸板池/跌停池/昨涨停池），获取交易所真实连板高度、涨跌停家数、炸板率、昨涨停溢价与晋级率，
-     同时同步补齐 SQLite `limit_up_daily_records` 残缺日；
+     同时同步补齐业务库 `limit_up_daily_records` 残缺日；
    - **二级权威源 (`lake_ohlcv`)**：本地 DuckDB `daily_bars` 覆盖 ≥3500 只全市场 A 股的历史交易日，
      按 A 股最小变动价位四舍五入规则（`calc_limit_prices`）逐股逐日精算真实涨停/炸板/跌停、跨日真实连板数
      （自动在停牌断档日清零）、昨涨停次日溢价、连板晋级率、全市场红盘率与日内 ≥10% 大面家数；
@@ -22,11 +22,11 @@ from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
-from sqlalchemy import delete, func, select
+from sqlalchemy import select
 
 from app.core.calendar import trading_calendar
 from app.core.symbol import calc_limit_prices
-from app.storage.models import DailyReviewSnapshot, LimitUpDailyRecord, Security
+from app.storage.models import DailyReviewSnapshot, Security
 
 if TYPE_CHECKING:
     from app.container import AppContainer
@@ -149,15 +149,6 @@ def _is_st_name(name: str) -> bool:
     return "ST" in up or "退" in up
 
 
-def _is_a_share_symbol(sym: str) -> bool:
-    code = sym.split(".")[0]
-    if not code or len(code) != 6 or not code.isdigit():
-        return False
-    if code.startswith(("51", "56", "58", "15", "16", "50", "52")):
-        return False
-    return code.startswith(("00", "30", "60", "68", "8", "9", "4"))
-
-
 def _reconstruct_from_lake_ohlcv(
     container: AppContainer,
     *,
@@ -178,7 +169,7 @@ def _reconstruct_from_lake_ohlcv(
         valid_date_rows = conn.execute(
             """
             SELECT trade_date, COUNT(DISTINCT symbol) AS cnt
-            FROM daily_bars
+            FROM equity_daily_bars
             WHERE trade_date >= ? AND trade_date <= ?
             GROUP BY trade_date
             HAVING COUNT(DISTINCT symbol) >= ?
@@ -195,7 +186,7 @@ def _reconstruct_from_lake_ohlcv(
         bar_rows = conn.execute(
             """
             SELECT symbol, trade_date, high, close, amount
-            FROM daily_bars
+            FROM equity_daily_bars
             WHERE trade_date >= ? AND trade_date <= ?
             ORDER BY symbol ASC, trade_date ASC
             """,
@@ -236,7 +227,7 @@ def _reconstruct_from_lake_ohlcv(
         if sym != cur_sym:
             cur_sym = sym
             cur_name = sec_names.get(sym, "")
-            skip_sym = (not _is_a_share_symbol(sym)) or _is_st_name(cur_name)
+            skip_sym = _is_st_name(cur_name)
             prev_dt_idx = -999
             prev_close = 0.0
             streak = 0
@@ -353,100 +344,23 @@ def _reconstruct_from_lake_ohlcv(
     return out
 
 
-async def _upsert_sqlite_limit_records_if_richer(
-    container: AppContainer,
-    td_str: str,
-    limit_up: list[dict[str, Any]],
-    broken: list[dict[str, Any]],
-    limit_down: list[dict[str, Any]],
-) -> None:
-    """若官方历史四池比 SQLite 现有记录更完整（例如修复盘中残缺快照），幂等回写 `limit_up_daily_records`。"""
-    if not limit_up and not broken and not limit_down:
-        return
-    async with container.db.session() as sess:
-        existing_lu = int(
-            (
-                await sess.scalar(
-                    select(func.count())
-                    .select_from(LimitUpDailyRecord)
-                    .where(
-                        LimitUpDailyRecord.trade_date == td_str,
-                        LimitUpDailyRecord.pool_type == "limit_up",
-                    )
-                )
-            )
-            or 0
-        )
-        if existing_lu >= len(limit_up) and existing_lu > 0:
-            return
+def is_verified_sentiment_row(row: dict[str, Any]) -> bool:
+    """收盘统计和周期识别共用同一套来源、空池校验。"""
+    return row.get("source") in {"official_eod", "lake_ohlcv", "live_eod"} and not is_corrupt_sentiment_row(row)
 
-        await sess.execute(
-            delete(LimitUpDailyRecord).where(LimitUpDailyRecord.trade_date == td_str)
-        )
-        seen: set[tuple[str, str]] = set()
-        for r in limit_up:
-            k = (r["symbol"], "limit_up")
-            if k in seen:
-                continue
-            seen.add(k)
-            sess.add(
-                LimitUpDailyRecord(
-                    trade_date=td_str,
-                    symbol=r["symbol"],
-                    name=r["name"],
-                    theme=r.get("theme") or "",
-                    pool_type="limit_up",
-                    continuous_boards=int(r.get("continuous_boards") or 1),
-                    first_seal_time=str(r.get("first_seal_time") or ""),
-                    seal_amount=float(r.get("seal_amount") or 0.0),
-                    price=float(r.get("price") or 0.0),
-                    pct_chg=float(r.get("pct_chg") or 0.0),
-                    amount=float(r.get("amount") or 0.0),
-                    turnover_rate=float(r.get("turnover_rate") or 0.0),
-                )
-            )
-        for r in broken:
-            k = (r["symbol"], "broken")
-            if k in seen:
-                continue
-            seen.add(k)
-            sess.add(
-                LimitUpDailyRecord(
-                    trade_date=td_str,
-                    symbol=r["symbol"],
-                    name=r["name"],
-                    theme=r.get("theme") or "",
-                    pool_type="broken",
-                    continuous_boards=0,
-                    first_seal_time=str(r.get("first_seal_time") or ""),
-                    seal_amount=0.0,
-                    price=float(r.get("price") or 0.0),
-                    pct_chg=float(r.get("pct_chg") or 0.0),
-                    amount=float(r.get("amount") or 0.0),
-                    turnover_rate=float(r.get("turnover_rate") or 0.0),
-                )
-            )
-        for r in limit_down:
-            k = (r["symbol"], "limit_down")
-            if k in seen:
-                continue
-            seen.add(k)
-            sess.add(
-                LimitUpDailyRecord(
-                    trade_date=td_str,
-                    symbol=r["symbol"],
-                    name=r["name"],
-                    theme=r.get("theme") or "",
-                    pool_type="limit_down",
-                    continuous_boards=0,
-                    first_seal_time=str(r.get("first_seal_time") or ""),
-                    seal_amount=0.0,
-                    price=float(r.get("price") or 0.0),
-                    pct_chg=float(r.get("pct_chg") or 0.0),
-                    amount=float(r.get("amount") or 0.0),
-                    turnover_rate=float(r.get("turnover_rate") or 0.0),
-                )
-            )
+
+def _verified_summary(
+    rows: list[dict[str, Any]], target_dates: list[date],
+) -> tuple[int, str]:
+    """只统计本次目标窗口内有终盘证据的日期，剔除盘中、脏行和窗口外记录。"""
+    target = {d.isoformat() for d in target_dates}
+    verified = {
+        str(r["trade_date"])[:10]
+        for r in rows
+        if str(r["trade_date"])[:10] in target
+        and is_verified_sentiment_row(r)
+    }
+    return len(verified), max(verified, default="")
 
 
 async def reconcile_sentiment_history(
@@ -460,6 +374,9 @@ async def reconcile_sentiment_history(
     purged_corrupt = await container.lake.run_async(container.lake.purge_corrupt_sentiment_rows)
 
     # 2. 从 DuckDB 指数日线获取真实交易日历、上证涨跌幅及沪深北三市总成交额
+    today_cn = trading_calendar.today_cn()
+    is_post_close_today = trading_calendar.is_post_close_of_day()
+
     def _load_index_and_existing() -> tuple[
         list[date], dict[date, float], dict[date, float], dict[date, dict[str, Any]]
     ]:
@@ -478,7 +395,12 @@ async def reconcile_sentiment_history(
             all_dates.append(td)
             sh_pct_map[td] = float(r.get("pct_chg") or 0.0)
 
-        target_dates = all_dates[-lookback_days:]
+        target_dates = [
+            d for d in sorted(set(all_dates))
+            if d < today_cn or (d == today_cn and is_post_close_today)
+        ][-lookback_days:]
+        if not target_dates:
+            return [], {}, {}, {}
         amt_map: dict[date, float] = {}
         with container.lake.read_cursor() as conn:
             cur = conn.execute(
@@ -510,7 +432,8 @@ async def reconcile_sentiment_history(
             "purged_corrupt": purged_corrupt,
             "reconciled_official": 0,
             "reconciled_lake": 0,
-            "total_verified": len(existing_map),
+            "total_verified": 0,
+            "latest_date": "",
         }
 
     # 读取证券名称映射（用于剔除 ST/退市）与历史复盘快照里保留的真实 up_ratio
@@ -549,11 +472,7 @@ async def reconcile_sentiment_history(
     )
 
     # 4. 一级权威源：近 18 个已收盘交易日，并发从东财 push2ex 官方四池核验（仅补缺/修复 legacy 或非终盘行）
-    today_cn = trading_calendar.today_cn()
-    is_post_close_today = trading_calendar.is_post_close_of_day()
-    closed_recent_dates = [
-        d for d in target_dates[-18:] if (d < today_cn or (d == today_cn and is_post_close_today))
-    ]
+    closed_recent_dates = target_dates[-18:]
     need_official_dates: list[date] = []
     for d in closed_recent_dates:
         ex = existing_map.get(d)
@@ -665,13 +584,11 @@ async def reconcile_sentiment_history(
                 "index_pct_chg": round(sh_pct_map.get(td, 0.0), 2),
                 "source": "official_eod",
             }
-            # 顺便把完整官方四池同步固化到 SQLite，修复当日残缺天梯记录
-            try:
-                await _upsert_sqlite_limit_records_if_richer(
-                    container, td.isoformat(), lu, zb, dt_list
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.debug(f"回补 SQLite limit_up_daily_records 跳过 {td}: {exc}")
+            # 全量校验通过的官方历史池优先，即使涨停数量相同也要修复成分或名称错位。
+            # 与当日归档共用同一套字段映射，保留封板时间、炸板次数及流通市值。
+            await container.short_term_engine.persist_limit_records_for_date(
+                td.isoformat(), lu, zb, dt_list
+            )
 
     # 5. 合并两级真实校准结果（official_eod 优先，其次 lake_ohlcv）
     to_upsert: list[dict[str, Any]] = []
@@ -684,6 +601,9 @@ async def reconcile_sentiment_history(
             continue
         if td in lake_reconstructed:
             ex = existing_map.get(td)
+            # 强制重取失败时保留原有的完整官方结果。
+            if ex and ex.get("source") == "official_eod" and not is_corrupt_sentiment_row(ex):
+                continue
             if (
                 force
                 or ex is None
@@ -706,12 +626,13 @@ async def reconcile_sentiment_history(
     final_rows = await container.lake.run_async(
         lambda: container.lake.get_sentiment_history(limit=max(lookback_days + 10, 65))
     )
+    verified, latest = _verified_summary(final_rows, target_dates)
     return {
         "purged_corrupt": purged_corrupt,
         "reconciled_official": reconciled_official,
         "reconciled_lake": reconciled_lake,
-        "total_verified": len(final_rows),
-        "latest_date": str(final_rows[-1]["trade_date"])[:10] if final_rows else "",
+        "total_verified": verified,
+        "latest_date": latest,
     }
 
 

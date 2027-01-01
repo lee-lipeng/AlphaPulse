@@ -45,6 +45,9 @@ export interface LhbSeatProfile {
   symbol: string;
   name: string;
   trade_date: string;
+  source: string;
+  source_name: string;
+  is_3day_list: boolean;
   reason?: string;
   profile_tag: string;
   profile_level: "bullish" | "neutral" | "warn" | "danger";

@@ -36,6 +36,7 @@ from app.engines.universe import (
     MarketUniverseEngine,
     is_noise_concept,
 )
+from app.operations.scope import observing
 from app.providers.base import QuoteSnapshot
 from app.providers.router import DataRouter
 from app.storage.cache import MemoryTTLCache
@@ -423,7 +424,8 @@ class SectorLinkageEngine(
                 "linkage:hot_rank_live", enriched, ttl_seconds=180.0, stale_ttl_seconds=3600.0
             )
             try:
-                await self._lake.run_async(self._lake.upsert_hot_rank_daily, enriched)
+                if not observing.get():
+                    await self._lake.run_async(self._lake.upsert_hot_rank_daily, enriched)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"持久化 hot_rank_daily 跳过: {exc}")
             return enriched
@@ -454,8 +456,8 @@ class SectorLinkageEngine(
                 return {"captured": False, "reason": "throttled"}
 
             td_str = trading_calendar.effective_data_trading_day(dt_now).isoformat()
-            # 盘后手动采样统一记为 15:00 收盘帧，不污染盘中分钟坐标
-            hhmm = dt_now.strftime("%H:%M") if is_live else "15:00"
+            # 手动采样也使用有效行情时刻，午休帧不能提前占用 15:00 的收盘位置。
+            hhmm = trading_calendar.effective_quote_datetime(dt_now).strftime("%H:%M")
 
             quote_map = await self._ensure_quote_map()
             if not quote_map:
@@ -619,11 +621,12 @@ class SectorLinkageEngine(
                 "total_amount_yi": round(total_market_amt / 1e8, 1),
             }
 
-            try:
-                await self._lake.run_async(self._lake.upsert_intraday_sector_timeline, sector_rows)
-                await self._lake.run_async(self._lake.upsert_intraday_sentiment_timeline, [sent_row])
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"写入盘中板块/情绪分时轨迹失败: {exc}")
+            # 数据湖写入失败必须回传作业层，不能标记已成功采样或占用限流窗口。
+            await self._lake.run_async(self._lake.upsert_intraday_sector_timeline, sector_rows)
+            await self._lake.run_async(self._lake.upsert_intraday_sentiment_timeline, [sent_row])
+            recorded = 0
+            if is_live and self._intraday is not None:
+                recorded = await self._intraday.capture_live_signals(dt_now)
 
             self._last_capture_ts = now_ts
             await self._cache.delete(f"linkage:radar:{td_str}")
@@ -637,6 +640,7 @@ class SectorLinkageEngine(
                 "trade_date": td_str,
                 "tick_time": hhmm,
                 "sectors_written": len(sector_rows),
+                "signals_recorded": recorded,
             }
 
 

@@ -17,10 +17,12 @@ from typing import Any, ClassVar
 
 import httpx
 from loguru import logger
+from pydantic import BaseModel, Field
 
 from app.core.calendar import CN_TZ
 from app.core.http import shared_http_pool
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
+from app.operations import Input
 from app.tools.base import BaseDataTool
 
 # 全天候核心 ETF 标尺池：(标准代码, 简称, 资产类别, 是否跨境需监控溢价)
@@ -305,6 +307,78 @@ async def _fetch_public_fund_nav(code6: str) -> tuple[float | None, str]:
     return None, ""
 
 
+class Request(Input):
+    lookback_days: int = Field(25, ge=10, le=60, description="动量回归窗口交易日数")
+    top_n: int = Field(3, ge=1, le=6, description="轮动候选数量")
+
+
+class Momentum(BaseModel):
+    symbol: str
+    name: str
+    momentum_score: float | None
+    macro_badge: str
+
+
+class Pick(Momentum):
+    asset_class: str
+    r2: float | None
+    timing_state: str
+    macro_fit: str
+
+
+class Premium(BaseModel):
+    symbol: str
+    name: str
+    price: float | None
+    ref_nav: float | None
+    premium_pct: float | None
+    premium_tag: str
+
+
+class RotationItem(Pick, Premium):
+    available: bool
+    is_cross_border: bool
+    pct_chg: float | None
+    nav_time: str
+    macro_reason: str
+    last_close: float | None = None
+    ma20: float | None = None
+    above_ma20: bool | None
+    annualized_return_pct: float | None
+    ret_5d_pct: float | None
+    ret_20d_pct: float | None
+    ret_60d_pct: float | None
+    vol_20d_pct: float | None
+    rsrs_slope: float | None
+
+
+class MacroOverlay(BaseModel):
+    available: bool
+    as_of: str | None = None
+    quadrant_code: str | None = None
+    quadrant_label: str | None = None
+    liquidity_signal: str | None = None
+    dollar_smile_zone: str | None = None
+    dollar_smile_label: str | None = None
+    open_rai_score: float | None = None
+    real_10y_tips: float | None = None
+    favored_assets: list[str] = Field(default_factory=list)
+    black_swan_count: int | None = None
+    resonance_picks: list[Momentum] = Field(default_factory=list)
+
+
+class Result(BaseModel):
+    as_of: str
+    lookback_days: int
+    top_n: int
+    regime: str
+    allocation_hint: str
+    macro_overlay: MacroOverlay
+    top_picks: list[Pick]
+    cross_border_alerts: list[Premium]
+    items: list[RotationItem]
+
+
 class EtfMomentumRotationTool(BaseDataTool):
     """全天候多资产 ETF 动量轮动与跨境溢价风险监控工具插件。"""
 
@@ -317,23 +391,11 @@ class EtfMomentumRotationTool(BaseDataTool):
         "计算 17 只全天候核心 ETF（宽基/红利/行业/黄金/国债/跨境）的对数斜率×R²动量评分、"
         "MA20 与 RSRS 择时状态以及跨境 ETF 实时溢价风险，输出当前轮动配置建议。"
     )
-    input_schema: ClassVar[dict[str, Any]] = {
-        "type": "object",
-        "properties": {
-            "lookback_days": {
-                "type": "integer",
-                "description": "动量回归窗口交易日数（默认 25，范围 10~60）",
-                "default": 25,
-            },
-            "top_n": {
-                "type": "integer",
-                "description": "推荐轮动持仓数量（默认 3，范围 1~6）",
-                "default": 3,
-            },
-        },
-        "required": [],
-    }
+    input_model = Request
+    result_model = Result
     timeout_sec: ClassVar[float] = 20.0
+
+    grants = ('bars', 'quotes')
 
     async def execute(self, container: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         lookback = max(10, min(60, int(arguments.get("lookback_days") or 25)))
@@ -356,7 +418,7 @@ class EtfMomentumRotationTool(BaseDataTool):
                 if hasattr(lake, "run_async"):
                     bars_map = await lake.run_async(lake.get_daily_bars_batch, symbols, 80)
                 else:
-                    bars_map = lake.get_daily_bars_batch(symbols, limit_per_symbol=80)
+                    bars_map = await asyncio.to_thread(lake.get_daily_bars_batch, symbols, limit_per_symbol=80)
             except Exception:  # noqa: BLE001
                 bars_map = {}
 

@@ -8,14 +8,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import delete, select
+from loguru import logger
+from sqlalchemy import delete, select, update
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.calendar import CN_TZ
+from app.operations.scope import observing
 from app.storage.models import DynamicWatchlistGroup, WatchlistItem
 
 if TYPE_CHECKING:
@@ -29,15 +33,31 @@ _SCOPE_LABELS: dict[str, str] = {
 }
 
 
-def _now_cn_str() -> str:
-    return datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+# 同一库、分组和配置下的手动/定时刷新共用一次计算。跨进程写回仍由数据库条件保护。
+_scans: dict[tuple[int, str, datetime], asyncio.Task] = {}
+
+
+def _changed_at(row: DynamicWatchlistGroup) -> datetime:
+    """同一时钟刻度内连续修改也要使前一版本的扫描失效。"""
+    previous = row.updated_at.replace(tzinfo=UTC)
+    return max(datetime.now(UTC), previous + timedelta(microseconds=1))
+
+
+def clear_group_matches(row: DynamicWatchlistGroup) -> None:
+    """条件变更必须清除旧命中，即使读配置时为空，在途扫描也可能已写入。"""
+    row.last_matches_json = "[]"
+    row.last_matched_count = row.last_scanned_count = 0
+    row.last_refreshed_at = ""
+    for key in ("last_matches_json", "last_matched_count", "last_scanned_count", "last_refreshed_at"):
+        flag_modified(row, key)
+    row.updated_at = _changed_at(row)
 
 
 def _parse_cn_time(raw: str | None) -> datetime | None:
     if not raw or not raw.strip():
         return None
     try:
-        dt = datetime.strptime(raw.strip()[:19], "%Y-%m-%d %H:%M:%S")
+        dt = datetime.fromisoformat(raw.strip())
         return dt.replace(tzinfo=CN_TZ)
     except ValueError:
         return None
@@ -79,7 +99,7 @@ def _serialize_group(
         "refresh_interval_sec": int(row.refresh_interval_sec or 60),
         "last_matched_count": int(row.last_matched_count or 0),
         "last_scanned_count": int(row.last_scanned_count or 0),
-        "last_refreshed_at": str(row.last_refreshed_at or ""),
+        "last_refreshed_at": str(row.last_refreshed_at or "")[:19],
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
@@ -93,6 +113,24 @@ async def _load_strategy_map(container: AppContainer) -> dict[str, dict[str, Any
         if sid:
             out[sid] = s
     return out
+
+
+class AmbiguousStrategy(ValueError):
+    """多个策略使用同一名称，调用方须提供准确 ID。"""
+
+
+async def resolve_dynamic_strategy(container: AppContainer, lookup: str) -> dict[str, Any]:
+    """在预览阶段统一解析订阅目标，优先精确 ID，只有在名称唯一时才允许简写。"""
+    key = lookup.strip()
+    strategies = await _load_strategy_map(container)
+    if key in strategies:
+        return strategies[key]
+    matches = [s for s in strategies.values() if key and str(s.get("name") or "").strip() == key]
+    if not matches:
+        raise ValueError("未找到可用策略，请检查策略 ID 或先保存到自定义策略库")
+    if len(matches) != 1:
+        raise AmbiguousStrategy("存在同名选股策略，请按策略 ID 指定订阅目标")
+    return matches[0]
 
 
 async def list_dynamic_groups(container: AppContainer) -> dict[str, Any]:
@@ -121,21 +159,10 @@ async def create_or_update_dynamic_group(
     run_immediately: bool = True,
 ) -> dict[str, Any]:
     """订阅（或更新）指定选股策略为自选观察动态分组，并可选立即执行一次实时扫描。"""
-    lookup = str(strategy_id or "").strip()
-    if not lookup:
-        raise ValueError("请指定要订阅的选股策略 strategy_id")
-
-    strat_map = await _load_strategy_map(container)
-    strat = strat_map.get(lookup)
+    resolved_sid = strategy_id.strip()
+    strat = (await _load_strategy_map(container)).get(resolved_sid)
     if strat is None:
-        strat = next(
-            (s for s in strat_map.values() if str(s.get("name") or "").strip() == lookup),
-            None,
-        )
-    if strat is None:
-        raise ValueError(f"未找到可用策略: {lookup}（若是临时自然语言策略，请先保存到自定义策略库）")
-
-    resolved_sid = str(strat["strategy_id"])
+        raise ValueError("订阅策略已失效，请重新选择")
     resolved_strat_name = str(strat.get("name") or resolved_sid)
     resolved_source = str(strat.get("source") or "builtin")
     clean_name = (name or "").strip()[:64] or resolved_strat_name[:64]
@@ -167,6 +194,10 @@ async def create_or_update_dynamic_group(
             sess.add(row)
         else:
             gid = row.group_id
+            if (row.universe_scope, row.exclude_st, row.exclude_bse) != (scope, exclude_st, exclude_bse):
+                clear_group_matches(row)
+            else:
+                row.updated_at = _changed_at(row)
             row.name = clean_name
             row.strategy_name = resolved_strat_name
             row.strategy_source = resolved_source
@@ -175,7 +206,6 @@ async def create_or_update_dynamic_group(
             row.exclude_bse = bool(exclude_bse)
             row.max_items = cap
             row.refresh_interval_sec = interval
-            row.updated_at = now
 
     if run_immediately:
         return await get_dynamic_group_items(container, gid, force_refresh=True)
@@ -199,6 +229,7 @@ async def update_dynamic_group(
     exclude_bse: bool | None = None,
     max_items: int | None = None,
     refresh_interval_sec: int | None = None,
+    defer_scan: bool = False,
 ) -> dict[str, Any]:
     """修改动态策略自选分组名称、扫描范围或过滤条件（范围/过滤变动时自动触发重算）。"""
     gid = str(group_id or "").strip()
@@ -223,8 +254,20 @@ async def update_dynamic_group(
             row.max_items = max(5, min(int(max_items), 100))
         if refresh_interval_sec is not None:
             row.refresh_interval_sec = max(15, min(int(refresh_interval_sec), 600))
-        row.updated_at = datetime.now(UTC)
+        if needs_rescan:
+            clear_group_matches(row)
+        else:
+            row.updated_at = _changed_at(row)
 
+    if defer_scan:
+        strategy = (await _load_strategy_map(container)).get(row.strategy_id)
+        return {
+            "group": _serialize_group(row, strategy),
+            "quote_source": "cached",
+            "refreshed": False,
+            "strategy_exists": strategy is not None,
+            "items": [],
+        }
     return await get_dynamic_group_items(container, gid, force_refresh=needs_rescan)
 
 
@@ -236,6 +279,82 @@ async def delete_dynamic_group(container: AppContainer, group_id: str) -> bool:
             delete(DynamicWatchlistGroup).where(DynamicWatchlistGroup.group_id == gid)
         )
         return (res.rowcount or 0) > 0
+
+
+def _due(row: DynamicWatchlistGroup, now: datetime) -> bool:
+    last = _parse_cn_time(row.last_refreshed_at)
+    return last is None or (now - last).total_seconds() >= max(15, row.refresh_interval_sec or 60)
+
+
+async def _scan(container: AppContainer, row: DynamicWatchlistGroup, strategy: dict[str, Any]):
+    # 记录开始采样时间，避免较早的慢请求覆盖晚发先至的新快照。对外仍显示到秒。
+    started = datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S.%f")
+    result = await container.screener_engine.run_screen(
+        strategy_id=row.strategy_id,
+        run_backtest=False,
+        universe_scope=row.universe_scope,
+        exclude_st=bool(row.exclude_st),
+        exclude_bse=bool(row.exclude_bse),
+    )
+    matches = list(result.get("matches") or [])[:100]
+    group = DynamicWatchlistGroup
+    async with container.db.session() as sess:
+        # updated_at 只表示配置版本。筛选条件或绑定 DSL 变化会在同一事务清快照并更新版本。
+        saved = await sess.scalar(
+            update(group)
+            .where(
+                group.group_id == row.group_id,
+                group.updated_at == row.updated_at,
+                group.last_refreshed_at < started,
+            )
+            .values(
+                strategy_name=str(strategy.get("name") or row.strategy_name),
+                strategy_source=str(strategy.get("source") or row.strategy_source),
+                last_matches_json=json.dumps(matches, ensure_ascii=False),
+                last_matched_count=int(result.get("matched_count") or len(matches)),
+                last_scanned_count=int(result.get("scanned_count") or 0),
+                last_refreshed_at=started,
+            )
+            .returning(group)
+        )
+        if saved:
+            return saved, str(result.get("source") or "live"), True
+        current = await sess.get(group, row.group_id)
+        if current is None or current.updated_at != row.updated_at:
+            raise ValueError("动态分组已变更，请核实当前条件后刷新")
+        return current, "cached", False
+
+
+async def _refresh(container: AppContainer, row: DynamicWatchlistGroup, strategy: dict[str, Any]):
+    key = (id(container.db), row.group_id, row.updated_at)
+    if running := _scans.get(key):
+        return await asyncio.shield(running)
+    task = _scans[key] = asyncio.create_task(_scan(container, row, strategy))
+    try:
+        return await task
+    finally:
+        _scans.pop(key, None)
+
+
+async def refresh_due_groups(container: AppContainer) -> None:
+    """按订阅间隔逐组重算。调度不加载展示用盘口，单组失败不能阻断其他订阅。"""
+    if observing.get():
+        return
+    async with container.db.read_session() as sess:
+        rows = (await sess.scalars(select(DynamicWatchlistGroup))).all()
+    now = datetime.now(CN_TZ)
+    due = [row for row in rows if _due(row, now)]
+    if not due:
+        return
+    strategies = await _load_strategy_map(container)
+    for row in due:
+        strategy = strategies.get(row.strategy_id)
+        if not strategy:
+            continue
+        try:
+            await _refresh(container, row, strategy)
+        except Exception as exc:
+            logger.warning("动态分组 {} 本轮未刷新 ({})", row.group_id, type(exc).__name__)
 
 
 async def get_dynamic_group_items(
@@ -258,51 +377,15 @@ async def get_dynamic_group_items(
     strat_meta = strat_map.get(row.strategy_id)
     strategy_exists = strat_meta is not None
 
-    cached_matches = _parse_cached_matches(row.last_matches_json)
-    last_dt = _parse_cn_time(row.last_refreshed_at)
-    age_sec = (
-        (datetime.now(CN_TZ) - last_dt).total_seconds()
-        if last_dt is not None
-        else 1e9
-    )
-    stale = age_sec >= max(15, int(row.refresh_interval_sec or 60))
-    should_rescan = strategy_exists and (force_refresh or last_dt is None or stale)
-
     refreshed = False
     quote_source = "cached"
-    matches_raw = cached_matches
+    if not observing.get() and (force_refresh or _due(row, datetime.now(CN_TZ))):
+        if strat_meta:
+            row, quote_source, refreshed = await _refresh(container, row, strat_meta)
+        elif force_refresh:
+            raise ValueError("绑定策略已删除或不可用，请检查策略设置")
 
-    if should_rescan:
-        screen_res = await container.screener_engine.run_screen(
-            strategy_id=row.strategy_id,
-            run_backtest=False,
-            universe_scope=row.universe_scope,
-            exclude_st=bool(row.exclude_st),
-            exclude_bse=bool(row.exclude_bse),
-        )
-        matches_raw = list(screen_res.get("matches") or [])[:100]
-        scanned_cnt = int(screen_res.get("scanned_count") or 0)
-        matched_cnt = int(screen_res.get("matched_count") or len(matches_raw))
-        quote_source = str(screen_res.get("source") or "live")
-        refreshed_at = _now_cn_str()
-        refreshed = True
-
-        async with container.db.session() as sess:
-            db_row = await sess.get(DynamicWatchlistGroup, gid)
-            if db_row is not None:
-                db_row.strategy_name = str(
-                    (strat_meta or {}).get("name") or db_row.strategy_name
-                )
-                db_row.strategy_source = str(
-                    (strat_meta or {}).get("source") or db_row.strategy_source
-                )
-                db_row.last_matches_json = json.dumps(matches_raw, ensure_ascii=False)
-                db_row.last_matched_count = matched_cnt
-                db_row.last_scanned_count = scanned_cnt
-                db_row.last_refreshed_at = refreshed_at
-                db_row.updated_at = datetime.now(UTC)
-                row = db_row
-
+    matches_raw = _parse_cached_matches(row.last_matches_json)
     cap = max(5, min(int(row.max_items or 30), 100))
     top_matches = matches_raw[:cap]
     syms = [str(m.get("symbol") or "") for m in top_matches if m.get("symbol")]
@@ -364,11 +447,8 @@ async def get_dynamic_group_items(
                 "pct_chg": float(m.get("pct_chg") or 0.0),
                 "amount": amt_yuan,
                 "turnover_rate": m.get("turnover_rate"),
-                "total_mv": (
-                    float(m["total_mv_yi"]) * 1e8
-                    if m.get("total_mv_yi") is not None
-                    else None
-                ),
+                # 与 QuoteSnapshot 保持一致，市值按亿元展示，成交额按元展示。
+                "total_mv": float(m["total_mv_yi"]) if m.get("total_mv_yi") is not None else None,
                 "pe_ttm": m.get("pe_ttm"),
                 "pb": m.get("pb"),
                 "source": quote_source,

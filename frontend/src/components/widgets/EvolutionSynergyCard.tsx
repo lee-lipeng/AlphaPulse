@@ -10,10 +10,10 @@ import { api } from "../../lib/api";
 import { queryKeys } from "../../lib/queryKeys";
 import { Panel } from "../ui/primitives";
 
-export function EvolutionSynergyCard({ domainCount }: { domainCount: number }) {
+export function EvolutionSynergyCard({ domainCount, days = 45 }: { domainCount: number; days?: number }) {
   const query = useQuery({
-    queryKey: queryKeys.evolutionSynergy(45),
-    queryFn: ({ signal }) => api.getEvolutionSynergyReport(45, { signal }),
+    queryKey: queryKeys.evolutionSynergy(days),
+    queryFn: ({ signal }) => api.getEvolutionSynergyReport(days, { signal }),
     staleTime: 60_000,
   });
 

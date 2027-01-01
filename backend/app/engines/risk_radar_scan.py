@@ -10,10 +10,9 @@ from sqlalchemy import delete, select
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.symbol import MarketBoard, normalize_mv_yi, normalize_symbol
 from app.providers.base import QuoteSnapshot
-from app.storage.models import PortfolioPosition, Security, SystemSetting
+from app.storage.models import PORTFOLIO_CAPITAL_KEY, PortfolioPosition, Security, SystemSetting
 
 from .risk_radar_common import (
-    _PORTFOLIO_CAPITAL_KEY,
     evaluate_structural_risk_flags,
 )
 
@@ -341,7 +340,7 @@ class RiskRadarEngineScanMixin:
     async def get_total_capital(self) -> float:
         """读取本地模拟账户总本金设置（默认 500,000 元）。"""
         async with self._db.read_session() as sess:
-            row = await sess.get(SystemSetting, _PORTFOLIO_CAPITAL_KEY)
+            row = await sess.get(SystemSetting, PORTFOLIO_CAPITAL_KEY)
             if row and row.value:
                 try:
                     val = float(row.value)
@@ -357,9 +356,9 @@ class RiskRadarEngineScanMixin:
             raise ValueError("模拟账户总本金必须大于 0")
         val = round(float(capital), 2)
         async with self._db.session() as sess:
-            row = await sess.get(SystemSetting, _PORTFOLIO_CAPITAL_KEY)
+            row = await sess.get(SystemSetting, PORTFOLIO_CAPITAL_KEY)
             if row is None:
-                sess.add(SystemSetting(key=_PORTFOLIO_CAPITAL_KEY, value=str(val), updated_at=datetime.now(UTC)))
+                sess.add(SystemSetting(key=PORTFOLIO_CAPITAL_KEY, value=str(val), updated_at=datetime.now(UTC)))
             else:
                 row.value = str(val)
                 row.updated_at = datetime.now(UTC)

@@ -4,7 +4,7 @@ import { api } from "../lib/api";
 import type { SecuritySearchItem } from "../types/market";
 
 const EMPTY_RESULTS: SecuritySearchItem[] = [];
-const SESSION_CACHE_KEY = "alphapulse.sec_search_cache.v1";
+const SESSION_CACHE_KEY = "alphapulse.v1.sec_search_cache.v1";
 
 // 进程内 + sessionStorage 轻量证券索引缓存：高频输入与二次回搜实现 <5ms 零等待命中
 const localCatalog = new Map<string, SecuritySearchItem>();

@@ -96,6 +96,20 @@ SUPPORTED_PROVIDER_PRESETS: list[dict[str, Any]] = [
 ]
 
 
+class ModelOutputError(RuntimeError):
+    """可直接向用户展示的本地模型调用错误。"""
+
+
+def stream_error_message(exc: Exception) -> str:
+    """保留可行动的错误信息，避免把供应商响应、请求参数或凭据透传到前端。"""
+    if isinstance(exc, ModelOutputError):
+        return str(exc)
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "等待模型响应超时，请稍后重试"
+    logger.warning("AI 流式生成失败，异常类型 {}", type(exc).__name__)
+    return "生成中断，请检查模型配置或稍后重试"
+
+
 class LLMGatewayService:
     """AlphaPulse AI 模型网关统一门面。"""
 
@@ -105,6 +119,16 @@ class LLMGatewayService:
         self._usage_date: str = ""
         self._daily_tokens_used: int = 0
         self._daily_requests: int = 0
+        self._client: Any = None
+        self._load_lock = asyncio.Lock()
+
+    async def _load_client(self) -> Any:
+        """首次加载模型库会读取分词表。在线程中初始化，避免阻塞健康探针和行情推送。"""
+        if self._client is None:
+            async with self._load_lock:
+                if self._client is None:
+                    self._client = await asyncio.to_thread(_get_litellm)
+        return self._client
 
     def _record_usage(self, tokens: int) -> None:
         from app.core.calendar import trading_calendar
@@ -128,7 +152,7 @@ class LLMGatewayService:
             self._daily_requests = 0
         budget = int(self._cfg_mgr.current.daily_token_budget or 0)
         if budget > 0 and self._daily_tokens_used >= budget:
-            raise RuntimeError(
+            raise ModelOutputError(
                 f"当日 AI Token 预算已用尽 ({self._daily_tokens_used:,}/{budget:,})，可在系统配置调高预算或明日自动重置"
             )
 
@@ -255,7 +279,7 @@ class LLMGatewayService:
     ) -> dict[str, Any]:
         """执行一次非流式文本补全（带 429/5xx 瞬态指数退避重试），返回正文与用量统计。"""
         self._check_budget()
-        litellm = _get_litellm()
+        litellm = await self._load_client()
         kwargs = self._resolve_call_kwargs(tier=tier, model_override=model_override)
         if max_tokens is not None and max_tokens > 0:
             kwargs["max_tokens"] = int(max_tokens)
@@ -319,7 +343,7 @@ class LLMGatewayService:
         user_prompt = f"【确定性事实数据包】\n```json\n{context_json}\n```\n\n【分析指令】\n{question}"
 
         self._check_budget()
-        litellm = _get_litellm()
+        litellm = await self._load_client()
         kwargs = self._resolve_call_kwargs(tier=tier)
         logger.info(
             f"发起 AI 个股流式诊股 [mode={self._cfg_mgr.current.gateway_mode}, model={kwargs['model']}]"
@@ -334,13 +358,24 @@ class LLMGatewayService:
             **kwargs,
         )
         char_acc = len(user_prompt) // 3
+        finish_reason = None
+        has_text = False
         async for chunk in stream_resp:
-            delta = chunk.choices[0].delta if chunk.choices else None
-            text = getattr(delta, "content", None) if delta else None
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            finish_reason = getattr(choice, "finish_reason", None) or finish_reason
+            text = getattr(choice.delta, "content", None)
             if text:
+                has_text = has_text or bool(text.strip())
                 char_acc += max(1, len(text) // 2)
                 yield text
         self._record_usage(char_acc)
+        # 只有明确正常结束的正文才允许作为已完成复盘落库，保留此前保存的完整版本。
+        if not has_text:
+            raise ModelOutputError("模型未返回正文，请稍后重试")
+        if finish_reason != "stop":
+            raise ModelOutputError("模型输出未完整结束，请重新生成")
 
     async def stream_chat_round(
         self,
@@ -360,7 +395,7 @@ class LLMGatewayService:
         - `{"type": "round_end", "content": "...", "reasoning": "...", "tool_calls": [...], "finish_reason": "...", "model": "..."}`：本轮结束汇总。
         """
         self._check_budget()
-        litellm = _get_litellm()
+        litellm = await self._load_client()
         kwargs = self._resolve_call_kwargs(tier=tier, model_override=model_override)
         call_kwargs: dict[str, Any] = {
             "messages": messages,

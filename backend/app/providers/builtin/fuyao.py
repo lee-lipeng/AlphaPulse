@@ -61,6 +61,8 @@ class FuyaoProvider(
     )
     priority = 10
     requires_api_key = True
+    api_key_placeholder = "输入 fuyao.aicubes.cn 免费 API Key"
+    api_key_hint = "免费开发者 Key，采用本地 AES-256 加密保存并即时热生效，同时用于 REST 行情与扶摇六域 MCP。"
     capabilities = {
         DataCapability.SPOT_QUOTE,
         DataCapability.DAILY_BAR,

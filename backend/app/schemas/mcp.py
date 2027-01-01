@@ -11,12 +11,13 @@ class GetMcpStatusResponse(ResponsePayload):
     supported_protocol_versions: None | list[str] = None
     rpc_endpoint: str | None = None
     tools_rest_endpoint: None | str = None
-    openai_schema_endpoint: None | str = None
     auth_required: None | bool = None
     data_sources_summary: None | dict[str, Any] = None
     tool_runtime: None | dict[str, Any] = None
     fuyao_mcp: None | dict[str, Any] = None
     tools: list[dict[str, Any]] | None = None
+    extension_tools: list[dict[str, Any]]
+    extension_access: bool
     resources: None | list[dict[str, Any]] = None
     resource_templates: None | list[dict[str, Any]] = None
     prompts: None | list[dict[str, Any]] = None

@@ -70,14 +70,23 @@ async def sse_stream_with_heartbeat(
 ) -> AsyncIterator[str]:
     """为任意 SSE 生成器注入周期 `: ping` 保活帧与客户端断连自动取消保护。"""
     iterator = source.__aiter__()
+    shutdown = getattr(request.state, "managed_shutdown", None) if request is not None else None
+    closing = asyncio.create_task(shutdown.wait()) if shutdown is not None else None
     pending: asyncio.Task[str] | None = None
     try:
         while True:
+            if shutdown is not None and shutdown.is_set():
+                break
             if request is not None and await request.is_disconnected():
                 break
             if pending is None:
                 pending = asyncio.create_task(iterator.__anext__())
-            done, _ = await asyncio.wait({pending}, timeout=max(3.0, float(heartbeat_interval)))
+            done, _ = await asyncio.wait(
+                {pending, closing} if closing is not None else {pending},
+                timeout=max(3.0, float(heartbeat_interval)), return_when=asyncio.FIRST_COMPLETED,
+            )
+            if closing in done:
+                break
             if not done:
                 yield ": ping\n\n"
                 continue
@@ -89,12 +98,11 @@ async def sse_stream_with_heartbeat(
             pending = None
             yield chunk
     finally:
-        if pending is not None and not pending.done():
-            pending.cancel()
-            try:
-                await pending
-            except (asyncio.CancelledError, StopAsyncIteration):
-                pass
+        tasks = [task for task in (closing, pending) if task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         aclose = getattr(iterator, "aclose", None)
         if callable(aclose):
             try:

@@ -15,15 +15,24 @@ from app.core.symbol import MarketBoard, normalize_symbol
 from app.engines.execution_prices import first_unconfirmed_session
 from app.engines.screener import ScreenerEngine
 
+# 七个自然日是本项目的容忍窗口，用于覆盖周末和短期休市。按观测日计龄。
+VIX_MAX_AGE_DAYS = 7
+
 
 def _lookup_panel_valuation(
-    val_dates_map: dict[str, list[str]], val_hist_map, sym: str, td: str
+    val_dates_map: dict[str, list[str]], val_hist_map, sym: str, td: str, *, exact_metrics: bool = False
 ) -> dict[str, Any] | None:
     v_dates = val_dates_map.get(sym)
     if not v_dates:
         return None
     pos = bisect_right(v_dates, td) - 1
-    return val_hist_map[sym][pos][1] if pos >= 0 else None
+    if pos < 0:
+        return None
+    row = val_hist_map[sym][pos][1]
+    # 风险警示状态沿用最后已知值，市盈率、市净率和市值随股价每日变化。
+    if exact_metrics and v_dates[pos] != td:
+        return {"is_st": row.get("is_st")}
+    return row
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,9 +42,28 @@ class _ExitPolicy:
     trail_dd: float
     hold_cap: int
     exit_indicator_rule: str
+    fixed_horizon_only: bool = False
 
 
 class PortfolioBacktestEngineSimulationMixin:
+    @staticmethod
+    def _gate_coverage(ctx: dict[str, Any], timeline: list[str], enabled: bool) -> str | None:
+        """缺失时只应用可用的风控条件，同时报告实际覆盖，避免误以为全期已过滤。"""
+        if not enabled or len(timeline) < 2:
+            return None
+        dates = timeline[:-1]
+        sentiment = ctx.get("sent_regime_map") or {}
+        vix = ctx.get("vix_regime_map") or {}
+        missing_s = sum(td not in sentiment for td in dates)
+        missing_v = sum(td not in vix for td in dates)
+        if not (missing_s or missing_v):
+            return None
+        return (
+            f"在 {len(dates)} 个信号日中，VIX 缺 {missing_v} 日，情绪缺 {missing_s} 日。"
+            f"VIX 观测超过 {VIX_MAX_AGE_DAYS} 个自然日按缺失处理。"
+            "仅使用有数据的条件拦截开仓，缺失项不参与判断。"
+        )
+
     def _simulate_slice(
         self,
         ctx: dict[str, Any],
@@ -46,6 +74,7 @@ class PortfolioBacktestEngineSimulationMixin:
         trailing_trigger_pct: float = 8.0,
         trailing_drawdown_pct: float = 5.0,
         max_hold_days: int = 10,
+        fixed_horizon_only: bool = False,
         use_market_gate: bool = True,
         use_macro_vix_gate: bool = False,
         exit_indicator_rule: str = "none",
@@ -60,7 +89,8 @@ class PortfolioBacktestEngineSimulationMixin:
             trail_trig=max(2.0, float(trailing_trigger_pct)),
             trail_dd=max(1.0, float(trailing_drawdown_pct)),
             hold_cap=max(2, min(int(max_hold_days), 60)),
-            exit_indicator_rule=exit_indicator_rule,
+            exit_indicator_rule="none" if fixed_horizon_only else exit_indicator_rule,
+            fixed_horizon_only=fixed_horizon_only,
         )
         slip = max(0.0, float(slippage_bps)) / 10_000.0
 
@@ -121,17 +151,14 @@ class PortfolioBacktestEngineSimulationMixin:
             entry_sent_regime = sent_regime_map.get(ref_d, "")
             entry_vix_regime = vix_regime_map.get(ref_d, "")
 
-            # Do not turn an unobserved weekday into a holiday. On an unexplained
-            # gap, the next opening order might already have filled on that date
-            # (or the held security might have hit an exit or a corporate action).
+            # 有持仓或待成交订单时，未证实的休市日不能跳过。
             active_entry = pending_buys and open_gate_ok and len(positions) < max_pos
             if prev_td is not None and (positions or active_entry):
                 gap = first_unconfirmed_session(prev_td, td)
                 if gap is not None:
                     sym = next(iter(positions)) if positions else pending_buys[0][0]
                     return unavailable(sym, gap, "日历覆盖不足，无法确认下一交易日")
-            # Validate only positions already held and today's proposed entries.
-            # Never discard a signal because of a *future* dividend or coverage gap.
+            # 只核对已持有和当日拟成交的标的，避免按未来缺口提前剔除信号。
             for sym, pos in positions.items():
                 sd = stock_series[sym]
                 if sd.get("listing_end") and td >= sd["listing_end"]:
@@ -184,11 +211,16 @@ class PortfolioBacktestEngineSimulationMixin:
                     is_st_flag = bool(val_info.get("is_st")) if val_info else False
                     st_name = "ST" if is_st_flag else ""
                     up_lim, _ = ScreenerEngine.historical_limit_prices(prev_c, sym, st_name, td, 1.0)
-                    # Cannot infer the opening queue from the future low of the session.
+                    # 不用当天之后出现的最低价反推开盘是否可成交。
                     if up_lim > 0 and open_px >= up_lim - 1e-8:
                         rejected_open_limit += 1
                         continue
-                    buy_px = min(up_lim, open_px * (1.0 + slip)) if up_lim > 0 else open_px * (1.0 + slip)
+                    # 原始成交价已按交易日计价，不再套用信号序列的复权倍率。
+                    buy_px = open_px * (1.0 + slip)
+                    if up_lim > 0:
+                        buy_px = min(up_lim, buy_px)
+                    if buy_px <= 0:
+                        continue
                     budget = min(cash * 0.98, per_slot_budget)
                     affordable = int(budget / buy_px)
                     if normalize_symbol(sym).board == MarketBoard.STAR:
@@ -205,6 +237,7 @@ class PortfolioBacktestEngineSimulationMixin:
                     positions[sym] = {
                         "shares": qty,
                         "entry_px": (amt + fee) / qty,
+                        "cost_total": amt + fee,
                         "entry_date": td,
                         "hold_days": 0,
                         "peak_px": max(buy_px, bar.high),
@@ -235,7 +268,7 @@ class PortfolioBacktestEngineSimulationMixin:
                 fee = max(costs.min_commission_yuan, amt * costs.commission_rate) + (0.0 if is_etf else amt * costs.stamp_tax_rate)
                 net_proceeds = amt - fee
                 cash += net_proceeds
-                cost_total = pos["entry_px"] * pos["shares"]
+                cost_total = pos["cost_total"]
                 pnl_yuan = round(net_proceeds - cost_total, 2)
                 pnl_pct = round((net_proceeds / max(cost_total, 1e-6) - 1.0) * 100.0, 2)
                 trades.append(
@@ -243,8 +276,8 @@ class PortfolioBacktestEngineSimulationMixin:
                         "symbol": sym,
                         "entry_date": pos["entry_date"],
                         "exit_date": td,
-                        "entry_price": round(pos["entry_px"], 3),
-                        "exit_price": round(exit_px, 3),
+                        "entry_price": round(cost_total / pos["shares"], 3),
+                        "exit_price": round(amt / pos["shares"], 3),
                         "shares": pos["shares"],
                         "hold_days": pos["hold_days"],
                         "pnl_yuan": pnl_yuan,
@@ -344,6 +377,7 @@ class PortfolioBacktestEngineSimulationMixin:
             "strategy_name": ctx["strategy_name"],
             "strategy_source": ctx["strategy_source"],
             "status": "ok",
+            "message": self._gate_coverage(ctx, timeline, use_macro_vix_gate),
             "params": {
                 "days": len(timeline),
                 "universe_tested": len(stock_series),
@@ -366,9 +400,10 @@ class PortfolioBacktestEngineSimulationMixin:
                 "trailing_trigger_pct": exit_policy.trail_trig,
                 "trailing_drawdown_pct": exit_policy.trail_dd,
                 "max_hold_days": exit_policy.hold_cap,
+                "fixed_horizon_only": exit_policy.fixed_horizon_only,
                 "use_market_gate": use_market_gate,
                 "use_macro_vix_gate": use_macro_vix_gate,
-                "exit_indicator_rule": exit_indicator_rule,
+                "exit_indicator_rule": exit_policy.exit_indicator_rule,
                 "initial_capital": cap_init,
             },
             "summary": {
@@ -408,28 +443,41 @@ class PortfolioBacktestEngineSimulationMixin:
             sd = stock_series.get(sym)
             if not sd:
                 continue
+            # 交易所开市但个股停牌时持有期继续计时，到期后等待复牌。
+            pos["hold_days"] += 1
             idx = sd["date_idx"].get(td)
             bar = sd["execution"][td]
             if bar.suspended or idx is None:
                 continue
-            pos["hold_days"] += 1
             hi, lo, cl = bar.high, bar.low, bar.close
             pos["last_px"] = cl
             # 先基于截至昨日的已知峰值检查移动止盈，避免当日 high 先更新再被当日 low 触发的日内顺序前视偏差
             prev_peak = pos["peak_px"]
             pos["peak_px"] = max(prev_peak, hi)
             if pos["hold_days"] <= 1:
+                # 入场日收盘即可确认指标，成交不得早于下一交易日。
+                if policy.exit_indicator_rule != "none":
+                    pos["pending_exit"] = self._check_indicator_exit(sd, idx, policy.exit_indicator_rule)
                 continue
             current_val = lookup_val_as_of(sym, prev_td) if prev_td else None
             is_st = current_val.get("is_st") if current_val is not None else pos.get("is_st")
             st_name = "ST" if is_st else ""
             _, down_lim = ScreenerEngine.historical_limit_prices(bar.reference, sym, st_name, td, 1.0)
+            if policy.fixed_horizon_only:
+                # 固定持有实验只在到期日及之后的可卖收盘成交，停牌和封跌停均顺延。
+                if pos["hold_days"] >= policy.hold_cap and cl > down_lim + 1e-8:
+                    to_close.append((sym, cl, down_lim, f"固定持有 {policy.hold_cap} 日"))
+                continue
             open_px = bar.open
             exit_reason = pos.get("pending_exit")
-            if exit_reason and open_px > down_lim + 1e-8:
-                to_close.append((sym, open_px, down_lim, exit_reason))
-                continue
-            if cl <= down_lim + 1e-8 and hi <= down_lim + 1e-8:
+            if exit_reason:
+                # 退出指令在开盘前已经确定。开盘封板则等收盘再试，两次都受限时保留到下个交易日。
+                if open_px > down_lim + 1e-8:
+                    to_close.append((sym, open_px, down_lim, exit_reason))
+                elif cl > down_lim + 1e-8:
+                    if pos["hold_days"] >= policy.hold_cap:
+                        exit_reason = f"满 {policy.hold_cap} 日周期轮换"
+                    to_close.append((sym, cl, down_lim, exit_reason))
                 continue
 
             entry_px = pos["entry_px"]
@@ -439,29 +487,19 @@ class PortfolioBacktestEngineSimulationMixin:
 
             trail_active = peak_ret >= policy.trail_trig and trail_px > stop_px
             threshold = trail_px if trail_active else stop_px
-            if (
-                not exit_reason
-                and lo <= threshold
-                and threshold > down_lim + 1e-8
-                and open_px > down_lim + 1e-8
-            ):
+            stop_reason = "移动追踪止盈" if trail_active else "硬止损离场"
+            if lo <= threshold and threshold > down_lim + 1e-8 and open_px > down_lim + 1e-8:
                 exit_trigger = max(down_lim, min(open_px, threshold))
-                to_close.append(
-                    (sym, exit_trigger, down_lim, "移动追踪止盈" if trail_active else "硬止损离场")
-                )
-            elif not exit_reason:
-                ind_reason = self._check_indicator_exit(sd, idx, policy.exit_indicator_rule)
-                if lo <= threshold:
-                    pos["pending_exit"] = "移动追踪止盈" if trail_active else "硬止损离场"
-                elif ind_reason:
-                    # Closing indicators cannot be executed at the same closing print.
-                    pos["pending_exit"] = ind_reason
-                elif pos["hold_days"] >= policy.hold_cap:
-                    # Time-based execution is known in advance, unlike an indicator exit.
-                    if cl > down_lim + 1e-8:
-                        to_close.append((sym, cl, down_lim, f"满 {policy.hold_cap} 日周期轮换"))
-                    else:
-                        pos["pending_exit"] = f"满 {policy.hold_cap} 日周期轮换"
+                to_close.append((sym, exit_trigger, down_lim, stop_reason))
+            elif pos["hold_days"] >= policy.hold_cap and cl > down_lim + 1e-8:
+                # 到期日事先可知，不能被当日收盘才确认的指标信号推迟。
+                to_close.append((sym, cl, down_lim, f"满 {policy.hold_cap} 日周期轮换"))
+            elif lo <= threshold:
+                pos["pending_exit"] = stop_reason
+            elif pos["hold_days"] >= policy.hold_cap:
+                pos["pending_exit"] = f"满 {policy.hold_cap} 日周期轮换"
+            else:
+                pos["pending_exit"] = self._check_indicator_exit(sd, idx, policy.exit_indicator_rule)
         return to_close
 
     async def run_backtest(
@@ -476,6 +514,7 @@ class PortfolioBacktestEngineSimulationMixin:
         trailing_trigger_pct: float = 8.0,
         trailing_drawdown_pct: float = 5.0,
         max_hold_days: int = 10,
+        fixed_horizon_only: bool = False,
         use_market_gate: bool = True,
         use_macro_vix_gate: bool = False,
         exit_indicator_rule: str = "none",
@@ -512,6 +551,7 @@ class PortfolioBacktestEngineSimulationMixin:
             trailing_trigger_pct=trailing_trigger_pct,
             trailing_drawdown_pct=trailing_drawdown_pct,
             max_hold_days=max_hold_days,
+            fixed_horizon_only=fixed_horizon_only,
             use_market_gate=use_market_gate,
             use_macro_vix_gate=use_macro_vix_gate,
             exit_indicator_rule=exit_indicator_rule,
@@ -530,6 +570,7 @@ class PortfolioBacktestEngineSimulationMixin:
         trailing_trigger_pct: float = 8.0,
         trailing_drawdown_pct: float = 5.0,
         use_market_gate: bool = True,
+        use_macro_vix_gate: bool = False,
         exit_indicator_rule: str = "none",
         stop_loss_values: list[float] | None = None,
         hold_days_values: list[int] | None = None,
@@ -572,6 +613,7 @@ class PortfolioBacktestEngineSimulationMixin:
                         trailing_drawdown_pct=trailing_drawdown_pct,
                         max_hold_days=hd,
                         use_market_gate=use_market_gate,
+                        use_macro_vix_gate=use_macro_vix_gate,
                         exit_indicator_rule=exit_indicator_rule,
                         initial_capital=initial_capital,
                         slippage_bps=slippage_bps,
@@ -631,6 +673,7 @@ class PortfolioBacktestEngineSimulationMixin:
                 "strategy_id": ctx["strategy_id"],
                 "strategy_name": ctx["strategy_name"],
                 "status": "ok",
+                "message": self._gate_coverage(ctx, ctx["timeline"], use_macro_vix_gate),
                 "stop_loss_values": sl_grid,
                 "hold_days_values": hd_grid,
                 "positive_cell_ratio_pct": pos_ratio,

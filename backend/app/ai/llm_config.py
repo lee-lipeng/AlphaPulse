@@ -1,7 +1,7 @@
 """声明式 LLM 配置与文件热重载管理器（兼容 Magpie 生态插件）。
 
 工作机制（ADR-004）：
-- 统一在 ~/.alphapulse/llm.json 保存模型网关配置；
+- 统一在 ~/.alphapulse-v1/llm-v1.json 保存模型网关配置；
 - 当用户通过 Magpie 菜单栏/WebUI 切换 AlphaPulse 绑定的模型，或通过 AlphaPulse 前端保存配置时，
   本模块自动热重载内存配置，无需重启服务。
 """
@@ -29,7 +29,7 @@ class DirectProviderCredential(BaseModel):
 
 
 class LLMConfig(BaseModel):
-    """`~/.alphapulse/llm.json` 标准结构（同时兼容 magpie-plugin-alphapulse 写入字段）。"""
+    """`~/.alphapulse-v1/llm-v1.json` 标准结构（同时兼容 magpie-plugin-alphapulse 写入字段）。"""
 
     gateway_mode: Literal["magpie", "litellm_direct"] = "litellm_direct"
     # Magpie 网关模式下的本地 OpenAI 兼容基址与令牌（由 magpie-plugin-alphapulse 自动写入）
@@ -49,7 +49,7 @@ class LLMConfig(BaseModel):
 
 
 class LLMConfigManager:
-    """负责 `~/.alphapulse/llm.json` 的加密持久化与异步热重载。"""
+    """负责 `~/.alphapulse-v1/llm-v1.json` 的加密持久化与异步热重载。"""
 
     def __init__(self, config_path: Path, cipher: SecretCipher) -> None:
         self._path = config_path
@@ -144,7 +144,7 @@ class LLMConfigManager:
         }
 
     def start_watcher(self) -> None:
-        """启动后台文件热监听，实时捕获 Magpie 插件对 `~/.alphapulse/llm.json` 的修改。"""
+        """启动后台文件热监听，实时捕获 Magpie 插件对 `~/.alphapulse-v1/llm-v1.json` 的修改。"""
         if self._watch_task is not None and not self._watch_task.done():
             return
         self._stop_event.clear()
@@ -167,7 +167,7 @@ class LLMConfigManager:
         try:
             async for changes in awatch(watch_dir, stop_event=self._stop_event):
                 if any(Path(changed_path).name == target_name for _, changed_path in changes):
-                    logger.info("检测到 ~/.alphapulse/llm.json 变更，执行热重载...")
+                    logger.info("检测到 ~/.alphapulse-v1/llm-v1.json 变更，执行热重载...")
                     self.load()
         except asyncio.CancelledError:
             pass

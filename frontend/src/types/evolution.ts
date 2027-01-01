@@ -2,6 +2,8 @@
  * AlphaPulse v4.0 自主进化智能体与龙虎榜席位动力学强类型契约。
  */
 
+import type { OperationResults } from "../lib/operations.generated";
+
 export type EvolutionRegimeCode =
   | "ALL"
   | "HOT_SPECULATION"
@@ -126,19 +128,52 @@ export interface LhbDriftRadarResponse {
   graph_highlights: LhbGraphEdge[];
 }
 
+export interface EvolutionAdaptation {
+  live_enabled: boolean;
+  max_quote_age_seconds: number;
+  min_live_indices: number;
+  neutral_move_pct: number;
+  full_move_pct: number;
+  max_gate_adjustment: number;
+  max_risk_shift_pct: number;
+  lookback_days: number;
+  min_samples: number;
+  learning_rate: number;
+  mean_reversion: number;
+  max_multiplier_step: number;
+  market_return_weight: number;
+  bull_miss_pct: number;
+  ai_min_samples: number;
+  ai_mean_floor_pct: number;
+  ai_risk_step_pct: number;
+}
+
+export interface EvolutionMarketPulse {
+  expires_at?: number | null;
+  status: string;
+  reason: string;
+  source: string;
+  as_of?: string | null;
+  weighted_change_pct?: number | null;
+  indices: Array<{ symbol: string; name: string; pct_chg: number; as_of: string }>;
+  gate_adjustment: number;
+  risk_shift_pct: number;
+}
+
 export interface MarketCycleRegimeResponse {
   as_of: string;
   trade_date: string;
   regime: EvolutionRegimeCode;
   regime_label: string;
   confidence: number;
-  index_trend_score: number;
-  breadth_ma20_pct: number;
-  breadth_ma60_pct: number;
-  sentiment_score: number;
-  broken_board_rate: number;
-  volume_ratio_ma5: number;
-  max_continuous_board: number;
+  index_trend_score: number | null;
+  breadth_ma20_pct: number | null;
+  breadth_ma60_pct: number | null;
+  sentiment_score: number | null;
+  broken_board_rate: number | null;
+  volume_ratio_ma5: number | null;
+  max_continuous_board: number | null;
+  market_pulse?: EvolutionMarketPulse;
   reasons: string[];
   summary: string;
   index_details: Array<{
@@ -159,10 +194,10 @@ export interface MarketCycleRegimeResponse {
     regime: string;
     confidence: number;
     index_trend_score: number;
-    breadth_score: number;
-    sentiment_score: number;
-    volume_ratio_ma5: number;
-    broken_board_rate: number;
+    breadth_score: number | null;
+    sentiment_score: number | null;
+    volume_ratio_ma5: number | null;
+    broken_board_rate: number | null;
     summary: string;
   }>;
 }
@@ -175,6 +210,9 @@ export interface StrategyHealthCard {
   avg_t1_open_pct: number | null;
   avg_t1_high_pct: number | null;
   avg_t1_close_pct: number | null;
+  benchmark_samples: number;
+  avg_excess_pct: number | null;
+  learning_return_pct: number | null;
   consecutive_losses: number;
   current_multiplier: number;
   is_cooled: boolean;
@@ -186,13 +224,21 @@ export interface EvolutionHealthResponse {
   as_of: string;
   current_regime: string;
   current_regime_label: string;
-  health_score: number;
+  health_score: number | null;
+  scored_samples: number;
+  lookback_days: number;
   degraded_count: number;
   strategies: StrategyHealthCard[];
   degraded_strategies: StrategyHealthCard[];
   ai_research_calibration: {
     bullish_samples: number;
     bullish_t5_hit_rate_pct: number | null;
+    benchmark_samples: number;
+    paired_avg_ret_t5: number | null;
+    untagged_samples: number;
+    avg_excess_pct: number | null;
+    market_misses: number;
+    bull_miss_count: number;
     recent_bull_misses: Array<{
       trade_date: string;
       symbol: string;
@@ -275,6 +321,8 @@ export interface EvolutionProposalItem {
   shadow_start_date: string | null;
   shadow_target_days: number;
   activated_version_id: string | null;
+  watchdog_outcome?: string | null;
+  watchdog_reason?: string | null;
   user_feedback: string;
   created_at: string;
   updated_at: string;
@@ -299,15 +347,21 @@ export interface EvolutionOverviewResponse {
   governance: {
     autonomy_level: EvolutionAutonomyLevel;
     daily_token_budget: number;
+    adaptation: EvolutionAdaptation;
+    adaptation_fields: Array<Omit<PolicyFieldMeta, "current" | "name" | "default"> & {
+      name: keyof EvolutionAdaptation;
+      default: number | boolean;
+    }>;
     current_regime: EvolutionRegimeCode;
     current_regime_label: string;
   };
   summary_counts: {
-    health_score: number;
+    health_score: number | null;
     degraded_strategies: number;
     pending_proposals: number;
     shadow_running: number;
     canary_versions: number;
+    review_required_versions?: number;
     lhb_drift_alerts: number;
     lhb_darkhorses: number;
     profiled_lhb_branches: number;
@@ -325,55 +379,7 @@ export interface EvolutionOverviewResponse {
   lhb_radar: LhbDriftRadarResponse;
 }
 
-export interface DecisionSignalReplayItem {
-  id: number;
-  decision_id: string;
-  trade_date: string;
-  triggered_at: string;
-  source_engine: string;
-  source_label: string;
-  strategy_code: string;
-  strategy_name: string;
-  symbol: string;
-  name: string;
-  theme: string;
-  direction: "buy" | "sell" | "t0" | string;
-  verdict_label: string;
-  confidence_score: number;
-  ref_price: number;
-  entry_low: number | null;
-  entry_high: number | null;
-  stop_loss_price: number | null;
-  target_price: number | null;
-  regime_at_trigger: string;
-  regime_label: string;
-  policy_version_id: string;
-  reasons: string[];
-  context_snapshot: Record<string, unknown>;
-  ret_t1_open: number | null;
-  ret_t1_high: number | null;
-  ret_t1_low: number | null;
-  ret_t1_close: number | null;
-  ret_t3_close: number | null;
-  ret_t5_close: number | null;
-  mfe_pct: number | null;
-  mae_pct: number | null;
-  hit_stop_loss: boolean;
-  hit_target: boolean;
-  stop_then_rebound: boolean;
-  index_ret_t1: number | null;
-  index_ret_t3: number | null;
-  excess_alpha_t1: number | null;
-  excess_alpha_t3: number | null;
-  outcome_status: string;
-  outcome_label: string;
-  root_cause_code: string | null;
-  root_cause_label: string;
-  is_structural_flaw: boolean;
-  postmortem_md: string;
-  eval_horizon_days: number;
-  created_at: string;
-}
+export type DecisionSignalReplayItem = OperationResults["evolution_list_decision_signals_replay"]["items"][number];
 
 export interface DecisionReplaySummary {
   total_records: number;
@@ -477,18 +483,6 @@ export interface EvolutionTimingGateResponse {
   }>;
 }
 
-export interface CopilotProposalCardData {
-  proposal_id: string;
-  domain: string;
-  domain_label: string;
-  regime: string;
-  regime_label: string;
-  title: string;
-  status: string;
-  risk_level: string;
-  diff: Record<string, { before: unknown; after: unknown }>;
-  verdict: string;
-}
 
 export interface EvolutionSynergyModuleItem {
   id: string;

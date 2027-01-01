@@ -1,10 +1,4 @@
-"""巨潮资讯（CNINFO · 证监会指定法定信息披露平台）官方证券目录适配器。
-
-优势：
-- 中国证监会指定上市公司信息披露官方网站（www.cninfo.com.cn），免费、权威、免登录、零反爬封禁；
-- 单次 1 个 HTTP 请求（~400ms）即可获取沪深京全市场 6,200+ A 股官方代码、简称与拼音首字母，
-  彻底替代东方财富 push2 55 页高危翻页爬虫，杜绝同步证券目录时触发 IP 限流。
-"""
+"""巨潮证券字典含历史代码，不能单独用来判断在市资格。"""
 
 from __future__ import annotations
 
@@ -22,13 +16,13 @@ _CNINFO_BJ_URL = "https://www.cninfo.com.cn/new/data/bj_stock.json"
 
 
 class CninfoOfficialProvider(BaseDataProvider):
-    """巨潮资讯官方证券目录直连适配器（单请求覆盖沪深京全市场 A 股）。"""
+    """巨潮资讯沪深北证券名称与代码字典。"""
 
     provider_id = "cninfo"
     short_name = "巨潮"
     display_name = "巨潮资讯官方目录 (cninfo.com.cn)"
-    description = "证监会指定官方法定信息披露平台，单次请求 400ms 同步沪深京全市场 A 股目录，零限流"
-    # 仅提供 SECURITY_LIST 单一能力，置顶优先于 TDX 分页与 AKShare
+    description = "证券代码与历史简称字典，包含已退市和变更前代码，不作为当前在市名单"
+    includes_inactive_securities = True
     priority = 12
     requires_api_key = False
     capabilities = {

@@ -3,7 +3,7 @@
  *
  * 遵循 yetone/magpie 与 magpie-community/plugins 规范：
  * - 允许 Magpie 在菜单栏 / 托盘 / TUI / WebUI 中发现并管理 AlphaPulse；
- * - 切换模型或路由组时，原子更新 ~/.alphapulse/llm.json，AlphaPulse 后端自动热重载生效。
+ * - 切换模型或路由组时，原子更新 ~/.alphapulse-v1/llm-v1.json，AlphaPulse 后端自动热重载生效。
  */
 
 export const agent = {
@@ -12,7 +12,7 @@ export const agent = {
   // 若本地配置了 alphapulse CLI 入口，可供 Magpie 自动检测安装状态
   bin: "alphapulse",
   // AlphaPulse 声明式 LLM 配置文件路径（支持 JSON 热监听）
-  config: "~/.alphapulse/llm.json",
+  config: "~/.alphapulse-v1/llm-v1.json",
   // 主默认模型字段名，对应 LiteLLM 模型标识符
   model: "default_model",
   // 通过 Magpie OpenAI 兼容网关转发时，LiteLLM 统一添加 openai/ 前缀
@@ -23,7 +23,7 @@ export const agent = {
 
 /**
  * 当用户在 Magpie 中激活或切换 AlphaPulse 绑定的模型/路由组时触发。
- * 返回需写入 ~/.alphapulse/llm.json 的键值映射。
+ * 返回需写入 ~/.alphapulse-v1/llm-v1.json 的键值映射。
  *
  * @param {object} params
  * @param {{ url: string, v1: string, key: string }} params.gateway Magpie 本地网关坐标

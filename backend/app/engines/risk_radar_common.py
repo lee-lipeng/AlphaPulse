@@ -22,7 +22,6 @@ from app.core.calendar import CN_TZ
 from app.core.config_center import RiskRadarThresholdsConfig
 
 _HTML_RE = re.compile(r"<[^>]+>")
-_PORTFOLIO_CAPITAL_KEY = "portfolio_total_capital"
 DEFAULT_PORTFOLIO_CAPITAL = 500_000.0
 
 CNINFO_QUERY_URL = "http://www.cninfo.com.cn/new/hisAnnouncement/query"

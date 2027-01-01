@@ -5,7 +5,7 @@
 //!   保证共享代理 / NAT 出口 IP 环境下仍可稳定检出最新版本；
 //! - 传输与完整性安全：Windows 侧基于原生 WinHTTP（自动继承系统代理 / PAC 与环境变量代理），
 //!   严格限制 HTTPS 与 GitHub 可信下载域名，流式下载同时计算 SHA-256 并对接 `SHA256SUMS.txt` 校验；
-//! - 尊重用户选择：配置持久化于 `~/.alphapulse/desktop-update.json`，默认关闭自动更新；
+//! - 尊重用户选择：配置持久化于 `~/.alphapulse-v1/desktop-update.json`，默认关闭自动更新；
 //!   开启后自动检测最新版本并在后台静默下载与校验，就绪后在右上角提示安装，确认后先优雅落盘 DuckDB 再原地覆盖升级重启。
 
 use serde::{Deserialize, Serialize};
@@ -38,8 +38,8 @@ const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CHECKSUM_BODY_BYTES: usize = 256 * 1024;
 const MAX_RELEASE_NOTES_CHARS: usize = 8_000;
 
-/// 持久化于 `~/.alphapulse/desktop-update.json` 的桌面端自动更新偏好配置
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// 持久化于 `~/.alphapulse-v1/desktop-update.json` 的桌面端自动更新偏好配置
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateConfig {
     /// 是否开启程序自动更新（默认 false；开启后自动检测最新版本并后台静默下载校验，就绪后提示安装）
     #[serde(default)]
@@ -50,16 +50,6 @@ pub struct UpdateConfig {
     /// 最近一次完成版本检查的 UTC ISO-8601 时间戳
     #[serde(default)]
     pub last_checked_at: Option<String>,
-}
-
-impl Default for UpdateConfig {
-    fn default() -> Self {
-        Self {
-            auto_update_enabled: false,
-            skipped_version: None,
-            last_checked_at: None,
-        }
-    }
 }
 
 /// 从 GitHub Releases 解析出的新版本元数据与当前平台安装包信息
@@ -233,25 +223,27 @@ impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> CmpOrdering {
         (self.major, self.minor, self.patch)
             .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
-                (true, true) => CmpOrdering::Equal,
-                (true, false) => CmpOrdering::Greater,
-                (false, true) => CmpOrdering::Less,
-                (false, false) => {
-                    for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
-                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
-                            (Ok(na), Ok(nb)) => na.cmp(&nb),
-                            (Ok(_), Err(_)) => CmpOrdering::Less,
-                            (Err(_), Ok(_)) => CmpOrdering::Greater,
-                            (Err(_), Err(_)) => a.cmp(b),
-                        };
-                        if ord != CmpOrdering::Equal {
-                            return ord;
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                    (true, true) => CmpOrdering::Equal,
+                    (true, false) => CmpOrdering::Greater,
+                    (false, true) => CmpOrdering::Less,
+                    (false, false) => {
+                        for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
+                            let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                                (Ok(na), Ok(nb)) => na.cmp(&nb),
+                                (Ok(_), Err(_)) => CmpOrdering::Less,
+                                (Err(_), Ok(_)) => CmpOrdering::Greater,
+                                (Err(_), Err(_)) => a.cmp(b),
+                            };
+                            if ord != CmpOrdering::Equal {
+                                return ord;
+                            }
                         }
+                        self.prerelease.len().cmp(&other.prerelease.len())
                     }
-                    self.prerelease.len().cmp(&other.prerelease.len())
-                }
-            })
+                },
+            )
     }
 }
 
@@ -303,29 +295,13 @@ fn format_unix_secs_utc(unix_secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-fn user_alphapulse_home() -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(home).join(".alphapulse"))
-}
-
 fn update_config_path() -> Option<PathBuf> {
-    Some(user_alphapulse_home()?.join(UPDATE_CONFIG_FILENAME))
+    Some(crate::user_alphapulse_home()?.join(UPDATE_CONFIG_FILENAME))
 }
 
-/// 更新安装包暂存目录（优先 `%LOCALAPPDATA%\AlphaPulse\updates`，回退 `~/.alphapulse/updates`）
+/// 更新安装包暂存目录（优先 `%LOCALAPPDATA%\AlphaPulse-v1\updates`，回退 `~/.alphapulse-v1/updates`）
 pub fn updates_cache_dir() -> io::Result<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            let p = PathBuf::from(local_app_data);
-            if !p.as_os_str().is_empty() {
-                return Ok(p.join("AlphaPulse").join("updates"));
-            }
-        }
-    }
-    let home = user_alphapulse_home()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法解析用户目录"))?;
-    Ok(home.join("updates"))
+    Ok(crate::desktop_cache_root()?.join("updates"))
 }
 
 fn load_config_from_path(path: &Path) -> UpdateConfig {
@@ -454,11 +430,7 @@ fn parse_https_url(raw: &str) -> Result<ParsedHttpsUrl, String> {
     let rest = trimmed
         .strip_prefix("https://")
         .ok_or_else(|| format!("仅允许 HTTPS 安全更新链接: {trimmed}"))?;
-    if rest.is_empty()
-        || rest
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
+    if rest.is_empty() || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("更新链接包含非法字符".to_string());
     }
     let (authority, path_raw) = match rest.find('/') {
@@ -478,7 +450,10 @@ fn parse_https_url(raw: &str) -> Result<ParsedHttpsUrl, String> {
     } else {
         (authority.to_ascii_lowercase(), 443)
     };
-    if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
     {
         return Err(format!("更新链接域名不合法: {host}"));
     }
@@ -574,9 +549,7 @@ pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<Strin
         if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
-        let fname = raw_file
-            .trim_start_matches('*')
-            .trim_start_matches("./");
+        let fname = raw_file.trim_start_matches('*').trim_start_matches("./");
         if fname.eq_ignore_ascii_case(asset_name) {
             return Some(hash.to_ascii_lowercase());
         }
@@ -618,7 +591,10 @@ fn extract_assets_from_expanded_html(html: &str, tag: &str) -> Vec<RawReleaseAss
         search_from = after_prefix + end_rel;
 
         let decoded_name = percent_decode_simple(raw_name);
-        if decoded_name.is_empty() || decoded_name.contains('/') || !seen.insert(decoded_name.clone()) {
+        if decoded_name.is_empty()
+            || decoded_name.contains('/')
+            || !seen.insert(decoded_name.clone())
+        {
             continue;
         }
         let download_url = format!("https://github.com{prefix}{raw_name}");
@@ -1148,9 +1124,7 @@ mod http_impl {
             }
         }
 
-        let sent = unsafe {
-            WinHttpSendRequest(req.0, ptr::null(), 0, ptr::null_mut(), 0, 0, 0)
-        };
+        let sent = unsafe { WinHttpSendRequest(req.0, ptr::null(), 0, ptr::null_mut(), 0, 0, 0) };
         if sent == 0 {
             return Err(describe_winhttp_error("发送 HTTPS 请求失败"));
         }
@@ -1249,11 +1223,8 @@ mod http_impl {
             if !is_trusted_github_host(&parsed.host) {
                 return Err(format!("拒绝从非 GitHub 可信域名下载: {}", parsed.host));
             }
-            let (_connect, req) = open_single_request(
-                &session,
-                &parsed,
-                &[("Accept", "application/octet-stream")],
-            )?;
+            let (_connect, req) =
+                open_single_request(&session, &parsed, &[("Accept", "application/octet-stream")])?;
             let status = query_status_code(req.0)?;
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
                 let loc = query_header_string(req.0, WINHTTP_QUERY_LOCATION)
@@ -1269,8 +1240,8 @@ mod http_impl {
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .unwrap_or(0);
 
-            let mut out = File::create(dest_path)
-                .map_err(|e| format!("创建本地更新临时文件失败: {e}"))?;
+            let mut out =
+                File::create(dest_path).map_err(|e| format!("创建本地更新临时文件失败: {e}"))?;
             let mut hasher = Sha256::new();
             let mut buf = vec![0u8; 64 * 1024];
             let mut downloaded: u64 = 0;
@@ -1574,10 +1545,12 @@ fn fetch_latest_release_via_web_fallback() -> Result<Option<RawRelease>, String>
         256 * 1024,
     )?;
 
-    let redirect_target = probe
-        .location
-        .as_deref()
-        .ok_or_else(|| format!("未从 GitHub Releases 获取到最新版本号（HTTP {}）", probe.status))?;
+    let redirect_target = probe.location.as_deref().ok_or_else(|| {
+        format!(
+            "未从 GitHub Releases 获取到最新版本号（HTTP {}）",
+            probe.status
+        )
+    })?;
 
     let tag_marker = "/releases/tag/";
     let Some(pos) = redirect_target.find(tag_marker) else {
@@ -1781,7 +1754,10 @@ pub fn check_for_updates(app: &AppHandle, is_auto: bool) -> UpdateStatus {
         return mutate_and_emit(app, |s| {
             s.phase = "ready".to_string();
             s.message = if s.sha256_verified {
-                format!("新版本 v{} 安装包已就绪（SHA-256 校验通过）", release.version)
+                format!(
+                    "新版本 v{} 安装包已就绪（SHA-256 校验通过）",
+                    release.version
+                )
             } else {
                 format!("新版本 v{} 安装包已下载就绪", release.version)
             };
@@ -2038,7 +2014,10 @@ pub fn download_latest_update(app: &AppHandle) -> UpdateStatus {
     mutate_and_emit(app, |s| {
         s.phase = "ready".to_string();
         s.message = if sha256_verified {
-            format!("新版本 v{} 安装包已就绪（SHA-256 校验通过）", release.version)
+            format!(
+                "新版本 v{} 安装包已就绪（SHA-256 校验通过）",
+                release.version
+            )
         } else {
             format!("新版本 v{} 安装包已下载就绪", release.version)
         };
@@ -2060,10 +2039,7 @@ pub fn cancel_active_download(app: &AppHandle) -> UpdateStatus {
 }
 
 /// 更新自动更新设置并落盘；从关闭切为开启时在后台静默发起版本检查与下载
-pub fn update_config(
-    app: &AppHandle,
-    auto_update_enabled: bool,
-) -> Result<UpdateStatus, String> {
+pub fn update_config(app: &AppHandle, auto_update_enabled: bool) -> Result<UpdateStatus, String> {
     let state = app
         .try_state::<UpdaterState>()
         .ok_or_else(|| "更新服务未初始化".to_string())?;
@@ -2188,7 +2164,14 @@ where
     prepare_shutdown(app);
     thread::sleep(Duration::from_millis(300));
 
-    launch_installer(&canon_installer)?;
+    if let Err(err) = launch_installer(&canon_installer) {
+        mutate_and_emit(app, |s| {
+            s.phase = "error".to_string();
+            s.message = "无法启动安装器，正在恢复本地服务".to_string();
+            s.last_error = Some(err.clone());
+        });
+        return Err(err);
+    }
 
     // 启动覆盖升级程序成功后立即退出当前桌面客户端，释放主二进制锁以便原地替换
     app.exit(0);
@@ -2304,12 +2287,16 @@ mod tests {
 
     #[test]
     fn url_and_host_security_validation() {
-        let parsed = parse_https_url("https://api.github.com/repos/lee-lipeng/AlphaPulse/releases/latest").unwrap();
+        let parsed =
+            parse_https_url("https://api.github.com/repos/lee-lipeng/AlphaPulse/releases/latest")
+                .unwrap();
         assert_eq!(parsed.host, "api.github.com");
         assert_eq!(parsed.port, 443);
         assert!(is_trusted_github_host(&parsed.host));
         assert!(is_trusted_github_host("objects.githubusercontent.com"));
-        assert!(is_trusted_github_host("release-assets.githubusercontent.com"));
+        assert!(is_trusted_github_host(
+            "release-assets.githubusercontent.com"
+        ));
         assert!(!is_trusted_github_host("evil-github.com"));
         assert!(!is_trusted_github_host("example.com"));
 
@@ -2321,7 +2308,9 @@ mod tests {
         assert!(is_trusted_releases_page_url(
             "https://github.com/lee-lipeng/AlphaPulse/releases/tag/v2.0.0"
         ));
-        assert!(!is_trusted_releases_page_url("https://github.com/other/repo/releases"));
+        assert!(!is_trusted_releases_page_url(
+            "https://github.com/other/repo/releases"
+        ));
         assert!(!is_trusted_releases_page_url(
             "https://github.com/lee-lipeng/AlphaPulse/releases/../issues"
         ));
@@ -2426,7 +2415,8 @@ not-a-hash  bad.exe\n";
         assert_eq!(loaded, updated);
 
         // 兼容旧版配置文件中遗留的 auto_download 字段
-        let legacy_json = r#"{"auto_update_enabled":true,"auto_download":false,"skipped_version":"2.0.2"}"#;
+        let legacy_json =
+            r#"{"auto_update_enabled":true,"auto_download":false,"skipped_version":"2.0.2"}"#;
         fs::write(&path, legacy_json).unwrap();
         let from_legacy = load_config_from_path(&path);
         assert!(from_legacy.auto_update_enabled);
@@ -2477,7 +2467,11 @@ not-a-hash  bad.exe\n";
         let rel = fetch_latest_release()
             .expect("从 GitHub Releases 获取最新版本失败")
             .expect("仓库应当至少存在一个正式 Release");
-        assert!(SemVer::parse(&rel.version).is_some(), "version={}", rel.version);
+        assert!(
+            SemVer::parse(&rel.version).is_some(),
+            "version={}",
+            rel.version
+        );
         assert!(rel.html_url.starts_with(GITHUB_RELEASES_URL));
         if cfg!(target_os = "windows") {
             let asset_name = rel.asset_name.expect("Windows 应匹配到安装包资产");

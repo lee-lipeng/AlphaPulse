@@ -32,6 +32,7 @@ from app.engines.market_sync import MarketSyncService
 from app.engines.risk_radar import RiskRadarEngine
 from app.engines.short_term import ACTIVE_UNIVERSE, UNIVERSE_THEME_MAP
 from app.engines.technical import TechnicalEngine
+from app.operations.scope import observing
 from app.providers.router import DataRouter
 from app.storage.cache import MemoryTTLCache
 from app.storage.lake import MarketDataLake
@@ -130,7 +131,7 @@ class TrendAndSidesEngine(
             return None
 
         async def _compute_breadth_fast() -> tuple[dict[str, Any], list[dict[str, Any]], str, dict[str, pl.DataFrame] | None]:
-            is_post_close = trading_calendar.is_post_close_of_day()
+            persist_breadth = not observing.get() and trading_calendar.is_post_close_of_day()
             if hasattr(self._lake, "compute_market_breadth_sql") and hasattr(
                 self._lake, "get_latest_daily_bar_date"
             ):
@@ -142,14 +143,12 @@ class TrendAndSidesEngine(
                             len(hist_cached) >= 20
                             and str(hist_cached[-1].get("trade_date") or "")[:10] >= latest_bar_d
                         ):
-                            hyd_info = self._lake.get_hydration_stats(min_bars=30)
-                            if int(hyd_info.get("mature_count") or 0) >= 20:
-                                return hist_cached, int(hyd_info["mature_count"]), True
-                    sql_rows, m_cnt = self._lake.compute_market_breadth_sql(
-                        limit_days=30, min_bars=30
-                    )
+                            sample = self._lake.get_breadth_sample_count(hist_cached[-1]["trade_date"])
+                            if sample >= 20:
+                                return hist_cached, sample, True
+                    sql_rows, m_cnt = self._lake.compute_market_breadth_sql(limit_days=30)
                     if m_cnt >= 20 and sql_rows:
-                        if is_post_close:
+                        if persist_breadth:
                             persistable = [
                                 r
                                 for r in sql_rows
@@ -176,7 +175,7 @@ class TrendAndSidesEngine(
 
             # 兼容冷启动少样本或精简单测夹具的回退计算
             mature_syms = await self._lake.run_async(
-                lambda: self._lake.list_mature_symbols(min_bars=30, limit=5500)
+                lambda: self._lake.list_mature_symbols(min_bars=30, equities_only=True)
             )
             is_full_sample = len(mature_syms) >= 20
             if is_full_sample:
@@ -200,7 +199,7 @@ class TrendAndSidesEngine(
                 scope = f"代表样本池 ({len([d for d in uni_dfs if not d.is_empty()])}只，执行收盘同步后自动扩展全市场)"
 
             b_now, b_hist = self._compute_market_breadth(
-                uni_dfs, persist=is_full_sample and is_post_close
+                uni_dfs, persist=is_full_sample and persist_breadth
             )
             b_now["sample_count"] = len([d for d in uni_dfs if not d.is_empty() and len(d) >= 30])
             b_now["scope_label"] = scope
@@ -419,7 +418,7 @@ class TrendAndSidesEngine(
         else:
             if batch_map is None:
                 def _load_rrg_batch() -> dict[str, pl.DataFrame]:
-                    syms_m = self._lake.list_mature_symbols(min_bars=30, limit=5500)
+                    syms_m = self._lake.list_mature_symbols(min_bars=30, equities_only=True)
                     return (
                         self._lake.get_daily_bars_batch(syms_m, limit_per_symbol=120)
                         if syms_m

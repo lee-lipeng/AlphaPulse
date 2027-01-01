@@ -9,6 +9,7 @@ from typing import Any
 from loguru import logger
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.operations.scope import observing
 
 
 class DecisionLedger:
@@ -21,7 +22,7 @@ class DecisionLedger:
         regime: str,
         rows: list[tuple[str, str, dict[str, Any]]],
     ) -> None:
-        if not rows:
+        if observing.get() or not rows:
             return
         # 以实际观测时间为准，禁止把今天补抓到的数据回写到过去的决策日。
         now = datetime.now(CN_TZ)
@@ -77,14 +78,14 @@ class DecisionLedger:
                     AND observed_on >= ? AND next_day <= ?
                 ), bars AS (
                     SELECT symbol, trade_date, open, close FROM {table}
-                    WHERE trade_date BETWEEN ? AND ? AND close > 0
+                    WHERE trade_date BETWEEN ? AND ? AND isfinite(close) AND close > 0
                 )
                 SELECT e.observed_on, e.symbol, e.features, b.open, b.close, c.close, d.close, f.close
                 FROM events e JOIN bars b ON b.trade_date=e.next_day AND b.symbol=e.symbol
                 LEFT JOIN bars c ON c.trade_date=e.third_day AND c.symbol=e.symbol
                 LEFT JOIN bars d ON d.trade_date=e.fifth_day AND d.symbol=e.symbol
                 LEFT JOIN bars f ON f.trade_date=e.tenth_day AND f.symbol=e.symbol
-                WHERE b.open > 0 ORDER BY e.observed_on, e.symbol, e.event_key
+                WHERE isfinite(b.open) AND b.open > 0 ORDER BY e.observed_on, e.symbol, e.event_key
             """,
                 [domain, regime, regime, start, end, start, end],
             ).fetchall()

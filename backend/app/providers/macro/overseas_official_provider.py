@@ -23,8 +23,13 @@ from typing import Any
 
 from loguru import logger
 
+from app import __version__
 from app.core.http import global_macro_http_pool
+from app.providers.macro import bis
 from app.providers.macro.base import make_series_row
+
+# 海外官方数据接口使用应用身份，不继承国内行情客户端的浏览器请求头。
+_OFFICIAL_HEADERS = {"User-Agent": f"AlphaPulse/{__version__}", "Accept-Language": "en-US,en;q=0.9"}
 
 # (FRED_ID, 内部标准 series_id, 缩放系数 -> 规范至标准单位, 是否需按月度指数转 YoY 同比)
 _FRED_SPECS: tuple[tuple[str, str, float, bool], ...] = (
@@ -64,21 +69,6 @@ _FRED_SPECS: tuple[tuple[str, str, float, bool], ...] = (
     ("CPIAUCSL", "US_CPI_YOY", 1.0, True),             # 月度指数 -> YoY %
     ("PCEPILFE", "US_CORE_PCE_YOY", 1.0, True),        # 月度指数 -> YoY %
 )
-
-_BIS_COUNTRY_TO_SERIES: dict[str, str] = {
-    "US": "CB_RATE_US",
-    "XM": "CB_RATE_EU",
-    "CN": "CB_RATE_CN",
-    "JP": "CB_RATE_JP",
-    "GB": "CB_RATE_GB",
-    "CH": "CB_RATE_CH",
-    "AU": "CB_RATE_AU",
-    "CA": "CB_RATE_CA",
-    "KR": "CB_RATE_KR",
-    "IN": "CB_RATE_IN",
-    "BR": "CB_RATE_BR",
-}
-
 
 def _to_float(val: Any) -> float | None:
     if val in (None, "", ".", "-", "--", "null", "None"):
@@ -194,23 +184,29 @@ class OverseasOfficialMacroProvider:
 
         csv_url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={fred_id}&cosd={start_date}"
         try:
-            resp, transport = await global_macro_http_pool.get(csv_url, timeout_sec=11.0)
+            resp, transport = await global_macro_http_pool.get(csv_url, headers=_OFFICIAL_HEADERS, timeout_sec=14.0)
             reader = csv.reader(io.StringIO(resp.text))
             header = next(reader, None)
-            if header and len(header) >= 2:
+            if header and len(header) >= 2 and header[1].strip() == fred_id:
                 for row in reader:
                     if len(row) < 2:
                         continue
                     dt_s = row[0].strip()
                     val = _to_float(row[1].strip())
                     if len(dt_s) >= 10 and val is not None:
-                        points.append((dt_s[:10], val * scale))
+                        day = date.fromisoformat(dt_s[:10])
+                        if start_date <= day.isoformat() <= date.today().isoformat():
+                            points.append((dt_s[:10], val * scale))
+            if not points:
+                raise ValueError(f"FRED {fred_id} 未返回匹配的 CSV 数据")
         except Exception:  # noqa: BLE001
             if not self._fred_api_key:
                 raise
+            points.clear()
             # 可选免费 API Key JSON 通道回退
             resp, transport = await global_macro_http_pool.get(
                 "https://api.stlouisfed.org/fred/series/observations",
+                headers=_OFFICIAL_HEADERS,
                 params={
                     "series_id": fred_id,
                     "api_key": self._fred_api_key,
@@ -275,7 +271,11 @@ class OverseasOfficialMacroProvider:
                 ok_cnt += 1
                 all_rows.extend(b)
         return all_rows, {
-            "ok": ok_cnt > 0,
+            "ok": ok_cnt == len(_FRED_SPECS),
+            "missing_series": [
+                spec[0] for spec, rows in zip(_FRED_SPECS, [probe_rows, *rest_batches], strict=True)
+                if not rows
+            ],
             "rows": len(all_rows),
             "series_ok": ok_cnt,
             "series_total": len(_FRED_SPECS),
@@ -428,26 +428,7 @@ class OverseasOfficialMacroProvider:
         return out, {"ok": len(out) > 0, "rows": len(out), "transport": transport}
 
     async def _fetch_bis_policy_rates(self, *, start_period: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """直连 BIS SDMX REST v2 `WS_CBPOL` 一次批量获取全球 11 大主要经济体央行政策利率。"""
-        codes = "+".join(_BIS_COUNTRY_TO_SERIES.keys())
-        url = f"https://stats.bis.org/api/v2/data/dataflow/BIS/WS_CBPOL/1.0/M.{codes}"
-        resp, transport = await global_macro_http_pool.get(
-            url,
-            params={"format": "csv", "startPeriod": start_period},
-            timeout_sec=12.0,
-        )
-        reader = csv.DictReader(io.StringIO(resp.text))
-        out: list[dict[str, Any]] = []
-        for row in reader:
-            area = str(row.get("REF_AREA") or "").strip().upper()
-            sid = _BIS_COUNTRY_TO_SERIES.get(area)
-            period = str(row.get("TIME_PERIOD") or "").strip()
-            val = _to_float(row.get("OBS_VALUE"))
-            if not sid or not period or val is None:
-                continue
-            obs_date = f"{period[:7]}-01" if len(period) == 7 else period[:10]
-            out.append(make_series_row(sid, obs_date, round(val, 4), release_date=obs_date, source="bis_sdmx"))
-        return out, {"ok": len(out) > 0, "rows": len(out), "transport": transport}
+        return await bis.fetch_bis(bis.POLICY, start_period)
 
     @staticmethod
     def _parse_us_mmddyyyy(raw: str) -> str | None:
@@ -615,106 +596,22 @@ class OverseasOfficialMacroProvider:
         await asyncio.gather(_pull_assets(), _pull_yc10y(), _pull_hicp(), return_exceptions=True)
         return out, {"ok": len(out) > 0, "rows": len(out), "transport": transport}
 
-    @staticmethod
-    def _quarter_to_date(tp: str) -> str | None:
-        if "-Q" not in tp:
-            return None
-        try:
-            yr, q = tp.split("-Q", 1)
-            q_end = {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31"}.get(q.strip())
-            return f"{int(yr):04d}-{q_end}" if q_end else None
-        except ValueError:
-            return None
-
     async def _fetch_bis_phase2_flows(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """直连 BIS SDMX v2 扩展数据集：WS_CBTA(G5央行资产) / WS_GLI(离岸美元信贷) / WS_CREDIT_GAP / WS_DSR / WS_EER。"""
-        cur_yr = date.today().year
-        out: list[dict[str, Any]] = []
-        transport = "direct"
-
-        async def _pull_cbta() -> None:
-            nonlocal transport
-            resp, tr = await global_macro_http_pool.get(
-                "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_CBTA/1.0/M.US+XM+JP+CN+GB..",
-                params={"format": "csv", "startPeriod": f"{cur_yr - 4}-01"},
-                timeout_sec=16.0,
-            )
-            transport = tr
-            for row in csv.DictReader(io.StringIO(resp.text)):
-                area = str(row.get("REF_AREA") or "").strip().upper()
-                um = str(row.get("UNIT_MEASURE") or "").strip().upper()
-                cur = str(row.get("CURRENCY") or "").strip().upper()
-                tp = str(row.get("TIME_PERIOD") or "").strip()
-                val = _to_float(row.get("OBS_VALUE"))
-                if len(tp) < 7 or val is None:
-                    continue
-                obs_d = f"{tp[:7]}-01"
-                if area == "JP" and um == "XDC" and cur == "JPY":
-                    # Billions JPY -> Trillions JPY
-                    out.append(make_series_row("JP_BOJ_ASSETS", obs_d, round(val / 1000.0, 2), release_date=obs_d, source="bis_cbta"))
-                elif area == "XM" and um == "XDC" and cur == "EUR":
-                    # Billions EUR（作为 ECB ILM 周频资产的月频双源兜底）
-                    out.append(make_series_row("EU_ECB_ASSETS", obs_d, round(val, 2), release_date=obs_d, source="bis_cbta"))
-                elif area == "CN" and um == "USD":
-                    out.append(make_series_row("CN_PBOC_ASSETS", obs_d, round(val, 2), release_date=obs_d, source="bis_cbta"))
-                elif area == "GB" and um == "USD":
-                    out.append(make_series_row("GB_BOE_ASSETS", obs_d, round(val, 2), release_date=obs_d, source="bis_cbta"))
-
-        async def _pull_gli() -> None:
-            resp, _ = await global_macro_http_pool.get(
-                "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_GLI/1.0/Q.USD.3P.N.A.I.B.USD",
-                params={"format": "csv", "startPeriod": f"{cur_yr - 5}-01"},
-                timeout_sec=12.0,
-            )
-            for row in csv.DictReader(io.StringIO(resp.text)):
-                obs_d = self._quarter_to_date(str(row.get("TIME_PERIOD") or "").strip())
-                val = _to_float(row.get("OBS_VALUE"))
-                if obs_d and val is not None:
-                    # UNIT_MULT=6 (USD Millions) -> USD Billions
-                    out.append(make_series_row("BIS_GLI_USD_NONUS", obs_d, round(val / 1000.0, 1), release_date=obs_d, source="bis_gli"))
-
-        async def _pull_cgap() -> None:
-            resp, _ = await global_macro_http_pool.get(
-                "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_CREDIT_GAP/1.0/Q.US+CN+JP+DE+GB.P.A.C",
-                params={"format": "csv", "startPeriod": f"{cur_yr - 5}-01"},
-                timeout_sec=12.0,
-            )
-            for row in csv.DictReader(io.StringIO(resp.text)):
-                cty = str(row.get("BORROWERS_CTY") or "").strip().upper()
-                obs_d = self._quarter_to_date(str(row.get("TIME_PERIOD") or "").strip())
-                val = _to_float(row.get("OBS_VALUE"))
-                if cty in ("US", "CN", "JP", "DE", "GB") and obs_d and val is not None:
-                    out.append(make_series_row(f"BIS_CGAP_{cty}", obs_d, round(val, 2), release_date=obs_d, source="bis_cgap"))
-
-        async def _pull_dsr() -> None:
-            resp, _ = await global_macro_http_pool.get(
-                "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_DSR/1.0/Q.US+CN+JP+DE+GB.P",
-                params={"format": "csv", "startPeriod": f"{cur_yr - 5}-01"},
-                timeout_sec=12.0,
-            )
-            for row in csv.DictReader(io.StringIO(resp.text)):
-                cty = str(row.get("BORROWERS_CTY") or "").strip().upper()
-                obs_d = self._quarter_to_date(str(row.get("TIME_PERIOD") or "").strip())
-                val = _to_float(row.get("OBS_VALUE"))
-                if cty in ("US", "CN", "JP", "DE", "GB") and obs_d and val is not None:
-                    out.append(make_series_row(f"BIS_DSR_{cty}", obs_d, round(val, 2), release_date=obs_d, source="bis_dsr"))
-
-        async def _pull_eer() -> None:
-            start_d = (date.today() - timedelta(days=400)).isoformat()
-            resp, _ = await global_macro_http_pool.get(
-                "https://stats.bis.org/api/v2/data/dataflow/BIS/WS_EER/1.0/D.N.B.US+CN+JP+XM",
-                params={"format": "csv", "startPeriod": start_d},
-                timeout_sec=14.0,
-            )
-            # 拆出 US_EER_BROAD 独立存储 BIS 有效汇率（2020=100），避免与 FRED DTWEXBGS（2006=100）混写同一序列造成基期阶跃
-            eer_map = {"US": "US_EER_BROAD", "CN": "CN_EER_BROAD", "JP": "JP_EER_BROAD", "XM": "EU_EER_BROAD"}
-            for row in csv.DictReader(io.StringIO(resp.text)):
-                area = str(row.get("REF_AREA") or "").strip().upper()
-                sid = eer_map.get(area)
-                tp = str(row.get("TIME_PERIOD") or "").strip()[:10]
-                val = _to_float(row.get("OBS_VALUE"))
-                if sid and len(tp) == 10 and val is not None:
-                    out.append(make_series_row(sid, tp, round(val, 3), release_date=tp, source="bis_eer"))
-
-        await asyncio.gather(_pull_cbta(), _pull_gli(), _pull_cgap(), _pull_dsr(), _pull_eer(), return_exceptions=True)
-        return out, {"ok": len(out) > 0, "rows": len(out), "transport": transport}
+        """各数据集独立回退，返回逐项可核对的覆盖情况。"""
+        today = date.today()
+        flows = (
+            (bis.ASSETS, f"{today.year - 4}-01"),
+            (bis.CREDIT, f"{today.year - 5}-01"),
+            (bis.GAP, f"{today.year - 5}-01"),
+            (bis.DEBT, f"{today.year - 5}-01"),
+            (bis.EXCHANGE, (today - timedelta(days=400)).isoformat()),
+        )
+        results = await asyncio.gather(*(bis.fetch_bis(dataset, start) for dataset, start in flows))
+        rows = [row for data, _ in results for row in data]
+        datasets = {spec.flow: health for (spec, _), (_, health) in zip(flows, results, strict=True)}
+        return rows, {
+            "ok": all(h["ok"] for h in datasets.values()),
+            "rows": len(rows),
+            "transport": "proxy" if any(h["transport"] == "proxy" for h in datasets.values()) else "direct",
+            "datasets": datasets,
+        }

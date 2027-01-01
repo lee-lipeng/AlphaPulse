@@ -5,7 +5,14 @@
  * - 通道测试按钮支持独立 loading 状态并输出全局 Toast；推送日志错误色切换为语义 danger 色。
  */
 
+import { useCallback, useState } from "react";
+import { useNavigate } from "react-router-dom";
 import { Eye, Play, Send, Trash2 } from "lucide-react";
+import {
+  AlertDetailModal,
+  resolveAlertActionUrl,
+  type AlertDetailItem,
+} from "../components/modals/AlertDetailModal";
 import {
   Button,
   ConfirmPopover,
@@ -23,6 +30,20 @@ import { renderBriefing } from "./NotificationsPage.Briefing";
 import { useNotificationsPageState } from "./NotificationsPage.state";
 
 export function NotificationsPage() {
+  const navigate = useNavigate();
+  const [selectedLogs, setSelectedLogs] = useState<AlertDetailItem[]>([]);
+  const closeSelectedLogs = useCallback(() => setSelectedLogs([]), []);
+  const navigateLogTarget = useCallback(
+    (actionUrl: string) => {
+      try {
+        const u = new URL(actionUrl, window.location.origin);
+        navigate(`${u.pathname}${u.search}${u.hash}`);
+      } catch {
+        if (actionUrl.startsWith("/")) navigate(actionUrl);
+      }
+    },
+    [navigate]
+  );
   const state = useNotificationsPageState();
   const { triggeringJob, testingId, creating, name, setName, channelType, setChannelType, configValues,
     setConfigValues, topics, setTopics, fieldErrors, setFieldErrors, showBriefPreview,
@@ -450,18 +471,46 @@ export function NotificationsPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {displayedLogs.map(({ log, repeatCount }) => (
-                    <tr key={log.id}>
+                  {displayedLogs.map(({ log, repeatCount, items }) => (
+                    <tr
+                      key={log.id}
+                      onClick={() =>
+                        setSelectedLogs(
+                          items.map((entry) => ({
+                            id: `log-${entry.id}`,
+                            topic: entry.topic || "alert",
+                            priority: entry.priority || "P2",
+                            title: entry.title,
+                            summary: entry.summary || "",
+                            markdown_body: entry.markdown_body || "",
+                            metrics: entry.metrics,
+                            tags: entry.tags,
+                            action_url: resolveAlertActionUrl({
+                              action_url: entry.action_url,
+                              title: entry.title,
+                              topic: entry.topic,
+                            }),
+                            action_label: entry.action_label || "",
+                            channel_name: entry.channel_name,
+                            status: entry.status,
+                            error_message: entry.error_message,
+                            created_at: entry.created_at,
+                          }))
+                        )
+                      }
+                      className="cursor-pointer transition-colors hover:bg-raised/60"
+                      title="点击查看推送完整详情"
+                    >
                       <td className="whitespace-nowrap text-fg">
                         {log.channel_name} <span className="text-faint">({log.channel_type})</span>
                       </td>
                       <td>
                         <div className="flex items-center gap-1.5 text-fg-strong">
-                          <span>{log.title}</span>
+                          <span className="hover:text-accent hover:underline">{log.title}</span>
                           {repeatCount > 1 && (
                             <span
                               className="num shrink-0 rounded-xs border border-warn/50 bg-warn/10 px-1 py-0.2 text-2xs font-medium text-warn"
-                              title={`同日同类预警累计触发 ${repeatCount} 次，已折叠显示最新一次`}
+                              title={`同日同类预警累计触发 ${repeatCount} 次，点击查看组内全部明细`}
                             >
                               ×{repeatCount}次
                             </span>
@@ -500,6 +549,14 @@ export function NotificationsPage() {
             )}
           </Panel>
         </div>
-      </div>{renderBriefing(state)}</div>
+      </div>
+      {renderBriefing(state)}
+      <AlertDetailModal
+        open={selectedLogs.length > 0}
+        items={selectedLogs}
+        onClose={closeSelectedLogs}
+        onNavigate={navigateLogTarget}
+      />
+    </div>
   );
 }

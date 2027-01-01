@@ -6,7 +6,7 @@ import { api } from "../lib/api";
 import { useLinkageDrawer } from "../stores/linkageDrawer";
 import { toast } from "../stores/toast";
 
-const READ_STORAGE_KEY = "alphapulse.news.read_ids";
+const READ_STORAGE_KEY = "alphapulse.v1.news.read_ids";
 
 function loadReadIds(): Set<number> {
   try {

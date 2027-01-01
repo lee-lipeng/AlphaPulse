@@ -28,8 +28,8 @@ interface MonitorSlot {
   name: string;
 }
 
-const STORAGE_KEY_SLOTS = "alphapulse.monitor.slots.v1";
-const STORAGE_KEY_LAYOUT = "alphapulse.monitor.layout.v1";
+const STORAGE_KEY_SLOTS = "alphapulse.v1.monitor.slots.v1";
+const STORAGE_KEY_LAYOUT = "alphapulse.v1.monitor.layout.v1";
 
 const DEFAULT_INDEX_PRESET: MonitorSlot[] = [
   { symbol: "000001.SH", name: "上证指数" },

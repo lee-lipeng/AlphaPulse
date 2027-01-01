@@ -6,12 +6,23 @@
  * - 4xx（含 408 超时）不盲目重试，防止慢接口超时后引发二次并发雪崩。
  */
 
-import { QueryClient } from "@tanstack/react-query";
-import { ApiError } from "./api";
+import { QueryClient, replaceEqualDeep } from "@tanstack/react-query";
+import { ApiError, clearCompletedReads, resultReferences } from "./apiClient";
+
+/** 缓存可能复用旧对象或合并出新对象。页面引用必须对应本次响应，不能沿用旧授权。 */
+function shareQueryData(previous: unknown, incoming: unknown) {
+  const shared = replaceEqualDeep(previous, incoming);
+  if (!shared || typeof shared !== "object" || shared === incoming) return shared;
+  const ref = incoming && typeof incoming === "object" ? resultReferences.get(incoming) : undefined;
+  if (ref) resultReferences.set(shared, ref);
+  else if (resultReferences.has(shared)) return incoming;
+  return shared;
+}
 
 export const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
+      structuralSharing: shareQueryData,
       staleTime: 30_000,
       gcTime: 10 * 60_000,
       retry: (failureCount, error) => {
@@ -29,3 +40,21 @@ export const queryClient = new QueryClient({
     },
   },
 });
+
+let refreshing: { route: string; task: Promise<void> } | undefined;
+
+/** 工具栏和快捷键共享当前页面的一轮读取。慢请求未完成时重复刷新不会取消请求或重发快查询。 */
+export function refreshActivePage() {
+  const route = location.pathname + location.search;
+  if (refreshing?.route === route) return refreshing.task;
+  clearCompletedReads();
+  const task = queryClient.invalidateQueries(
+    { type: "active", refetchType: "active" },
+    { cancelRefetch: false }
+  ).finally(() => {
+    if (refreshing?.task === task) refreshing = undefined;
+  });
+  refreshing = { route, task };
+  window.dispatchEvent(new CustomEvent("alphapulse:refresh"));
+  return task;
+}

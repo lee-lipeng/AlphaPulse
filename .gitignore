@@ -39,7 +39,10 @@ backend/data/
 .env.*
 !.env.example
 .master.key
+.master-v*.key
 llm.json
+llm-v*.json
+*.apbak
 
 # IDE / OS / Agent Temp
 .vscode/
@@ -48,3 +51,6 @@ llm.json
 .playwright-cli/
 .DS_Store
 Thumbs.db
+
+/data-v*/
+/plugins-v*/

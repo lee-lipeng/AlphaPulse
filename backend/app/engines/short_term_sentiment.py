@@ -36,6 +36,9 @@ class ShortTermEngineSentimentMixin:
         cache_key = (
             "short_term:sentiment_ladder" if exclude_st else "short_term:sentiment_ladder:with_st"
         )
+        from app.operations.scope import observing
+        if observing.get():
+            cache_key += ":observe"
         ttl = 15.0 if trading_calendar.is_market_live() else 60.0
         return await self._cache.get_or_swr(
             cache_key,
@@ -43,6 +46,14 @@ class ShortTermEngineSentimentMixin:
             ttl_seconds=ttl,
             stale_ttl_seconds=max(ttl * 8.0, 300.0),
         )
+
+    async def refresh_sentiment(self, exclude_st: bool) -> dict[str,Any]:
+        """显式作业独立计算并归档，成功后同步页面和调度器缓存。"""
+        data=await self._compute_sentiment_and_ladder(exclude_st=exclude_st)
+        key="short_term:sentiment_ladder" if exclude_st else "short_term:sentiment_ladder:with_st"
+        for name in (key,key+":observe"):
+            await self._cache.set(name,data,ttl_seconds=15 if trading_calendar.is_market_live() else 60)
+        return data
 
     async def _compute_sentiment_and_ladder(self, exclude_st: bool = True) -> dict[str, Any]:
         """底层执行真实涨跌停四池与连板情绪周期核算（由外层 SWR 缓存保护并向全站共享）。"""
@@ -113,6 +124,7 @@ class ShortTermEngineSentimentMixin:
             broken_pool,
             limit_down_pool,
             bse_only=not full_scan,
+            supplement_st=source == "akshare_eastmoney" and not exclude_st,
         )
         hydrate_pool(limit_up_pool, "A股涨停", quote_map, ind_map, is_limit_up=True)
         hydrate_pool(broken_pool, "A股标的", quote_map, ind_map)
@@ -155,24 +167,18 @@ class ShortTermEngineSentimentMixin:
                     item["reg_status"] = f"官方{abn['monitor_label']}"
 
         # 固化今日真实涨跌停池至 SQLite，供次日零前视偏差计算晋级率与溢价
-        await self._persist_today_limit_records(limit_up_pool, broken_pool, limit_down_pool)
+        from app.operations.scope import observing
+        if not observing.get():
+            await self._persist_today_limit_records(limit_up_pool, broken_pool, limit_down_pool)
 
         ladder, max_board, missing_levels = build_ladder(
             limit_up_pool, official_limit_up_stats, prev_k_sets
         )
 
-        # 全市场真实上涨占比与大面家数（来自 OPT-09 全市场分布；W1-12 透传 exclude_st 并拷贝防篡改共享缓存）
-        raw_dist = (
+        # 专题池和行情快照覆盖范围可能不同，不能拿池总数改写样本分布。
+        dist = (
             await self._universe.get_market_breadth_distribution(exclude_st=exclude_st)
             if self._universe is not None
-            else None
-        )
-        dist = (
-            {
-                **raw_dist,
-                "buckets": [dict(b) for b in raw_dist.get("buckets") or []],
-            }
-            if isinstance(raw_dist, dict)
             else None
         )
         up_ratio = (
@@ -204,21 +210,6 @@ class ShortTermEngineSentimentMixin:
             if exclude_st
             else (zb_total_market if zb_total_market is not None else len(broken_pool))
         )
-        if dist is not None and isinstance(dist, dict):
-            lu_diff = zt_cnt - int(dist.get("limit_up_count") or 0)
-            ld_diff = dt_cnt - int(dist.get("limit_down_count") or 0)
-            dist["limit_up_count"] = zt_cnt
-            dist["broken_board_count"] = zb_cnt
-            dist["limit_down_count"] = dt_cnt
-            for b_item in dist.get("buckets") or []:
-                if b_item.get("label") == "涨停":
-                    b_item["count"] = zt_cnt
-                elif b_item.get("label") == ">7%":
-                    b_item["count"] = max(0, int(b_item.get("count") or 0) - lu_diff)
-                elif b_item.get("label") == "跌停":
-                    b_item["count"] = dt_cnt
-                elif b_item.get("label") == "<-7%":
-                    b_item["count"] = max(0, int(b_item.get("count") or 0) - ld_diff)
         broken_rate = round(zb_cnt / max(1, zt_cnt + zb_cnt) * 100.0, 1)
         prev_zt_premium = (
             round(sum(x["current_pct"] for x in prev_zt_pool) / len(prev_zt_pool), 2)

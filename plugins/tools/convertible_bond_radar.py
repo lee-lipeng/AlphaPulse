@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import math
 from datetime import datetime
+from statistics import median
 from typing import Any, ClassVar
 
 import httpx
+from pydantic import BaseModel, Field
 
 from app.core.calendar import CN_TZ
 from app.core.http import shared_http_pool
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
 from app.core.symbol import normalize_symbol
+from app.operations import Input
 from app.tools.base import BaseDataTool
 
 _EM_DC_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -148,17 +151,14 @@ def parse_convertible_bond_rows(
             "high_beta_t0": [],
         }
 
-    prices = sorted(x["price"] for x in parsed)
-    prems = sorted(x["premium_rate_pct"] for x in parsed)
-    dls = sorted(x["double_low"] for x in parsed)
-    mid = len(parsed) // 2
+    prices = (x["price"] for x in parsed)
+    prems = (x["premium_rate_pct"] for x in parsed)
+    dls = (x["double_low"] for x in parsed)
 
     double_low_top = sorted(
         [x for x in parsed if x["double_low"] <= max_double_low and x["redeem_risk_level"] != "red"],
         key=lambda x: x["double_low"],
     )[:limit]
-    if not double_low_top:
-        double_low_top = sorted(parsed, key=lambda x: x["double_low"])[:limit]
 
     redeem_alerts = sorted(
         [x for x in parsed if x["redeem_risk_level"] in ("red", "warn")],
@@ -178,14 +178,56 @@ def parse_convertible_bond_rows(
     return {
         "available": True,
         "total_bonds": len(parsed),
-        "median_price": round(prices[mid], 2),
-        "median_premium_pct": round(prems[mid], 2),
-        "median_double_low": round(dls[mid], 2),
+        "median_price": round(median(prices), 2),
+        "median_premium_pct": round(median(prems), 2),
+        "median_double_low": round(median(dls), 2),
         "double_low_top": double_low_top,
         "redeem_alerts": redeem_alerts,
         "downward_revision_watch": downward_watch,
         "high_beta_t0": high_beta_t0,
     }
+
+
+class Request(Input):
+    max_double_low: float = Field(135, gt=0, description="现价与转股溢价率百分点之和的上限")
+    limit: int = Field(20, ge=5, le=50, description="每个榜单返回条数")
+
+
+class Bond(BaseModel):
+    symbol: str
+    name: str
+    price: float
+    convert_value: float | None
+    premium_rate_pct: float
+    double_low: float
+    stock_symbol: str
+    stock_name: str
+    stock_price: float | None
+    convert_price: float | None
+    remain_scale_yi: float | None
+    rating: str
+    expire_date: str
+    redeem_triggered: bool
+    redeem_risk_level: str
+    redeem_reason: str
+    is_downward_watch: bool
+    is_high_beta_t0: bool
+
+
+class Result(BaseModel):
+    as_of: str
+    source: str
+    source_status: str
+    max_double_low: float
+    available: bool
+    total_bonds: int
+    median_price: float | None
+    median_premium_pct: float | None
+    median_double_low: float | None
+    double_low_top: list[Bond]
+    redeem_alerts: list[Bond]
+    downward_revision_watch: list[Bond]
+    high_beta_t0: list[Bond]
 
 
 class ConvertibleBondRadarTool(BaseDataTool):
@@ -200,22 +242,8 @@ class ConvertibleBondRadarTool(BaseDataTool):
         "基于免费东方财富公共数据扫描全市场可转债，输出市场价格/溢价率中位数、"
         "双低排行、强赎杀溢价红灯预警、低价深度折价下修博弈池与低溢价 T+0 股性转债。"
     )
-    input_schema: ClassVar[dict[str, Any]] = {
-        "type": "object",
-        "properties": {
-            "max_double_low": {
-                "type": "number",
-                "description": "双低值上限过滤阈值（现价 + 转股溢价率*100，默认 135）",
-                "default": 135.0,
-            },
-            "limit": {
-                "type": "integer",
-                "description": "每个榜单返回条数（默认 20，范围 5~50）",
-                "default": 20,
-            },
-        },
-        "required": [],
-    }
+    input_model = Request
+    result_model = Result
     timeout_sec: ClassVar[float] = 15.0
 
     async def execute(self, container: Any, arguments: dict[str, Any]) -> dict[str, Any]:

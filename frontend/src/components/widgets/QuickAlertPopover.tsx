@@ -147,13 +147,11 @@ export function QuickAlertPopover({
       const aboveNum = above.trim() ? Number(above) : null;
       const belowNum = below.trim() ? Number(below) : null;
       if (watchlistId) {
-        await api.updateWatchlistItem(watchlistId, {
-          group_name: group,
+        await api.updateWatchlistAlerts(watchlistId, {
+          new_group_name: group,
           note: note.trim(),
           alert_above: aboveNum,
           alert_below: belowNum,
-          clear_alert_above: aboveNum === null,
-          clear_alert_below: belowNum === null,
         });
       } else {
         try {
@@ -170,17 +168,14 @@ export function QuickAlertPopover({
           const msg = (err as Error).message || "";
           if (msg.includes("已在分组") || msg.includes("409")) {
             const wl = await api.getWatchlist();
-            const found = wl.items.find((x) => x.symbol === symbol && x.group_name === group) || wl.items.find((x) => x.symbol === symbol);
-            if (found) {
-              await api.updateWatchlistItem(found.id, {
-                group_name: group,
-                note: note.trim() || found.note,
-                alert_above: aboveNum,
-                alert_below: belowNum,
-                clear_alert_above: aboveNum === null,
-                clear_alert_below: belowNum === null,
-              });
-            }
+            const found = wl.items.find((x) => x.symbol === symbol && x.group_name === group);
+            if (!found) throw err;
+            await api.updateWatchlistAlerts(found.id, {
+              new_group_name: group,
+              note: note.trim() || found.note,
+              alert_above: aboveNum,
+              alert_below: belowNum,
+            });
           } else {
             throw err;
           }
@@ -205,8 +200,8 @@ export function QuickAlertPopover({
         name: name || socketQuote?.name || symbol,
         theme,
         role: "备选观察",
-        entry_price: above.trim() ? Number(above) : livePrice > 0 ? Number(livePrice.toFixed(digits)) : null,
-        stop_loss: below.trim() ? Number(below) : livePrice > 0 ? Number((livePrice * 0.95).toFixed(digits)) : null,
+        entry_price: above.trim() ? Number(above) : livePrice > 0 ? Number(livePrice.toFixed(digits)) : undefined,
+        stop_loss: below.trim() ? Number(below) : livePrice > 0 ? Number((livePrice * 0.95).toFixed(digits)) : undefined,
         entry_trigger: note.trim() || "竞价达标/分时承接介入",
       });
       toast.ok(`已加入今日/明日作战计划单：${name || symbol}`);

@@ -1,13 +1,13 @@
 """多策略选股工厂、扩展因子库与 A 股 T+1 真实摩擦回测引擎（OPT-16 & OPT-17）。
 
 核心升级（v2.1）：
-1. OPT-16 因子库扩容至 22 项核心高胜率因子：
+1. OPT-16 可视化因子与多条件选股：
    - 新增横截面欧奈尔 RPS(20/60)、换手率、总市值、动态市盈率 PE-TTM、市净率 PB、口袋支点(Pocket Pivot)、筹码90%集中度、获利盘比例；
    - 新增标准选股前置过滤开关（剔除 ST/*ST、剔除北交所、剔除低流动性股、剔除红灯排雷股），全数据湖扫描放开至 5500+ 容量。
 2. OPT-17 A 股真实交易规则回测验证：
    - 采用 T+1 开盘价入场（自动识别并剔除 T+1 一字涨停无法买入信号）；
    - 严格执行 T+1 锁定期，出场日若一字跌停封死无法卖出则顺延至首个开板日收盘成交；
-   - 扣除真实交易摩擦（股票卖出印花税 0.05% + 双向佣金 0.04% + 滑点 0.10% = 0.19%；ETF 自动豁免印花税）；
+   - 按运行配置扣除佣金、滑点、卖出印花税（ETF 免印花税）；
    - 输出扣费净收益、毛收益、相对沪深300超额 Alpha、盈亏比及大盘行情环境三切片表现。
 """
 
@@ -15,7 +15,16 @@ from __future__ import annotations
 
 from typing import Any
 
-# OPT-16 扩容后的 22 项可视化条件因子目录
+from .screener_factors import EXTRA_CATALOG
+
+
+def selection_order(row: dict[str, Any], score: float | None = None) -> tuple[float, float, float, str]:
+    """扫描与组合统一按展示分、相对强度、涨幅降序，同分同涨幅按代码稳定排序。"""
+    value = row["score"] if score is None else score
+    return (-round(value, 1), -(row["rps20"] or 0), -(row["ret_20d"] or 0), row["symbol"])
+
+
+# 可视化条件、自然语言选股与多因子打分共用白名单。
 DSL_FIELD_CATALOG: list[dict[str, Any]] = [
     {"field": "pct_chg", "label": "当日涨跌幅 (%)", "unit": "%"},
     {"field": "ret_5d", "label": "5日累计涨跌幅 (%)", "unit": "%"},
@@ -45,7 +54,12 @@ DSL_FIELD_CATALOG: list[dict[str, Any]] = [
     {"field": "total_mv_yi", "label": "总市值 (亿元)", "unit": "亿"},
     {"field": "pe_ttm", "label": "市盈率 PE-TTM", "unit": "x"},
     {"field": "pb", "label": "市净率 PB", "unit": "x"},
+    *EXTRA_CATALOG,
 ]
+for _item in DSL_FIELD_CATALOG:
+    _item.setdefault("group", "基础因子")
+    _item["binary"] = _item["label"].endswith(("1/0)", "1=是, 0=否)"))
+FIELD_LABELS = {f["field"]: f["label"] for f in DSL_FIELD_CATALOG}
 
 BUILTIN_STRATEGIES: list[dict[str, Any]] = [
     {

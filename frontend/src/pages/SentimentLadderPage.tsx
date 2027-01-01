@@ -22,7 +22,7 @@ import { useSentimentLadderPageState } from "./SentimentLadderPage.state";
 
 export function SentimentLadderPage() {
   const state = useSentimentLadderPageState();
-  const { navigate, openLinkage, excludeSt, setExcludeSt, redlineSymbol, setRedlineSymbol, ladderQuery,
+  const { navigate, openLinkage, syncing, refreshLadder, excludeSt, setExcludeSt, redlineSymbol, setRedlineSymbol, ladderQuery,
     lhbProfileMap, data, s,
   } = state;
 
@@ -49,8 +49,8 @@ export function SentimentLadderPage() {
           page="sentiment"
           session={data?.session}
           updatedAt={ladderQuery.dataUpdatedAt}
-          isFetching={ladderQuery.isFetching}
-          onRefresh={() => void ladderQuery.refetch()}
+          isFetching={syncing || ladderQuery.isFetching}
+          onRefresh={() => void refreshLadder()}
         />
       </PageHeader>
 

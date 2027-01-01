@@ -1,11 +1,49 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Iterable
 from datetime import date
 from typing import Any
 
+from app.operations.scope import lake_write
+
+
+def rate_path_panel(
+    dates: Iterable[date], fetch: Callable[[date], list[dict[str, Any]]]
+) -> dict[str, Any]:
+    """自举与落库快照共用交易日选择口径，节假日缺测时回退到可用观测。"""
+    available = sorted(set(dates), reverse=True)
+    if not available:
+        return {"latest_date": None, "date_7d": None, "date_30d": None, "latest": [], "snap_7d": [], "snap_30d": []}
+    latest, *prior = available
+    week = next((d for d in prior if (latest - d).days >= 6), prior[0] if prior else None)
+    month = next((d for d in prior if (latest - d).days >= 25), prior[-1] if prior else None)
+    return {
+        "latest_date": latest.isoformat(),
+        "date_7d": week.isoformat() if week else None,
+        "date_30d": month.isoformat() if month else None,
+        "latest": fetch(latest),
+        "snap_7d": fetch(week) if week else [],
+        "snap_30d": fetch(month) if month else [],
+    }
+
+
+def rate_path_from_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """只读场景按湖表主键去重，同一观测日按议息日排序。"""
+    grouped: dict[date, dict[str, dict[str, Any]]] = {}
+    for row in rows:
+        day = date.fromisoformat(row["snapshot_date"])
+        grouped.setdefault(day, {})[row["meeting_date"]] = row
+
+    def fetch(day: date) -> list[dict[str, Any]]:
+        meetings = grouped[day]
+        return [meetings[key] for key in sorted(meetings)]
+
+    return rate_path_panel(grouped, fetch)
+
 
 class MarketDataLakeMacroMixin:
+    @lake_write
     def upsert_auction_ticks(self, rows: list[dict[str, Any]]) -> int:
         """批量幂等写入全市场集合竞价三时点定格切片（0919_trial / 0920_locked / 0925_final, FIX-01）。"""
         if not rows:
@@ -42,6 +80,7 @@ class MarketDataLakeMacroMixin:
         )
         return len(params_list)
 
+    @lake_write
     def upsert_auction_curve_ticks(self, rows: list[dict[str, Any]]) -> int:
         """批量写入 09:15–09:25 集合竞价分秒微结构曲线切片。"""
         if not rows:
@@ -97,20 +136,19 @@ class MarketDataLakeMacroMixin:
         return out
 
     def get_auction_ticks(
-        self, trade_date: date, phase: str | None = None
+        self, trade_date: date, phase: str | None = None, *, symbol: str | None = None,
     ) -> dict[str, Any]:
         """读取指定交易日集合竞价切片：传 phase 返回 {symbol: row}，不传返回 {phase: {symbol: row}}。"""
+        sql = "SELECT * FROM auction_ticks WHERE trade_date = ?"
+        params: list[date | str] = [trade_date]
+        if phase is not None:
+            sql += " AND phase = ?"
+            params.append(phase)
+        if symbol is not None:
+            sql += " AND symbol = ?"
+            params.append(symbol)
         with self._lock:
-            if phase is not None:
-                cur = self.conn.execute(
-                    "SELECT * FROM auction_ticks WHERE trade_date = ? AND phase = ?",
-                    [trade_date, phase],
-                )
-            else:
-                cur = self.conn.execute(
-                    "SELECT * FROM auction_ticks WHERE trade_date = ?",
-                    [trade_date],
-                )
+            cur = self.conn.execute(sql, params)
             cols = [d[0] for d in cur.description] if cur.description else []
             rows = cur.fetchall()
 
@@ -130,6 +168,7 @@ class MarketDataLakeMacroMixin:
             out_grouped.setdefault(ph, {})[str(item["symbol"])] = item
         return out_grouped
 
+    @lake_write
     def upsert_macro_market_daily(self, rows: list[dict[str, Any]]) -> int:
         """幂等写入宏观择时日频序列（中债10Y / 沪深300真实滚动PE / ERP，FIX-07）。"""
         if not rows:
@@ -164,6 +203,18 @@ class MarketDataLakeMacroMixin:
         )
         return len(params_list)
 
+    def get_latest_erp_date(self, target: date) -> str:
+        """仅 PE、国债收益率和 ERP 均有效的记录才算估值已入库。"""
+        with self._lock:
+            day = self.conn.execute(
+                """
+                SELECT MAX(trade_date) FROM macro_market_daily
+                WHERE trade_date <= ? AND hs300_pe > 0 AND isfinite(hs300_pe)
+                    AND cn10y_yield > 0 AND isfinite(cn10y_yield) AND isfinite(erp_pct)
+                """, [target],
+            ).fetchone()[0]
+        return day.isoformat() if day else ""
+
     def get_macro_pe_history(self, limit: int = 1300) -> list[dict[str, Any]]:
         """获取按日期升序排列的沪深300真实 PE_TTM 与中债收益率历史序列（FIX-07）。"""
         query = """
@@ -190,6 +241,7 @@ class MarketDataLakeMacroMixin:
     # =========================================================================
     # 全球宏观经济分析模块时序与财经日历读写（Point-in-Time）
     # =========================================================================
+    @lake_write
     def upsert_global_macro_series(self, rows: list[dict[str, Any]]) -> int:
         """幂等写入全球宏观通用时序窄表（带 release_date 发布日防前视偏差）。"""
         if not rows:
@@ -347,6 +399,7 @@ class MarketDataLakeMacroMixin:
                 out[sid_s]["prev_date"] = str(obs)[:10]
         return out
 
+    @lake_write
     def upsert_global_economic_calendar(self, rows: list[dict[str, Any]]) -> int:
         """幂等写入全球重磅宏观财经日历事件。"""
         if not rows:
@@ -423,6 +476,7 @@ class MarketDataLakeMacroMixin:
             rows = cur.fetchall()
         return [dict(zip(cols, r, strict=False)) for r in rows]
 
+    @lake_write
     def upsert_cftc_cot_weekly(self, rows: list[dict[str, Any]]) -> int:
         """幂等写入 CFTC COT 周度机构持仓（TFF 金融期货 + Disaggregated 商品期货）。"""
         if not rows:
@@ -533,6 +587,7 @@ class MarketDataLakeMacroMixin:
             out.append(item)
         return out
 
+    @lake_write
     def upsert_global_rate_path_snapshots(self, rows: list[dict[str, Any]]) -> int:
         """幂等写入央行市场隐含利率路径快照（支持 T-0 / T-7D / T-30D 鹰鸽再定价对比）。"""
         if not rows:
@@ -602,17 +657,8 @@ class MarketDataLakeMacroMixin:
                 """,
                 [cb],
             ).fetchall()
-            if not dt_rows:
-                return {"latest_date": None, "date_7d": None, "date_30d": None, "latest": [], "snap_7d": [], "snap_30d": []}
 
-            dates = [r[0] for r in dt_rows]
-            latest_dt = dates[0]
-            dt_7d = next((d for d in dates[1:] if (latest_dt - d).days >= 6), dates[1] if len(dates) > 1 else None)
-            dt_30d = next((d for d in dates[1:] if (latest_dt - d).days >= 25), dates[-1] if len(dates) > 1 else None)
-
-            def _fetch(target_dt: date | None) -> list[dict[str, Any]]:
-                if target_dt is None:
-                    return []
+            def _fetch(target_dt: date) -> list[dict[str, Any]]:
                 cur = self.conn.execute(
                     """
                     SELECT snapshot_date, central_bank, meeting_date, current_rate, implied_rate,
@@ -632,14 +678,7 @@ class MarketDataLakeMacroMixin:
                     res.append(item)
                 return res
 
-            return {
-                "latest_date": str(latest_dt)[:10],
-                "date_7d": str(dt_7d)[:10] if dt_7d else None,
-                "date_30d": str(dt_30d)[:10] if dt_30d else None,
-                "latest": _fetch(latest_dt),
-                "snap_7d": _fetch(dt_7d),
-                "snap_30d": _fetch(dt_30d),
-            }
+            return rate_path_panel((row[0] for row in dt_rows), _fetch)
 
     def get_global_macro_stats(self) -> dict[str, Any]:
         """返回全球宏观数据湖覆盖统计（总行数、指标数、来源分布、COT 与利率路径快照数）。"""

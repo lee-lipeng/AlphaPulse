@@ -1,9 +1,9 @@
 import type { StrategyBacktestResponse } from "../types/marketAnalytics";
 import type { StrategyBacktestSnapshot } from "../types/marketMacroIndicators";
 
-/** A snapshot records the simulator's assumptions, not proof of profitability or real fills. */
+/** 回测归档记录模拟成交口径，不能据此推断真实成交或盈利。 */
 export function portfolioArchiveLabel(bt: StrategyBacktestSnapshot): string | null {
-  if (bt.kind === "t_plus_n") return null; // signal-return statistics, not a portfolio ledger
+  if (bt.kind === "t_plus_n") return null; // 信号收益统计没有组合成交账本。
   const costs = [bt.stamp_tax_rate, bt.commission_rate, bt.min_commission_yuan, bt.slippage_bps];
   if (
     bt.kind === "portfolio" && bt.execution_price_basis === "unadjusted_with_session_reference" &&

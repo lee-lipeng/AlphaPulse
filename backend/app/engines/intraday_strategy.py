@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
     from app.core.policy_registry import PolicyRegistry
     from app.engines.cross_market_fusion import CrossMarketFusionEngine
+    from app.engines.evolution.market_pulse import MarketPulseService
     from app.engines.lhb_dynamics import LhbDynamicsEngine
 from app.engines.macro_timing import MacroTimingEngine
 from app.engines.risk_radar import RiskRadarEngine
@@ -73,9 +74,11 @@ class IntradayStrategyEngine(
         fusion_engine: CrossMarketFusionEngine | None = None,
         policy_registry: PolicyRegistry | None = None,
         lhb_dynamics_engine: LhbDynamicsEngine | None = None,
+        market_pulse: MarketPulseService | None = None,
     ) -> None:
         self._fusion = fusion_engine
         self._policy = policy_registry
+        self._market_pulse = market_pulse
         self._lhb_dynamics = lhb_dynamics_engine
         self._router = router
         self._lake = lake
@@ -97,17 +100,18 @@ class IntradayStrategyEngine(
         self.strategies.register(Strat07HoldingT0(self._db, self._router, self._build_signal))
 
         # 当日首次触发时间戳与首次触发价全天锁定缓存：(trade_date, strategy_id, symbol) -> (HH:MM:SS, epoch_ts)
+        self._emitted_signals: dict[str, str] = {}
         self._signal_first_ts: dict[tuple[str, str, str], tuple[str, float]] = {}
         self._signal_first_price: dict[tuple[str, str, str], float] = {}
         self._hydrated_trigger_dates: set[str] = set()
         self._overview_lock = asyncio.Lock()
         self._backfill_lock = asyncio.Lock()
+        self._signal_write_lock = asyncio.Lock()
 
     # =========================================================================
     # 盘中临盘覆写总控条、全局黑名单、信号处置与自定义联盯分组（当日有效、收盘自动复位）
     # =========================================================================
     _OVERRIDE_KEY = "intraday_live_tactical_override"
-    _COMPARE_GROUPS_KEY = "intraday_custom_compare_groups"
 
     async def get_live_override(self, today_str: str | None = None) -> dict[str, Any]:
         """读取当日盘中临盘覆写配置（跨交易日自动失效复位）。"""

@@ -8,6 +8,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { SlidersHorizontal } from "lucide-react";
+import { useMarketBreadth } from "../../hooks/useMarketBreadth";
 import { preferSocketQuote, useMarketSocket } from "../../hooks/useMarketSocket";
 import { api } from "../../lib/api";
 import { formatPct, formatPrice, trendClass } from "../../lib/format";
@@ -31,7 +32,7 @@ const TAPE_SHORT_NAMES: Record<string, string> = Object.fromEntries(
   TAPE_CANDIDATES.map((c) => [c.symbol, c.short])
 );
 
-const TAPE_STORAGE_KEY = "alphapulse.market_tape.symbols.v1";
+const TAPE_STORAGE_KEY = "alphapulse.v1.market_tape.symbols.v1";
 
 function loadCustomTapeSymbols(): string[] {
   try {
@@ -96,12 +97,7 @@ export function MarketTape({ placement = "top" }: { placement?: "top" | "bottom"
     refetchInterval: (query) => ws.connected && !ws.warning ? false : query.state.data?.is_live ? 25_000 : 60_000,
   });
 
-  // 共享全市场涨跌宽度缓存（用于宽屏顶栏展示涨/跌家数脉搏）
-  const { data: breadthRes } = useQuery({
-    queryKey: ["breadth-distribution", true],
-    queryFn: ({ signal }) => api.getBreadthDistribution(false, { signal }, true),
-    staleTime: 60_000,
-  });
+  const { breadthQuery: { data: breadthRes } } = useMarketBreadth();
 
   const liveTape = useMemo(() => {
     const baseItems = indicesRes?.items || [];
@@ -208,7 +204,7 @@ export function MarketTape({ placement = "top" }: { placement?: "top" | "bottom"
           className={`num hidden shrink-0 items-center gap-1 rounded-full bg-surface/80 px-2 py-0.5 text-2xs whitespace-nowrap transition-colors hover:text-fg-strong ${
             isBottom ? "xl:inline-flex" : "min-[1620px]:inline-flex"
           }`}
-          title={`全市场涨跌家数：涨 ${breadthRes.up_count} / 跌 ${breadthRes.down_count}`}
+          title={`涨跌家数（${breadthRes.st_scope}） 涨 ${breadthRes.up_count} / 跌 ${breadthRes.down_count} · ${breadthRes.as_of}`}
         >
           <span className="up">↑{breadthRes.up_count}</span>
           <span className="text-faint">/</span>

@@ -70,7 +70,7 @@ function buildFieldExampleValue(
   activeSymbol: string
 ): unknown {
   const sym = exampleSymbol(activeSymbol);
-  if (field === "symbols") return [sym];
+  if (field === "symbols") return sym;
   if (field === "symbol") return sym;
   if (propSchema?.default !== undefined) return propSchema.default;
   if (Array.isArray(propSchema?.enum) && propSchema.enum.length > 0) return propSchema.enum[0];
@@ -172,7 +172,11 @@ export function useOpenApiCenterPanelState({
   const [debugOutput, setDebugOutput] = useState<DebugOutput | null>(null);
   const [fuyaoProbe, setFuyaoProbe] = useState<FuyaoMcpProbeResponse | null>(null);
 
-  const tools = mcpStatus?.tools || [];
+  // MCP 只显示服务端已发布的工具。REST 另外列出当前密钥获准访问的只读扩展。
+  const tools = useMemo(() => {
+    const shared = mcpStatus?.tools ?? [];
+    return protocolMode === "rest" ? [...(mcpStatus?.extension_tools ?? []), ...shared] : shared;
+  }, [mcpStatus, protocolMode]);
   const dsSummary = mcpStatus?.data_sources_summary;
   const runtime = mcpStatus?.tool_runtime;
   const fuyaoLocal = mcpStatus?.fuyao_mcp;
@@ -181,7 +185,7 @@ export function useOpenApiCenterPanelState({
   const editingTool = useMemo(
     () =>
       editingToolRaw
-        ? tools.find((t) => t.name === editingToolRaw.name) ?? editingToolRaw
+        ? tools.find((t) => t.name === editingToolRaw.name) ?? null
         : null,
     [editingToolRaw, tools]
   );
@@ -205,23 +209,23 @@ export function useOpenApiCenterPanelState({
   }, [tools, toolCatFilter, toolKeyword]);
 
   const curlSnippet = useMemo(() => {
-    const restBase = mcpStatus?.tools_rest_endpoint || apiEndpoint("/api/v1/tools");
+    const restBase = mcpStatus?.tools_rest_endpoint || apiEndpoint("/api/v1/extensions");
     const rpcUrl = mcpStatus?.rpc_endpoint || apiEndpoint("/api/v1/mcp/rpc");
     const authLine = mcpStatus?.auth_required
       ? `  -H "Authorization: Bearer <YOUR_ALPHAPULSE_API_KEY>" \\\n`
       : "";
     return [
       `# 1) Open REST 单工具调用`,
-      `curl -X POST "${restBase}/get_spot_quote/invoke" \\`,
+      `curl -X POST "${restBase}/market_batch_quotes/read" \\`,
       `  -H "Content-Type: application/json" \\`,
       ...(authLine ? [authLine.trimEnd()] : []),
-      `  -d '{"arguments":{"symbols":["${activeSymbol}"]}}'`,
+      `  -d '{"arguments":{"symbols":"${activeSymbol}"}}'`,
       ``,
       `# 2) 标准 MCP JSON-RPC 2.0 (tools/call)`,
       `curl -X POST "${rpcUrl}" \\`,
       `  -H "Content-Type: application/json" \\`,
       ...(authLine ? [authLine.trimEnd()] : []),
-      `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_system_overview","arguments":{}}}'`,
+      `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"macro_catalog","arguments":{}}}'`,
     ].join("\n");
   }, [activeSymbol, mcpStatus]);
 
@@ -323,6 +327,10 @@ export function useOpenApiCenterPanelState({
     explicitProtocol?: "rest" | "mcp"
   ) => {
     const channel = explicitProtocol || protocolMode;
+    if (channel === "mcp" && !tool.mcp_exposed) {
+      toast.warn("此扩展仅支持 REST 调用");
+      return;
+    }
     const args = explicitArgs ?? buildDefaultArgs(tool.inputSchema, activeSymbol);
     setBusyKey(`tool:${tool.name}`);
     setBusyChannel(channel);
@@ -333,7 +341,7 @@ export function useOpenApiCenterPanelState({
         setDebugOutput({
           channel: "REST",
           toolName: tool.name,
-          endpoint: `POST /api/v1/tools/${tool.name}/invoke`,
+          endpoint: `POST /api/v1/extensions/${tool.name}/read`,
           title: `${res.label || tool.name} (${tool.name})`,
           ok: res.ok,
           durationMs: res.duration_ms,
@@ -396,7 +404,7 @@ export function useOpenApiCenterPanelState({
         toolName: tool.name,
         endpoint:
           channel === "rest"
-            ? `POST /api/v1/tools/${tool.name}/invoke`
+            ? `POST /api/v1/extensions/${tool.name}/read`
             : "POST /api/v1/mcp/rpc [tools/call]",
         title: `${tool.label || tool.name} (${tool.name})`,
         ok: false,
@@ -487,16 +495,16 @@ export function useOpenApiCenterPanelState({
     try {
       const res = await api.invokeDataToolsBatch(
         [
-          { tool: "get_system_overview", arguments: {} },
-          { tool: "get_spot_quote", arguments: { symbols: [sym] } },
-          { tool: "get_market_overview", arguments: {} },
+          { tool: "macro_catalog", arguments: {} },
+          { tool: "market_batch_quotes", arguments: { symbols: sym } },
+          { tool: "market_core_indices", arguments: {} },
         ],
         6
       );
       const elapsed = Math.round(performance.now() - t0);
       setDebugOutput({
         channel: "REST_BATCH",
-        endpoint: "POST /api/v1/tools/batch (3 路并发)",
+        endpoint: "POST /api/v1/extensions/batch (3 路并发)",
         title: `Open REST 批量并发回归 (${sym})`,
         ok: res.failed_count === 0,
         durationMs: elapsed,

@@ -13,6 +13,7 @@ from app.core.symbol import (
     normalize_symbol,
     normalize_theme_name,
 )
+from app.providers.router import AllProvidersFailedError
 from app.storage.models import Security, SecurityConcept
 
 if TYPE_CHECKING:
@@ -365,42 +366,74 @@ async def _load_recent_events(
 async def query_intraday_ticks(
     container: AppContainer, symbol: str, limit: int = 50
 ) -> dict[str, Any]:
-    """获取个股当日最新逐笔成交与主力大单流（SWR 单飞热缓存）。"""
+    """按有效交易日缓存完整分笔批次，大单统计只使用来源直接披露的金额。"""
     resolved_sym, _ = await resolve_symbol_or_name(container, symbol)
-    upper_sym = resolved_sym.strip().upper()
-    is_index = upper_sym in CORE_INDICES or upper_sym.startswith("399")
-    norm = normalize_symbol(resolved_sym, is_index=is_index)
+    norm = normalize_symbol(resolved_sym, is_index=resolved_sym.upper() in CORE_INDICES)
     lim = max(10, min(int(limit), 100))
+    day = trading_calendar.effective_quote_datetime().date()
+    cache_key = f"market:ticks:{norm.standard}:{day}:{lim}"
 
-    is_live = trading_calendar.is_market_live()
-    cache_key = f"market:ticks:{norm.standard}:{lim}"
+    async def load() -> dict[str, Any]:
+        source, status, note = "unavailable", "unavailable", "当前未能取得分笔成交。"
+        items, reported_day = [], None
+        if norm.is_index:
+            source, status, note = "index_no_ticks", "unsupported", "指数不提供分笔成交。"
+        else:
+            try:
+                tape, source = await container.data_router.fetch_intraday_ticks(norm.standard, lim, day)
+            except AllProvidersFailedError:
+                pass
+            else:
+                items = tape.items
+                if tape.trade_date is None:
+                    status = "price_volume_only"
+                    note = (
+                        "备源未披露交易日和成交额，仅供参考。分笔末价可能偏离合并成交的均价，手数也可能取整。"
+                        "无法由末价和手数推算成交额，不提供估值，不计算大单净额。"
+                    )
+                else:
+                    reported_day = tape.trade_date.isoformat()
+                    if items:
+                        status = "reported"
+                        note = "大单统计仅覆盖返回的成交明细，按来源买卖方向统计单条金额不低于100万元的记录，中性方向不计净额。"
+                    else:
+                        status, note = "empty", "来源当日暂无成交明细。"
 
-    async def _compute() -> dict[str, Any]:
-        items: list[dict[str, Any]] = []
-        source = "unavailable"
-        get_prov = getattr(container.data_router, "get_provider", None)
-        tencent_provider = get_prov("tencent") if callable(get_prov) else None
-        if tencent_provider is not None and hasattr(tencent_provider, "fetch_intraday_ticks"):
-            items, source = await tencent_provider.fetch_intraday_ticks(norm.standard, limit=lim)
-
-        large_buy = round(sum(t["amount"] for t in items if t["is_large"] and t["side"] == "B"), 2)
-        large_sell = round(sum(t["amount"] for t in items if t["is_large"] and t["side"] == "S"), 2)
+        if items:
+            note += (
+                "items 为时间倒序，第一条最新。有净额时 large_flow_curve 为时间正序，末点为本批净额（万元）。"
+                "is_after_hours 仅标记盘后时段，分笔源未披露交易方式。"
+                "盘后定价、大宗交易须查独立成交分项，不能根据时刻、手数或末价判定。"
+                "手数按源端精度披露，0 手可能为零股取整。分笔可能合并成交，不代表委托笔数。"
+            )
+        # 从同一批由旧到新的成交同时构造曲线与汇总，防止把小单计入大单曲线。
+        buy = sell = None
+        flow = []
+        if status == "reported":
+            buy = sell = 0.0
+            for tick in reversed(items):
+                if tick.is_large and tick.amount is not None:
+                    if tick.side == "B":
+                        buy += tick.amount
+                    elif tick.side == "S":
+                        sell += tick.amount
+                flow.append({
+                    "time": tick.time, "cum_net_wan": round((buy - sell) / 1e4, 4), "is_big": tick.is_large,
+                })
         return {
-            "symbol": norm.standard,
-            "source": source,
-            "session": trading_calendar.get_session().value,
-            "items": items,
-            "large_buy_amount": large_buy,
-            "large_sell_amount": large_sell,
-            "large_net_amount": round(large_buy - large_sell, 2),
+            "symbol": norm.standard, "source": source, "trade_date": reported_day, "data_status": status,
+            "note": note,
+            "items": [tick.model_dump() for tick in items], "large_flow_curve": flow,
+            "large_buy_amount": buy, "large_sell_amount": sell,
+            "large_net_amount": round(buy - sell, 2) if buy is not None and sell is not None else None,
         }
 
-    return await container.cache.get_or_swr(
-        cache_key,
-        _compute,
-        ttl_seconds=3.0 if is_live else 180.0,
-        stale_ttl_seconds=1800.0,
+    is_live = trading_calendar.is_market_live()
+    result = await container.cache.get_or_swr(
+        cache_key, load, ttl_seconds=3.0 if is_live else 60.0, stale_ttl_seconds=0,
+        validator=lambda result: result["data_status"] in {"reported", "empty", "unsupported"},
     )
+    return {**result, "session": trading_calendar.get_session().value}
 
 
 async def query_multi_period_resonance(container: AppContainer, symbol: str) -> dict[str, Any]:

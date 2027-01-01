@@ -4,21 +4,20 @@ from __future__ import annotations
 
 import time as _time
 import uuid as _uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 from sqlalchemy.exc import IntegrityError
 from starlette.datastructures import MutableHeaders
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app import __version__
+from app import API_PREFIX, __version__
 from app.api.sse_utils import SanitizedJSONResponse
 from app.api.v1 import (
     agents,
@@ -40,6 +39,7 @@ from app.api.v1 import (
 from app.api.ws import router as ws_router
 from app.container import get_container
 from app.core.config import get_settings
+from app.core.instance import primary_instance
 from app.core.net_guard import check_external_api_key
 from app.providers.router import AllProvidersFailedError
 
@@ -47,18 +47,39 @@ from app.providers.router import AllProvidersFailedError
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """管理后端微内核启动与优雅关闭生命周期。"""
-    container = get_container()
-    await container.startup()
-    try:
-        yield
-    finally:
-        await container.shutdown()
+    with primary_instance(get_settings().data_dir):
+        container = get_container()
+        from app.operations.jobs import Worker
+
+        await container.startup()
+        worker = Worker(container)
+        try:
+            await worker.start()
+            yield
+        finally:
+            try:
+                await worker.stop()
+            finally:
+                await container.shutdown()
 
 
 def create_app() -> FastAPI:
     """构建并返回 FastAPI 实例（便于测试、单进程托管与容器化部署）。"""
     settings = get_settings()
     show_docs = settings.enable_docs or settings.debug
+
+    async def require_access(request: Request) -> None:
+        """仅显式发布的只读契约可使用外部凭据，其他入口默认要求交互身份。"""
+        if request.state.access_error is None or is_health_probe(request):
+            return
+        metadata = getattr(request.scope["route"], "openapi_extra", None) or {}
+        if metadata.get("x-external") and ((settings.external_api_key or "").strip() or not settings.ui_key):
+            return
+        raise request.state.access_error
+
+    def is_health_probe(request: Request) -> bool:
+        return request.method == "GET" and request.url.path == f"{API_PREFIX}/system/health"
+
     app = FastAPI(
         title="AlphaPulse API",
         version=__version__,
@@ -70,40 +91,7 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    # 配置 ALPHAPULSE_EXTERNAL_API_KEY 时：
-    # 1. 所有写操作（POST/PUT/PATCH/DELETE）一律要求鉴权；
-    # 2. 以下含敏感隐私/AI推理/外部集成/系统诊断的只读路由同样要求鉴权（保留 /api/v1/system/health 供探针检查）。
-    _PUBLIC_GET_ALLOWLIST = ("/api/v1/system/health",)
-    _PROTECTED_READ_PREFIXES = (
-        "/api/v1/tools",
-        "/api/v1/mcp",
-        "/api/v1/system/plugins",
-        "/api/v1/system/backup",
-        "/api/v1/system/providers",
-        "/api/v1/system/diagnostics",
-        "/api/v1/system/runtime-config",
-        "/api/v1/system/lake-health",
-        "/api/v1/ai",
-        "/api/v1/agents",
-        "/api/v1/intraday",
-        "/api/v1/notify",
-        "/api/v1/research/portfolio",
-        "/api/v1/research/trade-plan",
-        "/api/v1/research/review",
-        "/api/v1/short-term/review",
-        "/api/v1/short-term/journal",
-        "/api/v1/short-term/pre-market-plan",
-        "/api/v1/short-term/battle-plan",
-        "/api/v1/watchlist",
-        "/api/v1/overview/personal",
-        "/api/v1/market/command-deck",
-        "/api/v1/global-macro/network-config",
-        "/api/v1/global-macro/sync",
-        "/api/v1/global-macro/alerts",
-        "/api/v1/global-macro/ic-debate",
-        "/api/v1/evolution",
-    )
-
+    # 配置外部密钥后，新增读写入口默认都需要验证。仅保留健康探针。
     def authorize(request: Request) -> Response | None:
         req_id = (request.headers.get("x-request-id") or "").strip() or _uuid.uuid4().hex[:12]
         request.state.request_id = req_id
@@ -112,13 +100,7 @@ def create_app() -> FastAPI:
         expected_key = (settings.external_api_key or "").strip()
         if expected_key and request.method != "OPTIONS":
             path = request.url.path
-            is_api = path.startswith("/api/")
-            is_public_health = request.method == "GET" and path in _PUBLIC_GET_ALLOWLIST
-            is_write = request.method in ("POST", "PUT", "PATCH", "DELETE")
-            is_protected_read = any(
-                path == p or path.startswith(f"{p}/") for p in _PROTECTED_READ_PREFIXES
-            )
-            if is_api and not is_public_health and (is_write or is_protected_read):
+            if path.startswith("/api/") and not is_health_probe(request):
                 if not check_external_api_key(
                     expected_key,
                     authorization=request.headers.get("authorization"),
@@ -137,77 +119,19 @@ def create_app() -> FastAPI:
 
         return None
 
-    async def wrap_envelope(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        req_id = request.state.request_id
-        response = await call_next(request)
-        elapsed_ms = int((_time.perf_counter() - request.state.started_at) * 1000)
-
-        # 可选标准信封协商：携带 X-Api-Envelope: v2 时自动将标准 JSON 响应包装为 ApiResponse 信封
-        if (
-            request.headers.get("x-api-envelope", "").strip().lower() == "v2"
-            and request.url.path.startswith("/api/v1/")
-            and not request.url.path.startswith("/api/v1/mcp")
-            and "application/json" in (response.headers.get("content-type") or "").lower()
-            and not response.headers.get("content-encoding")
-            and 200 <= response.status_code < 300
-        ):
-            import json as _json
-
-            from app.schemas.common import make_response_meta
-
-            original = response
-            body_bytes = b"".join([chunk async for chunk in response.body_iterator])  # type: ignore[attr-defined]
-            try:
-                parsed = _json.loads(body_bytes.decode("utf-8"))
-                if not (isinstance(parsed, dict) and "ok" in parsed and "meta" in parsed and "data" in parsed):
-                    meta = make_response_meta(
-                        request_id=req_id,
-                        source=str(parsed.get("source")) if isinstance(parsed, dict) and parsed.get("source") else None,
-                        degraded=bool(parsed.get("degraded")) if isinstance(parsed, dict) else False,
-                        latency_ms=elapsed_ms,
-                    )
-                    wrapped = {
-                        "ok": True,
-                        "code": "OK",
-                        "message": "",
-                        "data": parsed,
-                        "meta": meta.model_dump(),
-                    }
-                    response = SanitizedJSONResponse(status_code=response.status_code, content=wrapped)
-                else:
-                    response = SanitizedJSONResponse(status_code=response.status_code, content=parsed)
-            except Exception:  # noqa: BLE001
-                response = Response(
-                    content=body_bytes,
-                    status_code=response.status_code,
-                    media_type=response.media_type,
-                )
-            # 保留跨域、缓存、重复 Set-Cookie 等响应头，内容长度由新响应重新计算。
-            response.raw_headers = [
-                (k, v) for k, v in original.raw_headers if k.lower() not in {b"content-length", b"etag"}
-            ] + [(b"content-length", str(len(response.body)).encode())]
-            response.headers.add_vary_header("X-Api-Envelope")
-
-        return response
-
     def inject_headers(headers: MutableHeaders, req_id: str, elapsed_ms: int) -> None:
         headers.setdefault("X-Request-ID", req_id)
         headers.setdefault("X-Response-Time-Ms", str(elapsed_ms))
         headers.setdefault("X-Content-Type-Options", "nosniff")
         headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        headers.setdefault(
-            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
-        )
+        headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 
     class RequestMiddleware:
-        """普通请求仅拦截响应头。只为主动协商信封的请求建立响应体读取通道。"""
+        """直接转发响应流，统一附加请求追踪头。"""
 
         def __init__(self, app: ASGIApp) -> None:
             self.app = app
-            self.envelope = BaseHTTPMiddleware(app, dispatch=wrap_envelope)
 
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
             if scope["type"] != "http":
@@ -220,15 +144,43 @@ def create_app() -> FastAPI:
                 await denied(scope, receive, send)
                 return
 
+            from app.operations.results import reference
+
             async def send_response(message: Message) -> None:
                 if message["type"] == "http.response.start":
                     elapsed = int((_time.perf_counter() - request.state.started_at) * 1000)
-                    inject_headers(MutableHeaders(scope=message), request.state.request_id, elapsed)
+                    headers = MutableHeaders(scope=message)
+                    inject_headers(headers, request.state.request_id, elapsed)
+                    if request.url.path.startswith(f"{API_PREFIX}/"):
+                        # 交互数据和公开结果可能共享路径，不能跨登录态复用浏览器缓存。
+                        headers["Cache-Control"] = "private, no-store"
+                        if request.headers.get("x-ap-session"):
+                            headers["X-AP-Access"] = "interactive" if owner else "public"
+                    if reference.get() and message["status"] == 200:
+                        headers["X-AP-Result"] = reference.get()
                 await send(message)
 
-            wants_envelope = request.headers.get("x-api-envelope", "").strip().lower() == "v2"
-            handler = self.envelope if wants_envelope else self.app
-            await handler(scope, receive, send_response)
+            from fastapi import HTTPException
+
+            from app.operations.actions import current_owner, interactive_owner
+            from app.operations.scope import public_only
+
+            request.state.access_error = None
+            try:
+                owner = interactive_owner(request)
+            except HTTPException as exc:
+                request.state.access_error = exc
+                owner = ""
+            # SSE 心跳逐条创建子任务。由父请求管理上下文，避免跨任务重置令牌。
+            token = current_owner.set(owner)
+            policy = public_only.set(not owner)
+            ref_token = reference.set("")
+            try:
+                await self.app(scope, receive, send_response)
+            finally:
+                reference.reset(ref_token)
+                public_only.reset(policy)
+                current_owner.reset(token)
 
     app.add_middleware(RequestMiddleware)
 
@@ -237,6 +189,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=True,
+        expose_headers=["X-AP-Result", "X-AP-Access", "X-Request-ID"],
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -250,7 +203,12 @@ def create_app() -> FastAPI:
         logger.warning(f"上游数据源全部不可用 [{request.method} {request.url.path}]: {exc}")
         return SanitizedJSONResponse(
             status_code=503,
-            content={"ok": False, "code": "PROVIDER_UNAVAILABLE", "detail": str(exc), "request_id": req_id},
+            content={
+                "ok": False,
+                "code": "PROVIDER_UNAVAILABLE",
+                "detail": str(exc),
+                "request_id": req_id,
+            },
         )
 
     @app.exception_handler(ValueError)
@@ -259,14 +217,28 @@ def create_app() -> FastAPI:
         req_id = getattr(request.state, "request_id", "")
         if "Out of range float" in str(exc):
             logger.exception(f"JSON 浮点序列化异常 [{request.method} {request.url.path}]: {exc}")
-            detail = str(exc) if (settings.debug or settings.env != "production") else "服务内部数值序列化错误"
+            detail = (
+                str(exc)
+                if (settings.debug or settings.env != "production")
+                else "服务内部数值序列化错误"
+            )
             return SanitizedJSONResponse(
                 status_code=500,
-                content={"ok": False, "code": "SERIALIZATION_ERROR", "detail": detail, "request_id": req_id},
+                content={
+                    "ok": False,
+                    "code": "SERIALIZATION_ERROR",
+                    "detail": detail,
+                    "request_id": req_id,
+                },
             )
         return SanitizedJSONResponse(
             status_code=400,
-            content={"ok": False, "code": "VALIDATION_ERROR", "detail": str(exc), "request_id": req_id},
+            content={
+                "ok": False,
+                "code": "VALIDATION_ERROR",
+                "detail": str(exc),
+                "request_id": req_id,
+            },
         )
 
     @app.exception_handler(IntegrityError)
@@ -276,7 +248,12 @@ def create_app() -> FastAPI:
         logger.warning(f"数据唯一性冲突 [{request.method} {request.url.path}]: {exc}")
         return SanitizedJSONResponse(
             status_code=409,
-            content={"ok": False, "code": "CONFLICT", "detail": "目标记录已存在或违反唯一性约束", "request_id": req_id},
+            content={
+                "ok": False,
+                "code": "CONFLICT",
+                "detail": "目标记录已存在或违反唯一性约束",
+                "request_id": req_id,
+            },
         )
 
     @app.exception_handler(Exception)
@@ -284,7 +261,11 @@ def create_app() -> FastAPI:
         """生产环境统一兜底未捕获异常，记录服务端日志并附带合法 CORS 头避免桌面端退化为 Failed to fetch。"""
         req_id = getattr(request.state, "request_id", "")
         logger.exception(f"未捕获服务端异常 [{request.method} {request.url.path}]: {exc}")
-        detail = str(exc) if (settings.debug or settings.env != "production") else "服务内部错误，请查看服务端日志"
+        detail = (
+            str(exc)
+            if (settings.debug or settings.env != "production")
+            else "服务内部错误，请查看服务端日志"
+        )
         headers: dict[str, str] = {}
         origin = request.headers.get("origin")
         if origin and origin in settings.cors_origins:
@@ -297,22 +278,29 @@ def create_app() -> FastAPI:
             headers=headers,
         )
 
-    api_prefix = "/api/v1"
-    app.include_router(overview.router, prefix=api_prefix)
-    app.include_router(market.router, prefix=api_prefix)
-    app.include_router(intraday.router, prefix=api_prefix)
-    app.include_router(short_term.router, prefix=api_prefix)
-    app.include_router(research.router, prefix=api_prefix)
-    app.include_router(global_macro.router, prefix=api_prefix)
-    app.include_router(options.router, prefix=api_prefix)
-    app.include_router(agents.router, prefix=api_prefix)
-    app.include_router(evolution.router, prefix=api_prefix)
-    app.include_router(mcp.router, prefix=api_prefix)
-    app.include_router(tools.router, prefix=api_prefix)
-    app.include_router(watchlist.router, prefix=api_prefix)
-    app.include_router(ai.router, prefix=api_prefix)
-    app.include_router(notify.router, prefix=api_prefix)
-    app.include_router(system.router, prefix=api_prefix)
+    from app.operations import routes
+
+    # 交互权限只应用于 HTTP 业务路由。浏览器文档导航还没有会话头，
+    # WebSocket 则由握手协议独立认证，不能依赖 HTTP Request 参数。
+    for router in (
+        routes(),
+        overview.router,
+        market.router,
+        intraday.router,
+        short_term.router,
+        research.router,
+        global_macro.router,
+        options.router,
+        agents.router,
+        evolution.router,
+        mcp.router,
+        tools.router,
+        watchlist.router,
+        ai.router,
+        notify.router,
+        system.router,
+    ):
+        app.include_router(router, prefix=API_PREFIX, dependencies=[Depends(require_access)])
     app.include_router(ws_router)
 
     # 可选：若显式指定 ALPHAPULSE_STATIC_DIR（如前端构建产物 frontend/dist），支持单服务一体托管 SPA
@@ -329,11 +317,7 @@ def create_app() -> FastAPI:
                 if full_path.startswith(("api/", "ws/")):
                     return JSONResponse(status_code=404, content={"detail": "Not Found"})
                 candidate = (static_root / full_path).resolve()
-                if (
-                    full_path
-                    and candidate.is_file()
-                    and candidate.is_relative_to(static_root)
-                ):
+                if full_path and candidate.is_file() and candidate.is_relative_to(static_root):
                     return FileResponse(candidate)
                 return FileResponse(index_html)
 

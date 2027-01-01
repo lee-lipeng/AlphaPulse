@@ -29,9 +29,6 @@ class SectorLinkageEngineRadarMixin:
     async def _compute_intraday_radar_core(
         self, *, dt_now: datetime, target_td: str, is_live: bool
     ) -> dict[str, Any]:
-        if is_live:
-            await self.capture_intraday_timeline_frame(now=dt_now, force=False)
-
         _, concept_syms, name_map, ind_map = await self._load_concept_members_and_map()
 
         async def _safe_gate() -> dict[str, Any] | None:
@@ -612,7 +609,7 @@ def _build_sector_races(
         if not pts and card is not None and (is_live or abs(card["avg_pct_chg"]) > 0.01):
             pts = [
                 {
-                    "tick_time": dt_now.strftime("%H:%M") if is_live else "15:00",
+                    "tick_time": trading_calendar.effective_quote_datetime(dt_now).strftime("%H:%M"),
                     "avg_pct": card["avg_pct_chg"],
                     "main_net_yi": round(card["main_net_inflow"] / 1e8, 2),
                     "limit_up_count": card["limit_up_count"],

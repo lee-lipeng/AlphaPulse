@@ -158,6 +158,20 @@ export function useSentimentLadderPageState() {
     placeholderData: keepPreviousData,
   });
 
+  const [syncing, setSyncing] = useState(false);
+  const refreshLadder = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    try {
+      const data = await api.getSentimentLadder(undefined, excludeSt, true);
+      queryClient.setQueryData(["sentiment-ladder", excludeSt], data);
+    } catch (err) {
+      toast.error((err as Error).message || "刷新情绪数据失败");
+    } finally {
+      setSyncing(false);
+    }
+  };
+
   const handleQuickPlan = async (sym: string, name: string, theme: string, role: string) => {
     try {
       await api.upsertBattlePlan({
@@ -282,7 +296,7 @@ export function useSentimentLadderPageState() {
   return { navigate, openLinkage, poolTab, setPoolTab, openPeek, ladderView, setLadderView, ladderSort,
     setLadderSort, excludeSt, setExcludeSt, redlineSymbol, setRedlineSymbol, expandedLevels,
     poolSearch, setPoolSearch, onlyMultiBoard, setOnlyMultiBoard, poolPage, setPoolPage,
-    POOL_PAGE_SIZE, ladderQuery, handleQuickPlan, lhbProfileMap, data, toggleLevelExpand,
+    POOL_PAGE_SIZE, ladderQuery, syncing, refreshLadder, handleQuickPlan, lhbProfileMap, data, toggleLevelExpand,
     limitUpSort, brokenSort, prevLuSort, limitDownSort, maxSealAmount, s,
   } as const;
 }

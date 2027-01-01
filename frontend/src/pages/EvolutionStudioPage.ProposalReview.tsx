@@ -10,11 +10,18 @@ export function renderProposalReview(state: NonNullable<ReturnType<typeof useEvo
     setShadowLogProposalId, decideMut, ov, filteredProposals,
   } = state;
   if (!ov || tab !== "proposals") return null;
+  const strategies = new Map(ov.health.strategies.map((s) => [s.strategy_id, s.strategy_name]));
+  const displayValue = (value: unknown) => {
+    if (Array.isArray(value)) {
+      return value.map((item) => strategies.get(item) ?? item).join("\n") || "空名单";
+    }
+    return typeof value === "string" ? value || "空白" : JSON.stringify(value);
+  };
 
   return (
     <Panel
       title="AI 自进化提案审批流与 Shadow 双轨影子赛马"
-      meta="所有策略变更须过 Gate 1 (L0红线/步长) 与 Gate 2 (反事实/高原盲测)，支持先跑 5 日影子赛马再批准"
+      meta="先核验参数边界和单次步长。缺少回放证据时仅通过安全检查，按策略域要求观察或审批。"
       actions={
         <Segmented
           value={proposalFilter}
@@ -36,10 +43,14 @@ export function renderProposalReview(state: NonNullable<ReturnType<typeof useEvo
       ) : (
         <div className="divide-y divide-line">
           {filteredProposals.map((p) => {
-            const sb = STATUS_BADGE[p.status] || STATUS_BADGE.archived;
+            const outcome = p.watchdog_outcome;
+            const status = p.status === "canary_active" && outcome === "needs_review" ? "needs_review"
+              : p.status === "stable_active" && outcome === "manual_only" ? "manual_only" : p.status;
+            const sb = STATUS_BADGE[status] || STATUS_BADGE.archived;
             const diffEntries = Object.entries(p.guardrail_report?.diff || {});
             const verdict = String(p.backtest_evidence?.verdict || "");
             const paired = p.backtest_evidence?.paired_shadow_required === true;
+            const shadowDays = paired || p.domain === "lhb.seat_dynamics" ? 12 : 5;
             const evidence = p.shadow_metrics?.evidence as { evidence_passed?: boolean; verdict?: string } | undefined;
             const awaitingEvidence = paired && (!evidence?.evidence_passed || p.status !== "awaiting_approval");
             const shadowDelta = p.shadow_metrics?.delta_score;
@@ -71,7 +82,7 @@ export function renderProposalReview(state: NonNullable<ReturnType<typeof useEvo
                 <div className="grid grid-cols-1 gap-2.5 lg:grid-cols-2">
                   <div className="rounded-sm border border-line bg-canvas p-2.5">
                     <div className="flex items-center justify-between text-2xs text-faint">
-                      <span>参数精确 Diff</span>
+                      <span>参数变更</span>
                       <span
                         className={
                           p.guardrail_report?.gate1_passed ? "text-ok" : "text-danger"
@@ -83,22 +94,29 @@ export function renderProposalReview(state: NonNullable<ReturnType<typeof useEvo
                       </span>
                     </div>
                     {diffEntries.length === 0 ? (
-                      <div className="mt-1 text-2xs text-faint">无结构化数值差异</div>
+                      <div className="mt-1 text-2xs text-faint">无参数差异</div>
                     ) : (
-                      <div className="num mt-1.5 space-y-1 text-2xs">
-                        {diffEntries.map(([k, v]) => (
-                          <div key={k} className="flex items-center justify-between gap-2">
-                            <span className="truncate text-muted" title={k}>
-                              {labelPolicyField(k)}
-                            </span>
-                            <span className="shrink-0">
-                              {JSON.stringify(v.before)} →{" "}
-                              <strong className="text-accent">
-                                {JSON.stringify(v.after)}
-                              </strong>
-                            </span>
-                          </div>
-                        ))}
+                      <div className="mt-1.5 space-y-2 text-2xs">
+                        {diffEntries.map(([k, v]) => {
+                          const strategy = k.startsWith("multipliers.") && strategies.get(k.slice("multipliers.".length));
+                          const label = strategy ? strategy + "倍率" : labelPolicyField(k);
+                          const numeric = typeof v.before === "number" && typeof v.after === "number";
+                          return (
+                            <div key={k} className={numeric ? "flex items-center justify-between gap-2" : "space-y-1 [overflow-wrap:anywhere]"}>
+                              <span className="truncate text-muted" title={k}>{label}</span>
+                              {numeric ? (
+                                <span className="num shrink-0">
+                                  {displayValue(v.before)} → <strong className="text-accent">{displayValue(v.after)}</strong>
+                                </span>
+                              ) : (
+                                <div className="grid gap-1.5 whitespace-pre-wrap leading-relaxed md:grid-cols-2">
+                                  <div className="rounded-xs bg-panel p-2 text-muted">原值{"\n"}{displayValue(v.before)}</div>
+                                  <div className="rounded-xs bg-accent/10 p-2 text-accent">提议{"\n"}{displayValue(v.after)}</div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -119,7 +137,8 @@ export function renderProposalReview(state: NonNullable<ReturnType<typeof useEvo
                     </div>
                     <p className="mt-1 text-2xs leading-relaxed text-muted">
                       {evidence?.verdict || verdict || "已记录沙箱验证上下文。"}
-                      {paired && awaitingEvidence && " 需至少 12 个有到期收益的独立观察日，验证通过后可审批。"}
+                      {paired && awaitingEvidence && " 需至少 12 个已兑现的独立观察日，最早在启动后的第 13 个交易日完成验证。"}
+                      {p.watchdog_reason && <span className="mt-1 block">{p.watchdog_reason}</span>}
                     </p>
                     {p.status === "shadow_running" && p.shadow_start_date && (
                       <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
@@ -180,12 +199,13 @@ export function renderProposalReview(state: NonNullable<ReturnType<typeof useEvo
                             decideMut.mutate({
                               proposalId: p.proposal_id,
                               decision: "start_shadow",
+                              shadowDays,
                               feedback: rejectDraft[p.proposal_id] || "",
                             })
                           }
                         >
                           <FlaskConical className="h-3.5 w-3.5" />
-                          {paired ? "启动影子验证" : "启动 5 日影子赛马"}
+                          启动 {shadowDays} 日影子观察
                         </Button>
                       )}
                       <Button

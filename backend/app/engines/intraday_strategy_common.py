@@ -18,6 +18,14 @@ from app.providers.base import QuoteSnapshot
 
 IntradayRegimeMode = Literal["OFFENSIVE", "STRUCTURAL_DIVERGENCE", "DEFENSIVE_FREEZE"]
 
+
+def gate_cache_lifetime(gate: dict[str, Any], now: datetime | None = None) -> float | None:
+    """闸门和派生作战卡的有效期不得超过最早一只指数报价的有效期。"""
+    deadline = gate.get("index_expires_at")
+    if deadline is None:
+        return None
+    return max(0.0, deadline - (now or datetime.now(CN_TZ)).timestamp())
+
 ALL_INTRADAY_STRATEGIES: tuple[str, ...] = (
     "strat_01_leader_arb",
     "strat_02_weak_to_strong",
@@ -113,6 +121,7 @@ class IntradayRegimeGate:
         cffex_im_net_chg: float | None = None,
         touch_count: int | None = None,
         prev_zt_premium: float | None = None,
+        index_adjustment: float = 0.0,
         now: datetime | None = None,
         gate_policy: Any | None = None,
     ) -> dict[str, Any]:
@@ -241,12 +250,14 @@ class IntradayRegimeGate:
             1,
         )
 
+        # 盘口修正不得解除原有防守信号。回放只使用触发时冻结的分值。
+        raw_score = gate_score
+        hard_defense = ld_cnt_i >= def_ld_min or (br >= def_broken_min and not early_small_sample)
+        if raw_score < def_score_max or hard_defense:
+            index_adjustment = min(0.0, index_adjustment)
+        gate_score = round(max(0.0, min(100.0, raw_score + max(-5.0, min(5.0, index_adjustment)))), 1)
         mode: IntradayRegimeMode
-        if (
-            gate_score < def_score_max
-            or ld_cnt_i >= def_ld_min
-            or (br >= def_broken_min and not early_small_sample)
-        ):
+        if gate_score < def_score_max or hard_defense:
             mode = "DEFENSIVE_FREEZE"
             position_cap_pct = def_cap_cfg if int(limit_down_count) < 35 else 0
             allowed = list(DEFENSIVE_ALLOWED_STRATEGIES)
@@ -276,6 +287,8 @@ class IntradayRegimeGate:
             "session": session_val,
             "mode": mode,
             "gate_score": gate_score,
+            "unadjusted_gate_score": raw_score,
+            "index_adjustment": round(gate_score - raw_score, 1),
             "broken_board_rate": round(br, 1),
             "up_ratio": round(float(up_ratio), 1),
             "median_pct": round(float(median_pct), 2),

@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime
-from typing import Any, ClassVar
+from typing import Any
 
 import httpx
+from pydantic import BaseModel, Field
 
 from app.core.calendar import CN_TZ
 from app.core.http import shared_http_pool
 from app.core.plugin_manager import PluginCategory, PluginDescriptor, PluginManager
 from app.core.symbol import normalize_symbol
+from app.operations import Input
 from app.tools.base import BaseDataTool
 
 _EM_DC_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -216,6 +218,56 @@ def compute_alt_alpha_score(
     return round(max(0.0, min(100.0, score)), 1), tags
 
 
+class Request(Input):
+    symbol: str = Field(min_length=1, max_length=32, description="A 股证券代码或中文简称")
+
+
+class HolderPeriod(BaseModel):
+    end_date: str
+    holder_num: int
+    change_pct: float | None
+
+
+class HolderCount(BaseModel):
+    available: bool
+    latest_end_date: str | None = None
+    latest_holder_num: int | None = None
+    latest_change_pct: float | None = None
+    consecutive_decline_periods: int
+    signal: str
+    history: list[HolderPeriod]
+
+
+class Research(BaseModel):
+    available: bool
+    latest_date: str | None = None
+    visits_30d: int
+    orgs_30d: int
+    visits_90d: int
+    orgs_90d: int
+    signal: str
+
+
+class Forecast(BaseModel):
+    available: bool
+    notice_date: str | None = None
+    report_date: str | None = None
+    predict_type: str | None = None
+    profit_yoy_mid_pct: float | None = None
+    bias: str | None = None
+    signal: str
+
+
+class Result(BaseModel):
+    symbol: str
+    alt_alpha_score: float
+    tags: list[str]
+    holder_count: HolderCount
+    inst_research: Research
+    pead_forecast: Forecast
+    data_status: str
+
+
 class AltAlphaFactorsTool(BaseDataTool):
     """获取个股股东户数筹码沉淀、近 30/90 日机构调研与 PEAD 业绩预告超预期因子。"""
 
@@ -226,24 +278,15 @@ class AltAlphaFactorsTool(BaseDataTool):
         "免密获取个股近 6 期股东户数变化（识别主力筹码沉淀）、近 30/90 日机构调研频次与"
         "最新业绩预告 PEAD 预期差信号，并输出 0~100 另类预期差综合分。"
     )
-    input_schema: ClassVar[dict[str, Any]] = {
-        "type": "object",
-        "properties": {
-            "symbol": {
-                "type": "string",
-                "description": "A 股证券代码或中文简称（如 600519.SH / 贵州茅台）",
-            }
-        },
-        "required": ["symbol"],
-    }
+    input_model = Request
+    result_model = Result
     pages = ("technical", "agents", "screener")
     tags = ("alt_alpha", "holders", "research", "pead", "plugin")
 
     async def execute(self, container: Any, arguments: dict[str, Any]) -> dict[str, Any]:
-        from app.tools.facade import resolve_symbol_or_name
 
         raw_sym = str(arguments.get("symbol") or "").strip()
-        resolved, _ = await resolve_symbol_or_name(container, raw_sym)
+        resolved, _ = await container.resolve_symbol(raw_sym)
         norm = normalize_symbol(resolved)
         symbol = norm.standard
         code = norm.code

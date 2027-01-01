@@ -1,8 +1,8 @@
 """系统配置与本地目录管理模块。
 
 遵循 Local-First 设计原则：
-- 用户级敏感凭据、主密钥及 Magpie 协同配置文件默认存放于 ~/.alphapulse/；
-- 项目级数据湖 (DuckDB/Parquet) 与业务数据库 (SQLite) 默认存放于仓库根目录下的 data/ 目录，
+- 用户级敏感凭据、主密钥及 Magpie 协同配置文件默认存放于 ~/.alphapulse-v1/；
+- 项目级数据湖 (DuckDB/Parquet) 与业务数据库 (SQLite) 默认存放于仓库根目录下的 data-v1/ 目录，
   均支持通过环境变量覆盖，便于 Docker 或 Tauri Sidecar 部署。
 """
 
@@ -14,7 +14,9 @@ from pathlib import Path
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# 仓库根目录（backend/app/core/config.py 向上四层）；独立安装时自动回退至 ~/.alphapulse 子目录
+from app import API_PREFIX, __version__
+
+# 仓库根目录（backend/app/core/config.py 向上四层）；独立安装时自动回退至 ~/.alphapulse-v1 子目录
 _APP_DIR = Path(__file__).resolve().parents[1]
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _IS_SOURCE_CHECKOUT = (_REPO_ROOT / "backend" / "pyproject.toml").is_file()
@@ -22,18 +24,18 @@ _WHEEL_BUNDLED_PLUGINS_DIR = _APP_DIR / "_bundled_plugins"
 
 
 def _default_data_dir() -> Path:
-    return (_REPO_ROOT / "data") if _IS_SOURCE_CHECKOUT else (Path.home() / ".alphapulse" / "data")
+    return (_REPO_ROOT / "data-v1") if _IS_SOURCE_CHECKOUT else (Path.home() / ".alphapulse-v1" / "data")
 
 
 def _default_plugins_dir() -> Path:
-    return (_REPO_ROOT / "plugins") if _IS_SOURCE_CHECKOUT else (Path.home() / ".alphapulse" / "plugins")
+    return (Path.home() / ".alphapulse-v1" / "plugins")
 
 
 def _default_bundled_plugins_dir() -> Path | None:
     """独立 wheel 安装态（如 uv tool install ./backend）返回随包分发的官方插件目录。"""
     if not _IS_SOURCE_CHECKOUT and _WHEEL_BUNDLED_PLUGINS_DIR.is_dir():
         return _WHEEL_BUNDLED_PLUGINS_DIR
-    return None
+    return _REPO_ROOT / "plugins" if _IS_SOURCE_CHECKOUT else None
 
 
 class Settings(BaseSettings):
@@ -41,13 +43,22 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_prefix="ALPHAPULSE_",
-        env_file=".env",
+        env_file=".env.v1",
         env_file_encoding="utf-8",
         extra="ignore",
+        populate_by_name=False,
     )
 
+    def __init__(self, **values):
+        # 按字段名传参只用于进程内显式构造。开启 populate_by_name 会同时拾取旧环境变量。
+        for name, field in type(self).model_fields.items():
+            alias = field.validation_alias
+            if isinstance(alias, str) and name in values:
+                values.setdefault(alias, values.pop(name))
+        super().__init__(**values)
+
     app_name: str = "AlphaPulse"
-    app_version: str = "2.2.1"
+    app_version: str = __version__
     env: str = "development"
     debug: bool = False
     enable_docs: bool = True
@@ -72,13 +83,13 @@ class Settings(BaseSettings):
     )
 
     # 本地数据与配置目录
-    home_dir: Path = Field(default_factory=lambda: Path.home() / ".alphapulse")
-    data_dir: Path = Field(default_factory=_default_data_dir)
-    plugins_dir: Path = Field(default_factory=_default_plugins_dir)
-    bundled_plugins_dir: Path | None = Field(default_factory=_default_bundled_plugins_dir)
+    home_dir: Path = Field(default_factory=lambda: Path.home() / ".alphapulse-v1", validation_alias="ALPHAPULSE_V1_HOME_DIR")
+    data_dir: Path = Field(default_factory=_default_data_dir, validation_alias="ALPHAPULSE_V1_DATA_DIR")
+    plugins_dir: Path = Field(default_factory=_default_plugins_dir, validation_alias="ALPHAPULSE_V1_PLUGINS_DIR")
+    bundled_plugins_dir: Path | None = Field(default_factory=_default_bundled_plugins_dir, validation_alias="ALPHAPULSE_V1_BUNDLED_PLUGINS_DIR")
 
     # 数据库连接串（默认零依赖 SQLite，可通过环境变量无痛切换 PostgreSQL）
-    database_url: str | None = None
+    database_url: str | None = Field(default=None, validation_alias="ALPHAPULSE_V1_DATABASE_URL")
 
     # 同花顺“扶摇”免费开发者 API Key（可选，亦可在 Web 看板加密落库）
     fuyao_api_key: str | None = None
@@ -101,9 +112,11 @@ class Settings(BaseSettings):
     # 是否在后端启动与盘后自动静默执行全市场行情/宽度/情绪/ETF/期权数据入库（测试环境自动抑制）
     auto_sync_enabled: bool = True
 
-    # 可选：对外开放 MCP (/api/v1/mcp/rpc) 与 Open Tool Gateway (/api/v1/tools/*) 的访问密钥
+    # 可选：对外开放 MCP (/api/v1/mcp/rpc) 与 Open Tool Gateway (/api/v1/extensions/*) 的访问密钥
     # 留空时默认允许本机无感直连；配置后外部调用需携带 Authorization: Bearer <key> 或 X-API-Key: <key>
     external_api_key: str | None = None
+    ui_key: str | None = None
+    trusted_plugin_hashes: tuple[str, ...] = ()
 
     @property
     def local_api_url(self) -> str:
@@ -119,35 +132,35 @@ class Settings(BaseSettings):
 
     @property
     def mcp_rpc_url(self) -> str:
-        return f"{self.local_api_url}/api/v1/mcp/rpc"
+        return f"{self.local_api_url}{API_PREFIX}/mcp/rpc"
 
     @property
     def sqlite_url(self) -> str:
         """返回最终生效的 SQLAlchemy 异步连接串。"""
         if self.database_url:
             return self.database_url
-        db_path = (self.data_dir / "alphapulse.db").resolve()
+        db_path = (self.data_dir / "alphapulse-v1.db").resolve()
         return f"sqlite+aiosqlite:///{db_path.as_posix()}"
 
     @property
     def duckdb_path(self) -> Path:
         """DuckDB 量化数据湖文件路径。"""
-        return (self.data_dir / "lake" / "alphapulse.duckdb").resolve()
+        return (self.data_dir / "lake-v1" / "alphapulse.duckdb").resolve()
 
     @property
     def parquet_dir(self) -> Path:
         """Parquet 归档目录。"""
-        return (self.data_dir / "lake" / "parquet").resolve()
+        return (self.data_dir / "lake-v1" / "parquet").resolve()
 
     @property
     def llm_config_path(self) -> Path:
         """声明式 LLM 配置文件路径（兼容 Magpie 生态插件原子写入与热重载）。"""
-        return (self.home_dir / "llm.json").resolve()
+        return (self.home_dir / "llm-v1.json").resolve()
 
     @property
     def master_key_path(self) -> Path:
         """本地凭据加密主密钥文件路径。"""
-        return (self.home_dir / ".master.key").resolve()
+        return (self.home_dir / ".master-v1.key").resolve()
 
     def ensure_directories(self) -> None:
         """启动时确保所有必需目录存在。"""

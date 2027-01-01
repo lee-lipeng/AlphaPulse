@@ -43,7 +43,7 @@ export function renderToolDebugger(state: ReturnType<typeof useOpenApiCenterPane
             <div>MCP JSON-RPC：{mcpStatus.rpc_endpoint}</div>
             <div>Open REST 网关：{mcpStatus.tools_rest_endpoint}</div>
             <div className="flex items-center justify-between gap-2">
-              <span className="truncate">OpenAI Schema：{mcpStatus.openai_schema_endpoint}</span>
+              <span className="truncate">REST 批量读取 · {mcpStatus.tools_rest_endpoint}/batch</span>
               <span className="tag shrink-0 text-2xs">
                 {mcpStatus.auth_required ? "需 Bearer/API-Key" : "本机免密直连"}
               </span>

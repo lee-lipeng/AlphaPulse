@@ -1,4 +1,4 @@
-"""国家队持仓多季度穿透、尾盘护盘+IOPV监测与 18 只核心宽基 ETF 交易所真实份额资金流引擎（OPT-04 & OPT-12 · v3.0）。
+"""国家队持仓多季度穿透、尾盘护盘+IOPV监测与 18 只核心宽基 ETF 交易所真实份额资金流引擎（OPT-04 & OPT-12）。
 
 核心口径与数据对齐规范（与上交所/深交所/东方财富/同花顺完全一致）：
 1. 份额来源：直接并发请求上交所官方 `COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L`（单位严格为万份 × 1e4）
@@ -26,6 +26,7 @@ from loguru import logger
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.symbol import normalize_symbol
 from app.engines.market_sync import MarketSyncService
+from app.operations.scope import observing
 from app.providers.base import QuoteSnapshot
 from app.providers.router import DataRouter
 from app.storage.cache import MemoryTTLCache
@@ -518,7 +519,8 @@ class NationalEtfEngine(
         # 若用户请求长周期而本地尚未回补完成，触发后台非阻塞深历史回补
         focus_avail = len(focus_series)
         if (
-            self._has_live_market_provider()
+            not observing.get()
+            and self._has_live_market_provider()
             and eff_window > 65
             and focus_avail < min(eff_window - 5, 240 if eff_window <= 260 else eff_window - 10)
         ):
@@ -738,7 +740,7 @@ class NationalEtfEngine(
         if not self._has_live_market_provider():
             return {}
 
-        if not self._legacy_checked:
+        if not self._legacy_checked and not observing.get():
             self._legacy_checked = True
             purged = await self._lake.run_async(self._lake.purge_legacy_etf_shares)
             if purged > 0:
@@ -747,7 +749,7 @@ class NationalEtfEngine(
         force_refresh = _CTX_FORCE_REFRESH.get()
         requested_window = _CTX_WINDOW_DAYS.get()
 
-        if force_refresh:
+        if force_refresh and not observing.get():
             await self._lake.run_async(self._lake.purge_legacy_etf_shares)
 
         cached = await self._cache.get("etf:official_exchange_shares")

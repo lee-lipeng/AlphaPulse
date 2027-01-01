@@ -11,6 +11,7 @@ from app.core.symbol import (
     normalize_symbol,
     normalize_theme_name,
 )
+from app.providers.lhb import seat_period
 
 from .eastmoney_common import (
     _EM_UT_FLOW,
@@ -21,27 +22,63 @@ from .eastmoney_common import (
 )
 
 
+def _verify_pool(payload: dict[str, Any]) -> None:
+    """专题源偶尔返回重复证券或错位行，即便总数相等也要换节点重取。"""
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise ValueError("专题池没有返回数据")
+    rows = data.get("pool")
+    if not isinstance(rows, list) or str(data.get("tc", len(rows))) != str(len(rows)):
+        raise ValueError("专题池条数与上游总数不一致")
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or not str(row.get("n") or "").strip() or not row.get("c"):
+            raise ValueError("专题池缺少证券标识")
+        code = str(row["c"]).strip()
+        if not code:
+            raise ValueError("专题池缺少证券代码")
+        code = code.zfill(6)
+        if len(code) != 6 or not code.isascii() or not code.isdigit() or code in seen:
+            raise ValueError("专题池证券代码无效或重复")
+        normalize_symbol(code)
+        seen.add(code)
+
+
 class EastmoneyDirectProviderPoolsMixin:
     async def fetch_four_pools_fast(
         self, trade_date_str: str, ind_map: dict[str, str]
     ) -> dict[str, Any]:
         """并发直连东财 `push2ex` 四大涨跌停专题接口（~80ms 完成，替代串行阻塞 AKShare）。"""
         common = {"ut": _EM_UT_KLINE, "dpt": "wz.ztzt", "Pageindex": "0", "pagesize": "5000", "date": trade_date_str}
-        zt_r, zb_r, dt_r, prev_r = await asyncio.gather(
-            get_json_with_host_failover(
-                self._client, self._ex_rotator, "/getTopicZTPool", params={**common, "sort": "fbt:asc"}, per_try_timeout=3.2
-            ),
-            get_json_with_host_failover(
-                self._client, self._ex_rotator, "/getTopicZBPool", params={**common, "sort": "fbt:asc"}, per_try_timeout=3.2
-            ),
-            get_json_with_host_failover(
-                self._client, self._ex_rotator, "/getTopicDTPool", params={**common, "sort": "fund:asc"}, per_try_timeout=3.2
-            ),
-            get_json_with_host_failover(
-                self._client, self._ex_rotator, "/getYesterdayZTPool", params={**common, "sort": "zs:desc"}, per_try_timeout=3.2
-            ),
+
+        async def load(path: str, order: str) -> dict[str, Any]:
+            async def request(sort: str) -> dict[str, Any]:
+                return await get_json_with_host_failover(
+                    self._client, self._ex_rotator, path, params={**common, "sort": sort},
+                    per_try_timeout=3.2, validate=_verify_pool,
+                )
+
+            try:
+                return await request(order)
+            except ValueError:
+                # 同一排序的 CDN 缓存也可能重复，反向查询完整一页后恢复原顺序。
+                field, direction = order.split(":")
+                other = "desc" if direction == "asc" else "asc"
+                result = await request(f"{field}:{other}")
+                result["data"]["pool"].reverse()
+                return result
+
+        results = await asyncio.gather(
+            load("/getTopicZTPool", "fbt:asc"),
+            load("/getTopicZBPool", "fbt:asc"),
+            load("/getTopicDTPool", "fund:asc"),
+            load("/getYesterdayZTPool", "zs:desc"),
             return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        zt_r, zb_r, dt_r, prev_r = results
 
         lu_list: list[dict[str, Any]] = []
         zb_list: list[dict[str, Any]] = []
@@ -72,6 +109,7 @@ class EastmoneyDirectProviderPoolsMixin:
                         "last_seal_time": f"{lt[:2]}:{lt[2:4]}:{lt[4:6]}",
                         "broken_count": int(_em_num(p.get("zbc"))),
                         "seal_amount": _em_num(p.get("fund")),
+                        "circ_mv_yi": round(_em_num(p.get("ltsz")) / 1e8, 2),
                         "turnover_rate": round(_em_num(p.get("hs")), 2),
                         "amount": _em_num(p.get("amount")),
                     }
@@ -319,127 +357,141 @@ class EastmoneyDirectProviderPoolsMixin:
         except Exception:  # noqa: BLE001
             return []
 
-    async def fetch_lhb_seat_details_fast(
-        self, symbol: str, trade_date_str: str
-    ) -> dict[str, list[dict[str, Any]]]:
-        """免密直连东财数据中心获取单只标的指定交易日龙虎榜买卖前五营业部明细。"""
-        norm = normalize_symbol(symbol)
+    async def _lhb_detail_rows(self, td: str, side: str, code: str | None) -> list[dict[str, Any]]:
+        """全榜按日期分页，单只补采带证券代码。拒绝漏页和重复页。"""
+        params = {
+            "reportName": "RPT_BILLBOARD_DAILYDETAILS" + side,
+            "columns": "ALL",
+            "filter": (f'(SECURITY_CODE="{code}")' if code else "") + f"(TRADE_DATE='{td}')",
+            "sortColumns": side if code else "SECURITY_CODE," + side,
+            "sortTypes": "-1" if code else "1,-1",
+            "pageSize": "100" if code else "500",
+            "source": "WEB", "client": "WEB",
+        }
+        return await self._lhb_pages(params)
+
+    async def _lhb_pages(self, params: dict[str, str]) -> list[dict[str, Any]]:
+        rows = []
+        starts: list[int] = []
+        page = pages = 1
+        count = 0
+        while page <= pages:
+            resp = await self._client.get(
+                "https://datacenter-web.eastmoney.com/api/data/v1/get",
+                params={**params, "pageNumber": str(page)},
+                headers={"Referer": "https://data.eastmoney.com/stock/lhb.html"}, timeout=3.8,
+            )
+            resp.raise_for_status()
+            result = resp.json().get("result") or {}
+            batch = result.get("data") or []
+            if page == 1:
+                pages = int(result.get("pages") or 1)
+                count = int(result.get("count", len(batch)))
+            elif (
+                int(result.get("count", -1)) != count or int(result.get("pages", -1)) != pages
+                or any(batch == rows[i:i + len(batch)] for i in starts)
+            ):
+                raise ValueError("龙虎榜明细分页不完整")
+            if pages < 1 or (pages > 1 and not batch):
+                raise ValueError("龙虎榜缺页")
+            starts.append(len(rows))
+            rows.extend(batch)
+            if len(rows) >= count and page < pages:
+                raise ValueError("龙虎榜明细分页与总数不符")
+            page += 1
+        if len(rows) != count:
+            raise ValueError("龙虎榜明细总数不符")
+        return rows
+
+    @staticmethod
+    def _lhb_ranked(rows: list[dict[str, Any]], side: str) -> list[dict[str, Any]]:
+        """保留同名机构的多个席位，单日优先，同周期按披露人数和金额选择同一上榜原因。"""
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for r in rows:
+            name = str(r.get("OPERATEDEPT_NAME") or "").strip()
+            reason = str(r.get("EXPLANATION") or "").strip()
+            if not name or seat_period(reason) is None or name in {
+                "自然人", "中小投资者", "其他自然人", "机构", "机构投资者", "沪股通", "深股通", "沪股通投资者", "深股通投资者",
+            }:
+                continue
+            groups.setdefault(reason, []).append(r)
+        if not groups:
+            return []
+        reason = max(groups, key=lambda k: (
+            seat_period(k) == 1, len(groups[k]),
+            sum(_em_num(x.get("BUY")) + _em_num(x.get("SELL")) for x in groups[k]),
+        ))
+        ranked = []
+        seen = set()
+        for r in sorted(groups[reason], key=lambda x: -_em_num(x.get(side))):
+            name = str(r["OPERATEDEPT_NAME"]).strip()
+            if name in seen and not any(k in name for k in ("机构专用", "沪股通专用", "深股通专用")):
+                continue
+            seen.add(name)
+            # 单边席位在另一侧可为 null，榜内金额本身必须存在。
+            if r.get(side) in (None, "", "-"):
+                raise ValueError("龙虎榜榜内金额缺失")
+            buy, sell = float(r.get("BUY") or 0), float(r.get("SELL") or 0)
+            net = float(r["NET"]) if r.get("NET") not in (None, "", "-") else buy - sell
+            ranked.append({
+                "rank": len(ranked) + 1, "branch_name": name,
+                "buy_amount": round(buy, 2), "sell_amount": round(sell, 2), "net_amount": round(net, 2),
+                "is_3day_list": seat_period(reason) == 3, "explanation": reason,
+            })
+            if len(ranked) == 5:
+                break
+        return ranked
+
+    async def fetch_lhb_seat_batch_fast(
+        self, symbols: list[str], trade_date_str: str,
+    ) -> dict[str, dict[str, list[dict[str, Any]]]]:
+        """逐笔核验日期和代码，按证券分组后与单只请求共用解析。"""
         td = str(trade_date_str or "").strip()[:10]
-        if not td:
-            return {"buy": [], "sell": []}
+        if not symbols or not td:
+            return {}
+        requested = {normalize_symbol(s).code: s for s in symbols}
+        code = next(iter(requested)) if len(requested) == 1 else None
+        sides = ("BUY", "SELL")
+        replies = await asyncio.gather(*(self._lhb_detail_rows(td, side, code) for side in sides))
+        groups = {sym: {"buy": [], "sell": []} for sym in symbols}
+        for side, rows in zip(sides, replies, strict=True):
+            for row in rows:
+                if not isinstance(row, dict) or str(row.get("TRADE_DATE") or "")[:10] != td:
+                    continue
+                symbol = requested.get(str(row.get("SECURITY_CODE") or ""))
+                if symbol:
+                    groups[symbol][side.lower()].append(row)
+        return {
+            sym: {side: self._lhb_ranked(rows, side.upper()) for side, rows in details.items()}
+            for sym, details in groups.items()
+        }
 
-        async def _pull_side(report_name: str, sort_col: str) -> list[dict[str, Any]]:
-            try:
-                resp = await self._client.get(
-                    "https://datacenter-web.eastmoney.com/api/data/v1/get",
-                    params={
-                        "reportName": report_name,
-                        "columns": "ALL",
-                        "filter": f"(SECURITY_CODE=\"{norm.code}\")(TRADE_DATE='{td}')",
-                        "sortColumns": sort_col,
-                        "sortTypes": "-1",
-                        "pageNumber": "1",
-                        "pageSize": "10",
-                        "source": "WEB",
-                        "client": "WEB",
-                    },
-                    headers={"Referer": "https://data.eastmoney.com/stock/lhb.html"},
-                    timeout=3.8,
-                )
-                if resp.status_code != 200:
-                    return []
-                rows = ((resp.json() or {}).get("result") or {}).get("data") or []
-                # 严格隔离 1 日榜与 3 日榜，且严禁按营业部名称吞掉同股多席位「机构专用」（三机构合力必须完整保留）
-                def _is_three_day(row_obj: dict[str, Any]) -> bool:
-                    exp = str(row_obj.get("EXPLANATION") or "")
-                    return "三个交易日" in exp or "3个交易日" in exp
+    async def fetch_lhb_seat_details_fast(
+        self, symbol: str, trade_date_str: str,
+    ) -> dict[str, list[dict[str, Any]]]:
+        reports = await self.fetch_lhb_seat_batch_fast([symbol], trade_date_str)
+        return reports.get(symbol, {"buy": [], "sell": []})
 
-                def _parse_bucket(bucket_rows: list[dict[str, Any]], is_3d: bool) -> list[dict[str, Any]]:
-                    # 按不同上榜原因分组，优先取数据最完整的一组原因，避免多条单日原因导致重复计数
-                    by_reason: dict[str, list[dict[str, Any]]] = {}
-                    for r in bucket_rows:
-                        if not isinstance(r, dict):
-                            continue
-                        bname = str(r.get("OPERATEDEPT_NAME") or "").strip()
-                        if not bname:
-                            continue
-                        reason_key = str(r.get("EXPLANATION") or "default").strip()
-                        by_reason.setdefault(reason_key, []).append(r)
-                    if not by_reason:
-                        return []
-                    # 选择席位数最多且总成交额最大的单一榜单原因，完整保留该榜内的全部“机构专用”多席位
-                    best_rows = max(
-                        by_reason.values(),
-                        key=lambda grp: (len(grp), sum(_em_num(x.get("BUY")) + _em_num(x.get("SELL")) for x in grp)),
-                    )
-                    out_rows: list[dict[str, Any]] = []
-                    seen_non_inst: set[str] = set()
-                    for r in best_rows:
-                        bname = str(r.get("OPERATEDEPT_NAME") or "").strip()
-                        is_multi_seat_entity = any(k in bname for k in ("机构专用", "沪股通专用", "深股通专用"))
-                        if not is_multi_seat_entity:
-                            if bname in seen_non_inst:
-                                continue
-                            seen_non_inst.add(bname)
-                        buy_v = _em_num(r.get("BUY"))
-                        sell_v = _em_num(r.get("SELL"))
-                        net_v = _em_num(r.get("NET")) if r.get("NET") not in (None, "", "-") else (buy_v - sell_v)
-                        out_rows.append(
-                            {
-                                "branch_name": bname,
-                                "buy_amount": round(buy_v, 2),
-                                "sell_amount": round(sell_v, 2),
-                                "net_amount": round(net_v, 2),
-                                "is_3day_list": is_3d,
-                                "explanation": str(r.get("EXPLANATION") or "").strip(),
-                            }
-                        )
-                    sort_key = "buy_amount" if sort_col == "BUY" else "sell_amount"
-                    ordered = sorted(out_rows, key=lambda x: x[sort_key], reverse=True)[:5]
-                    return [{**row, "rank": idx} for idx, row in enumerate(ordered, start=1)]
-
-                one_day_raw = [r for r in rows if isinstance(r, dict) and not _is_three_day(r)]
-                three_day_raw = [r for r in rows if isinstance(r, dict) and _is_three_day(r)]
-                if one_day_raw:
-                    return _parse_bucket(one_day_raw, False)
-                return _parse_bucket(three_day_raw, True)
-            except Exception:  # noqa: BLE001
-                return []
-
-        buy_rows, sell_rows = await asyncio.gather(
-            _pull_side("RPT_BILLBOARD_DAILYDETAILSBUY", "BUY"),
-            _pull_side("RPT_BILLBOARD_DAILYDETAILSSELL", "SELL"),
-        )
-        return {"buy": buy_rows, "sell": sell_rows}
-
-    async def fetch_lhb_list_by_date_fast(self, trade_date_str: str, limit: int = 80) -> list[dict[str, Any]]:
+    async def fetch_lhb_list_by_date_fast(self, trade_date_str: str, limit: int | None = None) -> list[dict[str, Any]]:
         """免密直连东财数据中心获取指定交易日全市场龙虎榜上榜标的清单。"""
         td = str(trade_date_str or "").strip()[:10]
         if not td:
             return []
         try:
-            resp = await self._client.get(
-                "https://datacenter-web.eastmoney.com/api/data/v1/get",
-                params={
-                    "reportName": "RPT_DAILYBILLBOARD_DETAILSNEW",
-                    "columns": "SECURITY_CODE,SECUCODE,SECURITY_NAME_ABBR,TRADE_DATE,CLOSE_PRICE,CHANGE_RATE,BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,BILLBOARD_DEAL_AMT,ACCUM_AMOUNT,DEAL_NET_RATIO,EXPLANATION",
-                    "filter": f"(TRADE_DATE='{td}')",
-                    "sortColumns": "BILLBOARD_NET_AMT",
-                    "sortTypes": "-1",
-                    "pageNumber": "1",
-                    "pageSize": str(max(20, min(150, limit))),
-                    "source": "WEB",
-                    "client": "WEB",
-                },
-                headers={"Referer": "https://data.eastmoney.com/stock/lhb.html"},
-                timeout=4.5,
-            )
-            if resp.status_code != 200:
-                return []
-            rows = ((resp.json() or {}).get("result") or {}).get("data") or []
+            params = {
+                "reportName": "RPT_DAILYBILLBOARD_DETAILSNEW",
+                "columns": "SECURITY_CODE,SECUCODE,SECURITY_NAME_ABBR,TRADE_DATE,CLOSE_PRICE,CHANGE_RATE,BILLBOARD_NET_AMT,BILLBOARD_BUY_AMT,BILLBOARD_SELL_AMT,BILLBOARD_DEAL_AMT,ACCUM_AMOUNT,DEAL_NET_RATIO,EXPLANATION",
+                "filter": f"(TRADE_DATE='{td}')",
+                "sortColumns": "BILLBOARD_NET_AMT",
+                "sortTypes": "-1",
+                "pageSize": "150",
+                "source": "WEB",
+                "client": "WEB",
+            }
+            rows = await self._lhb_pages(params)
             dedup: dict[str, dict[str, Any]] = {}
             for r in rows:
-                if not isinstance(r, dict):
+                if not isinstance(r, dict) or str(r.get("TRADE_DATE") or "")[:10] != td:
                     continue
                 raw_code = str(r.get("SECUCODE") or r.get("SECURITY_CODE") or "").strip()
                 if not raw_code:
@@ -452,9 +504,9 @@ class EastmoneyDirectProviderPoolsMixin:
                 buy_amt = _em_num(r.get("BILLBOARD_BUY_AMT"))
                 sell_amt = _em_num(r.get("BILLBOARD_SELL_AMT"))
                 reason = str(r.get("EXPLANATION") or "")
-                is_3d = ("三个交易日" in reason) or ("3日" in reason) or ("连续三" in reason)
+                period = seat_period(reason)
                 prev = dedup.get(sym)
-                if prev is None or abs(net_amt) > abs(prev["net_amount"]):
+                if prev is None or (period or 99, -abs(net_amt)) < (prev["seat_period"] or 99, -abs(prev["net_amount"])):
                     dedup[sym] = {
                         "symbol": sym,
                         "name": str(r.get("SECURITY_NAME_ABBR") or sym),
@@ -466,7 +518,8 @@ class EastmoneyDirectProviderPoolsMixin:
                         "net_amount": net_amt,
                         "total_amount": _em_num(r.get("ACCUM_AMOUNT")),
                         "reason": reason,
-                        "is_3day_list": is_3d,
+                        "seat_period": period,
+                        "is_3day_list": period == 3,
                     }
             return list(dedup.values())[:limit]
         except Exception:  # noqa: BLE001

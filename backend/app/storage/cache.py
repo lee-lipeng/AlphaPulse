@@ -148,6 +148,7 @@ class MemoryTTLCache:
         ttl_seconds: float = 30.0,
         *,
         stale_ttl_seconds: float | None = None,
+        max_ttl_seconds: float | None = None,
     ) -> None:
         """写入缓存并同时设定新鲜窗口、容灾宽限窗口，超限时按 LRU 驱逐。"""
         est_bytes = _estimate_bytes(value)
@@ -170,6 +171,12 @@ class MemoryTTLCache:
             if stale_ttl_seconds is not None
             else min(1800.0, max(fresh_ttl * 12.0, 300.0))
         )
+        # 具有业务截止时刻的报价或决策不能被运行时前缀配置、容灾宽限延长。
+        if max_ttl_seconds is not None:
+            if max_ttl_seconds <= 0:
+                return
+            fresh_ttl = min(fresh_ttl, max_ttl_seconds)
+            grace_ttl = min(grace_ttl, max_ttl_seconds)
         self._store[key] = (now + fresh_ttl, now + grace_ttl, est_bytes, value)
         self._approx_bytes += est_bytes
 

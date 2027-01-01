@@ -19,7 +19,20 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
+from collections.abc import Hashable, Iterable, Iterator
 from typing import Any
+
+
+def distinct_seat_trades[T](entries: Iterable[tuple[str, Hashable, T]]) -> Iterator[T]:
+    """同一组买卖金额的席位可同时登上两榜。两侧取最大重数，保留单侧同名多席。"""
+    counts = {"buy": Counter(), "sell": Counter()}
+    for side, key, row in entries:
+        other = "sell" if side == "buy" else "buy"
+        counts[side][key] += 1
+        if counts[side][key] > counts[other][key]:
+            yield row
+
 
 ACTION_KEYS: tuple[str, ...] = (
     "dump_open",

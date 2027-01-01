@@ -30,11 +30,16 @@ export function renderScreeningResults(state: NonNullable<ReturnType<typeof useS
   return (
     <section className="panel">
       <div className="panel-head">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="panel-title">策略命中标的池</span>
           <span className="num panel-meta">
             扫描 {result?.scanned_count ?? 0} 只 · 命中 {result?.matched_count ?? 0} 只
           </span>
+          {result?.as_of && (
+            <span className="num panel-meta" title="仅对同一交易日的有效行情排名，停牌或行情滞后的标的不参与当日筛选">
+              行情日 {result.as_of}
+            </span>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {selectedSyms.size > 0 && (

@@ -1,8 +1,7 @@
 import { Lock } from "lucide-react";
 import { DesktopUpdatePanel } from "../components/widgets/DesktopUpdatePanel";
-import { Button, PageHeader, Panel, SecretInput, Segmented, Switch } from "../components/ui/primitives";
-import { refreshMarketConnection } from "../stores/marketSocket";
-import { setExternalApiKey } from "../lib/env";
+import { Button, PageHeader, Panel, Segmented, Switch } from "../components/ui/primitives";
+import { AccessForm } from "../components/layout/AccessPrompt";
 import {
   CUSTOM_QUOTE_PRESETS,
   DEFAULT_CUSTOM_QUOTE_COLORS,
@@ -17,10 +16,10 @@ import { toast } from "../stores/toast";
 import type { useSettingsPageState } from "./SettingsPage.state";
 
 export function renderPreferences(state: NonNullable<ReturnType<typeof useSettingsPageState>>) {
-  const { queryClient, theme, setTheme, quoteColorMode, setQuoteColorMode, customQuoteColors, setCustomQuoteColors,
+  const { theme, setTheme, quoteColorMode, setQuoteColorMode, customQuoteColors, setCustomQuoteColors,
     resetCustomQuoteColors, hexDrafts, setHexDrafts, activeThemeMeta, density, setDensity,
     showBottomTape, setShowBottomTape, autoRefresh, setAutoRefresh, tickFlash, setTickFlash, refreshOverrides, setRefreshOverride,
-    externalApiKey, setExternalApiKeyState, settingsTab, setSettingsTab,  pluginLoadErrors,
+    settingsTab, setSettingsTab,  pluginLoadErrors,
     overrideCount,
   } = state;
   return (<>
@@ -412,48 +411,12 @@ export function renderPreferences(state: NonNullable<ReturnType<typeof useSettin
         title={
           <span className="inline-flex items-center gap-1.5">
             <Lock className="h-3.5 w-3.5 text-accent" />
-            远程外部访问密钥（X-API-Key）
+            工作台访问密钥
           </span>
         }
-        meta="仅存当前浏览器 localStorage · 当后端通过局域网/公网部署并启用 ALPHAPULSE_EXTERNAL_API_KEY 时自动随 REST、WebSocket 与 SSE 请求注入"
+        meta="API 密钥保存在当前浏览器，交互密钥仅当前标签页有效"
       >
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            const trimmed = externalApiKey.trim();
-            setExternalApiKey(trimmed);
-            refreshMarketConnection();
-            setExternalApiKeyState(trimmed);
-            void queryClient.invalidateQueries();
-            toast.ok(trimmed ? "外部访问密钥已保存，正在刷新受保护接口" : "已清空外部访问密钥");
-          }}
-          className="flex flex-wrap items-center gap-2 p-3.5"
-        >
-          <SecretInput
-            value={externalApiKey}
-            onChange={(e) => setExternalApiKeyState(e.target.value)}
-            placeholder="本机访问无需填写；远程部署时填入后端 ALPHAPULSE_EXTERNAL_API_KEY"
-            className="min-w-[260px] flex-1"
-          />
-          <Button type="submit" size="sm" variant="primary">
-            保存密钥
-          </Button>
-          {externalApiKey && (
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => {
-                setExternalApiKey("");
-                refreshMarketConnection();
-                setExternalApiKeyState("");
-                void queryClient.invalidateQueries();
-                toast.info("已清除本地外部访问密钥");
-              }}
-            >
-              清除
-            </Button>
-          )}
-        </form>
+        <AccessForm />
       </Panel>
       </>
       )}

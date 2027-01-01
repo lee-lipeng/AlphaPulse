@@ -4,6 +4,8 @@ import time
 from datetime import date
 from typing import Any
 
+from app.operations.scope import lake_write
+
 from .lake_common import _ALLOWED_LAKE_TABLES
 
 
@@ -11,6 +13,7 @@ class MarketDataLakeFlowsMixin:
     # =========================================================================
     # 股票期权日度统计、中金所机构多空单与期权龙虎榜落湖读写
     # =========================================================================
+    @lake_write
     def upsert_option_daily_stats(self, rows: list[dict[str, Any]]) -> int:
         """幂等写入上交所/深交所股票期权每日统计与 QVIX。"""
         if not rows:
@@ -150,6 +153,7 @@ class MarketDataLakeFlowsMixin:
         latest_d = max(dates_seen)
         return latest_d, out
 
+    @lake_write
     def upsert_cffex_inst_positions(self, rows: list[dict[str, Any]]) -> int:
         """幂等写入中金所股指期货/股指期权每日机构合并多空持仓。"""
         if not rows:
@@ -282,6 +286,7 @@ class MarketDataLakeFlowsMixin:
             out.append(item)
         return out
 
+    @lake_write
     def upsert_option_lhb_daily(self, rows: list[dict[str, Any]]) -> int:
         """幂等写入 ETF 股票期权经营机构每日龙虎榜明细。"""
         if not rows:
@@ -451,7 +456,7 @@ class MarketDataLakeFlowsMixin:
                 params.append(start_date)
             cur = self.conn.execute(
                 f"""
-                SELECT symbol, trade_date, pe_ttm, pb, total_mv, circ_mv, is_st
+                SELECT symbol, trade_date, pe_ttm, pb, total_mv, circ_mv, is_st, turnover_rate
                 FROM daily_valuation_snapshot
                 WHERE symbol IN (SELECT UNNEST(?)){date_clause}
                 ORDER BY symbol ASC, trade_date ASC
@@ -477,6 +482,7 @@ class MarketDataLakeFlowsMixin:
                         "pb": round(float(r[3]), 2) if r[3] is not None else None,
                         "total_mv_yi": total_mv_yi,
                         "is_st": bool(r[6]) if r[6] is not None else False,
+                        "turnover_rate": float(r[7]) if r[7] is not None else None,
                     },
                 )
             )
@@ -484,7 +490,7 @@ class MarketDataLakeFlowsMixin:
 
     def get_capital_flows_history_batch(
         self, symbols: list[str], start_date: str | None = None
-    ) -> dict[str, list[tuple[str, float, float]]]:
+    ) -> dict[str, list[tuple[str, float, float | None]]]:
         """批量拉取多标的主力资金日度历史（按日期升序，供回测无未来函数计算滚动 5 日净流）。"""
         if not symbols:
             return {}
@@ -504,10 +510,10 @@ class MarketDataLakeFlowsMixin:
                 params,
             )
             rows = cur.fetchall()
-        out: dict[str, list[tuple[str, float, float]]] = {}
+        out: dict[str, list[tuple[str, float, float | None]]] = {}
         for r in rows:
             out.setdefault(str(r[0]), []).append(
-                (str(r[1]), float(r[2] or 0.0), float(r[3] or 0.0))
+                (str(r[1]), float(r[2]), float(r[3]) if r[3] is not None else None)
             )
         return out
 
@@ -591,15 +597,17 @@ class MarketDataLakeFlowsMixin:
         return out
 
     def get_health_dashboard(self, *, force_refresh: bool = False) -> dict[str, Any]:
-        """汇总数据湖全部 30 张核心时序表的覆盖度、最新日期与成熟度体检报告（带 20s 缓存）。"""
+        """汇总数据湖全部时序表的覆盖度、最新日期与成熟度体检报告（带 20s 缓存）。"""
         now_m = time.monotonic()
         if not force_refresh and self._health_cache is not None and (now_m - self._health_cache[0]) < 20.0:
             return self._health_cache[1]
         table_specs: list[tuple[str, str, str | None, str | None]] = [
             ("daily_bars", "全市场个股日K线", "symbol", "trade_date"),
+            ("daily_execution_bars", "回测不复权成交日线", "symbol", "trade_date"),
             ("daily_qfq_verified", "除权连续性校验记录", "symbol", "last_verified"),
             ("index_daily_bars", "核心指数日K线", "symbol", "trade_date"),
             ("daily_valuation_snapshot", "全市场估值横截面", "symbol", "trade_date"),
+            ("daily_equity_turnover", "股票成交分项与交易所全天披露", "symbol", "trade_date"),
             ("capital_flow_daily", "个股主力资金流", "symbol", "trade_date"),
             ("sentiment_daily", "情绪周期日度史", None, "trade_date"),
             ("market_breadth_daily", "市场宽度日度史", None, "trade_date"),
@@ -624,6 +632,7 @@ class MarketDataLakeFlowsMixin:
             ("lhb_seat_profiles_dynamic", "五态席位动态画像", "branch_name", "as_of"),
             ("lhb_seat_cooccurrence", "协同马甲与毒药图谱", "branch_a", "as_of"),
             ("intraday_candidate_features", "盘中反事实候选特征", "symbol", "trade_date"),
+            ("policy_observations", "策略事件观察样本", "symbol", "observed_on"),
             ("regime_history_daily", "顺指数大周期历史", None, "trade_date"),
             ("lake_meta", "数据湖元信息与迁移标记", "key", None),
         ]

@@ -4,26 +4,44 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import HTTPException, Query
+from pydantic import BaseModel, Field, field_validator
 
 from app.container import get_container
+from app.domains.fields import OPTION_COLUMNS, QUOTE_COLUMNS, READ_COLUMNS
+from app.engines.options_parsers import CFFEX_PRODUCTS
+from app.operations import QueryRouter
 from app.schemas import options as responses
 
-router = APIRouter(prefix="/options", tags=["股票期权与机构多空"])
+router = QueryRouter(prefix="/options", tags=["股票期权与机构多空"])
 
 
 class OptionsSyncRequest(BaseModel):
     """手动触发期权与中金所机构多空数据落湖回补请求体。"""
 
-    backfill_days: int = Field(default=10, ge=1, le=30, description="回补近 N 个交易日")
+    backfill_days: int = Field(default=10, ge=1, le=30, description="回补最近 N 个已收盘交易日")
     products: list[str] | None = Field(
         default=None,
         description="可选：限定同步的中金所品种列表（默认全量 IF/IH/IC/IM/IO/MO/HO）",
     )
 
+    @field_validator("products")
+    @classmethod
+    def supported_products(cls, products: list[str] | None) -> list[str] | None:
+        if products is None:
+            return None
+        codes = list(dict.fromkeys(value.strip().upper() for value in products))
+        if not codes or any(code not in CFFEX_PRODUCTS for code in codes):
+            raise ValueError("请选择有效的中金所品种")
+        return codes
 
-@router.get("/overview", response_model=responses.GetOptionsOverviewResponse, response_model_exclude_unset=True)
+
+@router.query(
+    "/overview",
+    columns=OPTION_COLUMNS,
+    response_model=responses.GetOptionsOverviewResponse,
+    response_model_exclude_unset=True,
+)
 async def get_options_overview(
     underlying: str = Query(default="510300.SH", description="焦点 ETF 股票期权标的"),
     cffex_var: str = Query(default="IF", description="焦点中金所品种 IF/IH/IC/IM/IO/MO/HO"),
@@ -42,12 +60,18 @@ async def get_options_overview(
     )
 
 
-@router.get("/chain/{underlying}", response_model=responses.GetOptionChainResponse, response_model_exclude_unset=True)
+@router.query(
+    "/chain/{underlying}",
+    columns=OPTION_COLUMNS,
+    external=True,
+    response_model=responses.GetOptionChainResponse,
+    response_model_exclude_unset=True,
+)
 async def get_option_chain(
     underlying: str,
     expiry_month: str | None = Query(default=None, description="期权到期月份，如 2026-12"),
 ) -> dict[str, Any]:
-    """获取指定场内 ETF 股票期权的完整 T 型报价、Greeks、Max Pain、持仓墙与净 Gamma 敞口。"""
+    """查询上证50、沪深300等标的的期权链，支持按 ETF 和月份筛选，返回 T 型报价、Greeks、Max Pain、持仓墙与净 Gamma 敞口。"""
     c = get_container()
     return await c.options_engine.get_option_chain(
         underlying=underlying,
@@ -55,7 +79,12 @@ async def get_option_chain(
     )
 
 
-@router.get("/institutions", response_model=responses.GetCffexInstitutionsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/institutions",
+    columns=QUOTE_COLUMNS,
+    response_model=responses.GetCffexInstitutionsResponse,
+    response_model_exclude_unset=True,
+)
 async def get_cffex_institutions(
     product: str = Query(default="IF", description="中金所品种代码 IF/IH/IC/IM/IO/MO/HO"),
     trade_date: str | None = Query(default=None, description="指定交易日 YYYY-MM-DD（默认最新）"),
@@ -72,7 +101,12 @@ async def get_cffex_institutions(
     )
 
 
-@router.get("/stock/{symbol}", response_model=responses.GetStockDerivativesFusionResponse, response_model_exclude_unset=True)
+@router.query(
+    "/stock/{symbol}",
+    columns=OPTION_COLUMNS,
+    response_model=responses.GetStockDerivativesFusionResponse,
+    response_model_exclude_unset=True,
+)
 async def get_stock_derivatives_fusion(symbol: str) -> dict[str, Any]:
     """单只 A 股个股的每日两融多空单、龙虎榜机构买卖与锚定股票期权/期指机构联合深度分析。"""
     c = get_container()
@@ -82,11 +116,17 @@ async def get_stock_derivatives_fusion(symbol: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/sync", response_model=responses.SyncDailyOptionsDataResponse, response_model_exclude_unset=True)
-async def sync_daily_options_data(req: OptionsSyncRequest | None = None) -> dict[str, Any]:
+@router.job(
+    "/sync",
+    columns=READ_COLUMNS,
+    invalidates=["options-overview", "options-chain", "options-cffex-inst"],
+    response_model=responses.SyncDailyOptionsDataResponse,
+    response_model_exclude_unset=True,
+)
+async def sync_daily_options_data(req: OptionsSyncRequest) -> dict[str, Any]:
     """手动触发将每日 9 大股票期权统计、中金所 7 品种机构多空持仓与期权龙虎榜落入 DuckDB 数据湖。"""
     c = get_container()
-    body = req or OptionsSyncRequest()
+    body = req
     return await c.options_engine.sync_daily_options_to_lake(
         backfill_days=body.backfill_days,
         products=body.products,

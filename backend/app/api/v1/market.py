@@ -5,12 +5,13 @@ from __future__ import annotations
 from datetime import date
 from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import HTTPException, Query
 from loguru import logger
 
 from app.container import get_container
-from app.core.calendar import trading_calendar
+from app.core.calendar import latest_closed_trading_day, trading_calendar
 from app.core.symbol import normalize_symbol
+from app.domains.fields import MARKET_COLUMNS, QUOTE_COLUMNS, READ_COLUMNS
 from app.engines.market_insight import build_deep_market_insight
 from app.engines.sentiment_reconciler import reconcile_sentiment_history
 from app.engines.workbench_hub import (
@@ -19,6 +20,7 @@ from app.engines.workbench_hub import (
     get_theme_leaders,
     match_history_rhymes,
 )
+from app.operations import QueryRouter
 from app.providers.router import AllProvidersFailedError
 from app.schemas import market as responses
 from app.tools.facade import (
@@ -30,12 +32,18 @@ from app.tools.facade import (
     query_stock_fundamentals,
 )
 
-router = APIRouter(prefix="/market", tags=["行情与技术分析"])
+router = QueryRouter(prefix="/market", tags=["行情与技术分析"])
 
 
-@router.get("/indices", response_model=responses.GetCoreIndicesResponse, response_model_exclude_unset=True)
+@router.query(
+    "/indices",
+    columns=QUOTE_COLUMNS,
+    external=True,
+    response_model=responses.GetCoreIndicesResponse,
+    response_model_exclude_unset=True,
+)
 async def get_core_indices() -> dict[str, Any]:
-    """获取 A 股核心大盘与宽基指数实时快照（带 5 秒热缓存保护）。"""
+    """查询上证指数、深证成指、创业板指等核心指数的实时点位和涨跌幅。"""
     c = get_container()
     try:
         return await query_core_indices(c)
@@ -43,10 +51,15 @@ async def get_core_indices() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.get("/breadth-distribution", response_model=responses.GetMarketBreadthDistributionResponse, response_model_exclude_unset=True)
+@router.query(
+    "/breadth-distribution",
+    columns=MARKET_COLUMNS,
+    response_model=responses.GetMarketBreadthDistributionResponse,
+    response_model_exclude_unset=True,
+)
 async def get_market_breadth_distribution(
     refresh: bool = Query(False, description="是否强制刷新全市场 5300+ 横截面快照"),
-    exclude_st: bool = Query(True, description="是否默认剔除 ST/*ST（与连板情绪及复盘保持口径一致）"),
+    exclude_st: bool = Query(True, description="涨跌统计口径，true 剔除 ST 和 *ST，false 含 ST 和 *ST"),
 ) -> dict[str, Any]:
     """获取全市场 5300+ A 股 11 档涨跌分布直方图、涨跌幅中位数、黄白线剪刀差与主线拥挤度（OPT-01 & OPT-09 & OPT-10）。"""
     c = get_container()
@@ -55,11 +68,34 @@ async def get_market_breadth_distribution(
     )
 
 
-@router.post("/sync-eod", response_model=responses.TriggerEodLakeSyncResponse, response_model_exclude_unset=True)
+async def sync_close_snapshot(container) -> dict[str, Any]:
+    """两个手工入口共享终盘校验，跳过和无可核验行情都不能作为成功回执。"""
+    result = await container.universe_engine.persist_eod_snapshot_to_lake()
+    if result["source"].startswith("skipped_"):
+        raise HTTPException(409, "当前尚未收盘，请在交易日盘后结算完成后重试")
+    has_valid_bars = result.get("synced_bars") or result.get("existing_bars")
+    if result["source"] == "unavailable" or not result["synced_valuations"] or not has_valid_bars:
+        raise HTTPException(409, "未取得覆盖完整且交易时间可核验的终盘行情与有效日线，请在盘后结算完成后重试")
+    return result
+
+
+@router.job(
+    "/sync-eod",
+    columns=READ_COLUMNS,
+    invalidates=[
+        "breadth-distribution",
+        "deep-market-insight",
+        "core-indices",
+        "system-lake-health",
+        "equity-turnovers",
+    ],
+    response_model=responses.TriggerEodLakeSyncResponse,
+    response_model_exclude_unset=True,
+)
 async def trigger_eod_lake_sync() -> dict[str, Any]:
-    """手动触发全市场 5300+ A 股当日 OHLCV 与估值市值批量落湖，并联动刷新宽度与情绪周期（OPT-01）。"""
+    """行情模块同步盘后全市场 A 股日线和估值，并重新计算市场宽度。"""
     c = get_container()
-    res = await c.universe_engine.persist_eod_snapshot_to_lake(allow_intraday=True)
+    res = await sync_close_snapshot(c)
     # 联动刷新市场宽度与历史情绪缓存，避免同步后宽度仍滞后
     try:
         from app.engines.auto_sync import compute_market_breadth_from_lake
@@ -74,13 +110,24 @@ async def trigger_eod_lake_sync() -> dict[str, Any]:
     return res
 
 
-@router.get("/auto-sync-status", response_model=responses.GetAutoSyncStatusResponse, response_model_exclude_unset=True)
+@router.query(
+    "/auto-sync-status",
+    columns=READ_COLUMNS,
+    response_model=responses.GetAutoSyncStatusResponse,
+    response_model_exclude_unset=True,
+)
 async def get_auto_sync_status() -> dict[str, Any]:
     """查询全链路行情自动入库运行状态及各核心表的最新覆盖日期。"""
     return await get_container().auto_sync.get_status()
 
 
-@router.post("/auto-sync-now", response_model=responses.TriggerAutoSyncNowResponse, response_model_exclude_unset=True)
+@router.job(
+    "/auto-sync-now",
+    columns=READ_COLUMNS,
+    invalidates=["auto-sync-status", "system-lake-health", "equity-turnovers"],
+    response_model=responses.GetAutoSyncStatusResponse,
+    response_model_exclude_unset=True,
+)
 async def trigger_auto_sync_now(
     force: bool = Query(False, description="是否强制重新核验全部环节"),
 ) -> dict[str, Any]:
@@ -88,7 +135,12 @@ async def trigger_auto_sync_now(
     return await get_container().auto_sync.run_catchup_cycle(force=force, reason="manual")
 
 
-@router.get("/risk-radar/{symbol}", response_model=responses.GetStockRiskRadarResponse, response_model_exclude_unset=True)
+@router.query(
+    "/risk-radar/{symbol}",
+    columns=READ_COLUMNS,
+    response_model=responses.GetStockRiskRadarResponse,
+    response_model_exclude_unset=True,
+)
 async def get_stock_risk_radar(symbol: str) -> dict[str, Any]:
     """获取单只标的巨潮资讯（CNINFO）正式公告与红/黄/绿三级排雷诊断（OPT-15）。"""
     c = get_container()
@@ -98,22 +150,70 @@ async def get_stock_risk_radar(symbol: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/quotes", response_model=responses.GetBatchQuotesResponse, response_model_exclude_unset=True)
-async def get_batch_quotes(
-    symbols: str = Query(..., description="逗号分隔的证券代码列表，例如 600519.SH,300750.SZ"),
-) -> dict[str, Any]:
-    """批量获取指定证券实时盘口快照。"""
-    c = get_container()
-    raw_list = [s.strip() for s in symbols.split(",") if s.strip()]
-    if not raw_list:
-        return {"source": "none", "items": []}
-    if len(raw_list) > 120:
+def _batch_symbols(symbols: str, *, equities_only: bool = False) -> list[str]:
+    raw = [s.strip() for s in symbols.split(",") if s.strip()]
+    if len(raw) > 120:
         raise HTTPException(status_code=400, detail="单次批量查询上限为 120 只标的")
-
     try:
-        std_list = [normalize_symbol(s).standard for s in raw_list]
+        normalized = [normalize_symbol(s) for s in raw]
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if equities_only and (not normalized or any(not s.is_a_share for s in normalized)):
+        raise HTTPException(status_code=400, detail="成交分项仅支持沪深北 A 股，请提供有效股票代码")
+    return [s.standard for s in normalized]
+
+
+@router.query(
+    "/equity-turnovers",
+    external=True,
+    response_model=responses.EquityTurnoversResponse,
+    response_model_exclude_unset=True,
+)
+async def get_equity_turnovers(
+    symbols: str = Query(..., max_length=1600, description="逗号分隔的沪深北 A 股代码，最多 120 只"),
+    trade_date: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="交易日 YYYY-MM-DD，默认最近已收盘日"),
+) -> dict[str, Any]:
+    """查询 A 股盘后归档的竞价、盘后定价、大宗交易、全天成交量额及来源精度。仅有汇总，未提供成交笔数。缺项不代表零，禁止把分项与全天合计相加。"""
+    codes = list(dict.fromkeys(_batch_symbols(symbols, equities_only=True)))
+    latest = latest_closed_trading_day()
+    try:
+        day = date.fromisoformat(trade_date) if trade_date is not None else latest
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="交易日格式应为 YYYY-MM-DD") from exc
+    if day > latest or not trading_calendar.is_trading_day(day):
+        raise HTTPException(status_code=400, detail="请选择已收盘的交易日")
+    lake = get_container().lake
+    rows = await lake.run_read_async(lake.get_equity_turnovers, day, codes)
+    seen = {r["symbol"] for r in rows}
+    return {
+        "trade_date": day.isoformat(),
+        "items": rows,
+        "missing_symbols": [s for s in codes if s not in seen],
+        "note": (
+            "量为股，额为元。仅有分项汇总，无法得知成交笔数。量价相符只验证合计金额，不能确认单笔成交。"
+            "auction 为竞价，after_hours 为盘后定价，block 为大宗，"
+            "daily_total 已含分项，切勿重复相加。沪深大宗及深市日报按百股、百元披露，"
+            "北交所大宗金额按逐笔实际成交价和股数汇总。有额但量取整为零表示不足一个披露单位。"
+            "缺项表示未取得披露或尚未归档。"
+        ),
+    }
+
+
+@router.query(
+    "/quotes",
+    columns=QUOTE_COLUMNS,
+    external=True,
+    response_model=responses.GetBatchQuotesResponse,
+    response_model_exclude_unset=True,
+)
+async def get_batch_quotes(
+    symbols: str = Query(..., max_length=1600, description="逗号分隔，最多120只证券，例如 600519.SH,300750.SZ"),
+) -> dict[str, Any]:
+    """批量获取实时盘口、最新价、昨收、涨跌幅、成交量额和盘后定价。成交口径见 turnover_scope，行情源时间见 exchange_timestamp。updated_at 仅为展示时刻。"""
+    c = get_container()
+    std_list = _batch_symbols(symbols)
+    if not std_list:
+        return {"source": "none", "items": []}
 
     try:
         quotes, source = await c.data_router.fetch_spot_quotes(
@@ -129,14 +229,20 @@ async def get_batch_quotes(
     }
 
 
-@router.get("/search", response_model=responses.SearchSecuritiesResponse, response_model_exclude_unset=True)
+@router.query(
+    "/search",
+    columns=QUOTE_COLUMNS,
+    external=True,
+    response_model=responses.SearchSecuritiesResponse,
+    response_model_exclude_unset=True,
+)
 async def search_securities(
     q: str = Query("", description="支持代码、中文名称或拼音首字母或全拼，如 gzmt / guizhoumaotai / 600519 / 茅台"),
     limit: int = Query(20, ge=1, le=50),
     as_of: Annotated[date | None, Query(description="按指定日期的上市区间搜索；简称取本地目录")] = None,
     include_inactive: bool = Query(False, description="包括已终止上市等历史代码"),
 ) -> dict[str, Any]:
-    """全局极速证券搜索接口（服务于 Ctrl+K 命令面板与自选添加）。"""
+    """按股票名称、拼音或证券代码搜索股票和指数。"""
     c = get_container()
     # 只合并同时在途的相同检索，资料同步完成后不复用旧结果。
     res = await c.cache.singleflight(
@@ -146,7 +252,12 @@ async def search_securities(
     return {"items": res["items"]}
 
 
-@router.get("/kline/{symbol}", response_model=responses.GetKlineWithIndicatorsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/kline/{symbol}",
+    columns=MARKET_COLUMNS,
+    response_model=responses.GetKlineWithIndicatorsResponse,
+    response_model_exclude_unset=True,
+)
 async def get_kline_with_indicators(
     symbol: str,
     period: str = Query(
@@ -158,7 +269,7 @@ async def get_kline_with_indicators(
     adjust: str = Query("qfq", pattern="^(qfq|hfq|none)$", description="复权方式: qfq/hfq/none"),
     force_refresh: bool = Query(False, description="是否强制向免费数据源刷新历史K线"),
 ) -> dict[str, Any]:
-    """获取指定标的多周期 K 线（含分时 VWAP）、全套技术指标、五档盘口、公告排雷与事件打点（OPT-13/14/15）。"""
+    """查询股票的日 K 线和均线，提供周线、月线及分钟线，包含均线等技术指标、分时 VWAP、五档盘口和公告事件，K 线与指标按时间升序，末项为最新。"""
     c = get_container()
     try:
         return await query_kline_with_indicators(
@@ -178,44 +289,34 @@ async def get_kline_with_indicators(
         raise HTTPException(status_code=503, detail=f"K 线数据获取失败 ({period}): {exc}") from exc
 
 
-@router.get("/ticks/{symbol}", response_model=responses.GetIntradayTicksResponse, response_model_exclude_unset=True)
+@router.query(
+    "/ticks/{symbol}",
+    columns=QUOTE_COLUMNS,
+    response_model=responses.GetIntradayTicksResponse,
+    response_model_exclude_unset=True,
+)
 async def get_intraday_ticks(
     symbol: str,
     limit: int = Query(50, ge=10, le=100, description="返回最新分笔成交条数"),
 ) -> dict[str, Any]:
-    """获取个股当日最新逐笔成交与主力大单流（DATA-COMP-02，免 Key 公开源，无数据返回空列表绝不伪造）。"""
+    """查询最新分笔成交、封单轨迹和样本内大单净额。未披露日期或金额时保留空值，手数可能取整。"""
     c = get_container()
     try:
-        raw_res = await query_intraday_ticks(c, symbol=symbol, limit=limit)
-        # 浅拷贝避免原地篡改 MemoryTTLCache 中的共享缓存字典
-        res = dict(raw_res)
-        std_sym = normalize_symbol(symbol).standard
-        res["seal_history"] = c.universe_engine.get_seal_history(std_sym)
-        # 累计主动大单净流入曲线（用于个股分时微结构副图；读取 items 且兼容大单标记 is_large）
-        cum_net_wan = 0.0
-        flow_curve: list[dict[str, Any]] = []
-        raw_items = res.get("items") or res.get("ticks") or []
-        for tk in reversed(raw_items):
-            amt_wan = float(tk.get("amount") or 0.0) / 1e4
-            side = str(tk.get("side") or "")
-            if side == "B":
-                cum_net_wan += amt_wan
-            elif side == "S":
-                cum_net_wan -= amt_wan
-            flow_curve.append(
-                {
-                    "time": str(tk.get("time") or ""),
-                    "cum_net_wan": round(cum_net_wan, 1),
-                    "is_big": bool(tk.get("is_large") or tk.get("is_big")),
-                }
-            )
-        res["large_flow_curve"] = flow_curve
+        res = await query_intraday_ticks(c, symbol=symbol, limit=limit)
+        # 跨日切换时引擎可能尚未采到新一帧，不能混入上一交易日的封单。
+        day = res["trade_date"] or trading_calendar.effective_quote_datetime().date().isoformat()
+        res["seal_history"] = c.universe_engine.get_seal_history(res["symbol"], trade_date=day)
         return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/trade-plan/{symbol}", response_model=responses.GetStockTradePlanResponse, response_model_exclude_unset=True)
+@router.query(
+    "/trade-plan/{symbol}",
+    columns=READ_COLUMNS,
+    response_model=responses.GetStockTradePlanResponse,
+    response_model_exclude_unset=True,
+)
 async def get_stock_trade_plan(symbol: str) -> dict[str, Any]:
     """获取个股一站式结构化交易作战卡（ADVICE-01：融合大盘闸门+主线身位+三档量化价位带+T+1风险）。"""
     c = get_container()
@@ -225,7 +326,12 @@ async def get_stock_trade_plan(symbol: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/pre-trade-check/{symbol}", response_model=responses.RunPreTradeChecklistResponse, response_model_exclude_unset=True)
+@router.query(
+    "/pre-trade-check/{symbol}",
+    columns=READ_COLUMNS,
+    response_model=responses.RunPreTradeChecklistResponse,
+    response_model_exclude_unset=True,
+)
 async def run_pre_trade_checklist(
     symbol: str,
     entry_price: float | None = Query(default=None, gt=0, description="计划买入价（可选，默认现价）"),
@@ -247,7 +353,12 @@ async def run_pre_trade_checklist(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/resonance/{symbol}", response_model=responses.GetMultiPeriodResonanceResponse, response_model_exclude_unset=True)
+@router.query(
+    "/resonance/{symbol}",
+    columns=QUOTE_COLUMNS,
+    response_model=responses.GetMultiPeriodResonanceResponse,
+    response_model_exclude_unset=True,
+)
 async def get_multi_period_resonance(symbol: str) -> dict[str, Any]:
     """并发轻量汇总标的五重多周期共振状态条（周线 / 日线 / 60m MACD / 15m 动能 / 分时相对 VWAP，FIX-08）。"""
     c = get_container()
@@ -257,7 +368,12 @@ async def get_multi_period_resonance(symbol: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/fundamentals/{symbol}", response_model=responses.GetStockFundamentalsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/fundamentals/{symbol}",
+    columns=QUOTE_COLUMNS,
+    response_model=responses.GetStockFundamentalsResponse,
+    response_model_exclude_unset=True,
+)
 async def get_stock_fundamentals(symbol: str) -> dict[str, Any]:
     """获取个股实时估值（PE/PB/PS/PCF）与最新财报核心指标（优先同花顺扶摇官方估值与财报接口）。"""
     c = get_container()
@@ -267,13 +383,23 @@ async def get_stock_fundamentals(symbol: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/command-deck", response_model=responses.GetCommandDeckResponse, response_model_exclude_unset=True)
+@router.query(
+    "/command-deck",
+    columns=READ_COLUMNS,
+    response_model=responses.GetCommandDeckResponse,
+    response_model_exclude_unset=True,
+)
 async def get_command_deck() -> dict[str, Any]:
-    """首页交易时钟智能驾驶舱聚合接口（按盘前/竞价/盘中/尾盘/盘后动态切换作战焦点）。"""
+    """首页驾驶舱，汇总时钟、仓位、信号和剔除 ST 的短线情绪。涨跌样本由涨跌分布查询提供。"""
     return await build_command_deck(get_container())
 
 
-@router.get("/stock-workspace/{symbol}", response_model=responses.GetStockWorkspaceResponse, response_model_exclude_unset=True)
+@router.query(
+    "/stock-workspace/{symbol}",
+    columns=MARKET_COLUMNS,
+    response_model=responses.GetStockWorkspaceResponse,
+    response_model_exclude_unset=True,
+)
 async def get_stock_workspace(
     symbol: str,
     period: str = Query("day", pattern="^(1m|5m|15m|30m|60m|day|week|month)$"),
@@ -295,7 +421,12 @@ async def get_stock_workspace(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/history-rhymes/{symbol}", response_model=responses.GetHistoryRhymesResponse, response_model_exclude_unset=True)
+@router.query(
+    "/history-rhymes/{symbol}",
+    columns=MARKET_COLUMNS,
+    response_model=responses.GetHistoryRhymesResponse,
+    response_model_exclude_unset=True,
+)
 async def get_history_rhymes(
     symbol: str,
     window: int = Query(20, ge=10, le=40, description="用于相似形态匹配的回看 K 线窗口（交易日）"),
@@ -315,7 +446,12 @@ async def get_history_rhymes(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/theme-leaders", response_model=responses.GetSameThemeLeadersResponse, response_model_exclude_unset=True)
+@router.query(
+    "/theme-leaders",
+    columns=QUOTE_COLUMNS,
+    response_model=responses.GetSameThemeLeadersResponse,
+    response_model_exclude_unset=True,
+)
 async def get_same_theme_leaders(
     concept: str = Query("", description="题材/行业名称（留空时根据 symbol 自动推断主题材）"),
     symbol: str = Query("", description="参考焦点个股代码（用于标注当前标的身位与龙头差距）"),
@@ -333,7 +469,12 @@ async def get_same_theme_leaders(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/deep-insight", response_model=responses.GetDeepMarketInsightResponse, response_model_exclude_unset=True)
+@router.query(
+    "/deep-insight",
+    columns=MARKET_COLUMNS,
+    response_model=responses.GetDeepMarketInsightResponse,
+    response_model_exclude_unset=True,
+)
 async def get_deep_market_insight(
     trade_date: str | None = Query(default=None, description="可选指定历史交易日 YYYY-MM-DD，留空默认最新"),
     lookback_days: int = Query(25, ge=10, le=60, description="历史走势回看交易日数"),
@@ -346,7 +487,13 @@ async def get_deep_market_insight(
     )
 
 
-@router.post("/reconcile-sentiment", response_model=responses.TriggerReconcileSentimentResponse, response_model_exclude_unset=True)
+@router.job(
+    "/reconcile-sentiment",
+    columns=READ_COLUMNS,
+    invalidates=["sentiment-ladder"],
+    response_model=responses.TriggerReconcileSentimentResponse,
+    response_model_exclude_unset=True,
+)
 async def trigger_reconcile_sentiment(
     force: bool = Query(True, description="是否强制重新核验最近官方四池与全市场日线情绪数据"),
     lookback_days: int = Query(45, ge=15, le=90, description="校准回看交易日数"),
@@ -357,7 +504,12 @@ async def trigger_reconcile_sentiment(
     return await reconcile_sentiment_history(c, lookback_days=lookback_days, force=force)
 
 
-@router.get("/cross-layer-resonance", response_model=responses.GetCrossLayerResonanceResponse, response_model_exclude_unset=True)
+@router.query(
+    "/cross-layer-resonance",
+    columns=MARKET_COLUMNS,
+    response_model=responses.GetCrossLayerResonanceResponse,
+    response_model_exclude_unset=True,
+)
 async def get_cross_layer_resonance(
     force_refresh: bool = Query(False, description="是否跳过 30s 缓存强制实时重算 6 层共振矩阵"),
 ) -> dict[str, Any]:
@@ -365,7 +517,12 @@ async def get_cross_layer_resonance(
     return await get_container().fusion_engine.get_cross_layer_resonance(force_refresh=force_refresh)
 
 
-@router.get("/stock-hologram/{symbol}", response_model=responses.GetStockHologramResponse, response_model_exclude_unset=True)
+@router.query(
+    "/stock-hologram/{symbol}",
+    columns=MARKET_COLUMNS,
+    response_model=responses.GetStockHologramResponse,
+    response_model_exclude_unset=True,
+)
 async def get_stock_hologram(
     symbol: str,
     planned_amount_yuan: float = Query(50_000.0, ge=0.0, le=100_000_000.0, description="拟买入金额（元），用于买前组合边际相关性与仓位冲击测算"),
@@ -376,7 +533,12 @@ async def get_stock_hologram(
     )
 
 
-@router.get("/macro-analogues", response_model=responses.GetMacroMarketAnaloguesResponse, response_model_exclude_unset=True)
+@router.query(
+    "/macro-analogues",
+    columns=MARKET_COLUMNS,
+    response_model=responses.GetMacroMarketAnaloguesResponse,
+    response_model_exclude_unset=True,
+)
 async def get_macro_market_analogues(
     top_k: int = Query(5, ge=3, le=10, description="返回最相似历史窗口个数"),
     forward_days: int = Query(20, ge=5, le=60, description="后验大类资产收益统计交易日数"),

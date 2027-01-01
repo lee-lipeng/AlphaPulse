@@ -53,34 +53,42 @@ export interface MacroOverviewResponse {
 }
 
 export interface MarketBreadthDistributionResponse {
+  st_scope: "含 ST" | "剔除 ST";
   as_of: string;
   source: string;
   data_status: string;
+  snapshot_count: number;
+  limit_pool_matched_count: number;
+  excluded_st_count: number;
+  exclude_bse: boolean;
+  excluded_bse_count: number;
   sample_count: number;
   market_counts?: Record<string, number>;
   source_counts?: Record<string, number>;
-  total_amount_yi?: number;
-  suspended_count: number;
+  total_amount_yi?: number | null;
+  invalid_quote_count: number;
+  no_trade_count: number;
+  no_trade_note: string;
   up_count: number;
   flat_count: number;
   down_count: number;
-  up_ratio: number;
-  median_pct: number;
-  equal_weight_pct: number;
-  exclude_st?: boolean;
+  up_ratio: number | null;
+  median_pct: number | null;
+  equal_weight_pct: number | null;
+  exclude_st: boolean;
   st_limit_up_count?: number;
   limit_up_count: number;
   broken_board_count: number;
   limit_down_count: number;
   big_drawdown_count: number;
   yellow_white_scissors: {
-    white_line_pct: number;
-    yellow_line_pct: number;
-    scissors_diff: number;
+    white_line_pct: number | null;
+    yellow_line_pct: number | null;
+    scissors_diff: number | null;
     structure_label: string;
   };
   crowding: {
-    top5_pct_turnover_share: number;
+    top5_pct_turnover_share: number | null;
     crowding_warning: string;
   };
   buckets: Array<{ label: string; count: number }>;
@@ -590,10 +598,17 @@ export interface DslRule {
   value: number;
 }
 
-export interface StrategyDsl {
+export type BacktestExitRule =
+  | "none"
+  | "close_below_ma20"
+  | "close_below_ma10"
+  | "rsi_overbought_80"
+  | "boll_v2_sell";
+
+export type StrategyDsl = {
   logic: "AND" | "OR";
   rules: DslRule[];
-}
+};
 
 export interface PortfolioExecutionBasis {
   signal_price_basis?: string;
@@ -646,7 +661,7 @@ export interface ScreenerStrategiesResponse {
     module: number;
     total: number;
   };
-  field_catalog: Array<{ field: string; label: string; unit: string }>;
+  field_catalog: Array<{ field: string; label: string; unit: string; group?: string; binary?: boolean }>;
   universe_size: number;
   lake_hydration?: {
     mature_count: number;
@@ -667,13 +682,13 @@ export interface ScreenerMatchItem {
   ret_5d: number;
   ret_20d: number;
   rps20?: number;
-  rps60?: number;
-  turnover_rate?: number;
+  rps60?: number | null;
+  turnover_rate?: number | null;
   pocket_pivot?: number;
   pe_ttm?: number | null;
   pb?: number | null;
   total_mv_yi?: number | null;
-  drawdown_60d: number;
+  drawdown_60d: number | null;
   volume_ratio: number;
   rsi14: number;
   bias20: number;

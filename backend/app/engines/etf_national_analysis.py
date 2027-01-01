@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import select
 
 from app.core.calendar import CN_TZ, trading_calendar
+from app.operations.scope import observing
 from app.storage.models import NationalTeamHolding
 
 from .etf_national_common import (
@@ -633,7 +634,7 @@ class NationalEtfEngineAnalysisMixin:
             if len(distinct_periods) < 2 or has_legacy_desc or is_stale:
                 needs_resync = True
 
-        if needs_resync and self._has_live_market_provider():
+        if not observing.get() and needs_resync and self._has_live_market_provider():
             async with self._holder_lock:
                 synced_cnt = await self._sync_real_top10_national_holders()
                 if synced_cnt > 0:

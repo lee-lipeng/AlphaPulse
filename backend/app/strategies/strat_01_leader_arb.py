@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from app.core.policy_models import LEADER_MAX_DIST_VWAP_PCT
 from app.core.symbol import MarketBoard, normalize_symbol
 from app.engines.intraday_strategy_common import (
     STRATEGY_META,
@@ -12,7 +13,11 @@ from app.engines.intraday_strategy_common import (
 )
 from app.engines.universe import StockMicroMetrics
 from app.providers.base import QuoteSnapshot
-from app.strategies.intraday_base import BaseIntradayStrategy, IntradayStrategyContext
+from app.strategies.intraday_base import (
+    BaseIntradayStrategy,
+    IntradayStrategyContext,
+    observe_candidate,
+)
 
 
 class Strat01LeaderArb(BaseIntradayStrategy):
@@ -23,7 +28,7 @@ class Strat01LeaderArb(BaseIntradayStrategy):
         self._build_signal = build_signal
 
     def evaluate(self, ctx: IntradayStrategyContext) -> list[dict[str, Any]]:
-        return self._signals(**ctx.inputs)
+        return self._signals(samples=ctx.outputs.setdefault(self.strategy_id, []), **ctx.inputs)
 
     def _signals(
         self,
@@ -37,6 +42,8 @@ class Strat01LeaderArb(BaseIntradayStrategy):
         concept_map: dict[str, list[str]],
         prev_lu_map: dict[str, dict[str, Any]],
         daily_ctx: dict[str, dict[str, Any]],
+        samples: list[dict[str, Any]] | None = None,
+        max_dist_vwap_pct: float = LEADER_MAX_DIST_VWAP_PCT,
     ) -> list[dict[str, Any]]:
         """STRAT-01：主线龙头锁死 → 换手卡位 / 20cm 弹性 / 容量中军联动套利。"""
         if not locked_themes:
@@ -46,7 +53,7 @@ class Strat01LeaderArb(BaseIntradayStrategy):
 
         for sym, q in eligible_quotes.items():
             m = micro_map.get(sym)
-            if m is None or m.is_at_limit_up or m.dist_vwap_pct > 3.8:
+            if m is None or m.is_at_limit_up or m.dist_vwap_pct > LEADER_MAX_DIST_VWAP_PCT:
                 continue
 
             # 匹配所属锁定主线
@@ -78,6 +85,10 @@ class Strat01LeaderArb(BaseIntradayStrategy):
                 and m.ret_3m >= 1.2
             ):
                 conf = 76.0 + min(18.0, m.ret_3m * 3.0 + hit_theme_info["lu_count"] * 2.0)
+                if m.dist_vwap_pct > max_dist_vwap_pct:
+                    if samples is not None:
+                        observe_candidate(samples, q, m, th_name, conf)
+                    continue
                 signals.append(
                     self._build_signal(
                         td_str=td_str,
@@ -113,6 +124,10 @@ class Strat01LeaderArb(BaseIntradayStrategy):
                 and m.vol_burst_3m >= 1.6
             ):
                 conf = 74.0 + min(22.0, m.vol_burst_3m * 4.5 + (rps20 - 75.0) * 0.4)
+                if m.dist_vwap_pct > max_dist_vwap_pct:
+                    if samples is not None:
+                        observe_candidate(samples, q, m, th_name, conf)
+                    continue
                 signals.append(
                     self._build_signal(
                         td_str=td_str,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from bisect import bisect_left
 from typing import Any
 
 from .cross_market_fusion_common import _safe_float
@@ -148,6 +149,7 @@ class CrossMarketFusionEngineScreeningMixin:
                 "current_date": feature_rows[-1]["date"] if feature_rows else None,
                 "active_features": [],
                 "matches": [],
+                "forward_days": forward_days,
                 "forward_summary": {},
             }
 
@@ -164,11 +166,13 @@ class CrossMarketFusionEngineScreeningMixin:
             ("breadth_ma20", "A股MA20宽度"),
             ("sentiment_score", "A股短线情绪"),
         ]
+        # 近期才开始采集的指标即使已有 25 条，也可能没有任何能完成后验窗口的样本。
+        max_hist_idx = len(ordered) - max(exclude_recent_days, forward_days)
         active_keys = [
             (k, lbl)
             for k, lbl in candidate_keys
             if _safe_float(cur_row.get(k)) is not None
-            and sum(1 for r in ordered[:-exclude_recent_days] if _safe_float(r.get(k)) is not None) >= 25
+            and sum(1 for r in ordered[:max_hist_idx] if _safe_float(r.get(k)) is not None) >= 25
         ]
         if len(active_keys) < 2:
             return {
@@ -177,6 +181,7 @@ class CrossMarketFusionEngineScreeningMixin:
                 "current_date": cur_date,
                 "active_features": [lbl for _, lbl in active_keys],
                 "matches": [],
+                "forward_days": forward_days,
                 "forward_summary": {},
             }
 
@@ -206,6 +211,7 @@ class CrossMarketFusionEngineScreeningMixin:
                 "current_date": cur_date,
                 "active_features": [lbl for _, lbl in active_keys],
                 "matches": [],
+                "forward_days": forward_days,
                 "forward_summary": {},
             }
 
@@ -214,26 +220,24 @@ class CrossMarketFusionEngineScreeningMixin:
             name: sorted(series.keys()) for name, series in asset_series.items() if series
         }
 
-        def _forward_ret(asset_key: str, anchor_date: str) -> float | None:
-            dates_list = asset_dates.get(asset_key)
-            if not dates_list:
-                return None
-            # 找 >= anchor_date 的首个交易日
-            start_idx = None
-            for i, d_s in enumerate(dates_list):
-                if d_s >= anchor_date:
-                    start_idx = i
-                    break
-            if start_idx is None or start_idx + forward_days >= len(dates_list):
-                return None
-            p0 = asset_series[asset_key].get(dates_list[start_idx])
-            p1 = asset_series[asset_key].get(dates_list[start_idx + forward_days])
-            if p0 and p1 and p0 > 1e-9:
-                return round((p1 / p0 - 1.0) * 100.0, 2)
-            return None
+        def _forward_returns(anchor: str) -> tuple[dict[str, float | None], str]:
+            returns: dict[str, float | None] = dict.fromkeys(asset_series)
+            last_day = anchor
+            for name, dates in asset_dates.items():
+                if anchor < dates[0]:
+                    # 历史开始前没有可对齐的价格，不能把所有早期样本都挪到同一个首日。
+                    continue
+                start = bisect_left(dates, anchor)
+                end = start + forward_days
+                if end >= len(dates) or dates[end] > cur_date:
+                    continue
+                p0, p1 = asset_series[name][dates[start]], asset_series[name][dates[end]]
+                if p0 and p1 and p0 > 1e-9:
+                    returns[name] = round((p1 / p0 - 1.0) * 100.0, 2)
+                    last_day = max(last_day, dates[end])
+            return returns, last_day
 
         scored: list[tuple[float, int, dict[str, Any]]] = []
-        max_hist_idx = len(ordered) - exclude_recent_days
         for idx in range(max_hist_idx):
             row = ordered[idx]
             vec = _zvec(row)
@@ -245,22 +249,23 @@ class CrossMarketFusionEngineScreeningMixin:
             scored.append((sim_pct, idx, row))
 
         scored.sort(key=lambda x: x[0], reverse=True)
-        picked_indices: list[int] = []
+        windows: list[tuple[int, str, str]] = []
         matches: list[dict[str, Any]] = []
         for sim_pct, idx, row in scored:
-            if any(abs(idx - pi) < min_gap_days for pi in picked_indices):
+            if any(abs(idx - prev) < max(min_gap_days, forward_days) for prev, _, _ in windows):
                 continue
             d_str = str(row["date"])
-            fwd = {k: _forward_ret(k, d_str) for k in asset_series}
-            if not any(v is not None for v in fwd.values()):
+            fwd, last_day = _forward_returns(d_str)
+            # 各市场休市日不同，按实际最晚终点去重，相邻收益区间允许共享一个边界价。
+            if last_day == d_str or any(d_str < end and start < last_day for _, start, end in windows):
                 continue
-            picked_indices.append(idx)
+            windows.append((idx, d_str, last_day))
             matches.append(
                 {
                     "match_date": d_str,
                     "similarity_pct": sim_pct,
                     "snapshot": {k: round(float(row[k]), 2) for k, _ in active_keys if _safe_float(row.get(k)) is not None},
-                    "forward_returns_20d": fwd,
+                    "forward_returns_pct": fwd,
                 }
             )
             if len(matches) >= top_k:
@@ -268,7 +273,7 @@ class CrossMarketFusionEngineScreeningMixin:
 
         forward_summary: dict[str, dict[str, Any]] = {}
         for asset_key in asset_series:
-            vals = [m["forward_returns_20d"][asset_key] for m in matches if m["forward_returns_20d"].get(asset_key) is not None]
+            vals = [m["forward_returns_pct"][asset_key] for m in matches if m["forward_returns_pct"].get(asset_key) is not None]
             if vals:
                 sv = sorted(vals)
                 mid = sv[len(sv) // 2] if len(sv) % 2 == 1 else round((sv[len(sv) // 2 - 1] + sv[len(sv) // 2]) / 2.0, 2)
@@ -281,7 +286,7 @@ class CrossMarketFusionEngineScreeningMixin:
 
         return {
             "available": len(matches) > 0,
-            "reason": "" if matches else "历史相似窗口暂无完整 20D 后验价格数据",
+            "reason": "" if matches else f"历史相似窗口暂无完整 {forward_days} 个交易日的后验价格数据",
             "current_date": cur_date,
             "forward_days": forward_days,
             "active_features": [lbl for _, lbl in active_keys],

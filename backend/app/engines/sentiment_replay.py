@@ -16,15 +16,17 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 from sqlalchemy import delete, select
 
+from app.engines.lhb_dynamics_common import distinct_seat_trades
 from app.engines.sector_linkage import SectorLinkageEngine
 from app.engines.universe import MarketUniverseEngine
-from app.providers.router import DataRouter
+from app.operations.scope import observing
+from app.providers.router import AllProvidersFailedError, DataRouter
 from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
@@ -83,28 +85,13 @@ class SentimentReplayEngine(
     # 1. 动态营业部统计库 & 可在线编辑标签库管理（告别硬编码）
     # =========================================================================
     async def _ensure_seed_labels(self) -> list[dict[str, Any]]:
-        """确保可编辑标签库存在初始参考条目，并始终返回数据库最新列表。"""
+        """仅查询标签。清空标签后不应由读取操作重新写入。"""
         cached = await self._cache.get("replay:branch_labels")
         if cached is not None:
             return cached
 
-        async with self._db.session() as sess:
-            rows = (await sess.execute(select(LhbBranchLabel).order_by(LhbBranchLabel.id.asc()))).scalars().all()
-            if not rows:
-                now_utc = datetime.now(UTC)
-                for kw, cat, lbl, note in _INITIAL_EDITABLE_SEAT_SEEDS:
-                    sess.add(
-                        LhbBranchLabel(
-                            branch_keyword=kw,
-                            seat_category=cat,
-                            seat_label=lbl,
-                            note=note,
-                            source="seed",
-                            updated_at=now_utc,
-                        )
-                    )
-                await sess.flush()
-                rows = (await sess.execute(select(LhbBranchLabel).order_by(LhbBranchLabel.id.asc()))).scalars().all()
+        async with self._db.read_session() as sess:
+            rows = (await sess.scalars(select(LhbBranchLabel).order_by(LhbBranchLabel.id.asc()))).all()
 
         out = [
             {
@@ -256,7 +243,7 @@ class SentimentReplayEngine(
         async with self._db.read_session() as sess:
             rows = (await sess.execute(select(LhbBranchStat))).scalars().all()
 
-        if not rows and auto_sync_if_empty:
+        if not rows and auto_sync_if_empty and not observing.get():
             try:
                 await asyncio.wait_for(self.sync_active_branch_stats(period="近一月", limit=250), timeout=5.5)
                 async with self._db.read_session() as sess:
@@ -307,11 +294,6 @@ class SentimentReplayEngine(
         if not td or not lhb_items:
             return {}
 
-        cache_key = f"replay:lhb_profiles:{td}"
-        cached = await self._cache.get(cache_key)
-        if cached is not None:
-            return cached
-
         # 严格按 symbol 去重（彻底消除同股同日 1日+3日 双榜触发重复入库与翻倍席位 BUG）
         dedup_items: list[dict[str, Any]] = []
         seen_item_syms: set[str] = set()
@@ -325,6 +307,11 @@ class SentimentReplayEngine(
                 break
 
         target_syms = [it["symbol"] for it in dedup_items]
+        # 复盘只取前 12 只，席位页取前 15 只。只读结果也不能短路后续作业的落库。
+        cache_key = f"replay:lhb_profiles:{td}:{observing.get()}:{','.join(target_syms)}"
+        cached = await self._cache.get(cache_key)
+        if cached is not None:
+            return cached
         custom_labels, branch_stats = await asyncio.gather(
             self._ensure_seed_labels(),
             self._load_branch_stats_map(auto_sync_if_empty=True),
@@ -348,35 +335,30 @@ class SentimentReplayEngine(
             logger.debug(f"读取本地 LhbSeatDetail 跳过: {exc}")
 
         missing = [it for it in dedup_items if it["symbol"] not in existing_rows]
-        em = self._router.get_provider("eastmoney")
-
-        if missing and em is not None and hasattr(em, "fetch_lhb_seat_details_fast"):
+        if missing:
             sem = asyncio.Semaphore(4)
+            day = date.fromisoformat(td)
 
-            async def _fetch_one(it: dict[str, Any]) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+            async def _fetch_one(it: dict[str, Any]) -> tuple[dict, dict, str]:
                 async with sem:
                     try:
-                        res = await asyncio.wait_for(
-                            em.fetch_lhb_seat_details_fast(it["symbol"], td), timeout=4.5
-                        )
-                        return it, res
-                    except Exception:  # noqa: BLE001
-                        return it, {"buy": [], "sell": []}
+                        res, source = await self._router.fetch_lhb_details(it["symbol"], day)
+                        return it, res, source
+                    except AllProvidersFailedError:
+                        return it, {}, ""
 
             fetched = await asyncio.gather(*[_fetch_one(it) for it in missing])
             to_save: list[LhbSeatDetail] = []
             now_utc = datetime.now(UTC)
-            for it, detail in fetched:
+            for it, detail, source in fetched:
                 sym = it["symbol"]
                 nm = str(it.get("name") or sym)
                 for side in ("buy", "sell"):
-                    seen_b: set[str] = set()
                     rank_idx = 0
                     for row in detail.get(side) or []:
                         bname = str(row.get("branch_name") or "").strip()
-                        if not bname or bname in seen_b:
+                        if not bname:
                             continue
-                        seen_b.add(bname)
                         rank_idx += 1
                         cat, lbl, _ = classify_lhb_branch(
                             bname,
@@ -392,6 +374,9 @@ class SentimentReplayEngine(
                             side=side,
                             rank=rank_idx,
                             branch_name=bname,
+                            source=source,
+                            explanation=str(row.get("explanation") or it.get("reason") or "")[:512],
+                            is_3day_list=bool(row.get("is_3day_list", it.get("is_3day_list", False))),
                             seat_category=cat,
                             seat_label=lbl[:64],
                             buy_amount=float(row["buy_amount"]),
@@ -402,7 +387,7 @@ class SentimentReplayEngine(
                         to_save.append(obj)
                         existing_rows[sym].append(obj)
 
-            if to_save:
+            if to_save and not observing.get():
                 try:
                     fetched_syms = list({x.symbol for x in to_save})
                     async with self._db.session() as sess:
@@ -421,7 +406,7 @@ class SentimentReplayEngine(
             dedup_items, branch_stats, custom_labels, existing_rows, profiles, td
         )
 
-        if profiles:
+        if profiles and len(profiles) == len(target_syms):
             await self._cache.set(cache_key, profiles, ttl_seconds=600.0, stale_ttl_seconds=3600.0)
         return profiles
 
@@ -489,7 +474,10 @@ class SentimentReplayEngine(
 
             buy_seats = dedup_side["buy"]
             sell_seats = dedup_side["sell"]
-            all_seats = buy_seats + sell_seats
+            all_seats = list(distinct_seat_trades(
+                (side, (r["branch_name"], r["buy_amount"], r["sell_amount"]), r)
+                for side, seats in dedup_side.items() for r in seats
+            ))
 
             buy_total = sum(max(0.0, s["buy_amount"]) for s in buy_seats) or 1.0
             inst_net = sum(
@@ -576,11 +564,17 @@ class SentimentReplayEngine(
                 if s["seat_category"] != "normal_branch"
             ][:4]
 
+            disclosure = raw_seats[0]
+            source = disclosure.source
+            provider = self._router.get_provider(source)
             profiles[sym] = {
                 "symbol": sym,
                 "name": str(it.get("name") or sym),
                 "trade_date": td,
-                "reason": str(it.get("reason") or ""),
+                "source": source,
+                "source_name": getattr(provider, "short_name", "") or source,
+                "is_3day_list": disclosure.is_3day_list,
+                "reason": disclosure.explanation,
                 "profile_tag": profile_tag,
                 "profile_level": profile_level,
                 "score_adj": score_adj,

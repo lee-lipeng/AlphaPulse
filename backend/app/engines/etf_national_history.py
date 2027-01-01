@@ -10,6 +10,7 @@ from loguru import logger
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.http import push2_cooldown_guard
 from app.core.symbol import normalize_symbol
+from app.operations.scope import observing
 from app.providers.base import QuoteSnapshot
 
 from .etf_national_common import (
@@ -402,7 +403,7 @@ class NationalEtfEngineHistoryMixin:
                 known_shares[dt_val] = sh_val
                 has_new_official = True
 
-        if has_new_official:
+        if has_new_official and not observing.get():
             self._lake.purge_legacy_etf_shares(sym)
 
         bar_map: dict[date, dict[str, float]] = {}
@@ -496,7 +497,7 @@ class NationalEtfEngineHistoryMixin:
                 }
             )
 
-        if upsert_rows and (has_new_official or nav_map or bar_map):
+        if not observing.get() and upsert_rows and (has_new_official or nav_map or bar_map):
             self._lake.upsert_etf_shares(upsert_rows)
 
         hist = [

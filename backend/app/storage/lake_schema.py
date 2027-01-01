@@ -25,8 +25,23 @@ class MarketDataLakeSchemaMixin:
                     pct_chg       DOUBLE,
                     turnover_rate DOUBLE,
                     adj_factor    DOUBLE  DEFAULT 1.0,
+                    turnover_settled BOOLEAN NOT NULL DEFAULT FALSE,
                     PRIMARY KEY (symbol, trade_date)
                 );
+                """
+            )
+            # 已有日线库可能尚无换手率结算标记。保留原始换手率，不能将未知状态视作已结算。
+            self._conn.execute(
+                "ALTER TABLE daily_bars ADD COLUMN IF NOT EXISTS turnover_settled BOOLEAN DEFAULT FALSE"
+            )
+            # 日线物理表也存基金等标的。宽度、情绪和覆盖率共用 A 股口径，保留北交所旧代码历史。
+            self._conn.execute(
+                """
+                CREATE OR REPLACE VIEW equity_daily_bars AS
+                SELECT * EXCLUDE (turnover_settled) FROM daily_bars
+                WHERE regexp_full_match(
+                    symbol, '(60|68)[0-9]{4}[.]SH|(00|30)[0-9]{4}[.]SZ|(92[0-9]{4}|[48][0-9]{5})[.]BJ'
+                )
                 """
             )
             self._conn.execute(
@@ -136,6 +151,23 @@ class MarketDataLakeSchemaMixin:
                     pass
             self._conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS daily_equity_turnover (
+                    symbol        VARCHAR NOT NULL,
+                    trade_date    DATE    NOT NULL,
+                    segment       VARCHAR NOT NULL,
+                    source        VARCHAR NOT NULL,
+                    volume        DOUBLE  NOT NULL,
+                    amount        DOUBLE  NOT NULL,
+                    volume_step   DOUBLE  NOT NULL,
+                    amount_step   DOUBLE  NOT NULL,
+                    records       INTEGER NOT NULL,
+                    close         DOUBLE,
+                    PRIMARY KEY (symbol, trade_date, segment)
+                );
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS daily_valuation_snapshot (
                     symbol        VARCHAR NOT NULL,
                     trade_date    DATE    NOT NULL,
@@ -150,11 +182,12 @@ class MarketDataLakeSchemaMixin:
                     total_mv      DOUBLE,
                     circ_mv       DOUBLE,
                     is_st         BOOLEAN DEFAULT FALSE,
-                    is_suspended  BOOLEAN DEFAULT FALSE,
                     PRIMARY KEY (symbol, trade_date)
                 );
                 """
             )
+            # 仅按报价记录成交证据。没有量额依据的行保留 NULL。
+            self._conn.execute("ALTER TABLE daily_valuation_snapshot ADD COLUMN IF NOT EXISTS no_trade BOOLEAN")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS capital_flow_daily (
@@ -427,6 +460,7 @@ class MarketDataLakeSchemaMixin:
                 );
                 """
             )
+            self._conn.execute("ALTER TABLE intraday_focus_bars_1m ADD COLUMN IF NOT EXISTS prev_close DOUBLE")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS hot_rank_daily (
@@ -475,7 +509,7 @@ class MarketDataLakeSchemaMixin:
                     net_amount   DOUBLE  DEFAULT 0.0,
                     pct_of_total DOUBLE  DEFAULT 0.0,
                     is_3day_list BOOLEAN DEFAULT FALSE,
-                    PRIMARY KEY (trade_date, symbol, side, rank, branch_name)
+                    PRIMARY KEY (trade_date, symbol, side, rank)
                 );
                 """
             )

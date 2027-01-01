@@ -15,6 +15,7 @@ import {
 } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../../lib/api";
+import { refreshActivePage } from "../../lib/queryClient";
 import {
   getDesktopBackendStatus,
   isTauriRuntime,
@@ -56,9 +57,9 @@ const ShortcutHelpModal = lazy(() =>
   import("./ShortcutHelpModal").then((m) => ({ default: m.ShortcutHelpModal }))
 );
 
-const STORAGE_LAST_SYM_KEY = "alphapulse.last_symbol";
-const STORAGE_COPILOT_OPEN_KEY = "alphapulse.copilot_open";
-const STORAGE_MINI_RAIL_KEY = "alphapulse.mini_rail_open";
+const STORAGE_LAST_SYM_KEY = "alphapulse.v1.last_symbol";
+const STORAGE_COPILOT_OPEN_KEY = "alphapulse.v1.copilot_open";
+const STORAGE_MINI_RAIL_KEY = "alphapulse.v1.mini_rail_open";
 
 export function TerminalLayout() {
   const navigate = useNavigate();
@@ -335,7 +336,7 @@ export function TerminalLayout() {
   }, [location.key, navType]);
 
   // 系统健康与模型状态查询（离线/启动阶段 1.5s 快速重连，在线后盘中 25s、休市 60s 低开销轮询）
-  const { data: health, isError: healthError } = useQuery({
+  const { data: lastHealth, isError: healthError } = useQuery({
     queryKey: ["system-health"],
     queryFn: ({ signal }) => api.getSystemHealth({ signal }),
     staleTime: 20_000,
@@ -347,6 +348,8 @@ export function TerminalLayout() {
           ? 25_000
           : 60_000,
   });
+  // 后台刷新失败时仍会保留上一次成功的数据，不能据此跳过宿主探测和重连后的刷新。
+  const health = healthError ? undefined : lastHealth;
 
   // 桌面端启动/离线期间轮询宿主后端阶段状态（区分“首次解压初始化 / 启动中 / 异常离线”）
   const [desktopBackendStatus, setDesktopBackendStatus] = useState<DesktopBackendStatus | null>(
@@ -379,15 +382,17 @@ export function TerminalLayout() {
     }
     if (hadOfflineRef.current) {
       hadOfflineRef.current = false;
-      void queryClient.invalidateQueries({ refetchType: "active" });
+      void queryClient.invalidateQueries({
+        refetchType: "active",
+        predicate: query => query.queryKey[0] !== "system-health",
+      });
     }
   }, [health, queryClient]);
 
   const refreshCurrentPage = useCallback(() => {
-    void queryClient.invalidateQueries({ refetchType: "active" });
-    window.dispatchEvent(new CustomEvent("alphapulse:refresh"));
+    void refreshActivePage();
     toast.info(`正在刷新「${currentPageLabel}」数据…`, { durationMs: 1600 });
-  }, [queryClient, currentPageLabel]);
+  }, [currentPageLabel]);
 
   // 全局键盘快捷键：Ctrl+K / Ctrl+J / [ / ? / R / G+模块键
   useEffect(() => {

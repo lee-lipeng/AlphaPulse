@@ -253,6 +253,7 @@ def test_p0_external_api_key_blocks_writes_and_propose_mutation_tools(monkeypatc
         client = TestClient(app)
 
         # 未带 Key 访问高危路由应返回 401
+        assert client.get("/api/v1/research/news").status_code == 401
         assert client.post("/api/v1/ai/test", json={}).status_code == 401
         assert client.post("/api/v1/agents/nl-screen", json={"query": "涨停"}).status_code == 401
         assert client.put("/api/v1/intraday/override", json={"gate_mode_override": "auto"}).status_code == 401
@@ -260,7 +261,7 @@ def test_p0_external_api_key_blocks_writes_and_propose_mutation_tools(monkeypatc
 
         # 带正确 Key 调用 REST 写提案工具应被 403 安全边界拦截
         res = client.post(
-            "/api/v1/tools/rollback_policy_version/invoke",
+            "/api/v1/extensions/watchlist_alerts/read",
             headers={"X-API-Key": "secret-phase0-key"},
             json={"arguments": {"domain": "intraday.strategy_matrix"}},
         )

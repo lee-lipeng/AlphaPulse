@@ -30,6 +30,8 @@ from app.providers.base import (
     OrderBookLevel,
     ProviderUnsupportedError,
     QuoteSnapshot,
+    fixed_price_turnover,
+    is_call_auction_unmatched_book,
 )
 from app.providers.builtin.market_batches import scan_batches
 from app.providers.circuit_breaker import AsyncTokenBucket
@@ -42,6 +44,7 @@ class SinaQuoteProvider(BaseDataProvider):
     short_name = "新浪"
     has_exchange_time = True
     scan_markets = ("SH", "SZ", "BJ")
+    precise_turnover_markets = ("SH", "SZ")
     display_name = "新浪财经极速直连 (hq.sinajs.cn)"
     description = "爱盯盘同款高速五档盘口、多周期K线与天天基金实时估值冗余底座"
     priority = 20
@@ -109,8 +112,8 @@ class SinaQuoteProvider(BaseDataProvider):
             asks: list[OrderBookLevel] = []
             bid_sum = 0.0
             ask_sum = 0.0
-            unmatched_bid_lots: float | None = None
-            unmatched_ask_lots: float | None = None
+            cand_unmatched_bid: float | None = None
+            cand_unmatched_ask: float | None = None
             if not norm.is_index and len(fields) >= 30:
                 for i in range(5):
                     bv_shares = _to_f(fields[10 + i * 2])
@@ -119,16 +122,16 @@ class SinaQuoteProvider(BaseDataProvider):
                         lots = round(bv_shares / 100.0, 2)
                         bids.append(OrderBookLevel(price=bp, volume_lots=lots))
                         bid_sum += lots
-                    elif i == 1 and bv_shares > 0 and raw_price_val <= 0:
-                        unmatched_bid_lots = round(bv_shares / 100.0, 2)
+                    elif i == 1 and bp <= 0 and bv_shares > 0:
+                        cand_unmatched_bid = round(bv_shares / 100.0, 2)
                     av_shares = _to_f(fields[20 + i * 2])
                     ap = _to_f(fields[21 + i * 2])
                     if ap > 0 and av_shares > 0:
                         lots_a = round(av_shares / 100.0, 2)
                         asks.append(OrderBookLevel(price=ap, volume_lots=lots_a))
                         ask_sum += lots_a
-                    elif i == 1 and av_shares > 0 and raw_price_val <= 0:
-                        unmatched_ask_lots = round(av_shares / 100.0, 2)
+                    elif i == 1 and ap <= 0 and av_shares > 0:
+                        cand_unmatched_ask = round(av_shares / 100.0, 2)
 
             committee = (
                 round((bid_sum - ask_sum) / (bid_sum + ask_sum) * 100.0, 2)
@@ -150,6 +153,27 @@ class SinaQuoteProvider(BaseDataProvider):
                     quote_dt = datetime.fromisoformat(f"{d_str}T{t_str}").replace(tzinfo=CN_TZ)
                 except ValueError:
                     pass
+
+            # D 记录按股、元单列。北交所相同位置另有含义，空串也不能解释为零。
+            extra = fields[33].split("|") if len(fields) > 33 else []
+            after_hours = None
+            if len(extra) == 3 and extra[0] == "D":
+                after_hours = fixed_price_turnover(
+                    norm, exchange_timestamp, raw_price_val, volume=extra[1], amount=extra[2],
+                    source=self.provider_id, volume_step=1, amount_step=0.01,
+                )
+            unmatched_bid_lots: float | None = None
+            unmatched_ask_lots: float | None = None
+            if (cand_unmatched_bid is not None or cand_unmatched_ask is not None) and (
+                is_call_auction_unmatched_book(
+                    raw_price=raw_price_val,
+                    bids=bids,
+                    asks=asks,
+                    exchange_timestamp=exchange_timestamp,
+                )
+            ):
+                unmatched_bid_lots = cand_unmatched_bid
+                unmatched_ask_lots = cand_unmatched_ask
 
             out.append(
                 QuoteSnapshot(
@@ -175,6 +199,10 @@ class SinaQuoteProvider(BaseDataProvider):
                     source=self.provider_id,
                     updated_at=quote_dt,
                     exchange_timestamp=exchange_timestamp,
+                    turnover_scope="auction_only" if norm.is_a_share else None,
+                    volume_step=1 if norm.is_a_share else None,
+                    amount_step=0.01 if norm.is_a_share else None,
+                    after_hours=after_hours,
                 )
             )
         return out
@@ -223,6 +251,8 @@ class SinaQuoteProvider(BaseDataProvider):
         """获取新浪历史日 K 线（注：新浪 json_v2 默认返回不复权，qfq/hfq 请求优先由腾讯/东财/TDX承接，不复权与指数直出）。"""
         norm = normalize_symbol(symbol, is_index=is_index)
         eff_index = norm.is_index or is_index
+        if norm.board == MarketBoard.BSE and not eff_index:
+            raise ProviderUnsupportedError("新浪北交所个股日线未包含盘后大宗交易，交由全天口径日线源处理")
         if not eff_index and adjust in ("qfq", "hfq"):
             raise ProviderUnsupportedError("新浪 json_v2 仅提供原始价格，复权日线交由腾讯/东财/TDX处理")
 

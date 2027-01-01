@@ -4,6 +4,8 @@ import { Button, Panel, Segmented } from "../components/ui/primitives";
 import { type StudioTab, HEALTH_BADGE } from "./EvolutionStudioPage.state";
 import type { useEvolutionStudioPageState } from "./EvolutionStudioPage.state";
 import { renderProposalReview } from "./EvolutionStudioPage.ProposalReview";
+import { EvolutionAdaptationPanel } from "./EvolutionStudioPage.Adaptation";
+import { formatPct } from "../lib/format";
 
 export function renderPolicyDesk(state: NonNullable<ReturnType<typeof useEvolutionStudioPageState>>) {
   const { tab, setTab, ov } = state;
@@ -37,7 +39,8 @@ export function renderPolicyDesk(state: NonNullable<ReturnType<typeof useEvoluti
             {/* ================= Tab 1: 顺指数周期感知、时机门控与策略健康矩阵 ================= */}
             {tab === "overview" && (
               <div className="space-y-4">
-                <EvolutionSynergyCard domainCount={ov.domains.length} />
+                {ov.governance.adaptation && <EvolutionAdaptationPanel overview={ov} />}
+                <EvolutionSynergyCard domainCount={ov.domains.length} days={ov.health.lookback_days} />
                 {ov.timing_gate && (
                   <Panel
                     title="进化时机门控与反滞后性评估（Evolution Timing Gate）"
@@ -196,7 +199,7 @@ export function renderPolicyDesk(state: NonNullable<ReturnType<typeof useEvoluti
                 <Panel
                   className="xl:col-span-5"
                   title="顺指数同周期环境诊断"
-                  meta={`数据基准日 ${ov.regime.trade_date} · 全站自动切换对应周期参数槽`}
+                  meta={`收盘基准日 ${ov.regime.trade_date} · 生效参数槽 ${ov.governance.current_regime_label}`}
                 >
                   <div className="space-y-3 p-3.5 text-xs">
                     <div className="rounded-sm border border-accent/35 bg-canvas p-3">
@@ -205,7 +208,7 @@ export function renderPolicyDesk(state: NonNullable<ReturnType<typeof useEvoluti
                           {ov.regime.regime_label}
                         </span>
                         <span className="num tag text-2xs text-fg">
-                          置信度 {(ov.regime.confidence * 100).toFixed(0)}%
+                          {ov.regime.index_trend_score == null ? "待补数据" : `置信度 ${(ov.regime.confidence * 100).toFixed(0)}%`}
                         </span>
                       </div>
                       <p className="mt-1.5 leading-relaxed text-muted">{ov.regime.summary}</p>
@@ -213,41 +216,58 @@ export function renderPolicyDesk(state: NonNullable<ReturnType<typeof useEvoluti
                         <div>
                           <div className="text-2xs text-faint">顺周期主攻风格</div>
                           <div className="mt-0.5 font-medium text-fg-strong">
-                            {ov.regime.aligned_decision.preferred_style}
+                            {ov.regime.aligned_decision.preferred_style === "balanced" ? "均衡" : ov.regime.aligned_decision.preferred_style}
                           </div>
                         </div>
                         <div>
-                          <div className="text-2xs text-faint">仓位顺周期系数</div>
+                          <div className="text-2xs text-faint">仓位参考系数</div>
                           <div className="num mt-0.5 font-semibold text-accent">
                             {ov.regime.aligned_decision.position_multiplier.toFixed(2)}x
                           </div>
                         </div>
                       </div>
+                      <p className="mt-2 text-2xs leading-relaxed text-muted">
+                        优先核验 · {ov.health.strategies
+                          .filter((s) => ov.regime.aligned_decision.preferred_strategies.includes(s.strategy_id))
+                          .map((s) => s.strategy_name).join("、") || "未指定"}
+                      </p>
                     </div>
 
-                    <div className="grid grid-cols-4 gap-2 text-center">
+                    <div className="grid grid-cols-3 gap-2 text-center">
                       <div className="rounded-xs border border-line bg-canvas p-2">
                         <div className="text-2xs text-faint">指数趋势</div>
                         <div className="num mt-0.5 font-semibold text-fg-strong">
-                          {ov.regime.index_trend_score}
+                          {ov.regime.index_trend_score ?? "—"}
                         </div>
                       </div>
                       <div className="rounded-xs border border-line bg-canvas p-2">
                         <div className="text-2xs text-faint">MA20宽度</div>
                         <div className="num mt-0.5 font-semibold text-fg-strong">
-                          {ov.regime.breadth_ma20_pct.toFixed(1)}%
+                          {ov.regime.breadth_ma20_pct == null ? "—" : `${ov.regime.breadth_ma20_pct.toFixed(1)}%`}
+                        </div>
+                      </div>
+                      <div className="rounded-xs border border-line bg-canvas p-2">
+                        <div className="text-2xs text-faint">MA60宽度</div>
+                        <div className="num mt-0.5 font-semibold text-fg-strong">
+                          {ov.regime.breadth_ma60_pct == null ? "—" : `${ov.regime.breadth_ma60_pct.toFixed(1)}%`}
                         </div>
                       </div>
                       <div className="rounded-xs border border-line bg-canvas p-2">
                         <div className="text-2xs text-faint">短线情绪</div>
                         <div className="num mt-0.5 font-semibold text-fg-strong">
-                          {ov.regime.sentiment_score}
+                          {ov.regime.sentiment_score ?? "—"}
+                        </div>
+                      </div>
+                      <div className="rounded-xs border border-line bg-canvas p-2">
+                        <div className="text-2xs text-faint">炸板率</div>
+                        <div className="num mt-0.5 font-semibold text-fg-strong">
+                          {ov.regime.broken_board_rate == null ? "—" : `${ov.regime.broken_board_rate.toFixed(1)}%`}
                         </div>
                       </div>
                       <div className="rounded-xs border border-line bg-canvas p-2">
                         <div className="text-2xs text-faint">量能/5日</div>
                         <div className="num mt-0.5 font-semibold text-fg-strong">
-                          {ov.regime.volume_ratio_ma5.toFixed(2)}x
+                          {ov.regime.volume_ratio_ma5 == null ? "—" : `${ov.regime.volume_ratio_ma5.toFixed(2)}x`}
                         </div>
                       </div>
                     </div>
@@ -289,8 +309,17 @@ export function renderPolicyDesk(state: NonNullable<ReturnType<typeof useEvoluti
                             : "待样本累积"}
                         </div>
                         <div className="text-2xs text-faint">
-                          看多样本 {ov.health.ai_research_calibration.bullish_samples} 份 · 近期回撤误判{" "}
-                          {ov.health.ai_research_calibration.recent_bull_misses.length} 例
+                          看多 {ov.health.ai_research_calibration.bullish_samples} 份 · 误判 {ov.health.ai_research_calibration.bull_miss_count} 例
+                        </div>
+                        <div className="mt-1 text-2xs text-muted">
+                          大模型配对 {ov.health.ai_research_calibration.benchmark_samples} 份 · 均收 {formatPct(ov.health.ai_research_calibration.paired_avg_ret_t5)}
+                          ，超额 {formatPct(ov.health.ai_research_calibration.avg_excess_pct)}
+                        </div>
+                        <div className="text-2xs text-faint">
+                          触及误判线但未跑输宽基 {ov.health.ai_research_calibration.market_misses} 份
+                          {!!ov.health.ai_research_calibration.untagged_samples && (
+                            <> · 未标记周期已排除 {ov.health.ai_research_calibration.untagged_samples} 份</>
+                          )}
                         </div>
                       </div>
                       <div className="rounded-xs border border-line bg-canvas p-2.5">
@@ -316,7 +345,7 @@ export function renderPolicyDesk(state: NonNullable<ReturnType<typeof useEvoluti
                 <Panel
                   className="xl:col-span-7"
                   title="七大盘中策略实时健康归因与 MWU 动态倍率"
-                  meta="基于近 30 日真实 T+1 兑现收益自动评估退化与保护性冷却"
+                  meta={`近 ${ov.health.lookback_days} 个交易日，当前周期每策略最多 30 笔，满 ${ov.governance.adaptation?.min_samples ?? 5} 笔参与调权`}
                 >
                   <div className="overflow-x-auto">
                     <table className="w-full border-collapse text-left text-xs">
@@ -355,15 +384,17 @@ export function renderPolicyDesk(state: NonNullable<ReturnType<typeof useEvoluti
                               <td className="num px-2 py-2.5 text-right">
                                 {st.avg_t1_close_pct != null ? (
                                   <>
-                                    <span className="text-up">
-                                      {(st.avg_t1_high_pct ?? 0) >= 0 ? "+" : ""}
-                                      {st.avg_t1_high_pct ?? 0}%
+                                    <span className={st.avg_t1_high_pct == null ? "text-faint" : st.avg_t1_high_pct >= 0 ? "text-up" : "text-down"}>
+                                      {formatPct(st.avg_t1_high_pct)}
                                     </span>
                                     <span className="mx-1 text-faint">/</span>
                                     <span className={st.avg_t1_close_pct >= 0 ? "text-up" : "text-down"}>
                                       {st.avg_t1_close_pct >= 0 ? "+" : ""}
                                       {st.avg_t1_close_pct}%
                                     </span>
+                                    <div className="whitespace-nowrap text-2xs text-muted" title="仅用有同期宽基的样本计算">
+                                      超额 {formatPct(st.avg_excess_pct)}
+                                    </div>
                                   </>
                                 ) : (
                                   <span className="text-faint">-</span>
@@ -396,6 +427,5 @@ export function renderPolicyDesk(state: NonNullable<ReturnType<typeof useEvoluti
             {/* ================= Tab 2: 提案收件箱与 Shadow 影子赛马 ================= */}
             {renderProposalReview(state)}
 
-            {/* ================= Tab 3: 八大可演化策略域参数矩阵与版本回滚树 ================= */}
             </>);
 }

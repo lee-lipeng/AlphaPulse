@@ -10,6 +10,7 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import date, time
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from enum import StrEnum
 from functools import lru_cache
 from typing import Any
@@ -50,6 +51,10 @@ CORE_INDICES: dict[str, str] = {
     "899050.BJ": "北证50",
 }
 
+# 深交所证券代码区间表中 30 涵盖创业板股票及存托凭证，包含 302 等新前缀。
+CHINEXT_PREFIX = "30"
+STAR_PREFIXES = ("688", "689")
+
 _STD_RE = re.compile(r"^(\d{6})\.(SH|SZ|BJ)$", re.IGNORECASE)
 _PREFIX_RE = re.compile(r"^(sh|sz|bj)\.?(\d{6})$", re.IGNORECASE)
 _DIGITS_RE = re.compile(r"^(\d{6})$")
@@ -85,6 +90,17 @@ class NormalizedSymbol:
         return f"{market_id}.{self.code}"
 
     @property
+    def is_a_share(self) -> bool:
+        """A 股成交披露范围，排除同市场的指数、基金、B 股和债券。"""
+        if self.is_index:
+            return False
+        if self.exchange == Exchange.SH:
+            return self.code.startswith(("60", *STAR_PREFIXES))
+        if self.exchange == Exchange.SZ:
+            return self.code.startswith(("00", CHINEXT_PREFIX))
+        return self.board == MarketBoard.BSE and self.code.startswith(("4", "8", "92"))
+
+    @property
     def board(self) -> MarketBoard:
         """根据证券代码前缀推断所属板块。"""
         if self.is_index or self.standard in CORE_INDICES:
@@ -96,13 +112,13 @@ class NormalizedSymbol:
         if self.exchange == Exchange.SH:
             if self.code.startswith("000"):
                 return MarketBoard.INDEX
-            if self.code.startswith(("688", "689")):
+            if self.code.startswith(STAR_PREFIXES):
                 return MarketBoard.STAR
             if self.code.startswith(("51", "56", "58")):
                 return MarketBoard.ETF
             return MarketBoard.MAIN
         # 深交所
-        if self.code.startswith(("300", "301")):
+        if self.code.startswith(CHINEXT_PREFIX):
             return MarketBoard.CHINEXT
         if self.code.startswith(("15", "16")):
             return MarketBoard.ETF
@@ -132,7 +148,8 @@ def infer_exchange(code: str, is_index: bool = False) -> Exchange:
 def daily_turnover_final_time(symbol: str, trade_date: date) -> time:
     """全天成交量/额晚于 15:00 收盘价定格；按交易日适用盘后交易规则。"""
     norm = normalize_symbol(symbol)
-    if norm.board in (MarketBoard.STAR, MarketBoard.CHINEXT):
+    # 北交所大宗交易 15:00 至 15:30 确认，成交量计入个股全天总量，不计入指数。
+    if norm.board in (MarketBoard.STAR, MarketBoard.CHINEXT, MarketBoard.BSE):
         return time(15, 30)
     # 沪深交易所 2026 年修订规则：7 月 6 日起范围扩展到全部 A 股与 ETF。
     if (
@@ -253,6 +270,9 @@ def get_limit_pct(symbol: str, name: str = "", *, trade_date: date | None = None
     upper_name = name.upper()
     if norm.board == MarketBoard.BSE:
         return 0.30
+    # 创业板存量股票于注册制首批新股上市当日同步切换至 20%。
+    if norm.board == MarketBoard.CHINEXT and trade_date and trade_date < date(2020, 8, 24):
+        return 0.05 if upper_name.lstrip().startswith(("ST", "*ST")) else 0.10
     if norm.board in (MarketBoard.STAR, MarketBoard.CHINEXT):
         return 0.20
     if norm.board == MarketBoard.ETF:
@@ -263,6 +283,9 @@ def get_limit_pct(symbol: str, name: str = "", *, trade_date: date | None = None
         ):
             return 0.20
         return 0.10
+    # 上证发〔2014〕3号的未股改 S 前缀仍按 5%，与主板风险警示 ST 分开。
+    if norm.exchange == Exchange.SH and re.match(r"^S(?:[\u4e00-\u9fff]|\*?ST)", upper_name.lstrip()):
+        return 0.05
     if upper_name.lstrip().startswith(("ST", "*ST")) and (
         trade_date or trading_calendar.today_cn()
     ) < _MAINBOARD_ST_RULE_CHANGE:
@@ -273,7 +296,7 @@ def get_limit_pct(symbol: str, name: str = "", *, trade_date: date | None = None
 def calc_limit_prices(
     prev_close: float, symbol: str, name: str = "", *, trade_date: date | None = None
 ) -> tuple[float, float]:
-    """按 A 股最小变动价位四舍五入规则精确计算当日涨停价与跌停价（自动跳过 N/C 无涨跌幅限制新股）。"""
+    """按交易所和最小变动价位计算当日涨停价与跌停价（自动跳过 N/C 无涨跌幅限制新股）。"""
     if prev_close <= 0 or not math.isfinite(prev_close):
         return 0.0, 0.0
     norm = normalize_symbol(symbol)
@@ -295,6 +318,14 @@ def calc_limit_prices(
         return 0.0, 0.0
     digits = 3 if norm.board == MarketBoard.ETF else 2
     pct = get_limit_pct(symbol, name, trade_date=trade_date)
+    if norm.board == MarketBoard.BSE:
+        # 北交所交易规则 3.3.10–3.3.11，报价以分为单位，不能超出涨跌幅边界。
+        base = Decimal(str(prev_close))
+        ratio = Decimal(str(pct))
+        tick = Decimal("0.01")
+        upper = (base * (1 + ratio)).quantize(tick, rounding=ROUND_FLOOR)
+        lower = (base * (1 - ratio)).quantize(tick, rounding=ROUND_CEILING)
+        return float(upper), float(lower)
     # 加 1e-8 修正 IEEE 754 浮点半数截断（如 10.05 * 1.10 = 11.055 -> 11.06）
     up_limit = round(prev_close * (1.0 + pct) + 1e-8, digits)
     down_limit = round(prev_close * (1.0 - pct) + 1e-8, digits)

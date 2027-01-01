@@ -10,6 +10,7 @@ from app.core.calendar import MarketSession, trading_calendar
 from app.engines.sentiment_reconciler import (
     is_corrupt_sentiment_row,
 )
+from app.operations.scope import observing
 from app.storage.models import (
     LimitUpDailyRecord,
 )
@@ -19,7 +20,7 @@ class ShortTermEngineHistoryMixin:
     async def _load_prev_trading_day_limit_ups(
         self, ind_map: dict[str, str] | None = None
     ) -> dict[str, dict[str, Any]]:
-        """从 SQLite 读取上一交易日已固化涨停名单；若缺日则自动通过东财历史池回补（FIX-03）。"""
+        """从 业务库 读取上一交易日已固化涨停名单；若缺日则自动通过东财历史池回补（FIX-03）。"""
         eff_td = trading_calendar.effective_data_trading_day()
         expected_prev_td = trading_calendar.previous_trading_day(eff_td)
         eff_str = eff_td.isoformat()
@@ -37,7 +38,7 @@ class ShortTermEngineHistoryMixin:
             )
 
         # FIX-03：若缺失上一交易日（例如跳过某交易日未启动软件），自动通过东财历史池回补该日涨停/炸板/跌停池
-        if prev_dt != expected_prev_str:
+        if not observing.get() and prev_dt != expected_prev_str:
             backfill_flag = f"short_term:backfill_attempted:{expected_prev_str}"
             if not await self._cache.get(backfill_flag):
                 await self._cache.set(backfill_flag, True, ttl_seconds=600.0)
@@ -52,7 +53,7 @@ class ShortTermEngineHistoryMixin:
                             timeout=4.0,
                         )
                         if hist_res.get("limit_up"):
-                            await self._persist_limit_records_for_date(
+                            await self.persist_limit_records_for_date(
                                 expected_prev_str,
                                 hist_res["limit_up"],
                                 hist_res.get("broken") or [],
@@ -62,7 +63,7 @@ class ShortTermEngineHistoryMixin:
                     except Exception as exc:  # noqa: BLE001
                         logger.debug(f"自动回补 {expected_prev_str} 涨停池跳过: {exc}")
 
-        if not prev_dt:
+        if prev_dt != expected_prev_str:
             return {}
 
         async with self._db.read_session() as sess:
@@ -87,14 +88,28 @@ class ShortTermEngineHistoryMixin:
             for r in rows
         }
 
-    async def _persist_limit_records_for_date(
+    async def persist_limit_records_for_date(
         self,
         td_str: str,
         limit_up: list[dict[str, Any]],
         broken: list[dict[str, Any]],
         limit_down: list[dict[str, Any]],
     ) -> None:
-        """幂等写入指定交易日的涨停/炸板/跌停池至 SQLite `limit_up_daily_records`。"""
+        """用完整的历史专题池校准指定日期，允许当日成分变化或数量减少。"""
+        if not limit_up and not broken and not limit_down:
+            return
+        async with self._pool_write_lock:
+            await self._replace_limit_records(td_str, limit_up, broken, limit_down)
+            # 校准器会在全部日期写完后批量更新数据湖，期间也要挡住同日盘面刷新。
+            self._verified_pool_day = max(self._verified_pool_day, td_str)
+
+    async def _replace_limit_records(
+        self,
+        td_str: str,
+        limit_up: list[dict[str, Any]],
+        broken: list[dict[str, Any]],
+        limit_down: list[dict[str, Any]],
+    ) -> None:
         async with self._db.session() as sess:
             await sess.execute(
                 delete(LimitUpDailyRecord).where(LimitUpDailyRecord.trade_date == td_str)
@@ -128,7 +143,7 @@ class ShortTermEngineHistoryMixin:
                         dev_30d_pct=r.get("dev_30d_pct"),
                     )
                 )
-            for r in broken[:80]:
+            for r in broken:
                 k = (r["symbol"], "broken")
                 if k in seen_keys:
                     continue
@@ -148,7 +163,7 @@ class ShortTermEngineHistoryMixin:
                         amount=float(r.get("amount") or 0.0),
                     )
                 )
-            for r in limit_down[:80]:
+            for r in limit_down:
                 k = (r["symbol"], "limit_down")
                 if k in seen_keys:
                     continue
@@ -175,15 +190,21 @@ class ShortTermEngineHistoryMixin:
         broken: list[dict[str, Any]],
         limit_down: list[dict[str, Any]],
     ) -> None:
-        """幂等固化当日真实涨停/炸板/跌停记录至 SQLite `limit_up_daily_records`（OPT-05 & FIX-03）。"""
+        """幂等固化当日真实涨停/炸板/跌停记录至 业务库 `limit_up_daily_records`（OPT-05 & FIX-03）。"""
         if not limit_up and not broken and not limit_down:
             return
-        td_str = trading_calendar.effective_data_trading_day().isoformat()
-        cache_flag = f"short_term:lu_persisted:{td_str}:{len(limit_up)}"
-        if await self._cache.get(cache_flag):
-            return
-        await self._persist_limit_records_for_date(td_str, limit_up, broken, limit_down)
-        await self._cache.set(cache_flag, True, ttl_seconds=120.0)
+        td = trading_calendar.effective_data_trading_day()
+        td_str = td.isoformat()
+        final = trading_calendar.is_post_close_of_day()
+        cache_flag = f"short_term:lu_persisted:{td_str}:{final}:{len(limit_up)}"
+        async with self._pool_write_lock:
+            if self._verified_pool_day == td_str or await self._cache.get(cache_flag):
+                return
+            existing = self._lake.get_sentiment_by_date(td)
+            if existing and existing["source"] == "official_eod" and not is_corrupt_sentiment_row(existing):
+                return
+            await self._replace_limit_records(td_str, limit_up, broken, limit_down)
+            await self._cache.set(cache_flag, True, ttl_seconds=120.0)
 
     def _persist_and_load_real_sentiment_history(
         self,
@@ -212,13 +233,14 @@ class ShortTermEngineHistoryMixin:
         is_final = trading_calendar.is_post_close_of_day()
         write_source = "live_eod" if is_final else "live_intraday"
 
-        should_write = (not is_empty_pool) and (not is_pre_open)
+        should_write = not observing.get() and (not is_empty_pool) and (not is_pre_open)
         if should_write:
             existing = self._lake.get_sentiment_by_date(eff_td)
             existing_src = str((existing or {}).get("source") or "legacy")
-            # 已由官方四池或盘后终盘核验的记录，绝不被盘中未终盘快照覆盖降级
-            if existing is not None and existing_src in ("official_eod", "live_eod") and not is_final:
-                should_write = False
+            # 普通盘面刷新不能覆盖已校准的专题池和全市场日线记录。
+            if existing and not is_corrupt_sentiment_row(existing):
+                if existing_src in {"official_eod", "lake_ohlcv"} or (existing_src == "live_eod" and not is_final):
+                    should_write = False
 
         if should_write:
             final_sh_pct = round(sh_pct, 2)

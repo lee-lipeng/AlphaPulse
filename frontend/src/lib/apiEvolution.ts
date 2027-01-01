@@ -2,6 +2,8 @@ import type { ReviewCalendarResponse, SystemDiagnosticsResponse, TradePlanAdoptR
 import type { DecisionReplayResponse, EvolutionAutonomyLevel, EvolutionOverviewResponse, EvolutionProposalItem, EvolutionSynergyReport, EvolutionTimingGateResponse, LhbBranchDeepProfileResponse, LhbDriftRadarResponse, LhbDynamicSeatProfile, LhbStockForecast, MarketCycleRegimeResponse, PolicyDomainCatalogItem, PolicyVersionItem, RuntimeConfigView } from "../types/evolution";
 import type { CotHistoryResponse, GlobalMacroNetworkConfig, GlobalMacroOverviewResponse, GlobalMacroSyncResponse, MacroBlackSwanAlert, MacroICArchivedDetail, MacroICArchivedSummary } from "../types/globalMacro";
 import { requestJson, type RequestOptions } from "./apiClient";
+import { operations } from "./operations.generated";
+import type { EvolutionAdaptation } from "../types/evolution";
 
 export const evolutionApi = {
 
@@ -11,10 +13,7 @@ export const evolutionApi = {
     seat_label: string;
     note?: string;
   }) =>
-    requestJson<LhbBranchLabelItem>("/api/v1/short-term/lhb-branches/labels", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
+    operations.short_term_upsert_lhb_branch_label<LhbBranchLabelItem>(payload),
 
   deleteLhbBranchLabel: (labelId: number) =>
     requestJson<{ deleted: boolean; id: number }>(
@@ -26,28 +25,19 @@ export const evolutionApi = {
   // v4.0 AI 自进化控制中心与龙虎榜席位动力学接口
   // =========================================================================
   getEvolutionOverview: (opts?: RequestOptions) =>
-    requestJson<EvolutionOverviewResponse>("/api/v1/evolution/overview", opts),
+    operations.evolution_overview<EvolutionOverviewResponse>({}, opts),
 
   getEvolutionRegime: (persist = false, opts?: RequestOptions) =>
-    requestJson<MarketCycleRegimeResponse>(`/api/v1/evolution/regime?persist=${persist}`, opts),
+    operations.evolution_market_cycle_regime<MarketCycleRegimeResponse>({ persist }, opts),
 
-  listPolicyDomains: (regime?: string, opts?: RequestOptions) => {
-    const q = regime ? `?regime=${encodeURIComponent(regime)}` : "";
-    return requestJson<{ regime: string; autonomy_level: EvolutionAutonomyLevel; items: PolicyDomainCatalogItem[] }>(
-      `/api/v1/evolution/policies${q}`,
-      opts
-    );
-  },
+  listPolicyDomains: (regime?: string, opts?: RequestOptions) =>
+    operations.evolution_list_policy_domains<{ regime: string; autonomy_level: EvolutionAutonomyLevel; items: PolicyDomainCatalogItem[] }>({ regime: regime || undefined }, opts),
 
   simulatePolicyPatch: (
     domain: string,
     payload: { regime?: string; patch: Record<string, unknown>; days?: number; allow_large_step?: boolean }
   ) =>
-    requestJson<Record<string, unknown>>(`/api/v1/evolution/policies/${encodeURIComponent(domain)}/simulate`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-      timeoutMs: 30_000,
-    }),
+    operations.evolution_simulate_policy_patch({ ...payload, domain }, { timeoutMs: 30_000 }),
 
   createEvolutionProposal: (payload: {
     domain: string;
@@ -58,11 +48,7 @@ export const evolutionApi = {
     risk_level?: "low" | "medium" | "high";
     allow_large_step?: boolean;
   }) =>
-    requestJson<EvolutionProposalItem>("/api/v1/evolution/proposals", {
-      method: "POST",
-      body: JSON.stringify(payload),
-      timeoutMs: 30_000,
-    }),
+    operations.evolution_create_evolution_proposal<EvolutionProposalItem & { simulation?: Record<string, unknown> }>(payload, { timeoutMs: 30_000 }),
 
   decideEvolutionProposal: (
     proposalId: string,
@@ -82,22 +68,16 @@ export const evolutionApi = {
       body: JSON.stringify(payload),
     }),
 
-  listPolicyVersions: (domain?: string, regime?: string, limit = 40, opts?: RequestOptions) => {
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (domain) params.set("domain", domain);
-    if (regime) params.set("regime", regime);
-    return requestJson<{ count: number; items: PolicyVersionItem[] }>(
-      `/api/v1/evolution/versions?${params.toString()}`,
-      opts
-    );
-  },
+  listPolicyVersions: (domain?: string, regime?: string, limit = 40, opts?: RequestOptions) =>
+    operations.evolution_list_policy_versions<{ count: number; items: PolicyVersionItem[] }>({ limit, domain: domain || undefined, regime: regime || undefined }, opts),
 
   updateEvolutionGovernance: (payload: {
     autonomy_level?: EvolutionAutonomyLevel;
     daily_token_budget?: number;
     current_regime?: string;
+    adaptation?: Partial<EvolutionAdaptation>;
   }) =>
-    requestJson<{ autonomy_level: EvolutionAutonomyLevel; daily_token_budget: number; current_regime: string }>(
+    requestJson<{ autonomy_level: EvolutionAutonomyLevel; daily_token_budget: number; current_regime: string; adaptation: EvolutionAdaptation }>(
       "/api/v1/evolution/governance",
       { method: "PUT", body: JSON.stringify(payload) }
     ),
@@ -126,76 +106,47 @@ export const evolutionApi = {
       auto_sync?: boolean;
     },
     opts?: RequestOptions
-  ) => {
-    const qs = new URLSearchParams();
-    if (params?.trade_date) qs.set("trade_date", params.trade_date);
-    if (params?.days != null) qs.set("days", String(params.days));
-    if (params?.source_engine) qs.set("source_engine", params.source_engine);
-    if (params?.outcome_status) qs.set("outcome_status", params.outcome_status);
-    if (params?.root_cause) qs.set("root_cause", params.root_cause);
-    if (params?.limit != null) qs.set("limit", String(params.limit));
-    if (params?.auto_sync === false) qs.set("auto_sync", "false");
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return requestJson<DecisionReplayResponse>(`/api/v1/evolution/decisions${suffix}`, opts);
-  },
+  ) =>
+    operations.evolution_list_decision_signals_replay<DecisionReplayResponse>({
+      trade_date: params?.trade_date || undefined,
+      days: params?.days,
+      source_engine: params?.source_engine || undefined,
+      outcome_status: params?.outcome_status || undefined,
+      root_cause: params?.root_cause || undefined,
+      limit: params?.limit,
+      auto_sync: params?.auto_sync === false ? false : undefined,
+    }, opts),
 
   syncDecisionSignalsReplay: (days = 45) =>
-    requestJson<{ synced_new: number; backfilled: number; timing_gate: EvolutionTimingGateResponse }>(
-      "/api/v1/evolution/decisions/sync",
-      {
-        method: "POST",
-        body: JSON.stringify({ days }),
-        timeoutMs: 45_000,
-      }
-    ),
+    operations.evolution_sync_and_backfill_decisions<{ synced_new: number; backfilled: number; timing_gate: EvolutionTimingGateResponse }>({ days }, { timeoutMs: 45_000 }),
 
-  getEvolutionTimingGate: (days = 30, opts?: RequestOptions) =>
-    requestJson<EvolutionTimingGateResponse>(`/api/v1/evolution/timing-gate?days=${days}`, opts),
+  getEvolutionTimingGate: (days?: number, opts?: RequestOptions) =>
+    operations.evolution_timing_gate<EvolutionTimingGateResponse>({ days }, opts),
 
-  getEvolutionSynergyReport: (days = 45, opts?: RequestOptions) =>
-    requestJson<EvolutionSynergyReport>(`/api/v1/evolution/synergy-report?days=${days}`, opts),
+  getEvolutionSynergyReport: (days?: number, opts?: RequestOptions) =>
+    operations.evolution_synergy_report<EvolutionSynergyReport>({ days }, opts),
 
   listLhbSeatDynamicsProfiles: (
     params?: { regime?: string; only_drifted?: boolean; keyword?: string; limit?: number },
     opts?: RequestOptions
-  ) => {
-    const qs = new URLSearchParams();
-    if (params?.regime) qs.set("regime", params.regime);
-    if (params?.only_drifted) qs.set("only_drifted", "true");
-    if (params?.keyword) qs.set("keyword", params.keyword);
-    if (params?.limit) qs.set("limit", String(params.limit));
-    return requestJson<{ count: number; regime: string; items: LhbDynamicSeatProfile[] }>(
-      `/api/v1/evolution/lhb/profiles?${qs.toString()}`,
-      opts
-    );
-  },
+  ) =>
+    operations.evolution_list_lhb_seat_dynamics_profiles<{ count: number; regime: string; items: LhbDynamicSeatProfile[] }>({
+      regime: params?.regime || undefined,
+      only_drifted: params?.only_drifted || undefined,
+      keyword: params?.keyword || undefined,
+      limit: params?.limit || undefined,
+    }, opts),
 
   getLhbBranchDeepProfile: (branchName: string, limit = 30, opts?: RequestOptions) =>
-    requestJson<LhbBranchDeepProfileResponse>(
-      `/api/v1/evolution/lhb/branch?branch_name=${encodeURIComponent(branchName)}&limit=${limit}`,
-      opts
-    ),
+    operations.evolution_lhb_branch_deep_profile<LhbBranchDeepProfileResponse>({ branch_name: branchName, limit }, opts),
 
-  getStockLhbForecast: (symbol: string, tradeDate?: string, regime?: string, opts?: RequestOptions) => {
-    const qs = new URLSearchParams();
-    if (tradeDate) qs.set("trade_date", tradeDate);
-    if (regime) qs.set("regime", regime);
-    const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return requestJson<LhbStockForecast>(
-      `/api/v1/evolution/lhb/forecast/${encodeURIComponent(symbol)}${suffix}`,
-      opts
-    );
-  },
+  getStockLhbForecast: (symbol: string, tradeDate?: string, regime?: string, opts?: RequestOptions) =>
+    operations.evolution_stock_lhb_forecast<LhbStockForecast>({ symbol, trade_date: tradeDate || undefined, regime: regime || undefined }, opts),
 
   getLhbDriftRadar: (limit = 20, opts?: RequestOptions) =>
-    requestJson<LhbDriftRadarResponse>(`/api/v1/evolution/lhb/radar?limit=${limit}`, opts),
+    operations.evolution_lhb_drift_radar<LhbDriftRadarResponse>({ limit }, opts),
 
-  syncRebuildLhbDynamics: (payload?: { trade_date?: string | null; hydrate_history_days?: number }) =>
-    requestJson<Record<string, unknown>>("/api/v1/evolution/lhb/sync-rebuild", {
-      method: "POST",
-      body: JSON.stringify(payload || { hydrate_history_days: 2 }),
-      timeoutMs: 90_000,
-    }),
+  syncRebuildLhbDynamics: operations.evolution_sync_and_rebuild_lhb_dynamics,
 
   adoptTradePlan: (payload: {
     symbol: string;
@@ -214,16 +165,8 @@ export const evolutionApi = {
       body: JSON.stringify(payload),
     }),
 
-  getReviewCalendar: (year?: number, month?: number, opts?: RequestOptions) => {
-    const q = new URLSearchParams();
-    if (year) q.set("year", String(year));
-    if (month) q.set("month", String(month));
-    const qs = q.toString();
-    return requestJson<ReviewCalendarResponse>(
-      `/api/v1/research/review/calendar${qs ? `?${qs}` : ""}`,
-      opts
-    );
-  },
+  getReviewCalendar: (year?: number, month?: number, opts?: RequestOptions) =>
+    operations.research_monthly_review_calendar<ReviewCalendarResponse>({ year: year || undefined, month: month || undefined }, opts),
 
   getSystemDiagnostics: (opts?: RequestOptions) =>
     requestJson<SystemDiagnosticsResponse>("/api/v1/system/diagnostics", opts),
@@ -244,21 +187,13 @@ export const evolutionApi = {
 
   // === 全球宏观经济分析、独立代理配置与黑天鹅预警 ===
   getGlobalMacroOverview: (includeLiveAnchors = true, opts?: RequestOptions) =>
-    requestJson<GlobalMacroOverviewResponse>(
-      `/api/v1/global-macro/overview?include_live_anchors=${includeLiveAnchors ? "true" : "false"}`,
-      { timeoutMs: 25_000, ...opts }
-    ),
+    operations.global_macro_overview<GlobalMacroOverviewResponse>({ include_live_anchors: includeLiveAnchors }, { timeoutMs: 25_000, ...opts }),
 
   syncGlobalMacro: (
     payload: { scope?: "all" | "domestic" | "overseas"; lookback_years?: number } = {},
     opts?: RequestOptions
   ) =>
-    requestJson<GlobalMacroSyncResponse>("/api/v1/global-macro/sync", {
-      method: "POST",
-      body: JSON.stringify({ scope: payload.scope ?? "all", lookback_years: payload.lookback_years ?? 5 }),
-      timeoutMs: 60_000,
-      ...opts,
-    }),
+    operations.global_macro_sync_global_macro<GlobalMacroSyncResponse>({ scope: payload.scope ?? "all", lookback_years: payload.lookback_years ?? 5 }, { timeoutMs: 60_000, ...opts }),
 
   getGlobalMacroNetworkConfig: (opts?: RequestOptions) =>
     requestJson<GlobalMacroNetworkConfig>("/api/v1/global-macro/network-config", opts),
@@ -287,19 +222,13 @@ export const evolutionApi = {
     }),
 
   getGlobalMacroCotHistory: (marketCode: string, limit = 156, opts?: RequestOptions) =>
-    requestJson<CotHistoryResponse>(
-      `/api/v1/global-macro/cot/${encodeURIComponent(marketCode)}?limit=${limit}`,
-      opts
-    ),
+    operations.global_macro_cot_history<CotHistoryResponse>({ market_code: marketCode, limit }, opts),
 
   listGlobalMacroICReports: (limit = 20, opts?: RequestOptions) =>
-    requestJson<{ count: number; items: MacroICArchivedSummary[] }>(
-      `/api/v1/global-macro/ic-debate/reports?limit=${limit}`,
-      opts
-    ),
+    operations.global_macro_list_global_macro_ic_reports<{ count: number; items: MacroICArchivedSummary[] }>({ limit }, opts),
 
   getGlobalMacroICReport: (reportId: number, opts?: RequestOptions) =>
-    requestJson<MacroICArchivedDetail>(`/api/v1/global-macro/ic-debate/reports/${reportId}`, opts),
+    operations.global_macro_ic_report<MacroICArchivedDetail>({ report_id: reportId }, opts),
 
   deleteGlobalMacroICReport: (reportId: number) =>
     requestJson<{ ok: boolean; deleted_id: number }>(

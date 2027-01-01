@@ -12,7 +12,7 @@ import { Button, PageHeader, SecuritySearchInput, Segmented, TickCell } from "..
 import { QuickAlertPopover } from "../components/widgets/QuickAlertPopover";
 import { preferSocketQuote } from "../hooks/useMarketSocket";
 import { evaluatePlanLiveState } from "../lib/battlePlanEval";
-import { formatAmount, formatPct, formatPrice, priceDigitsOf, trendClass } from "../lib/format";
+import { formatAmount, formatPct, formatQuoteAmount, formatPrice, priceDigitsOf, trendClass } from "../lib/format";
 import { toast } from "../stores/toast";
 import { useMultiMonitorState, type GridLayoutMode, MAX_MONITORS, MONITOR_OPTIONS } from "./useMultiMonitorState";
 
@@ -343,7 +343,7 @@ export function MultiMonitorPage() {
                 <div className="num flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 border-t border-line bg-canvas/60 px-2.5 py-1 text-2xs text-muted">
                   <div className="flex flex-wrap items-center gap-2">
                     {q?.amount != null && q.amount > 0 && (
-                      <span>额 {formatAmount(q.amount)}</span>
+                      <span>{formatQuoteAmount(q)}</span>
                     )}
                     {q?.volume_ratio != null && q.volume_ratio > 0 && (
                       <span>

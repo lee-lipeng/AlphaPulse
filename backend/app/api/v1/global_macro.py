@@ -5,16 +5,17 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.api.sse_utils import safe_json_dumps
+from app.api.sse_utils import safe_json_dumps, sse_stream_with_heartbeat
 from app.container import get_container
-from app.providers.macro.base import MACRO_SERIES_CATALOG
+from app.domains.fields import GLOBAL_MACRO_COLUMNS, QUOTE_COLUMNS, READ_COLUMNS, REPORTS
+from app.operations import QueryRouter
 from app.schemas import global_macro as responses
 
-router = APIRouter(prefix="/global-macro", tags=["全球宏观经济分析"])
+router = QueryRouter(prefix="/global-macro", tags=["全球宏观经济分析"])
 
 
 class GlobalMacroSyncRequest(BaseModel):
@@ -64,7 +65,12 @@ class MacroBlackSwanCheckRequest(BaseModel):
     force: bool = Field(default=False, description="是否忽略冷却期强制推送")
 
 
-@router.get("/overview", response_model=responses.GetGlobalMacroOverviewResponse, response_model_exclude_unset=True)
+@router.query(
+    "/overview",
+    columns=GLOBAL_MACRO_COLUMNS,
+    response_model=responses.GetGlobalMacroOverviewResponse,
+    response_model_exclude_unset=True,
+)
 async def get_global_macro_overview(
     include_live_anchors: bool = Query(default=True, description="是否包含实时全球股指/汇率/大宗锚点"),
 ) -> dict[str, Any]:
@@ -75,46 +81,30 @@ async def get_global_macro_overview(
     )
 
 
-@router.get("/catalog", response_model=responses.ListGlobalMacroCatalogResponse, response_model_exclude_unset=True)
-async def list_global_macro_catalog() -> dict[str, Any]:
-    """返回全球宏观标准指标目录、量纲与国内无代理直连可用性标识。"""
-    items = [
-        {
-            "series_id": s.series_id,
-            "name": s.name,
-            "region": s.region,
-            "category": s.category,
-            "frequency": s.frequency,
-            "unit": s.unit,
-            "description": s.description,
-            "domestic_available": s.domestic_available,
-        }
-        for s in MACRO_SERIES_CATALOG.values()
-    ]
-    return {"count": len(items), "items": items}
 
 
-@router.get("/series/{series_id}", response_model=responses.GetGlobalMacroSeriesResponse, response_model_exclude_unset=True)
-async def get_global_macro_series(
-    series_id: str,
-    limit: int = Query(default=500, ge=10, le=5000),
-) -> dict[str, Any]:
-    """查询单条全球宏观指标的历史时间序列（含 Point-in-Time 发布日）。"""
-    clean_id = series_id.strip().upper()
-    return await get_container().global_macro_engine.get_series_history(clean_id, limit=limit)
-
-
-@router.get("/calendar", response_model=responses.GetGlobalMacroCalendarResponse, response_model_exclude_unset=True)
+@router.query(
+    "/calendar",
+    columns=QUOTE_COLUMNS,
+    external=True,
+    response_model=responses.GetGlobalMacroCalendarResponse,
+    response_model_exclude_unset=True,
+)
 async def get_global_macro_calendar(
     limit: int = Query(default=80, ge=10, le=300),
 ) -> dict[str, Any]:
-    """读取全球重磅宏观财经日历（S/A/B 级事件、预期值与超预期 Surprise）。"""
+    """查询全球宏观经济日历与财经事件（S/A/B 级事件、预期值与超预期 Surprise）。"""
     c = get_container()
     items = await c.lake.run_async(c.lake.get_global_economic_calendar, limit=limit)
     return {"count": len(items), "items": items}
 
 
-@router.get("/cot", response_model=responses.GetGlobalMacroCotResponse, response_model_exclude_unset=True)
+@router.query(
+    "/cot",
+    columns=GLOBAL_MACRO_COLUMNS,
+    response_model=responses.GetGlobalMacroCotResponse,
+    response_model_exclude_unset=True,
+)
 async def get_global_macro_cot() -> dict[str, Any]:
     """读取 11 大全球宏观期货最新一期 CFTC COT 聪明钱持仓与拥挤度。"""
     ov = await get_container().global_macro_engine.get_overview(
@@ -130,7 +120,13 @@ async def get_global_macro_cot() -> dict[str, Any]:
     }
 
 
-@router.get("/cot/{market_code}", response_model=responses.GetGlobalMacroCotHistoryResponse, response_model_exclude_unset=True)
+@router.query(
+    "/cot/{market_code}",
+    columns=QUOTE_COLUMNS,
+    external=True,
+    response_model=responses.GetGlobalMacroCotHistoryResponse,
+    response_model_exclude_unset=True,
+)
 async def get_global_macro_cot_history(
     market_code: str,
     limit: int = Query(default=156, ge=10, le=520),
@@ -139,7 +135,12 @@ async def get_global_macro_cot_history(
     return await get_container().global_macro_engine.get_cot_detail(market_code.strip(), limit=limit)
 
 
-@router.get("/fedwatch", response_model=responses.GetGlobalMacroFedwatchResponse, response_model_exclude_unset=True)
+@router.query(
+    "/fedwatch",
+    columns=QUOTE_COLUMNS,
+    response_model=responses.GetGlobalMacroFedwatchResponse,
+    response_model_exclude_unset=True,
+)
 async def get_global_macro_fedwatch() -> dict[str, Any]:
     """获取自研免密 FedWatch 美联储隐含利率路径与 7D/30D 鹰鸽再定价偏移。"""
     ov = await get_container().global_macro_engine.get_overview(
@@ -152,7 +153,19 @@ async def get_global_macro_fedwatch() -> dict[str, Any]:
     }
 
 
-@router.post("/sync", response_model=responses.SyncGlobalMacroResponse, response_model_exclude_unset=True)
+@router.job(
+    "/sync",
+    columns=READ_COLUMNS,
+    invalidates=[
+        "global-macro-overview",
+        "global-macro-strip",
+        "global-macro-cot-history",
+        "macro-overview",
+        "macro",
+    ],
+    response_model=responses.SyncGlobalMacroResponse,
+    response_model_exclude_unset=True,
+)
 async def sync_global_macro(req: GlobalMacroSyncRequest) -> dict[str, Any]:
     """手动触发全球宏观数据湖增量同步（国内免代理底座 + 海外官方源）。"""
     return await get_container().global_macro_engine.sync_data(
@@ -190,7 +203,7 @@ async def check_global_macro_black_swan_alerts(req: MacroBlackSwanCheckRequest) 
 
 
 @router.post("/ic-debate/stream")
-async def stream_global_macro_ic_debate(req: MacroICDebateRequest) -> StreamingResponse:
+async def stream_global_macro_ic_debate(req: MacroICDebateRequest, request: Request) -> StreamingResponse:
     """流式运行 7 节点「华尔街全球宏观 AI 投委会」多空辩论并签发配置策略书。"""
     c = get_container()
 
@@ -206,13 +219,21 @@ async def stream_global_macro_ic_debate(req: MacroICDebateRequest) -> StreamingR
             yield f"data: {safe_json_dumps({'type': 'error', 'message': str(exc)})}\n\n"
 
     return StreamingResponse(
-        _event_stream(),
+        sse_stream_with_heartbeat(
+            _event_stream(), request=request,
+            heartbeat_interval=c.runtime_config.current.runtime_profiles.sse_heartbeat_seconds,
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
-@router.get("/ic-debate/reports", response_model=responses.ListGlobalMacroIcReportsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/ic-debate/reports",
+    columns=REPORTS,
+    response_model=responses.ListGlobalMacroIcReportsResponse,
+    response_model_exclude_unset=True,
+)
 async def list_global_macro_ic_reports(
     limit: int = Query(default=20, ge=1, le=60),
 ) -> dict[str, Any]:
@@ -221,7 +242,12 @@ async def list_global_macro_ic_reports(
     return {"count": len(items), "items": items}
 
 
-@router.get("/ic-debate/reports/{report_id}", response_model=responses.GetGlobalMacroIcReportResponse, response_model_exclude_unset=True)
+@router.query(
+    "/ic-debate/reports/{report_id}",
+    columns=GLOBAL_MACRO_COLUMNS,
+    response_model=responses.GetGlobalMacroIcReportResponse,
+    response_model_exclude_unset=True,
+)
 async def get_global_macro_ic_report(report_id: int) -> dict[str, Any]:
     """读取单篇已归档全球宏观 AI 投委会完整 7 节点策略纪要。"""
     item = await get_container().macro_ic_service.get_archived_report(report_id)

@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from app.core.symbol import safe_float
 from app.providers.base import QuoteSnapshot
 
 # 新浪大类行业名称 -> 东财细粒度行业/概念映射，消除跨源点击「金融行业/陶瓷行业」匹配 0 只股的问题
@@ -115,3 +116,9 @@ def _bar_field(bar: Any, key: str, default: Any = None) -> Any:
     if val is None and key == "time":
         val = getattr(bar, "timestamp", None)
     return default if val is None else val
+
+
+def minute_reference_price(first_bar: Any, quote_previous: float = 0.0) -> float:
+    """分时涨幅以当日昨收为基准，缺失时不可用开盘价或首笔成交价替代。"""
+    previous = safe_float(_bar_field(first_bar, "prev_close"))
+    return previous if previous > 0 else max(0.0, safe_float(quote_previous))

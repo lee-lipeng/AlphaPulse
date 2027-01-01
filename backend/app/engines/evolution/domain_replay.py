@@ -9,7 +9,9 @@ from statistics import fmean
 from typing import Any
 
 from app.core.calendar import CN_TZ
+from app.core.evolution_config import MIN_PAIRED_DAYS
 from app.core.policy_models import (
+    REGIME_STYLE_FIELDS,
     IntradayRegimeGatePolicy,
     MarketCycleRegimePolicy,
     ScreenerFactorWeightsPolicy,
@@ -28,11 +30,7 @@ DOMAINS = {
 }
 
 EXCLUDED = {
-    "market.cycle_regime": {
-        "regime_position_multiplier",
-        "preferred_style",
-        "preferred_strategies",
-    },
+    "market.cycle_regime": REGIME_STYLE_FIELDS,
     "advisor.trade_plan": {
         "default_stop_loss_pct",
         "trailing_trigger_pct",
@@ -142,7 +140,8 @@ def sign_probability(wins: int, count: int) -> float:
 
 
 def evaluate(
-    domain: str, rows: list[dict[str, Any]], current: dict, candidate: dict, friction: float
+    domain: str, rows: list[dict[str, Any]], current: dict, candidate: dict, friction: float, *,
+    independent: bool = False,
 ) -> dict:
     unsupported = sorted(k for k in EXCLUDED.get(domain, ()) if current[k] != candidate[k])
     daily: dict[str, list[tuple[float, float]]] = defaultdict(list)
@@ -168,8 +167,8 @@ def evaluate(
         )
 
     champion, trial = map(metrics, scores)
-    # 前半段保留给假设生成，后半段按时间顺序拆成三段。当天各标的不能跨折。
-    start = len(dates) // 2
+    # 历史寻优保留前半段生成假设。影子与灰度从启动后取样，全部属于独立观察期。
+    start = 0 if independent else len(dates) // 2
     diffs = [new - old for old, new in zip(*scores, strict=True)][start:]
     folds = []
     if len(diffs) >= 6:
@@ -185,7 +184,7 @@ def evaluate(
     wins = sum(v > 1e-9 for v in diffs)
     effective = wins + sum(v < -1e-9 for v in diffs)
     probability = sign_probability(wins, effective)
-    enough = len(dates) >= 12 and effective >= 5
+    enough = len(dates) >= MIN_PAIRED_DAYS and effective >= 5
     passed = (
         not unsupported
         and enough
@@ -214,7 +213,7 @@ def evaluate(
         },
         verdict="存在未覆盖参数，仅允许人工观察"
         if unsupported
-        else "按日配对样本外验证通过，仍需影子观察"
+        else ("独立观察期配对验证通过" if independent else "按日配对样本外验证通过，仍需影子观察")
         if passed
         else ("有效变更日不足，仅允许人工观察" if not enough else "样本外证据未支持变更"),
     )

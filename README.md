@@ -4,10 +4,12 @@
 
 # AlphaPulse
 
+> 当前源码使用 V1 数据空间和 API。首次启动、权限、接入示例及验证命令见 [业务操作与 AI 接入](docs/AI_OPERATIONS_V1.md)。旧安装包使用的接口与数据库不能混用。
+
 **开源、本地优先（Local-First）、零付费数据源的 A 股全周期智能投研与交易决策终端**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a?style=flat-square)](LICENSE)
-[![Release](https://img.shields.io/badge/Release-v2.2.1-6366f1?style=flat-square)](https://github.com/lee-lipeng/AlphaPulse/releases)
+[![Release](https://img.shields.io/badge/Release-v1.0.0-6366f1?style=flat-square)](https://github.com/lee-lipeng/AlphaPulse/releases)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776ab?style=flat-square)](backend/pyproject.toml)
 [![React 19](https://img.shields.io/badge/React-19-087ea4?style=flat-square)](frontend/package.json)
 [![Windows Desktop](https://img.shields.io/badge/Desktop-Windows%20x64-f59e0b?style=flat-square)](desktop/README.md)
@@ -17,7 +19,7 @@
 
 <br />
 
-<img src="docs/assets/preview-showcase.gif" alt="AlphaPulse v2.0 实景演示" width="100%" />
+<img src="docs/assets/preview-showcase.gif" alt="AlphaPulse 早期界面演示" width="100%" />
 
 </div>
 
@@ -26,7 +28,7 @@
 AlphaPulse 面向个人进阶交易者与量化投研爱好者，将 **行情看盘、盘中实战、短线情绪、个股技术筹码、宽基 ETF / 期权、全球宏观、选股回测、每日复盘自进化与 AI 多智能体研判** 整合于一套纯本地运行的专业终端中。
 
 > [!NOTE]
-> 所有行情、估值、ETF 份额、衍生品与全球宏观数据均来自免密公开渠道或免费开发者通道；个人账本、API Key 与推送凭据全部本地 `AES-256-GCM` 加密保存，**无需商业行情接口，也不依赖任何云端账号**。
+> AlphaPulse 默认在本地存储个人账本与行情。SQLite 和 DuckDB 数据文件未做整库加密，请保护数据目录。应用管理的敏感凭据使用加密存储，个人业务数据可用独立口令导出为 `.apbak` 加密备份。外部模型、网关及行情源按所选服务单独配置。
 
 ---
 
@@ -34,8 +36,8 @@ AlphaPulse 面向个人进阶交易者与量化投研爱好者，将 **行情看
 
 - **零付费多源直连与本地数据湖**：聚合沪深北交易所、巨潮目录、通达信 TCP、腾讯、新浪、东财、AkShare、BaoStock、同花顺扶摇（可选）与全球宏观官方源，内置熔断容灾与 `DuckDB + SQLite` 本地分层沉淀。
 - **Fey Atelier 暗夜画廊终端与高频交互**：10 大高内聚工作台、悬浮磨砂导航岛、6 套深浅金融主题（默认暗夜画廊 + 晨曦暖瓷），配备全局标的右键菜单、`G` 键悬浮导航 HUD、`Ctrl+K` 搜股/直问 AI、自选列表/画廊双视图及盘口价位一键回填「以损定仓」。
-- **全工具感知 AI、多空辩论与双向 MCP**：自由接入 DeepSeek / OpenAI / Claude / Gemini / 智谱 / 通义 / Ollama / Magpie；**66 项真实量化工具**驱动右侧 AI 副驾驶、多空对抗辩论、全球宏观 AI 投委会，并同步暴露为标准 HTTP/Stdio MCP 与 Open REST 网关。
-- **跨模块双环自进化与席位动力学**：9 策略域统一治理（Shadow 影子赛马 + Canary 自动回滚）与全量龙虎榜五态贝叶斯席位图谱，持续反哺盘中策略与复盘归因。
+- **助手与业务操作**共享领域契约。助手按用途和公开字段搜索业务查询，写入需经页面核对差异、确认提交。扫描、采集和回测进入持久队列，可在顶栏任务与审批中心追踪。MCP 只发布获准对外使用的查询。
+- **[双环自进化与大盘修正](docs/EVOLUTION_ADAPTATION.md)** 统一管理 12 个策略域。盘中按有效宽基报价限幅修正，收盘后结合策略信号、研报反馈与龙虎榜席位轨迹复盘，支持影子验证及灰度回滚。
 - **开箱即用桌面端、插件扩展与多渠道推送**：提供免 Python 环境的 Windows x64 一体安装包（托盘常驻守护）、6 类 Python 插件热重载（内置 14 个官方插件），以及飞书 / 钉钉 / 企微 / SMTP / Telegram / Discord / Bark 7 大风控推送渠道。
 
 ---
@@ -98,13 +100,15 @@ AlphaPulse 面向个人进阶交易者与量化投研爱好者，将 **行情看
 ## 快速开始
 
 ### 1. Windows 原生桌面端（最简单 · 免环境）
-前往 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases) 下载 `AlphaPulse_2.2.1_x64-setup.exe`（推荐）或 `.msi` 安装包。安装包已内置独立 Python 3.12 后端与 14 个官方插件，安装即直启。详情见 [desktop/README.md](desktop/README.md)。
+前往 [GitHub Releases](https://github.com/lee-lipeng/AlphaPulse/releases/latest) 下载 `AlphaPulse_1.0.0_x64-setup.exe`（推荐）或 `.msi` 安装包。安装包已内置独立 Python 3.12 后端与 14 个官方插件，安装即直启。详情见 [desktop/README.md](desktop/README.md)。
+
+正式版从 V1.0.0 起使用独立的 `~/.alphapulse-v1/` 用户目录。安装包不读取旧版数据库、插件目录或备份。业务接口、行情推送和数据目录约定见 [V1 接入说明](docs/AI_OPERATIONS_V1.md)。
 
 ### 2. Docker Compose（Linux / NAS / 跨平台推荐）
 ```bash
 git clone https://github.com/lee-lipeng/AlphaPulse.git && cd AlphaPulse
-cp .env.example .env
-docker compose up -d --build
+cp .env.example .env.v1
+docker compose --env-file .env.v1 up -d --build
 ```
 启动后访问 `http://127.0.0.1:15173`（更多运维与离线导入方案见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)）。
 
@@ -123,7 +127,7 @@ bash ./scripts/dev.sh   # macOS / Linux
 请帮我完成 AlphaPulse（https://github.com/lee-lipeng/AlphaPulse.git）的本地部署与启动验收：
 1. 若不在项目目录内先 git clone 并进入根目录；阅读 README.md 与 docs/DEPLOYMENT.md，遵循单进程约束（workers=1）。
 2. 检测本机工具链（Docker Compose / uv + Python 3.12 / Node.js 24），优先推荐并执行最匹配的启动方式（Docker Compose、scripts/dev.ps1|sh 或 Windows 桌面端）。
-3. 保护已有 .env、./data 与 ~/.alphapulse 不被覆盖，默认仅绑定本机环回。
+3. 保护已有 .env.v1、./data-v1 与 ~/.alphapulse-v1 不被覆盖，默认仅绑定本机环回。
 4. 确认 http://127.0.0.1:15173/api/v1/system/health 返回正常后，输出访问地址、AI/推送初始化入口及带真实绝对路径的本地 MCP Stdio 配置。
 ```
 
@@ -143,8 +147,8 @@ bash ./scripts/dev.sh   # macOS / Linux
 | **个股分析** | `/stock/:symbol` | 241 槽分时、多周期 K 线与筹码火焰、相似走势检索、盲测训练、上下切票与五档/计划一键回填以损定仓 | `G` `T` |
 | **趋势ETF** | `/markets` | 趋势宽度与申万 RRG 四象限、个股左右侧评测、18 大宽基 ETF 份额与国家队穿透、ETF 期权与中金所期指 | `G` `M` |
 | **宏观资讯** | `/macro` | 华尔街五层全球宏观终端（流动性/利率/四象限/COT/黑天鹅/宏观 AI 投委会）、四源快讯与巨潮公告 | `G` `W` |
-| **选股回测** | `/screener` | 内置与插件策略、自然语言转透明 DSL、多因子打分、严格 T+1 组合回测、Walk-Forward 与 RankIC 实验室 | `G` `F` |
-| **复盘进化** | `/review` | 交易日回放、作战计划与交割单归因、9 策略域跨模块双环 AI 自进化（Shadow/Canary）与龙虎榜五态图谱 | `G` `V` |
+| **选股回测** | `/screener` | 内置与插件策略、自然语言转透明 DSL、多因子打分、严格 T+1 组合回测、Walk-Forward 与 RankIC 实验室、[选股因子与分市况回测](docs/STRATEGY_RESEARCH.md) | `G` `F` |
+| **复盘进化** | `/review` | 交易日回放、作战计划与交割单归因、12 策略域 AI 自进化、盘中修正与龙虎榜五态图谱 | `G` `V` |
 | **AI研报** | `/research-ai` | 7+N 节点多空对抗深度辩论、反思记忆注入、研报归档与 `T+3/5/10` 复权真实收益回溯 | `G` `I` |
 | **系统与集成中心** | `/settings` | 主题外观、AI 模型网关、多源熔断与数据湖备份、7 渠道推送规则、L1 运行时配置、14 个插件与 MCP 调试台 | `G` `C` |
 
@@ -173,7 +177,7 @@ uv run alphapulse backfill-execution 600519.SH 000858.SZ --start 2014-01-01 --en
 ## AI 网关与 MCP 生态
 
 - **模型接入（BYOK / 本地 / Magpie）**：在 **「系统与集成中心 → AI 模型设置」** 配置 DeepSeek / OpenAI / Claude / Gemini / 智谱 / 通义 / Ollama，或接入 [Magpie](integrations/magpie-plugin-alphapulse/README.md) 实现本地多模型池热切换。
-- **双向 MCP 与 Open REST 网关**：66 项统一量化工具同时开放为 HTTP MCP（`http://127.0.0.1:18000/api/v1/mcp/rpc`）、Open REST（`/api/v1/tools`）与 Stdio MCP，支持在「开放接口与 MCP」页直接在线调试；内置同花顺扶摇六域远端 MCP 消费。
+- **集成入口**使用 [HTTP MCP](http://127.0.0.1:18000/api/v1/mcp/rpc) 或本机 stdio。外部只读调用经 `/api/v1/extensions/{tool_name}/read`，支持的操作以当前服务授权目录为准。
 
 <details>
 <summary><strong>Claude Desktop / Cursor 本地 MCP Stdio 配置</strong></summary>
@@ -189,7 +193,7 @@ uv run alphapulse backfill-execution 600519.SH 000858.SZ --start 2014-01-01 --en
 }
 ```
 
-> 默认复用运行中的本地后端；如需免后端独立运行，在 `args` 末尾追加 `"--standalone"`。
+> 请先启动同版本主后端。stdio 只负责转发，不另起数据湖、数据库或调度器。
 
 </details>
 

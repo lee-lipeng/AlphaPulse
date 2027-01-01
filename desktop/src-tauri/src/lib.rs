@@ -35,15 +35,40 @@ struct BackendRuntimeMeta {
 
 struct BackendState {
     child: Mutex<Option<Child>>,
-    allow_exit: AtomicBool,
-    restarting: AtomicBool,
+    lifecycle: BackendLifecycle,
     meta: Mutex<BackendRuntimeMeta>,
 }
 
-struct AtomicResetGuard<'a>(&'a AtomicBool);
-impl Drop for AtomicResetGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+/// 启动、重启和回收共享同一临界区。退出和更新先发出停止信号，再等待解压或拉起结束。
+#[derive(Default)]
+struct BackendLifecycle {
+    transition: Mutex<()>,
+    exiting: AtomicBool,
+    updating: AtomicBool,
+}
+
+impl BackendLifecycle {
+    fn stopping(&self) -> bool {
+        self.exiting.load(Ordering::SeqCst) || self.updating.load(Ordering::SeqCst)
+    }
+
+    fn begin_start(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let guard = self.transition.try_lock().ok()?;
+        (!self.stopping()).then_some(guard)
+    }
+
+    fn stop(&self, for_update: bool, reap: impl FnOnce()) {
+        let reason = if for_update {
+            &self.updating
+        } else {
+            &self.exiting
+        };
+        reason.store(true, Ordering::SeqCst);
+        let _guard = self
+            .transition
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        reap();
     }
 }
 
@@ -84,47 +109,60 @@ fn http_local_request(method: &str, path: &str, timeout: Duration) -> Option<Str
         "{method} {path} HTTP/1.1\r\nHost: {BACKEND_HOST}:{BACKEND_PORT}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).ok()?;
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 512];
-    while buf.len() < 4096 {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => break,
-        }
+    // 健康响应包含会随业务增长的统计信息。完整读取后再校验 JSON，拒绝截断响应。
+    const MAX_RESPONSE: u64 = 64 * 1024;
+    let mut buf = Vec::with_capacity(4096);
+    stream.take(MAX_RESPONSE + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_RESPONSE {
+        return None;
     }
-    Some(String::from_utf8_lossy(&buf).into_owned())
+    String::from_utf8(buf).ok()
 }
 
-/// 真实校验 127.0.0.1:18000 是否为 AlphaPulse 健康后端，防止被其它占用同端口进程误判
-fn is_backend_alive() -> bool {
-    let Some(resp) = http_local_request("GET", "/api/v1/system/health", Duration::from_millis(500))
-    else {
+fn valid_health_response(response: &str) -> bool {
+    let Some((headers, body)) = response.split_once("\r\n\r\n") else {
         return false;
     };
-    let ok_status = resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200");
-    ok_status && (resp.contains("\"status\"") || resp.contains("AlphaPulse"))
+    let mut status = headers.split_whitespace();
+    if !matches!(status.next(), Some("HTTP/1.1" | "HTTP/1.0")) || status.next() != Some("200") {
+        return false;
+    }
+    let Ok(info) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    info["app"] == "AlphaPulse" && info["schema_epoch"] == 1 && info["status"] == "ok"
 }
 
-/// 退出前先请求后端执行 DuckDB CHECKPOINT 刷盘，最大程度避免 WAL 损坏
-fn request_backend_shutdown_prepare() {
-    let _ = http_local_request(
-        "POST",
-        "/api/v1/system/shutdown-prepare",
-        Duration::from_millis(1200),
-    );
+/// 仅接受同代健康服务，忽略 JSON 序列化的空白和字段顺序差异。
+fn is_backend_alive() -> bool {
+    // 与桌面引导页的健康检查预算一致，避免首轮数据加载时宿主误报离线。
+    http_local_request("GET", "/api/v1/system/health", Duration::from_millis(2500))
+        .as_deref()
+        .is_some_and(valid_health_response)
 }
 
 fn user_alphapulse_home() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("ALPHAPULSE_V1_HOME_DIR").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(home).join(".alphapulse"))
+    Some(PathBuf::from(home).join(".alphapulse-v1"))
+}
+
+fn desktop_cache_root() -> std::io::Result<PathBuf> {
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(local).join("AlphaPulse-v1"));
+    }
+    user_alphapulse_home()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "无法解析用户目录"))
 }
 
 fn backend_log_path() -> Option<PathBuf> {
     Some(user_alphapulse_home()?.join("logs").join("backend.log"))
 }
 
-/// 将桌面宿主关键启动诊断写入 ~/.alphapulse/logs/backend.log
+/// 将桌面宿主关键启动诊断写入 ~/.alphapulse-v1/logs/backend.log
 fn append_host_log(line: &str) {
     let Some(log_path) = backend_log_path() else {
         return;
@@ -148,7 +186,7 @@ fn read_last_log_line() -> Option<String> {
         .map(|s| s.chars().take(160).collect())
 }
 
-/// 将受管后端 stdout/stderr 重定向至 ~/.alphapulse/logs/backend.log，便于用户排障
+/// 将受管后端 stdout/stderr 重定向至 ~/.alphapulse-v1/logs/backend.log，便于用户排障
 fn open_backend_log_stdio() -> (Stdio, Stdio) {
     let Some(log_path) = backend_log_path() else {
         return (Stdio::null(), Stdio::null());
@@ -169,7 +207,7 @@ fn open_backend_log_stdio() -> (Stdio, Stdio) {
 
 fn configure_hidden_window(cmd: &mut Command) {
     let (stdout, stderr) = open_backend_log_stdio();
-    cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    cmd.stdin(Stdio::piped()).stdout(stdout).stderr(stderr);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -281,6 +319,7 @@ fn resolve_external_working_dir(candidate_exe: Option<&Path>) -> Option<PathBuf>
 
 fn default_backend_cli_args() -> Vec<String> {
     vec![
+        "--managed-stdin".to_string(),
         "--host".to_string(),
         BACKEND_HOST.to_string(),
         "--port".to_string(),
@@ -293,7 +332,7 @@ fn default_backend_cli_args() -> Vec<String> {
 /// 按优先级解析本次启动所使用的后端命令：
 /// 1. 环境变量 ALPHAPULSE_BACKEND_BIN 显式覆写；
 /// 2. 全量一体安装包内置的独立便携 Python 运行时（首次启动自动校验并原子解压）；
-/// 3. 开发工作区 / 本机已安装的外部 alphapulse CLI 兜底。
+/// 3. 仅开发构建可自动查找开发工作区 / 本机已安装的 alphapulse CLI。
 fn resolve_launch_spec(app: &AppHandle) -> Result<BackendLaunchSpec, String> {
     let cli_args = default_backend_cli_args();
 
@@ -320,7 +359,7 @@ fn resolve_launch_spec(app: &AppHandle) -> Result<BackendLaunchSpec, String> {
     let resource_dir = app.path().resource_dir().ok();
     if let Some(preinstalled) = runtime_bundle::locate_preinstalled_runtime(resource_dir.as_deref())
     {
-        // 后台静默清理旧版本可能遗留在 %LOCALAPPDATA%\AlphaPulse\rt 的兜底缓存，
+        // 后台静默清理旧版本可能遗留在 %LOCALAPPDATA%\AlphaPulse-v1\rt 的兜底缓存，
         // 以及覆盖升级延迟回收的 <exe_dir>/runtime.old.* / runtime.tmp.* 目录
         thread::spawn(|| {
             runtime_bundle::cleanup_legacy_user_cache_if_unused();
@@ -389,6 +428,14 @@ fn resolve_launch_spec(app: &AppHandle) -> Result<BackendLaunchSpec, String> {
         });
     }
 
+    // 正式包缺少匹配的清单或运行时时不可静默启动系统里的其他版本。
+    if !cfg!(debug_assertions) {
+        return Err(format!(
+            "未找到与桌面端 v{} 匹配的内置后端，请重新安装完整桌面包。",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+
     // 3. 开发态 / 外部已安装后端回退
     for exe in discover_external_backend_executables() {
         if exe.is_file() {
@@ -438,70 +485,69 @@ fn spawn_backend_process(spec: &BackendLaunchSpec) -> Result<Child, String> {
             .env("PYTHONIOENCODING", "utf-8");
     }
 
-    // 若桌面安装目录同级附带了 plugins/ 且用户未自定义 ALPHAPULSE_PLUGINS_DIR，自动挂载
-    if std::env::var_os("ALPHAPULSE_PLUGINS_DIR").is_none() {
-        if let Ok(desktop_exe) = std::env::current_exe() {
-            if let Some(exe_dir) = desktop_exe.parent() {
-                for rel in [
-                    exe_dir.join("plugins"),
-                    exe_dir.join("resources").join("plugins"),
-                ] {
-                    if rel.is_dir() {
-                        cmd.env("ALPHAPULSE_PLUGINS_DIR", rel);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
+    // 官方插件已随运行时打包。用户插件只来自 V1 配置的独立目录。
     configure_hidden_window(&mut cmd);
     cmd.spawn()
         .map_err(|e| format!("拉起后端进程失败 [{}]: {e}", spec.label))
 }
 
-/// 轮询等待后端就绪，期间若受管子进程提前退出则立刻中断等待。
-fn wait_managed_backend_ready(app: &AppHandle, timeout: Duration) -> (bool, bool) {
+#[derive(PartialEq, Debug)]
+enum Startup {
+    Ready,
+    Exited,
+    Cancelled,
+    TimedOut,
+}
+
+fn wait_managed_backend_ready(state: &BackendState, timeout: Duration) -> Startup {
     let start = Instant::now();
     while start.elapsed() < timeout {
-        if is_backend_alive() {
-            return (true, false);
+        if state.lifecycle.stopping() {
+            return Startup::Cancelled;
         }
-        let exited = app
-            .try_state::<BackendState>()
-            .and_then(|s| {
-                s.child.lock().ok().map(|mut guard| {
-                    if let Some(child) = guard.as_mut() {
-                        matches!(child.try_wait(), Ok(Some(_)))
-                    } else {
-                        true
-                    }
-                })
-            })
-            .unwrap_or(false);
-        if exited {
-            if let Some(state) = app.try_state::<BackendState>() {
-                if let Ok(mut guard) = state.child.lock() {
-                    *guard = None;
-                }
+        if is_backend_alive() {
+            return Startup::Ready;
+        }
+        {
+            let mut guard = state.child.lock().unwrap_or_else(|err| err.into_inner());
+            if guard
+                .as_mut()
+                .is_none_or(|child| matches!(child.try_wait(), Ok(Some(_))))
+            {
+                *guard = None;
+                return Startup::Exited;
             }
-            return (is_backend_alive(), true);
         }
         thread::sleep(Duration::from_millis(200));
     }
-    (is_backend_alive(), false)
+    Startup::TimedOut
+}
+
+/// 调用者持有启动互斥锁。只回收宿主启动并持有句柄的子进程。
+fn reap_child(state: &BackendState) {
+    let child = state
+        .child
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take();
+    let Some(mut child) = child else { return };
+    drop(child.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => thread::sleep(Duration::from_millis(80)),
+            Err(_) => break,
+        }
+    }
+    append_host_log("后端未在限时内正常退出，执行强制回收");
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn stop_managed_backend(app: &AppHandle) {
     if let Some(state) = app.try_state::<BackendState>() {
-        let managed_child = state.child.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(mut child) = managed_child {
-            // 先通知 FastAPI 优雅落盘 DuckDB CHECKPOINT，再结束子进程
-            request_backend_shutdown_prepare();
-            thread::sleep(Duration::from_millis(120));
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        state.lifecycle.stop(false, || reap_child(&state));
     }
 }
 
@@ -534,8 +580,9 @@ fn snapshot_backend_status(state: &BackendState) -> BackendStatus {
                     .map(|l| format!("本地后端启动异常退出：{l}"))
                     .unwrap_or_else(|| "本地后端启动异常退出，请查看 backend.log".to_string());
             }
-        } else if !managed && meta.phase == "ready" {
-            meta.phase = "offline".to_string();
+        } else if meta.phase == "ready" {
+            // 进程在运行不代表服务可用。下一次探测成功时再恢复就绪。
+            meta.phase = if managed { "starting" } else { "offline" }.to_string();
             meta.message = "无法连接本地后端 API，正在自动重试连接…".to_string();
         }
         (
@@ -578,20 +625,13 @@ fn start_or_restart_backend_internal(app: &AppHandle, force_restart: bool) -> Ba
         };
     };
 
-    // 并发防重入锁：保证首启后台初始化与托盘「重启后端」严格互斥
-    if state
-        .restarting
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    let Some(_transition) = state.lifecycle.begin_start() else {
         return snapshot_backend_status(&state);
-    }
-    let _reset_guard = AtomicResetGuard(&state.restarting);
+    };
 
     if force_restart {
         update_meta(app, "starting", "正在重启本地后端服务…", None);
-        stop_managed_backend(app);
-        thread::sleep(Duration::from_millis(300));
+        reap_child(&state);
     }
 
     if is_backend_alive() {
@@ -599,6 +639,9 @@ fn start_or_restart_backend_internal(app: &AppHandle, force_restart: bool) -> Ba
         return snapshot_backend_status(&state);
     }
 
+    if state.lifecycle.stopping() {
+        return snapshot_backend_status(&state);
+    }
     let spec = match resolve_launch_spec(app) {
         Ok(s) => s,
         Err(err) => {
@@ -608,6 +651,9 @@ fn start_or_restart_backend_internal(app: &AppHandle, force_restart: bool) -> Ba
         }
     };
 
+    if state.lifecycle.stopping() {
+        return snapshot_backend_status(&state);
+    }
     let starting_msg = if spec.bundled {
         "正在启动内置后端服务，请稍候…".to_string()
     } else {
@@ -618,19 +664,28 @@ fn start_or_restart_backend_internal(app: &AppHandle, force_restart: bool) -> Ba
 
     match spawn_backend_process(&spec) {
         Ok(child) => {
-            if let Ok(mut guard) = state.child.lock() {
-                *guard = Some(child);
-            }
-            let (alive, exited_early) =
-                wait_managed_backend_ready(app, Duration::from_secs(BACKEND_START_WAIT_SECS));
-            if alive {
-                update_meta(app, "ready", "", Some(spec.bundled));
-            } else if exited_early {
-                let err_msg = read_last_log_line()
-                    .map(|l| format!("本地后端启动失败：{l}"))
-                    .unwrap_or_else(|| "本地后端进程意外退出，请查看 backend.log".to_string());
-                append_host_log(&err_msg);
-                update_meta(app, "error", err_msg, Some(spec.bundled));
+            *state.child.lock().unwrap_or_else(|err| err.into_inner()) = Some(child);
+            let outcome =
+                wait_managed_backend_ready(&state, Duration::from_secs(BACKEND_START_WAIT_SECS));
+            match outcome {
+                Startup::Ready => update_meta(app, "ready", "", Some(spec.bundled)),
+                Startup::Cancelled => reap_child(&state),
+                Startup::Exited | Startup::TimedOut => {
+                    let message = if outcome == Startup::TimedOut {
+                        reap_child(&state);
+                        format!(
+                            "本地后端在 {BACKEND_START_WAIT_SECS} 秒内未就绪，请查看 backend.log"
+                        )
+                    } else {
+                        read_last_log_line()
+                            .map(|line| format!("本地后端启动失败：{line}"))
+                            .unwrap_or_else(|| {
+                                "本地后端进程意外退出，请查看 backend.log".to_string()
+                            })
+                    };
+                    append_host_log(&message);
+                    update_meta(app, "error", message, Some(spec.bundled));
+                }
             }
         }
         Err(err) => {
@@ -693,9 +748,6 @@ async fn restart_backend(app: AppHandle) -> Result<BackendStatus, String> {
 
 #[tauri::command]
 fn quit_app(app: AppHandle) {
-    if let Some(state) = app.try_state::<BackendState>() {
-        state.allow_exit.store(true, Ordering::SeqCst);
-    }
     stop_managed_backend(&app);
     app.exit(0);
 }
@@ -770,12 +822,18 @@ fn desktop_update_cancel_download(app: AppHandle) -> updater::UpdateStatus {
 #[tauri::command]
 async fn desktop_update_install(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        updater::install_ready_update(&app, |handle| {
-            if let Some(state) = handle.try_state::<BackendState>() {
-                state.allow_exit.store(true, Ordering::SeqCst);
-            }
-            stop_managed_backend(handle);
-        })
+        let state = app.state::<BackendState>();
+        let mut paused = false;
+        let result = updater::install_ready_update(&app, |_| {
+            state.lifecycle.stop(true, || reap_child(&state));
+            paused = true;
+        });
+        if result.is_err() && paused {
+            // 启动安装器失败时恢复工作台，同时保留用户并发发出的退出意图。
+            state.lifecycle.updating.store(false, Ordering::SeqCst);
+            let _ = start_or_restart_backend_internal(&app, false);
+        }
+        result
     })
     .await
     .map_err(|e| format!("安装更新任务执行失败: {e}"))?
@@ -801,7 +859,8 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
     let item_auction = MenuItem::with_id(app, "nav_auction", "集合竞价", true, None::<&str>)?;
     let item_review = MenuItem::with_id(app, "nav_review", "复盘进化", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
-    let item_check_update = MenuItem::with_id(app, "check_update", "检查程序更新", true, None::<&str>)?;
+    let item_check_update =
+        MenuItem::with_id(app, "check_update", "检查程序更新", true, None::<&str>)?;
     let item_restart = MenuItem::with_id(
         app,
         "restart_backend",
@@ -983,8 +1042,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .manage(BackendState {
             child: Mutex::new(None),
-            allow_exit: AtomicBool::new(false),
-            restarting: AtomicBool::new(false),
+            lifecycle: BackendLifecycle::default(),
             meta: Mutex::new(initial_meta),
         })
         .manage(updater::UpdaterState::new())
@@ -1023,7 +1081,7 @@ pub fn run() {
                 let allow_exit = window
                     .app_handle()
                     .try_state::<BackendState>()
-                    .map(|s| s.allow_exit.load(Ordering::SeqCst))
+                    .map(|s| s.lifecycle.exiting.load(Ordering::SeqCst))
                     .unwrap_or(true);
                 if !allow_exit {
                     api.prevent_close();
@@ -1039,4 +1097,81 @@ pub fn run() {
             stop_managed_backend(app_handle);
         }
     });
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::{BackendLifecycle, Ordering};
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+
+    #[test]
+    fn exit_or_install_while_unpacking_cannot_leave_a_child() {
+        for update in [false, true] {
+            let lifecycle = BackendLifecycle::default();
+            let reaped = AtomicBool::new(false);
+            thread::scope(|scope| {
+                let unpacking = lifecycle.begin_start().unwrap();
+                assert!(lifecycle.begin_start().is_none());
+                let closing = scope.spawn(|| {
+                    lifecycle.stop(update, || reaped.store(true, Ordering::SeqCst));
+                });
+                while !lifecycle.stopping() {
+                    thread::yield_now();
+                }
+                // 解压线程能看到停止请求。回收与安装不能越过解压临界区。
+                assert!(!reaped.load(Ordering::SeqCst));
+                drop(unpacking);
+                closing.join().unwrap();
+                assert!(reaped.load(Ordering::SeqCst));
+                assert!(lifecycle.begin_start().is_none());
+                lifecycle.updating.store(false, Ordering::SeqCst);
+                assert_eq!(lifecycle.begin_start().is_some(), update);
+            });
+        }
+    }
+
+    #[test]
+    fn failed_update_does_not_cancel_a_concurrent_exit() {
+        let lifecycle = BackendLifecycle::default();
+        lifecycle.stop(true, || {});
+        lifecycle.stop(false, || {});
+        lifecycle.updating.store(false, Ordering::SeqCst);
+        assert!(lifecycle.begin_start().is_none());
+    }
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::valid_health_response;
+
+    #[test]
+    fn accepts_v1_health_independent_of_json_layout() {
+        let compact = r#"{"app":"AlphaPulse","status":"ok","schema_epoch":1}"#;
+        let spaced = r#"{"schema_epoch": 1, "status": "ok", "app": "AlphaPulse"}"#;
+        for body in [compact, spaced] {
+            assert!(valid_health_response(&format!(
+                "HTTP/1.1 200 OK\r\n\r\n{body}"
+            )));
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_or_incomplete_health_responses() {
+        for body in [
+            r#"{"schema_epoch":3,"status":"ok","app":"AlphaPulse"}"#,
+            r#"{"schema_epoch":30,"status":"ok","app":"AlphaPulse"}"#,
+            r#"{"schema_epoch":1,"status":"ok","app":"Other","name":"AlphaPulse"}"#,
+            r#"{"schema_epoch":1,"status":"offline","app":"AlphaPulse"}"#,
+            r#"{"schema_epoch":1,"status":"ok","app":"AlphaPulse""#,
+        ] {
+            assert!(!valid_health_response(&format!(
+                "HTTP/1.1 200 OK\r\n\r\n{body}"
+            )));
+        }
+        let body = r#"{"app":"AlphaPulse","status":"ok","schema_epoch":1}"#;
+        assert!(!valid_health_response(&format!(
+            "HTTP/1.1 503 Busy\r\n\r\n{body}"
+        )));
+    }
 }

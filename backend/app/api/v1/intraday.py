@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.container import get_container
+from app.domains import changes
+from app.domains.fields import SESSION_COLUMNS
+from app.operations import QueryRouter
 from app.providers.router import AllProvidersFailedError
 from app.schemas import intraday as responses
 
-router = APIRouter(prefix="/intraday", tags=["盘中实战策略台"])
+router = QueryRouter(prefix="/intraday", tags=["盘中实战策略台"])
 
 
 class LiveOverrideRequest(BaseModel):
@@ -50,7 +53,12 @@ class CompareGroupsSaveRequest(BaseModel):
     groups: list[dict[str, Any]] = Field(default_factory=list)
 
 
-@router.get("/overview", response_model=responses.GetIntradayOverviewResponse, response_model_exclude_unset=True)
+@router.query(
+    "/overview",
+    columns=SESSION_COLUMNS,
+    response_model=responses.GetIntradayOverviewResponse,
+    response_model_exclude_unset=True,
+)
 async def get_intraday_overview(
     strategy_id: str | None = Query(None, description="可选：仅过滤返回单项策略信号"),
     exclude_st: bool = Query(True, description="是否默认剔除 ST/*ST 标的"),
@@ -65,7 +73,12 @@ async def get_intraday_overview(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.get("/holding-t-signals", response_model=responses.GetHoldingTSignalsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/holding-t-signals",
+    columns=SESSION_COLUMNS,
+    response_model=responses.GetHoldingTSignalsResponse,
+    response_model_exclude_unset=True,
+)
 async def get_holding_t_signals() -> dict[str, Any]:
     """获取本地模拟持仓股的盘中正 T / 倒 T 辅助信号与防守预警（STRAT-07）。"""
     c = get_container()
@@ -75,7 +88,12 @@ async def get_holding_t_signals() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.get("/seal-radar", response_model=responses.GetSealRadarResponse, response_model_exclude_unset=True)
+@router.query(
+    "/seal-radar",
+    columns=SESSION_COLUMNS,
+    response_model=responses.GetSealRadarResponse,
+    response_model_exclude_unset=True,
+)
 async def get_seal_radar(
     only_watch_and_held: bool = Query(False, description="是否仅筛选自选与持仓标的"),
 ) -> dict[str, Any]:
@@ -89,7 +107,12 @@ async def get_seal_radar(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.get("/signal-history", response_model=responses.GetSignalHistoryResponse, response_model_exclude_unset=True)
+@router.query(
+    "/signal-history",
+    columns=SESSION_COLUMNS,
+    response_model=responses.GetSignalHistoryResponse,
+    response_model_exclude_unset=True,
+)
 async def get_signal_history(
     strategy_id: str | None = Query(None, description="按策略 ID 过滤历史信号"),
     days: int = Query(20, ge=1, le=90, description="回溯天数"),
@@ -99,7 +122,12 @@ async def get_signal_history(
     return await c.intraday_strategy_engine.get_signal_history(strategy_id=strategy_id, days=days)
 
 
-@router.get("/linkage-compare", response_model=responses.GetSectorLinkageCompareResponse, response_model_exclude_unset=True)
+@router.query(
+    "/linkage-compare",
+    columns=SESSION_COLUMNS,
+    response_model=responses.GetSectorLinkageCompareResponse,
+    response_model_exclude_unset=True,
+)
 async def get_sector_linkage_compare(
     concept: str = Query("", description="目标细分概念或行业板块名称（留空则按 symbol 或最强主线自动匹配）"),
     symbol: str = Query("", description="可选焦点个股代码或名称"),
@@ -119,7 +147,12 @@ async def get_sector_linkage_compare(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.get("/sector-radar", response_model=responses.GetSectorIntradayRadarResponse, response_model_exclude_unset=True)
+@router.query(
+    "/sector-radar",
+    columns=SESSION_COLUMNS,
+    response_model=responses.GetSectorIntradayRadarResponse,
+    response_model_exclude_unset=True,
+)
 async def get_sector_intraday_radar(
     trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD，默认当前有效交易日"),
 ) -> dict[str, Any]:
@@ -131,14 +164,25 @@ async def get_sector_intraday_radar(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@router.post("/capture-frame", response_model=responses.TriggerIntradayTimelineCaptureResponse, response_model_exclude_unset=True)
+@router.job(
+    "/capture-frame",
+    columns=SESSION_COLUMNS,
+    invalidates=["intraday-overview", "intraday-signal-history"],
+    response_model=responses.TriggerIntradayTimelineCaptureResponse,
+    response_model_exclude_unset=True,
+)
 async def trigger_intraday_timeline_capture() -> dict[str, Any]:
-    """手动触发采集当前盘中板块强度与情绪微观时间轴帧。"""
+    """手动采集板块强度与情绪时间轴帧，交易时段同步归档策略信号。"""
     c = get_container()
     return await c.sector_linkage_engine.capture_intraday_timeline_frame(force=True)
 
 
-@router.get("/batch-1m", response_model=responses.GetBatchIntraday1MResponse, response_model_exclude_unset=True)
+@router.query(
+    "/batch-1m",
+    columns=SESSION_COLUMNS,
+    response_model=responses.GetBatchIntraday1MResponse,
+    response_model_exclude_unset=True,
+)
 async def get_batch_intraday_1m(
     symbols: str = Query(..., description="逗号分隔的证券代码列表（最多 32 只），如 000158.SZ,002261.SZ"),
     trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD（历史日读取 DuckDB 归档分时）"),
@@ -154,7 +198,12 @@ async def get_batch_intraday_1m(
     )
 
 
-@router.get("/override", response_model=responses.GetIntradayLiveOverrideResponse, response_model_exclude_unset=True)
+@router.query(
+    "/override",
+    columns=SESSION_COLUMNS,
+    response_model=responses.GetIntradayLiveOverrideResponse,
+    response_model_exclude_unset=True,
+)
 async def get_intraday_live_override() -> dict[str, Any]:
     """读取当日盘中临盘覆写状态（跨交易日自动复位）。"""
     return await get_container().intraday_strategy_engine.get_live_override()
@@ -172,7 +221,13 @@ async def reset_intraday_live_override() -> dict[str, Any]:
     return await get_container().intraday_strategy_engine.clear_live_override()
 
 
-@router.post("/signals/{signal_id}/action", response_model=responses.ActOnIntradaySignalResponse, response_model_exclude_unset=True)
+@router.command(
+    "/signals/{signal_id}/action",
+    preview=changes.signal,
+    invalidates=["intraday-overview", "intraday-signal-history", "intraday-blacklist"],
+    response_model=responses.ActOnIntradaySignalResponse,
+    response_model_exclude_unset=True,
+)
 async def act_on_intraday_signal(signal_id: str, req: SignalActionRequest) -> dict[str, Any]:
     """对盘中策略信号执行一键处置（忽略 / 标记已上车 / 追踪 / 恢复 / 拉黑标的）。"""
     c = get_container()
@@ -192,19 +247,32 @@ async def act_on_intraday_signal(signal_id: str, req: SignalActionRequest) -> di
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.get("/blacklist", response_model=responses.ListIntradayBlacklistResponse, response_model_exclude_unset=True)
+@router.query(
+    "/blacklist",
+    columns=frozenset("symbol name expires_date".split()),
+    response_model=responses.ListIntradayBlacklistResponse,
+    response_model_exclude_unset=True,
+)
 async def list_intraday_blacklist() -> dict[str, Any]:
     """列出当前生效的全局屏蔽黑名单。"""
     items = await get_container().intraday_strategy_engine.list_blacklist()
     return {"count": len(items), "items": items}
 
 
-@router.post("/blacklist", response_model=responses.AddIntradayBlacklistResponse, response_model_exclude_unset=True)
+@router.command(
+    "/blacklist",
+    method="POST",
+    preview=changes.blacklist,
+    invalidates=["intraday-blacklist", "intraday-overview"],
+    response_model=responses.AddIntradayBlacklistResponse,
+    response_model_exclude_unset=True,
+)
 async def add_intraday_blacklist(req: BlacklistAddRequest) -> dict[str, Any]:
     """添加标的至全局屏蔽黑名单。"""
     try:
         item = await get_container().intraday_strategy_engine.add_blacklist(
-            req.symbol, name=req.name, reason=req.reason, days=req.days
+            req.symbol, name=req.name, days=req.days,
+            reason=req.reason if "reason" in req.model_fields_set else None,
         )
         return {"saved": True, "item": item}
     except ValueError as exc:
@@ -223,14 +291,26 @@ async def remove_intraday_blacklist(symbol: str) -> dict[str, Any]:
     return {"deleted": True, "symbol": symbol}
 
 
-@router.get("/compare-groups", response_model=responses.GetIntradayCompareGroupsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/compare-groups",
+    columns=SESSION_COLUMNS,
+    response_model=responses.GetIntradayCompareGroupsResponse,
+    response_model_exclude_unset=True,
+)
 async def get_intraday_compare_groups() -> dict[str, Any]:
     """获取跨板块多股分时同屏联盯分组预设。"""
     groups = await get_container().intraday_strategy_engine.get_compare_groups()
     return {"groups": groups}
 
 
-@router.put("/compare-groups", response_model=responses.SaveIntradayCompareGroupsResponse, response_model_exclude_unset=True)
+@router.command(
+    "/compare-groups",
+    method="PUT",
+    preview=changes.compare,
+    invalidates=["compare-groups"],
+    response_model=responses.SaveIntradayCompareGroupsResponse,
+    response_model_exclude_unset=True,
+)
 async def save_intraday_compare_groups(req: CompareGroupsSaveRequest) -> dict[str, Any]:
     """持久化保存跨板块多股分时同屏联盯分组预设。"""
     groups = await get_container().intraday_strategy_engine.save_compare_groups(req.groups)

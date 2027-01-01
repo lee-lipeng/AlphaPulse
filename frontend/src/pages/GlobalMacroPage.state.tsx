@@ -429,9 +429,12 @@ export function useGlobalMacroPageState() {
     setBusyAction(`sync-${scope}`);
     try {
       const res = await api.syncGlobalMacro({ scope });
-      toast.ok(
-        `同步完成：写入 ${res.written_series_rows} 条宏观序列、${res.written_cot_rows ?? 0} 条 COT 持仓、${res.written_calendar_events} 条财经日历`
-      );
+      const written = `写入 ${res.written_series_rows} 条宏观序列、${res.written_cot_rows ?? 0} 条 COT 持仓、${res.written_calendar_events} 条财经日历`;
+      if (res.ok) {
+        toast.ok(`同步完成，${written}`);
+      } else {
+        toast.warn(`部分同步，${written}。未完整更新的来源有 ${res.unavailable_sources.join("、")}`);
+      }
       await queryClient.invalidateQueries({ queryKey: ["global-macro-overview"] });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "同步全球宏观数据失败");

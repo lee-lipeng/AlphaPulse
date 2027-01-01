@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Any, Literal
+from contextlib import aclosing
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.ai.copilot import CopilotRunConflict
 from app.api.sse_utils import safe_json_dumps, sse_stream_with_heartbeat
 from app.container import get_container
+from app.domains.fields import QUOTE_COLUMNS, READ_COLUMNS, REPORT_METRICS
+from app.operations import QueryRouter
 from app.schemas import agents as responses
 
-router = APIRouter(prefix="/agents", tags=["Phase4 多智能体投研与 Copilot"])
+router = QueryRouter(prefix="/agents", tags=["Phase4 多智能体投研与 Copilot"])
 
 
 class DebateStreamRequest(BaseModel):
@@ -28,7 +32,11 @@ class NaturalLanguageScreenRequest(BaseModel):
     """AI 自然语言转透明 JSON DSL 选股请求。"""
 
     prompt: str = Field(..., min_length=2, max_length=500, description="中文自然语言选股描述")
-    use_llm: bool = Field(default=True)
+    use_llm: bool = Field(
+        default=False,
+        description="助手调用时必须保持 false，直接用确定性规则解析。仅手动页面可开启二次大模型调用。",
+        json_schema_extra={"assistant_default_only": True},
+    )
 
 
 class CopilotHistoryItem(BaseModel):
@@ -64,7 +72,7 @@ class CopilotSteerRequest(BaseModel):
 
 
 @router.post("/debate/stream")
-async def stream_multi_agent_debate(req: DebateStreamRequest) -> StreamingResponse:
+async def stream_multi_agent_debate(req: DebateStreamRequest, request: Request) -> StreamingResponse:
     """流式运行 7 节点多智能体投研 DAG（4 分析师 + Bull vs Bear + 首席策略官）。"""
     c = get_container()
 
@@ -80,13 +88,21 @@ async def stream_multi_agent_debate(req: DebateStreamRequest) -> StreamingRespon
             yield f"data: {safe_json_dumps({'type': 'error', 'message': str(exc)})}\n\n"
 
     return StreamingResponse(
-        _event_stream(),
+        sse_stream_with_heartbeat(
+            _event_stream(), request=request,
+            heartbeat_interval=c.runtime_config.current.runtime_profiles.sse_heartbeat_seconds,
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
 
 
-@router.get("/reports", response_model=responses.ListArchivedReportsResponse, response_model_exclude_unset=True)
+@router.query(
+    "/reports",
+    columns=REPORT_METRICS,
+    response_model=responses.ListArchivedReportsResponse,
+    response_model_exclude_unset=True,
+)
 async def list_archived_reports(
     symbol: str = Query("", description="按证券代码过滤（可选）"),
     limit: int = Query(20, ge=1, le=60),
@@ -98,7 +114,13 @@ async def list_archived_reports(
     return {"items": items, "calibration": calibration}
 
 
-@router.post("/reports/backfill", response_model=responses.TriggerReportsBackfillResponse, response_model_exclude_unset=True)
+@router.job(
+    "/reports/backfill",
+    columns=READ_COLUMNS,
+    invalidates=["archived-reports"],
+    response_model=responses.TriggerReportsBackfillResponse,
+    response_model_exclude_unset=True,
+)
 async def trigger_reports_backfill(
     force: bool = Query(default=True, description="是否按统一复权口径重算校验全部历史归档研报"),
 ) -> dict[str, Any]:
@@ -109,7 +131,13 @@ async def trigger_reports_backfill(
     return {"ok": True, **res, "calibration": calibration}
 
 
-@router.post("/nl-screen", response_model=responses.ParseNlScreenResponse, response_model_exclude_unset=True)
+@router.compute(
+    "/nl-screen",
+    columns=QUOTE_COLUMNS,
+    budget=lambda req: not req.use_llm,
+    response_model=responses.ParseNlScreenResponse,
+    response_model_exclude_unset=True,
+)
 async def parse_nl_screen(req: NaturalLanguageScreenRequest) -> dict[str, Any]:
     """将中文自然语言选股需求编译为透明、可编辑的 ScreenerEngine JSON DSL。"""
     try:
@@ -121,33 +149,34 @@ async def parse_nl_screen(req: NaturalLanguageScreenRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+async def _open_copilot(req: CopilotChatRequest):
+    """先认领会话并读取元数据，确保重复请求在发送 SSE 响应头前返回冲突。"""
+    events = get_container().copilot_service.stream_chat_events(**req.model_dump())
+    async with aclosing(events):
+        try:
+            first = await anext(events)
+        except CopilotRunConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        yield first, events
+
+
 @router.post("/copilot/stream")
-async def stream_copilot(req: CopilotChatRequest, request: Request) -> StreamingResponse:
-    """全局上下文感知 AI Copilot 副驾驶流式问答（支持原生 Function Calling、思考流、实时插话、续写与 SSE 心跳保活）。"""
-    c = get_container()
+async def stream_copilot(
+    request: Request,
+    stream: Annotated[tuple[dict, AsyncIterator[dict]], Depends(_open_copilot)],
+) -> StreamingResponse:
+    """流式回答、工具调用、插话与续写均绑定到发起请求的交互会话。"""
+    first, events = stream
 
     async def _event_stream() -> AsyncIterator[str]:
         try:
-            async for evt in c.copilot_service.stream_chat_events(
-                question=req.question,
-                page_context=req.page_context,
-                focus_symbol=req.focus_symbol,
-                tier=req.tier,
-                history=[h.model_dump() for h in req.history],
-                page_state=req.page_state,
-                enable_tools=req.enable_tools,
-                run_id=req.run_id,
-                continue_from=req.continue_from,
-                cached_tool_context=req.cached_tool_context,
-            ):
+            yield f"data: {safe_json_dumps(first)}\n\n"
+            async for evt in events:
                 yield f"data: {safe_json_dumps(evt)}\n\n"
         except Exception as exc:  # noqa: BLE001
             yield f"data: {safe_json_dumps({'type': 'error', 'message': str(exc)})}\n\n"
-        finally:
-            if req.run_id:
-                c.copilot_service.stop_run(req.run_id)
 
-    hb_sec = c.runtime_config.current.runtime_profiles.sse_heartbeat_seconds
+    hb_sec = get_container().runtime_config.current.runtime_profiles.sse_heartbeat_seconds
     return StreamingResponse(
         sse_stream_with_heartbeat(_event_stream(), request=request, heartbeat_interval=hb_sec),
         media_type="text/event-stream",

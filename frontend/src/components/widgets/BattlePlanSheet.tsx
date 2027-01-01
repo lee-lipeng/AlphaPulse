@@ -76,11 +76,11 @@ export function BattlePlanSheet({
         symbol: symInput.trim(),
         ...(symName ? { name: symName } : {}),
         role: roleInput,
-        auction_open_min_pct: openMin.trim() ? Number(openMin) : null,
-        auction_open_max_pct: openMax.trim() ? Number(openMax) : null,
-        entry_price: entryPx.trim() ? Number(entryPx) : null,
-        stop_loss: stopPx.trim() ? Number(stopPx) : null,
-        target_price: targetPx.trim() ? Number(targetPx) : null,
+        auction_open_min_pct: openMin.trim() ? Number(openMin) : undefined,
+        auction_open_max_pct: openMax.trim() ? Number(openMax) : undefined,
+        entry_price: entryPx.trim() ? Number(entryPx) : undefined,
+        stop_loss: stopPx.trim() ? Number(stopPx) : undefined,
+        target_price: targetPx.trim() ? Number(targetPx) : undefined,
         entry_trigger: triggerTxt.trim(),
       });
       toast.ok(`已添加作战计划：${symName ? `${symName} (${symInput.trim()})` : symInput.trim()}`);

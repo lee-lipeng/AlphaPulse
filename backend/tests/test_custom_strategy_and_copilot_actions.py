@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import json
-from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 
-from app.ai.copilot import CopilotAgentService
-from app.ai.runtime import DynamicToolRouter
 from app.container import AppContainer
 from app.core.config import Settings
 from app.main import create_app
+from app.operations import discover
 
 
 @pytest.mark.asyncio
@@ -50,6 +48,12 @@ async def test_custom_strategy_library_separation_metadata_and_api(tmp_path: Pat
                     "max_drawdown_pct": -5.4,
                     "win_rate_pct": 61.5,
                     "sharpe_ratio": 1.42,
+                    "execution_price_basis": "unadjusted_with_session_reference",
+                    "cost_basis": "configured_constant_rates_not_historical_tax_schedule",
+                    "commission_rate": 0.00017,
+                    "stamp_tax_rate": 0.0007,
+                    "min_commission_yuan": 2.5,
+                    "slippage_bps": 0,
                 },
             }
         )
@@ -76,6 +80,8 @@ async def test_custom_strategy_library_separation_metadata_and_api(tmp_path: Pat
         assert custom_row["library_label"] == "我的自定义策略"
         assert custom_row["nl_prompt"] == "站上60日线且缩量回踩"
         assert custom_row["backtest_summary"]["sharpe_ratio"] == 1.42
+        assert custom_row["backtest_summary"] == saved["backtest_summary"]
+        assert custom_row["backtest_summary"]["slippage_bps"] == 0
         assert builtin_row["library_type"] == "module"
         assert builtin_row["library_label"] == "系统模块策略"
 
@@ -104,6 +110,21 @@ async def test_custom_strategy_library_separation_metadata_and_api(tmp_path: Pat
         assert updated["origin"] == "nl_screener"
         assert updated["nl_prompt"] == "站上60日线且缩量回踩"
         assert updated["backtest_summary"]["total_return_pct"] == 21.2
+        assert "commission_rate" not in updated["backtest_summary"]
+        renamed = {"strategy_id": saved["strategy_id"], "name": "仅改名", "dsl": saved["dsl"]}
+        assert (await container.screener_engine.save_custom_strategy(renamed))["backtest_summary"] == updated["backtest_summary"]
+        changed = {**renamed, "dsl": {**saved["dsl"], "logic": "OR"}}
+        assert (await container.screener_engine.save_custom_strategy(changed))["backtest_summary"] is None
+        rows = (await container.screener_engine.list_strategies())["strategies"]
+        assert next(x for x in rows if x["strategy_id"] == saved["strategy_id"])["backtest_summary"] is None
+
+        # 页面允许保存引擎实际返回的成绩，助手不能创建附带虚构回测成绩的草案。
+        spec = discover()["research_save_custom_strategy"]
+        spec.check_budget(spec.parse(changed))
+        forged = spec.parse({**changed, "backtest_summary": {"total_return_pct": 100}})
+        with pytest.raises(HTTPException) as denied:
+            spec.check_budget(forged)
+        assert denied.value.status_code == 422
     finally:
         await container.shutdown()
 
@@ -121,104 +142,14 @@ async def test_copilot_strategy_tools_routing_and_sse_sync(
     container = AppContainer(settings=settings)
     await container.startup()
     try:
-        # 1. 验证全部新增工具均已注册至统一工具中心
-        reg_names = {t.name for t in container.tool_registry.list_definitions()}
-        expected_tools = {
-            "compile_natural_language_strategy",
-            "save_custom_strategy",
-            "delete_custom_strategy",
-            "run_strategy_screener",
-            "run_multifactor_screener",
-            "run_strategy_backtest",
-            "run_strategy_robustness_check",
-            "match_stock_history_rhymes",
-            "get_theme_leader_matrix",
-            "get_monthly_review_calendar",
-            "propose_workbench_action",
-        }
-        assert expected_tools.issubset(reg_names)
-
-        # 2. 验证 run_strategy_backtest Schema 已完整开放 dsl / natural_query / max_hold_days / exit_indicator_rule
-        bt_def = container.tool_registry.get_definition("run_strategy_backtest")
-        assert bt_def is not None
-        bt_props = bt_def.input_schema["properties"]
-        assert {"strategy_id", "dsl", "natural_query", "strategy_name", "max_hold_days", "exit_indicator_rule"}.issubset(
-            bt_props.keys()
-        )
-
-        # 3. 验证 DynamicToolRouter 修复后能精准命中选股/回测/入库工具（即使在非选股页面提问）
-        routed = DynamicToolRouter.select_openai_tools(
-            container.tool_registry,
-            page_id="overview",
-            question="帮我生成一个自定义选股策略，做一下回测和参数热力图分析，然后保存到我的策略库",
-            max_tools=18,
-        )
-        routed_names = {t["function"]["name"] for t in routed}
-        assert {
-            "list_screener_strategies",
-            "compile_natural_language_strategy",
-            "save_custom_strategy",
-            "run_strategy_screener",
-            "run_strategy_backtest",
-            "run_strategy_robustness_check",
-        }.issubset(routed_names)
-
-        # 4. 验证自然语言编译（不硬截断关键数值）+ AI 自动入库 + 安全删除确认卡
+        # 原直写工具均不可发现或执行，运行回测不会授予策略库管理权限。
+        for old in ("save_custom_strategy", "delete_custom_strategy", "propose_workbench_action"):
+            assert container.tool_registry.get_definition(old) is None
+            denied = await container.tool_registry.execute(old, {"confirm": True})
+            assert not denied.ok
         compiled = await container.tool_registry.execute(
-            "compile_natural_language_strategy",
-            {"prompt": "站上20日线且均线多头排列、量比大于1.2", "use_llm": False},
-        )
-        assert compiled.ok is True
-        assert compiled.data["valid"] is True
-        assert "大于1.2" in compiled.data["name"]
-        assert len(compiled.data["dsl"]["rules"]) >= 2
-
-        saved_tool_res = await container.tool_registry.execute(
-            "save_custom_strategy",
-            {
-                "name": "AI均线多头放量策略",
-                "category": "AI自定义",
-                "natural_query": "站上20日线且均线多头排列、量比大于1.2",
-            },
-        )
-        assert saved_tool_res.ok is True
-        sid = saved_tool_res.data["strategy_id"]
-        assert saved_tool_res.data["origin"] == "ai_assistant"
-        assert saved_tool_res.data["strategy_saved_card"]["library_type"] == "custom"
-
-        # 删除自定义策略默认生成确认卡而非直接删库
-        del_card_res = await container.tool_registry.execute(
-            "delete_custom_strategy", {"strategy_id": sid}
-        )
-        assert del_card_res.ok is True
-        assert del_card_res.data["action_card"]["action_type"] == "delete_custom_strategy"
-        assert del_card_res.data["action_card"]["payload"]["strategy_id"] == sid
-
-        # 禁止删除系统内置策略
-        del_builtin_res = await container.tool_registry.execute(
-            "delete_custom_strategy", {"strategy_id": "builtin_right_ma_bull"}
-        )
-        assert del_builtin_res.ok is False
-
-        # 5. 验证全站工作台批量加自选确认卡自动规范化证券代码与名称
-        wb_res = await container.tool_registry.execute(
-            "propose_workbench_action",
-            {
-                "action_type": "batch_add_watchlist",
-                "title": "批量加入 AI 精选自选",
-                "summary": "将筛选出的 2 只核心标的加入自选",
-                "payload": {
-                    "group_name": "AI精选",
-                    "items": [{"symbol": "600519", "note": "趋势强势"}, {"symbol": "300750"}],
-                },
-            },
-        )
-        assert wb_res.ok is True
-        ac = wb_res.data["action_card"]
-        assert ac["action_type"] == "batch_add_watchlist"
-        assert ac["payload"]["items"][0]["symbol"] == "600519.SH"
-        assert ac["payload"]["items"][1]["symbol"] == "300750.SZ"
-
+            "agents_parse_nl_screen", {"prompt": "站上20日线且均线多头排列、量比大于1.2", "use_llm": False})
+        assert compiled.ok and compiled.data["name"] and "dsl" in compiled.data
         # 6. 验证 run_strategy_backtest 与 run_strategy_robustness_check 桩调用透传自定义 DSL 与名称
         captured_bt_kwargs: list[dict[str, Any]] = []
 
@@ -262,118 +193,53 @@ async def test_copilot_strategy_tools_routing_and_sse_sync(
         monkeypatch.setattr(container.backtest_engine, "run_backtest", _fake_run_backtest)
         monkeypatch.setattr(container.backtest_engine, "run_parameter_heatmap", _fake_run_heatmap)
 
-        bt_res = await container.tool_registry.execute(
-            "run_strategy_backtest",
+        import json
+
+        from app.operations.actions import Decision, current_owner, decide
+        from app.operations.jobs import Worker
+        from app.storage.models import OperationJob
+
+        async def submit(name,args):
+            token=current_owner.set("test")
+            try:
+                res=await container.tool_registry.execute(name,args)
+            finally:
+                current_owner.reset(token)
+            assert res.ok,res.error
+            ident=res.data["action_card"]["card_id"]
+            outcome=await decide(container.db,"test",ident,"confirm",Decision(revision=1))
+            ticket=outcome["result"]
+            assert ticket["status"]=="queued"
+            assert await Worker(container).step()
+            async with container.db.read_session() as session:
+                row=await session.get(OperationJob,ticket["job_id"])
+                assert row.status=="succeeded",row.error
+                return json.loads(row.result)
+        bt_res = await submit(
+            "research_run_strategy_portfolio_backtest",
             {
-                "dsl": {"logic": "AND", "rules": [{"field": "above_ma20", "op": "==", "value": 1}]},
-                "strategy_name": "AI回测测试策略",
+                "custom_dsl": {"logic": "AND", "rules": [{"field": "above_ma20", "op": "==", "value": 1}]},
+                "custom_name": "AI回测测试策略",
                 "days": 120,
                 "max_hold_days": 8,
                 "exit_indicator_rule": "close_below_ma20",
             },
         )
-        assert bt_res.ok is True
-        assert bt_res.data["strategy_name"] == "AI回测测试策略"
+        assert bt_res["strategy_name"] == "AI回测测试策略"
         assert captured_bt_kwargs[0]["max_hold_days"] == 8
         assert captured_bt_kwargs[0]["exit_indicator_rule"] == "close_below_ma20"
 
-        hm_res = await container.tool_registry.execute(
-            "run_strategy_robustness_check",
+        hm_res = await submit(
+            "research_run_strategy_parameter_heatmap",
             {
-                "mode": "heatmap",
-                "dsl": {"logic": "AND", "rules": [{"field": "above_ma20", "op": "==", "value": 1}]},
-                "strategy_name": "AI稳健性测试",
+                "custom_dsl": {"logic": "AND", "rules": [{"field": "above_ma20", "op": "==", "value": 1}]},
+                "custom_name": "AI稳健性测试",
             },
         )
-        assert hm_res.ok is True
-        assert hm_res.data["heatmap"]["robustness"] == "high"
+        assert hm_res["robustness"] == "high"
 
-        # 7. 验证 Copilot Function Calling 调用 save_custom_strategy 时，SSE 实时推送 strategy_saved 事件
-        class _StrategyCreatorGateway:
-            def __init__(self) -> None:
-                self.calls = 0
-
-            async def stream_chat_round(
-                self,
-                messages: list[dict[str, Any]],
-                *,
-                tools: list[dict[str, Any]] | None = None,
-                tier: str = "default",
-                model_override: str | None = None,
-                temperature: float = 0.25,
-            ) -> AsyncIterator[dict[str, Any]]:
-                self.calls += 1
-                if self.calls == 1:
-                    yield {
-                        "type": "round_end",
-                        "content": "",
-                        "tool_calls": [
-                            {
-                                "id": "tc_save_1",
-                                "type": "function",
-                                "function": {
-                                    "name": "save_custom_strategy",
-                                    "arguments": json.dumps(
-                                        {
-                                            "name": "AI低套牢VCP动量",
-                                            "category": "AI自定义",
-                                            "description": "站稳60日线且VCP收缩、低套牢盘",
-                                            "dsl": {
-                                                "logic": "AND",
-                                                "rules": [
-                                                    {"field": "above_ma60", "op": "==", "value": 1},
-                                                    {"field": "vcp_score", "op": ">=", "value": 60},
-                                                    {"field": "overhead_supply_pct", "op": "<=", "value": 18},
-                                                ],
-                                            },
-                                            "backtest_summary": {
-                                                "total_return_pct": 19.4,
-                                                "max_drawdown_pct": -4.8,
-                                                "win_rate_pct": 62.0,
-                                                "sharpe_ratio": 1.58,
-                                            },
-                                        },
-                                        ensure_ascii=False,
-                                    ),
-                                },
-                            }
-                        ],
-                        "finish_reason": "tool_calls",
-                        "model": "mock/strategy-creator",
-                    }
-                else:
-                    reply = "已为您设计并自动将「AI低套牢VCP动量」添加到我的自定义策略库。"
-                    yield {"type": "text", "content": reply}
-                    yield {
-                        "type": "round_end",
-                        "content": reply,
-                        "tool_calls": [],
-                        "finish_reason": "stop",
-                        "model": "mock/strategy-creator",
-                    }
-
-        copilot = CopilotAgentService(container, _StrategyCreatorGateway(), container.tool_registry)  # type: ignore[arg-type]
-        events = [
-            ev
-            async for ev in copilot.stream_chat_events(
-                question="帮我生成一套低套牢VCP策略并自动添加到策略库",
-                page_context="选股与回测",
-            )
-        ]
-        saved_events = [e for e in events if e["type"] == "strategy_saved"]
-        assert len(saved_events) == 1
-        card = saved_events[0]["strategy"]
-        assert card["name"] == "AI低套牢VCP动量"
-        assert card["origin"] == "ai_assistant"
-        assert card["library_type"] == "custom"
-        assert card["backtest_summary"]["total_return_pct"] == 19.4
-
-        # 确认真实已落库且可通过策略库接口查询
-        listed_after = await container.screener_engine.list_strategies()
-        assert any(
-            s["strategy_id"] == card["strategy_id"] and s["source"] == "custom"
-            for s in listed_after["strategies"]
-        )
+        # 批量和外部 MCP 不可借受限计算通道写入。
+        assert not any("backtest" in t["name"] for t in container.mcp_server.list_tools())
     finally:
         await container.shutdown()
 
@@ -388,11 +254,12 @@ async def test_screener_custom_strategy_http_roundtrip(tmp_path: Path, monkeypat
     )
     container = AppContainer(settings=settings)
     await container.startup()
+    monkeypatch.setattr("app.container._container",container)
     monkeypatch.setattr("app.api.v1.research.get_container", lambda: container)
     app = create_app()
     transport = ASGITransport(app=app)
     try:
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             r_save = await client.post(
                 "/api/v1/research/screener/strategies",
                 json={
@@ -433,16 +300,19 @@ async def test_screener_custom_strategy_http_roundtrip(tmp_path: Path, monkeypat
 
 @pytest.mark.asyncio
 async def test_dynamic_strategy_watchlist_groups_http_and_ai_tool(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation_database_url: str
 ) -> None:
     """验证策略动态自选分组全链路（创建/列表/实时刷新/切换股票池/删除 + AI 助手订阅工具）。"""
+    monkeypatch.setenv("ALPHAPULSE_V1_DATABASE_URL", operation_database_url)
     settings = Settings(
         home_dir=tmp_path / "home",
         data_dir=tmp_path / "data",
         plugins_dir=tmp_path / "plugins",
     )
+    assert settings.database_url == operation_database_url
     container = AppContainer(settings=settings)
     await container.startup()
+    monkeypatch.setattr("app.container._container",container)
     monkeypatch.setattr("app.api.v1.watchlist.get_container", lambda: container)
 
     scan_calls: list[dict[str, Any]] = []
@@ -474,6 +344,7 @@ async def test_dynamic_strategy_watchlist_groups_http_and_ai_tool(
                     "rsi14": 62.0,
                     "bias20": 2.1,
                     "amount_yi": 45.2,
+                    "total_mv_yi": 22000.0,
                     "score": 88.5,
                     "reasons": ["均线多头", "站上60日线"],
                 },
@@ -518,7 +389,7 @@ async def test_dynamic_strategy_watchlist_groups_http_and_ai_tool(
         )
         sid = custom["strategy_id"]
 
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             # 2. 通过 HTTP 创建动态自选分组并立即扫描
             r_create = await client.post(
                 "/api/v1/watchlist/dynamic-groups",
@@ -530,7 +401,14 @@ async def test_dynamic_strategy_watchlist_groups_http_and_ai_tool(
                 },
             )
             assert r_create.status_code == 200
-            body = r_create.json()
+            from app.operations.jobs import Worker
+            worker=Worker(container)
+            async def finished(ticket):
+                assert await worker.step()
+                data=(await client.get("/api/v1/jobs/"+ticket["job_id"])).json()
+                assert data["status"]=="succeeded",data
+                return data["result"]
+            body = await finished(r_create.json()["pending_job"])
             gid = body["group"]["group_id"]
             assert body["group"]["is_dynamic"] is True
             assert body["group"]["library_type"] == "custom"
@@ -546,9 +424,14 @@ async def test_dynamic_strategy_watchlist_groups_http_and_ai_tool(
             assert r_list.json()["count"] == 1
 
             prev_calls = len(scan_calls)
-            r_refresh = await client.get(f"/api/v1/watchlist/dynamic-groups/{gid}/items?refresh=true")
-            assert r_refresh.status_code == 200
-            assert r_refresh.json()["refreshed"] is True
+            cached=await client.get(f"/api/v1/watchlist/dynamic-groups/{gid}/items")
+            assert cached.json()["refreshed"] is False and len(scan_calls)==prev_calls
+            quote = cached.json()["items"][0]["quote"]
+            assert quote["total_mv"] == 22000.0
+            assert quote["amount"] == 4_520_000_000.0
+            r_refresh = await client.post(f"/api/v1/watchlist/dynamic-groups/{gid}/refresh")
+            assert r_refresh.status_code == 202
+            assert (await finished(r_refresh.json()))["refreshed"] is True
             assert len(scan_calls) == prev_calls + 1
 
             r_patch = await client.patch(
@@ -557,30 +440,136 @@ async def test_dynamic_strategy_watchlist_groups_http_and_ai_tool(
             )
             assert r_patch.status_code == 200
             assert r_patch.json()["group"]["universe_scope"] == "lake"
+            async def check_empty(scope):
+                before_read = len(scan_calls)
+                current = (await client.get(f"/api/v1/watchlist/dynamic-groups/{gid}/items")).json()
+                assert current["items"] == [] and current["refreshed"] is False
+                assert len(scan_calls) == before_read
+                state = current["group"]
+                assert state["universe_scope"] == scope and state["strategy_exists"]
+                assert (state["last_refreshed_at"], state["last_matched_count"], state["last_scanned_count"]) == ("", 0, 0)
+
+            assert r_patch.json()["group"]["strategy_exists"]
+            await check_empty("lake")
+            await finished(r_patch.json()["pending_job"])
             assert scan_calls[-1]["universe_scope"] == "lake"
 
-            # 4. 通过 AI 助手工具订阅系统模块策略为动态自选分组，并核验 get_watchlist 返回 dynamic_groups
-            tool_res = await container.tool_registry.execute(
-                "subscribe_dynamic_watchlist_group",
-                {"strategy_id": "builtin_right_ma_bull", "universe_scope": "core"},
-            )
-            assert tool_res.ok is True
-            assert tool_res.data["matched_count"] == 2
-            assert tool_res.data["dynamic_group_saved_card"]["is_dynamic"] is True
+            # 入队失败必须回滚整个变更。已入队但执行失败则保留新设置，不能回显旧命中。
+            from fastapi import HTTPException
 
-            wl_tool = await container.tool_registry.execute("get_watchlist", {})
-            assert wl_tool.ok is True
-            assert len(wl_tool.data["dynamic_groups"]) == 2
+            async def reject(*args, **kwargs):
+                raise HTTPException(429, "后台队列已满")
 
-            # 5. 验证动态路由包含 subscribe_dynamic_watchlist_group
-            routed = DynamicToolRouter.select_openai_tools(
-                container.tool_registry,
-                page_id="screener",
-                question="把这个策略添加到自选动态分组实时刷新",
-                max_tools=18,
-            )
-            assert "subscribe_dynamic_watchlist_group" in {t["function"]["name"] for t in routed}
+            async def offline(**kwargs):
+                raise ValueError("行情未就绪")
 
+            url = f"/api/v1/watchlist/dynamic-groups/{gid}"
+            with monkeypatch.context() as scoped:
+                scoped.setattr("app.operations.jobs.enqueue", reject)
+                rolled = await client.patch(url, json={"universe_scope": "watchlist"})
+                assert rolled.status_code == 429
+            old = (await client.get(url + "/items")).json()
+            assert old["group"]["universe_scope"] == "lake" and len(old["items"]) == 2
+            saved = await client.patch(url, json={"universe_scope": "watchlist"})
+            assert saved.status_code == 200
+            with monkeypatch.context() as scoped:
+                scoped.setattr(container.screener_engine, "run_screen", offline)
+                assert await worker.step()
+            failed_id = saved.json()["pending_job"]["job_id"]
+            assert (await client.get("/api/v1/jobs/" + failed_id)).json()["status"] == "failed"
+            await check_empty("watchlist")
+            retried = await finished((await client.post(url + "/refresh")).json())
+            assert len(retried["items"]) == 2
+
+            # 同策略重新订阅应只在影响命中的条件变化时丢弃快照。
+            upsert = {"strategy_id": sid, "universe_scope": "watchlist", "name": "新名称", "run_immediately": False}
+            resub = await client.post("/api/v1/watchlist/dynamic-groups", json=upsert)
+            assert resub.status_code == 200 and resub.json()["group"]["last_matched_count"] == 2
+            resub = await client.post("/api/v1/watchlist/dynamic-groups", json={**upsert, "exclude_bse": True})
+            assert resub.status_code == 200 and not resub.json().get("pending_job")
+            await check_empty("watchlist")
+
+            # 扫描在途修改条件，旧结果即使晚到也不能覆盖新条件。
+            from app.engines.dynamic_watchlist import get_dynamic_group_items, update_dynamic_group
+
+            async def reconfigure(**kwargs):
+                await update_dynamic_group(container, gid, universe_scope="core", defer_scan=True)
+                return await _fake_run_screen(**kwargs)
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(container.screener_engine, "run_screen", reconfigure)
+                with pytest.raises(ValueError, match="已变更"):
+                    await get_dynamic_group_items(container, gid, force_refresh=True)
+            await check_empty("core")
+            await finished((await client.post(url + "/refresh")).json())
+            await container.screener_engine.save_custom_strategy({
+                "strategy_id": sid, "name": custom["name"],
+                "dsl": {"logic": "AND", "rules": [{"field": "above_ma20", "op": "==", "value": 0}]},
+            })
+            await check_empty("core")
+
+            # 交易时段按订阅刷新。关闭自动同步、休市、只读上下文、未到期都不能重扫。
+            import asyncio
+            from types import SimpleNamespace
+
+            from app.core.scheduler import SchedulerRegistry
+            from app.engines.dynamic_watchlist import refresh_due_groups
+            from app.operations.scope import observing
+
+            schedule = SchedulerRegistry(container)
+            before_tick = len(scan_calls)
+            with monkeypatch.context() as scoped:
+                fake_settings = SimpleNamespace(auto_sync_enabled=False, env="prod")
+                scoped.setattr(container, "settings", fake_settings)
+                scoped.setattr("app.core.scheduler.trading_calendar.is_market_live", lambda: True)
+                await schedule._refresh_dynamic_watchlists()
+                fake_settings.auto_sync_enabled = True
+                scoped.setattr("app.core.scheduler.trading_calendar.is_market_live", lambda: False)
+                await schedule._refresh_dynamic_watchlists()
+                scoped.setattr("app.core.scheduler.trading_calendar.is_market_live", lambda: True)
+                token = observing.set(True)
+                try:
+                    await schedule._refresh_dynamic_watchlists()
+                finally:
+                    observing.reset(token)
+                assert len(scan_calls) == before_tick
+
+                started, release = asyncio.Event(), asyncio.Event()
+
+                async def slow(**kwargs):
+                    started.set()
+                    await release.wait()
+                    return await _fake_run_screen(**kwargs)
+
+                scoped.setattr(container.screener_engine, "run_screen", slow)
+                under_way = asyncio.create_task(schedule._refresh_dynamic_watchlists())
+                await asyncio.wait_for(started.wait(), 3)
+                # 双方读到相同版本后再放行，验证同组只执行一次扫描。
+                from app.engines import dynamic_watchlist
+                joined = asyncio.Event()
+                original_refresh = dynamic_watchlist._refresh
+
+                async def on_join(*args):
+                    joined.set()
+                    return await original_refresh(*args)
+
+                scoped.setattr(dynamic_watchlist, "_refresh", on_join)
+                manual = asyncio.create_task(get_dynamic_group_items(container, gid, force_refresh=True))
+                try:
+                    await asyncio.wait_for(joined.wait(), 3)
+                finally:
+                    release.set()
+                await under_way
+                assert len((await manual)["items"]) == 2
+                await refresh_due_groups(container)
+                assert len(scan_calls) == before_tick + 1
+            assert len((await client.get(url + "/items")).json()["items"]) == 2
+
+            # 原自动保存并扫描路径已移除，未确认时不能多出分组。
+            denied = await container.tool_registry.execute("subscribe_dynamic_watchlist_group", {})
+            assert not denied.ok
+            now = await client.get("/api/v1/watchlist/dynamic-groups")
+            assert now.status_code == 200 and len(now.json()["items"]) == 1
             # 6. 删除动态分组（不删除底层策略）
             r_del = await client.delete(f"/api/v1/watchlist/dynamic-groups/{gid}")
             assert r_del.status_code == 200
@@ -589,22 +578,3 @@ async def test_dynamic_strategy_watchlist_groups_http_and_ai_tool(
             assert any(s["strategy_id"] == sid for s in listed_strats["strategies"])
     finally:
         await container.shutdown()
-
-
-def test_portfolio_archive_records_returned_cost_basis_without_upgrading_legacy_data():
-    from app.tools.builtin_strategy_actions import _compact_backtest_snapshot
-
-    basis = {
-        "signal_price_basis": "adjusted",
-        "execution_price_basis": "unadjusted_with_session_reference",
-        "corporate_action_basis": "no_entitlement_ledger_reject_observed_discontinuities",
-        "cost_basis": "configured_constant_rates_not_historical_tax_schedule",
-        "commission_rate": 0.00025, "stamp_tax_rate": 0.001,
-        "min_commission_yuan": 5, "slippage_bps": 0,
-    }
-    source = {"status": "ok", "summary": {"total_return_pct": 2.5}, "as_of": "2026-12-30"}
-    new = _compact_backtest_snapshot({**source, "params": basis})
-    assert new is not None and all(new[k] == v for k, v in basis.items())
-    old = _compact_backtest_snapshot(source)
-    assert old is not None and not basis.keys() & old.keys() and old["total_return_pct"] == 2.5
-    assert _compact_backtest_snapshot({**source, "status": "insufficient_data"}) is None

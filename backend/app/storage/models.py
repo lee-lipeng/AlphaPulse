@@ -8,16 +8,52 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 
-from sqlalchemy import Boolean, Date, DateTime, Float, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    Float,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    or_,
+    select,
+)
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.types import TypeDecorator
 
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+class UTCDateTime(TypeDecorator[datetime]):
+    """业务时间统一存 UTC。无时区列读回的时间已是 UTC，两种数据库使用相同约定。"""
+
+    impl = DateTime
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None or value.tzinfo is None:
+            return value
+        return value.astimezone(UTC).replace(tzinfo=None)
+
+
 class Base(DeclarativeBase):
     """ORM 模型基类。"""
+
+
+class SecurityListing(Base):
+    """交易所最近一次完整的在市名单，独立于持仓、历史数据引用的证券字典。"""
+
+    __tablename__ = "security_listings"
+
+    symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
+    exchange: Mapped[str] = mapped_column(String(8), index=True)
+    source: Mapped[str] = mapped_column(String(64))
+    verified_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class Security(Base):
@@ -34,7 +70,19 @@ class Security(Base):
     industry: Mapped[str] = mapped_column(String(64), default="")
     is_st: Mapped[bool] = mapped_column(Boolean, default=False)
     is_index: Mapped[bool] = mapped_column(Boolean, default=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
+
+    @classmethod
+    def current_filter(cls):
+        """只有已取得在市名单的市场才按名单筛选。保留自选与历史持仓的代码直查。"""
+        from app.core.calendar import trading_calendar
+        from app.storage.listings import eligible_clause
+
+        return eligible_clause(cls.symbol, trading_calendar.today_cn()) & or_(
+            cls.is_index.is_(True), cls.board == "etf",
+            cls.exchange.not_in(select(SecurityListing.exchange)),
+            cls.symbol.in_(select(SecurityListing.symbol)),
+        )
 
 
 class SecurityListingPeriod(Base):
@@ -63,7 +111,7 @@ class WatchlistItem(Base):
     alert_above: Mapped[float | None] = mapped_column(Float, nullable=True)
     alert_below: Mapped[float | None] = mapped_column(Float, nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class DynamicWatchlistGroup(Base):
@@ -73,7 +121,7 @@ class DynamicWatchlistGroup(Base):
 
     group_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(64))
-    strategy_id: Mapped[str] = mapped_column(String(64), index=True)
+    strategy_id: Mapped[str] = mapped_column(String(64), unique=True)
     strategy_name: Mapped[str] = mapped_column(String(100), default="")
     strategy_source: Mapped[str] = mapped_column(String(24), default="builtin")
     universe_scope: Mapped[str] = mapped_column(String(16), default="core")
@@ -85,8 +133,8 @@ class DynamicWatchlistGroup(Base):
     last_matched_count: Mapped[int] = mapped_column(Integer, default=0)
     last_scanned_count: Mapped[int] = mapped_column(Integer, default=0)
     last_refreshed_at: Mapped[str] = mapped_column(String(32), default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class ProviderConfig(Base):
@@ -98,7 +146,7 @@ class ProviderConfig(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     priority: Mapped[int] = mapped_column(Integer, default=50)
     config_json: Mapped[str] = mapped_column(Text, default="{}")
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class NotifyChannel(Base):
@@ -113,8 +161,8 @@ class NotifyChannel(Base):
     encrypted_config: Mapped[str] = mapped_column(Text, default="{}")
     topics_json: Mapped[str] = mapped_column(Text, default='["*"]')
     min_priority: Mapped[str] = mapped_column(String(8), default="P2")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class NotifyLog(Base):
@@ -131,7 +179,13 @@ class NotifyLog(Base):
     title: Mapped[str] = mapped_column(String(200), default="")
     status: Mapped[str] = mapped_column(String(16), index=True)
     error_message: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+    detail_json: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, index=True)
+
+
+WATCHLIST_GROUPS_SETTING_KEY = "watchlist_custom_groups"
+PORTFOLIO_CAPITAL_KEY = "portfolio_total_capital"
+COMPARE_GROUPS_KEY = "intraday_custom_compare_groups"
 
 
 class SystemSetting(Base):
@@ -141,7 +195,7 @@ class SystemSetting(Base):
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[str] = mapped_column(Text, default="")
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class TradeJournalEntry(Base):
@@ -160,7 +214,7 @@ class TradeJournalEntry(Base):
     pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     reflection: Mapped[str] = mapped_column(Text, default="")
     next_plan: Mapped[str] = mapped_column(Text, default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class DailyReviewSnapshot(Base):
@@ -173,7 +227,7 @@ class DailyReviewSnapshot(Base):
     watch_pool_json: Mapped[str] = mapped_column(Text, default="[]")
     user_note: Mapped[str] = mapped_column(Text, default="")
     ai_summary: Mapped[str] = mapped_column(Text, default="")
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class NewsArticle(Base):
@@ -192,7 +246,7 @@ class NewsArticle(Base):
     symbols_json: Mapped[str] = mapped_column(Text, default="[]")
     themes_json: Mapped[str] = mapped_column(Text, default="[]")
     published_at: Mapped[str] = mapped_column(String(32), index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class CustomStrategy(Base):
@@ -209,8 +263,8 @@ class CustomStrategy(Base):
     nl_prompt: Mapped[str] = mapped_column(Text, default="")
     backtest_summary_json: Mapped[str] = mapped_column(Text, default="")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class LimitUpDailyRecord(Base):
@@ -241,7 +295,7 @@ class LimitUpDailyRecord(Base):
     amount: Mapped[float] = mapped_column(Float, default=0.0)
     dev_10d_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     dev_30d_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class NationalTeamHolding(Base):
@@ -264,7 +318,7 @@ class NationalTeamHolding(Base):
     est_market_value_yi: Mapped[float] = mapped_column(Float, default=0.0)
     change_type: Mapped[str] = mapped_column(String(24), default="不变")
     change_desc: Mapped[str] = mapped_column(String(200), default="")
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class CorporateAnnouncement(Base):
@@ -280,7 +334,7 @@ class CorporateAnnouncement(Base):
     risk_level: Mapped[str] = mapped_column(String(12), default="green", index=True)  # red / yellow / green
     publish_date: Mapped[str] = mapped_column(String(24), index=True)
     url: Mapped[str] = mapped_column(String(500), default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class PortfolioPosition(Base):
@@ -298,7 +352,7 @@ class PortfolioPosition(Base):
     target_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     thesis: Mapped[str] = mapped_column(String(255), default="")
     opened_at: Mapped[str] = mapped_column(String(16), default="")
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class AiResearchReport(Base):
@@ -318,7 +372,7 @@ class AiResearchReport(Base):
     ret_t3: Mapped[float | None] = mapped_column(Float, nullable=True)
     ret_t5: Mapped[float | None] = mapped_column(Float, nullable=True)
     ret_t10: Mapped[float | None] = mapped_column(Float, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, index=True)
 
 
 class GlobalMacroICReport(Base):
@@ -339,7 +393,7 @@ class GlobalMacroICReport(Base):
     risk_temperature: Mapped[float | None] = mapped_column(Float, nullable=True)
     report_md: Mapped[str] = mapped_column(Text, default="")
     nodes_json: Mapped[str] = mapped_column(Text, default="[]")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, index=True)
 
 
 class IntradaySignalLog(Base):
@@ -369,8 +423,8 @@ class IntradaySignalLog(Base):
     t1_high_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     t1_close_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     t1_calculation_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class SecurityConcept(Base):
@@ -381,7 +435,7 @@ class SecurityConcept(Base):
     symbol: Mapped[str] = mapped_column(String(16), primary_key=True)
     concept_code: Mapped[str] = mapped_column(String(32), primary_key=True)
     concept_name: Mapped[str] = mapped_column(String(64), index=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class AlertRule(Base):
@@ -396,10 +450,10 @@ class AlertRule(Base):
     threshold: Mapped[float] = mapped_column(Float, default=0.0)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     cooldown_minutes: Mapped[int] = mapped_column(Integer, default=30)
-    last_triggered_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_triggered_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     note: Mapped[str] = mapped_column(String(256), default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class TradeExecution(Base):
@@ -422,7 +476,7 @@ class TradeExecution(Base):
     initial_stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
     realized_pnl_yuan: Mapped[float | None] = mapped_column(Float, nullable=True)
     realized_pnl_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, index=True)
 
 
 class LhbSeatDetail(Base):
@@ -440,12 +494,15 @@ class LhbSeatDetail(Base):
     side: Mapped[str] = mapped_column(String(8), index=True)  # buy / sell
     rank: Mapped[int] = mapped_column(Integer, default=1)
     branch_name: Mapped[str] = mapped_column(String(160), default="")
+    source: Mapped[str] = mapped_column(String(64), default="")
+    explanation: Mapped[str] = mapped_column(String(512), default="")
+    is_3day_list: Mapped[bool] = mapped_column(Boolean, default=False)
     seat_category: Mapped[str] = mapped_column(String(32), default="normal_branch", index=True)
     seat_label: Mapped[str] = mapped_column(String(64), default="")
     buy_amount: Mapped[float] = mapped_column(Float, default=0.0)
     sell_amount: Mapped[float] = mapped_column(Float, default=0.0)
     net_amount: Mapped[float] = mapped_column(Float, default=0.0)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class LhbBranchStat(Base):
@@ -465,7 +522,7 @@ class LhbBranchStat(Base):
     avg_ret_3d: Mapped[float | None] = mapped_column(Float, nullable=True)
     style_inferred: Mapped[str] = mapped_column(String(48), default="")
     source: Mapped[str] = mapped_column(String(32), default="eastmoney")
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, index=True)
 
 
 class LhbBranchLabel(Base):
@@ -479,7 +536,7 @@ class LhbBranchLabel(Base):
     seat_label: Mapped[str] = mapped_column(String(64), default="")
     note: Mapped[str] = mapped_column(String(200), default="")
     source: Mapped[str] = mapped_column(String(16), default="user")  # seed / user / agent
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class PolicyVersion(Base):
@@ -500,9 +557,9 @@ class PolicyVersion(Base):
     created_by: Mapped[str] = mapped_column(String(32), default="system")  # system / agent / user / watchdog
     reason: Mapped[str] = mapped_column(String(300), default="")
     proposal_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
-    activated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     canary_until_date: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, index=True)
 
 
 class EvolutionProposal(Base):
@@ -531,8 +588,8 @@ class EvolutionProposal(Base):
     shadow_target_days: Mapped[int] = mapped_column(Integer, default=5)
     activated_version_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_feedback: Mapped[str] = mapped_column(String(400), default="")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class ShadowEvaluationLog(Base):
@@ -562,7 +619,7 @@ class ShadowEvaluationLog(Base):
     t1_open_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     t1_high_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     t1_close_ret_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class EvolutionAuditEvent(Base):
@@ -580,7 +637,7 @@ class EvolutionAuditEvent(Base):
     proposal_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     summary: Mapped[str] = mapped_column(String(360), default="")
     metadata_json: Mapped[str] = mapped_column(Text, default="{}")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, index=True)
 
 
 class DailyBattlePlanItem(Base):
@@ -609,8 +666,8 @@ class DailyBattlePlanItem(Base):
     status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
     notes: Mapped[str] = mapped_column(Text, default="")
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class SymbolBlacklistItem(Base):
@@ -623,7 +680,7 @@ class SymbolBlacklistItem(Base):
     name: Mapped[str] = mapped_column(String(64), default="")
     reason: Mapped[str] = mapped_column(String(200), default="")
     expires_date: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class IntradaySignalAction(Base):
@@ -640,7 +697,7 @@ class IntradaySignalAction(Base):
     symbol: Mapped[str] = mapped_column(String(16), index=True)
     action: Mapped[str] = mapped_column(String(24), default="watching")  # ignored / entered / watching
     note: Mapped[str] = mapped_column(String(200), default="")
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
 
 
 class DecisionSignalRecord(Base):
@@ -698,5 +755,57 @@ class DecisionSignalRecord(Base):
     is_structural_flaw: Mapped[bool] = mapped_column(Boolean, default=False)
     postmortem_md: Mapped[str] = mapped_column(Text, default="")
     eval_horizon_days: Mapped[int] = mapped_column(Integer, default=0)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now, index=True)
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
+
+
+class ActionDraft(Base):
+    """确认、业务变更与结果同事务持久化，重试只返回原结果。"""
+
+    __tablename__ = "action_drafts"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(64), index=True)
+    operation: Mapped[str] = mapped_column(String(96))
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    expires: Mapped[int] = mapped_column(Integer)
+    arguments: Mapped[str] = mapped_column(Text)
+    preview: Mapped[str] = mapped_column(Text)
+    result: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utc_now, onupdate=_utc_now)
+
+
+class OperationJob(Base):
+    """每次提交有唯一回执，进程崩溃后的运行中任务须人工核实。"""
+
+    __tablename__ = "operation_jobs"
+    __table_args__ = (UniqueConstraint("owner", "submission"),)
+    id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    owner: Mapped[str] = mapped_column(String(64), index=True)
+    submission: Mapped[str] = mapped_column(String(96))
+    submitted_ns: Mapped[int] = mapped_column(BigInteger, index=True)
+    evidence: Mapped[str] = mapped_column(String(64))
+    operation: Mapped[str] = mapped_column(String(96))
+    version: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(String(256))
+    status: Mapped[str] = mapped_column(String(20), index=True, default="queued")
+    arguments: Mapped[str] = mapped_column(Text)
+    result: Mapped[str] = mapped_column(Text, default="")
+    error: Mapped[str] = mapped_column(String(256), default="")
+    created: Mapped[int] = mapped_column(Integer)
+    started: Mapped[int | None] = mapped_column(Integer)
+    finished: Mapped[int | None] = mapped_column(Integer)
+
+
+class OperationEvent(Base):
+    """与业务事务同提交的审计记录，供断线后的页面补读刷新范围。"""
+
+    __tablename__ = "operation_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    owner: Mapped[str] = mapped_column(String(64), index=True)
+    operation: Mapped[str] = mapped_column(String(96))
+    ref: Mapped[str] = mapped_column(String(96))
+    transition: Mapped[str] = mapped_column(String(32))
+    invalidates: Mapped[str] = mapped_column(Text)
+    created: Mapped[int] = mapped_column(Integer)

@@ -304,7 +304,7 @@ export const useSettings = create<SettingsState>()(
         }),
     }),
     {
-      name: "alphapulse.settings",
+      name: "alphapulse.v1.settings",
       version: 4,
       migrate: (persistedState, version) => {
         const prev = (persistedState && typeof persistedState === "object"

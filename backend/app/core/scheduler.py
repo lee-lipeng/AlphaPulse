@@ -204,6 +204,7 @@ class SchedulerRegistry:
             engine.run_daily_review_push,
             override=cfg.get("daily_review_time"),
         )
+        register("dynamic_watchlist_refresh", self._refresh_dynamic_watchlists)
         register("intraday_sector_sentiment_timeline_poll", self._intraday_timeline_sampler)
         register("daily_eod_focus_replay_archive", self._daily_eod_focus_replay_archive)
         register("daily_review_post_lhb_sync", self._daily_post_lhb_review_refresh)
@@ -258,6 +259,14 @@ class SchedulerRegistry:
             await self._c.universe_engine.sync_security_concepts()
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"盘后细分题材概念映射同步失败: {exc}")
+
+    async def _refresh_dynamic_watchlists(self) -> None:
+        if not self._c.settings.auto_sync_enabled or self._c.settings.env == "test":
+            return
+        if trading_calendar.is_market_live():
+            from app.engines.dynamic_watchlist import refresh_due_groups
+
+            await refresh_due_groups(self._c)
 
     async def _intraday_timeline_sampler(self) -> None:
         if not self._c.settings.auto_sync_enabled or self._c.settings.env == "test":

@@ -13,14 +13,44 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
+import { useState } from "react";
 import { Button, ConfirmPopover, Input, Panel, Segmented, Select } from "../components/ui/primitives";
 import { MultiFactorPanel } from "../components/widgets/MultiFactorPanel";
+import { ScreenerFactorSelect } from "../components/widgets/ScreenerFactorSelect";
+import { ScreenerStudyCases } from "../components/widgets/ScreenerStudyCases";
 import { portfolioArchiveLabel } from "../lib/portfolioArchive";
 import { formatPct, trendClass } from "../lib/format";
 import type { DslRule, StrategyDefinition } from "../types/market";
 import { CUSTOM_CATEGORIES, NL_EXAMPLES, OPS } from "./ScreenerPage.state";
 import type { useScreenerPageState } from "./ScreenerPage.state";
 import { renderScreeningResults } from "./ScreenerPage.ScreeningResults";
+
+/** 保留输入中的负号、小数点和空串，只有完整且有限的数字进入策略。 */
+function RuleThreshold({ index, value, onValue }: {
+  index: number;
+  value: number;
+  onValue: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <Input
+      mono
+      inputMode="decimal"
+      aria-label={`条件 ${index + 1} 阈值`}
+      value={draft ?? String(value)}
+      onChange={(e) => {
+        const text = e.target.value;
+        setDraft(text);
+        if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text.trim())) {
+          const next = Number(text);
+          if (Number.isFinite(next) && next !== value) onValue(next);
+        }
+      }}
+      onBlur={() => setDraft(null)}
+      className="w-28"
+    />
+  );
+}
 
 function renderCustomOriginBadge(s: StrategyDefinition) {
   const origin = s.origin || "manual";
@@ -49,7 +79,6 @@ function renderCustomOriginBadge(s: StrategyDefinition) {
 export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScreenerPageState>>) {
   const {
     activeId,
-    setActiveId,
     activeStrategy,
     customStrategies,
     moduleStrategies,
@@ -76,9 +105,11 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
     catalogQuery,
     catalog,
     currentScreenTarget,
+    editDraft,
     executeScreen,
     handleSelectStrategy,
     handleAddRule,
+    loadStudyCase,
     handleUpdateRule,
     handleRemoveRule,
     handleSaveCustom,
@@ -94,6 +125,8 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
   const isEditingExistingCustom = activeStrategy?.source === "custom";
   const builtinCount = moduleStrategies.filter((s) => s.source === "builtin").length;
   const pluginCount = moduleStrategies.filter((s) => s.source === "plugin").length;
+  const plugin = activeStrategy?.source === "plugin";
+  const conditions = new Set(plugin ? [] : dsl.rules.map((rule) => rule.field));
 
   return (
     <>
@@ -303,7 +336,7 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
                         tabIndex={0}
                         onClick={() => handleSelectStrategy(s)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
+                          if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                             e.preventDefault();
                             handleSelectStrategy(s);
                           }
@@ -457,7 +490,7 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
                       tabIndex={0}
                       onClick={() => handleSelectStrategy(s)}
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
+                        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
                           e.preventDefault();
                           handleSelectStrategy(s);
                         }
@@ -528,6 +561,9 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
                 <div className="panel-head flex-wrap gap-2 py-1.5">
                   <div className="flex flex-wrap items-center gap-2.5">
                     <span className="panel-title">可视化条件编排器 (DSL)</span>
+                    {fields.length > 0 && (
+                      <span className="text-2xs text-muted">{fields.length} 项因子 · 支持名称和代码搜索</span>
+                    )}
                     {activeStrategy ? (
                       <span
                         className={`rounded-xs border px-1.5 py-0.5 text-2xs font-medium ${
@@ -545,41 +581,53 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
                         临时编排 / 自然语言（未入库）
                       </span>
                     )}
-                    <Segmented<"AND" | "OR">
+                    {!plugin && <Segmented<"AND" | "OR">
                       size="sm"
                       ariaLabel="条件组合逻辑"
                       value={dsl.logic}
                       onChange={(logic) => {
-                        setActiveId("adhoc_dsl");
+                        editDraft();
                         setDsl((prev) => ({ ...prev, logic }));
                       }}
                       options={[
                         { value: "AND", label: "全部满足 (AND)" },
                         { value: "OR", label: "任一满足 (OR)" },
                       ]}
-                    />
+                    />}
                   </div>
-                  <Button size="sm" onClick={handleAddRule}>
-                    <Plus className="h-3 w-3" />
-                    新增因子条件
-                  </Button>
+                  {plugin ? (
+                    <Button size="sm" onClick={editDraft}>返回条件草稿</Button>
+                  ) : (
+                    <Button size="sm" onClick={handleAddRule}>
+                      <Plus className="h-3 w-3" />
+                      新增因子条件
+                    </Button>
+                  )}
                 </div>
 
                 <div className="space-y-2 p-3.5">
-                  {dsl.rules.map((rule, idx) => (
+                  <ScreenerStudyCases
+                    fields={fields}
+                    busy={running || nlLoading || savingCustom}
+                    onLoad={loadStudyCase}
+                  />
+                  {plugin && (
+                    <p className="text-xs text-muted">
+                      当前使用 Python 插件「{activeStrategy.name}」。扫描和回测均执行插件，原条件草稿已保留。
+                    </p>
+                  )}
+                  {!plugin && dsl.rules.map((rule, idx) => (
                     <div key={idx} className="flex flex-wrap items-center gap-2">
-                      <Select
-                        aria-label={`条件 ${idx + 1} 因子字段`}
+                      <ScreenerFactorSelect
+                        label={`条件 ${idx + 1} 因子字段`}
                         value={rule.field}
-                        onChange={(e) => handleUpdateRule(idx, { field: e.target.value })}
-                        className="min-w-[200px] flex-1"
-                      >
-                        {fields.map((f) => (
-                          <option key={f.field} value={f.field}>
-                            {f.label}
-                          </option>
-                        ))}
-                      </Select>
+                        fields={fields}
+                        onSelect={({ field, binary }) => {
+                          if (binary) handleUpdateRule(idx, { field, op: "==", value: 1 });
+                          else if (field === "market_regime") handleUpdateRule(idx, { field, op: "==", value: 0 });
+                          else handleUpdateRule(idx, { field });
+                        }}
+                      />
                       <Select
                         aria-label={`条件 ${idx + 1} 比较符`}
                         value={rule.op}
@@ -594,17 +642,11 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
                           </option>
                         ))}
                       </Select>
-                      <Input
-                        mono
-                        type="number"
-                        step="0.1"
-                        aria-label={`条件 ${idx + 1} 阈值`}
+                      <RuleThreshold
+                        key={rule.field}
+                        index={idx}
                         value={rule.value}
-                        onChange={(e) => {
-                          const n = Number(e.target.value);
-                          if (Number.isFinite(n)) handleUpdateRule(idx, { value: n });
-                        }}
-                        className="w-28"
+                        onValue={(value) => handleUpdateRule(idx, { value })}
                       />
                       <Button
                         onClick={() => handleRemoveRule(idx)}
@@ -618,8 +660,28 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
                     </div>
                   ))}
 
+                  {conditions.has("boll_v2_screen") && (
+                    <p className="text-2xs text-muted">
+                      筛选公式要求 BOLLB 上穿 WIDTH、MACD 柱值不下降、此前两日未连续下跌，并且收盘站上走升的 MA60。
+                    </p>
+                  )}
+                  {(conditions.has("boll_v2_buy") || conditions.has("boll_v2_sell")) && (
+                    <p className="text-2xs text-muted">
+                      B 点要求红柱增强并上穿下轨，或红柱增强、上穿中轨且 OBV 高于 30 日均值。S 点为下穿上轨或中轨，也可在历史策略回测中设为退出条件。
+                    </p>
+                  )}
+                  {conditions.has("market_regime") && (
+                    <p className="text-2xs text-muted">
+                      沪深 300 站上 MA20 且 20 日涨幅至少 2.5% 为强，低于 MA20 且跌幅至少 2.5% 为弱，其余为震荡。缺少同日行情时不匹配。
+                    </p>
+                  )}
+                  {(conditions.has("turnover_ma20") || conditions.has("turnover_ma5")) && (
+                    <p className="text-2xs text-muted">
+                      平均换手率要求整个窗口有值。日线缺失时仅匹配同日估值快照，仍有缺失时条件不成立。
+                    </p>
+                  )}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    {!plugin && <div className="flex flex-wrap items-center gap-1.5">
                       <Input
                         value={saveName}
                         onChange={(e) => setSaveName(e.target.value)}
@@ -663,7 +725,7 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
                           ? "更新自定义策略"
                           : "保存到自定义库"}
                       </Button>
-                    </div>
+                    </div>}
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Button onClick={() => setScreenerTab("backtest")}>
                         <FlaskConical className="h-3 w-3 text-accent" />
@@ -672,7 +734,7 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
                       <Button
                         variant="primary"
                         loading={running}
-                        onClick={() => void executeScreen({ dsl })}
+                        onClick={() => void executeScreen(currentScreenTarget())}
                       >
                         {!running && <Play className="h-3 w-3" />}
                         {running ? "扫描验证中…" : "立即扫描"}

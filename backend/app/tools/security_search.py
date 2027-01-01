@@ -102,7 +102,7 @@ async def resolve_symbol_or_name(container: AppContainer, raw: str) -> tuple[str
     db = getattr(container, "db", None)
     if db is not None:
         async with db.session() as sess:
-            exact = await sess.scalar(select(Security).where(Security.name == text).limit(1))
+            exact = await sess.scalar(select(Security).where(Security.current_filter(), Security.name == text).limit(1))
             if exact is not None:
                 return exact.symbol, exact.name
 
@@ -112,6 +112,7 @@ async def resolve_symbol_or_name(container: AppContainer, raw: str) -> tuple[str
                 await sess.execute(
                     select(Security)
                     .where(
+                        Security.current_filter(),
                         or_(
                             Security.name.ilike(like_pat),
                             Security.pinyin_abbr.ilike(lower_pat),
@@ -273,7 +274,7 @@ async def query_search_securities(
     async with container.db.read_session() as sess:
         ordered = select(Security).order_by(Security.is_index.desc(), Security.code.asc())
         if not include_inactive:
-            ordered = ordered.where(eligible_clause(Security.symbol, day))
+            ordered = ordered.where(Security.current_filter() if as_of is None else eligible_clause(Security.symbol, day))
         stmt = ordered
         if keyword:
             stmt = stmt.where(

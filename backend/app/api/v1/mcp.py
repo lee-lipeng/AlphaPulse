@@ -2,31 +2,36 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, Query, Response
 
 from app.api.v1.tools import verify_external_api_key
 from app.container import get_container
 from app.core.http import push2_cooldown_guard
+from app.core.net_guard import check_external_api_key
 from app.mcp.server import MCP_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
 from app.schemas import mcp as responses
 
 router = APIRouter(prefix="/mcp", tags=["Phase4 双向 MCP 生态"])
 
 
-@router.get("/status", response_model=responses.GetMcpStatusResponse, response_model_exclude_unset=True)
-async def get_mcp_status() -> dict[str, Any]:
+@router.get("/status", openapi_extra={"x-external": True}, response_model=responses.GetMcpStatusResponse, response_model_exclude_unset=True)
+async def get_mcp_status(
+    authorization: Annotated[str | None, Header()] = None,
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> dict[str, Any]:
     """返回 AlphaPulse 本地 MCP Server 端点信息、全量工具/资源/提示词清单及多形态客户端接入配置。"""
     c = get_container()
     base_url = c.settings.local_api_url
     rpc_url = c.settings.mcp_rpc_url
-    tools_rest_url = f"{base_url}/api/v1/tools"
-    openai_schema_url = f"{base_url}/api/v1/tools/openai-schema"
+    tools_rest_url = f"{base_url}/api/v1/extensions"
     auth_required = bool((c.settings.external_api_key or "").strip())
 
-    # 合并标准 MCP 工具 Schema 与分类/页面元信息及实时运行统计（保持与既有前端字段完全兼容）
-    catalog_by_name = {item["name"]: item for item in c.tool_registry.to_catalog_items()}
+    # 非交互调用方也须先通过外部鉴权，扩展参数沿用 REST 网关的发布条件。
+    extension_access = check_external_api_key(c.settings.external_api_key, authorization, x_api_key)
+    definitions = c.tool_registry.list_definitions()
+    catalog_by_name = {tool.name: tool.to_catalog_dict() for tool in definitions if tool.external}
     runtime_stats = (
         c.tool_registry.get_runtime_stats()
         if hasattr(c.tool_registry, "get_runtime_stats")
@@ -47,8 +52,19 @@ async def get_mcp_status() -> dict[str, Any]:
                 "access_level": meta.get("access_level", "read_only"),
                 "builtin": meta.get("builtin", True),
                 "runtime": by_tool_stats.get(t["name"]),
+                "mcp_exposed": True,
             }
         )
+
+    extension_tools = [
+        {
+            **tool.to_catalog_dict(),
+            "mcp_exposed": False,
+            "runtime": by_tool_stats.get(tool.name),
+        }
+        for tool in definitions
+        if extension_access and tool.gateway_readable and not tool.external
+    ]
 
     # 汇总已注册数据源实时健康状态与东财 push2 限流保护守卫
     raw_providers = (
@@ -80,7 +96,7 @@ async def get_mcp_status() -> dict[str, Any]:
                 "success_rate": float(h.get("success_rate") if h.get("success_rate") is not None else 100.0),
                 "avg_latency_ms": float(h.get("avg_latency_ms") or 0.0),
                 "capabilities": list(p.get("capabilities") or []),
-                "last_error": str(h.get("last_error") or ""),
+                "last_error": "最近一次请求异常，详情见本机日志" if h.get("last_error") else "",
             }
         )
     data_sources_summary = {
@@ -108,7 +124,6 @@ async def get_mcp_status() -> dict[str, Any]:
         "supported_protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
         "rpc_endpoint": rpc_url,
         "tools_rest_endpoint": tools_rest_url,
-        "openai_schema_endpoint": openai_schema_url,
         "auth_required": auth_required,
         "data_sources_summary": data_sources_summary,
         "tool_runtime": {
@@ -120,10 +135,12 @@ async def get_mcp_status() -> dict[str, Any]:
         },
         "fuyao_mcp": fuyao_local,
         "tools": enriched_tools,
+        "extension_access": extension_access,
+        "extension_tools": extension_tools,
         "resources": c.mcp_server.list_resources(),
         "resource_templates": c.mcp_server.list_resource_templates(),
         "prompts": c.mcp_server.list_prompts(),
-        "pages": c.tool_registry.list_page_mappings(),
+        "pages": [],
         "client_snippet": {
             "mcpServers": {
                 "alphapulse": http_entry,
@@ -138,28 +155,20 @@ async def get_mcp_status() -> dict[str, Any]:
             }
         },
         "rest_examples": {
-            "discover_tools": f"GET {tools_rest_url}",
-            "openai_schema": f"GET {openai_schema_url}",
-            "invoke_single": {
-                "method": "POST",
-                "url": f"{tools_rest_url}/get_sentiment_cycle/invoke",
-                "body": {"arguments": {"include_pools": True, "pool_limit": 20}},
+            "directory": {"method": "GET", "url": f"{base_url}/api/v1/mcp/status", "fields": ["tools", "extension_tools"]},
+            "read": {
+                "method": "POST", "url": f"{tools_rest_url}/market_batch_quotes/read",
+                "body": {"arguments": {"symbols": "600519.SH"}},
             },
-            "invoke_batch": {
-                "method": "POST",
-                "url": f"{tools_rest_url}/batch",
-                "body": {
-                    "calls": [
-                        {"tool": "get_spot_quote", "arguments": {"symbols": ["600519.SH"]}},
-                        {"tool": "get_news_catalyst", "arguments": {"symbol": "600519.SH", "limit": 5}},
-                    ]
-                },
+            "batch": {
+                "method": "POST", "url": f"{tools_rest_url}/batch",
+                "body": {"calls": [{"tool": "macro_catalog", "arguments": {}}]},
             },
         },
     }
 
 
-@router.post("/rpc")
+@router.post("/rpc", openapi_extra={"x-external": True})
 async def handle_mcp_jsonrpc(
     payload: dict[str, Any] | list[dict[str, Any]],
     authorization: str | None = Header(default=None),

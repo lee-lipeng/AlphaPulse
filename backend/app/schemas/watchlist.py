@@ -2,12 +2,23 @@
 
 from typing import Any
 
+from app.providers.base import QuoteSnapshot
 from app.schemas.response import ResponsePayload
+
+
+class WatchlistEntry(ResponsePayload):
+    id: int
+    symbol: str
+    name: str
+    group_name: str
+    alert_above: float | None = None
+    alert_below: float | None = None
+    quote: QuoteSnapshot | None = None
 
 
 class ListWatchlistResponse(ResponsePayload):
     quote_source: str | None = None
-    items: list[dict[str, Any]]
+    items: list[WatchlistEntry]
     groups: list[str] | None = None
 
 
@@ -67,17 +78,62 @@ class RemoveWatchlistItemResponse(ResponsePayload):
     deleted: bool | None = None
 
 
+class DynamicGroup(ResponsePayload):
+    group_id: str
+    name: str
+    is_dynamic: bool
+    strategy_id: str
+    strategy_name: str
+    strategy_source: str
+    library_type: str
+    origin: str | None = None
+    origin_label: str | None = None
+    strategy_exists: bool
+    universe_scope: str
+    universe_scope_label: str
+    exclude_st: bool
+    exclude_bse: bool
+    max_items: int
+    refresh_interval_sec: int
+    last_matched_count: int
+    last_scanned_count: int
+    last_refreshed_at: str
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class DynamicEntry(ResponsePayload):
+    id: int
+    symbol: str
+    name: str
+    group_name: str
+    is_dynamic: bool
+    in_static_watchlist: bool
+    theme: str
+    score: float | None = None
+    reasons: list[str]
+    ret_5d: float | None = None
+    ret_20d: float | None = None
+    rps20: float | None = None
+    volume_ratio: float | None = None
+    rsi14: float | None = None
+    bias20: float | None = None
+    # 缓存选股结果可能没有昨收，不得强行补成完整的实时报价。
+    quote: dict[str, Any]
+
+
 class DynamicWatchlistGroupListResponse(ResponsePayload):
-    items: list[dict[str, Any]]
+    items: list[DynamicGroup]
     count: int
 
 
 class DynamicWatchlistGroupDetailResponse(ResponsePayload):
-    group: dict[str, Any]
+    pending_job: dict[str, Any] | None = None
+    group: DynamicGroup
     quote_source: str | None = None
     refreshed: bool | None = None
     strategy_exists: bool | None = None
-    items: list[dict[str, Any]]
+    items: list[DynamicEntry]
 
 
 class DeleteDynamicWatchlistGroupResponse(ResponsePayload):

@@ -19,18 +19,27 @@ from typing import Any
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.config_center import RuntimeConfigCenter, TradingCostConfig, runtime_config_center
+from app.core.policy_models import (
+    COOLED_CONFIDENCE_CEILING,
+    HOLDING_T0_STRATEGY,
+    LEADER_MAX_DIST_VWAP_PCT,
+)
 from app.core.policy_registry import PolicyRegistry
+from app.core.returns import adjusted_return_pct, valid_return
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
 
 from . import domain_replay
+from .feedback import changed_strategy_ids, unverified_matrix_fields
 
 
 def _compute_signal_metrics(
     rows: list[dict[str, Any]], *, deduct_friction: bool = True, cost: TradingCostConfig | None = None
 ) -> dict[str, Any]:
     """计算一组信号样本的扣摩擦净胜率、均收益、盈亏比、夏普代理与最差单日回撤（AEE v5.0）。"""
-    valid = [r for r in rows if r.get("t1_close_ret_pct") is not None]
+    valid = [
+        r for r in rows if r.get("strategy_id") != HOLDING_T0_STRATEGY and valid_return(r.get("t1_close_ret_pct"))
+    ]
     n = len(valid)
     if n == 0:
         return {
@@ -54,8 +63,8 @@ def _compute_signal_metrics(
     )
     gross_closes = [float(r["t1_close_ret_pct"]) for r in valid]
     closes = [x - friction_pct for x in gross_closes]
-    opens = [float(r["t1_open_ret_pct"]) - friction_pct for r in valid if r.get("t1_open_ret_pct") is not None]
-    highs = [float(r["t1_high_ret_pct"]) - friction_pct for r in valid if r.get("t1_high_ret_pct") is not None]
+    opens = [float(r["t1_open_ret_pct"]) - friction_pct for r in valid if valid_return(r.get("t1_open_ret_pct"))]
+    highs = [float(r["t1_high_ret_pct"]) - friction_pct for r in valid if valid_return(r.get("t1_high_ret_pct"))]
     wins = [x for x in closes if x > 0]
     losses = [abs(x) for x in closes if x < 0]
     avg_c = sum(closes) / n
@@ -101,6 +110,7 @@ def _filter_candidates_under_policy(
     lock_w = float(policy_dict.get("lhb_lock_boost_weight", 12.0))
     mults = policy_dict.get("multipliers") or {}
     cooled = set(policy_dict.get("cooled_strategies") or [])
+    cool_cap = min(COOLED_CONFIDENCE_CEILING, float(policy_dict.get("cooled_confidence_cap", COOLED_CONFIDENCE_CEILING)))
 
     selected: list[dict[str, Any]] = []
     for r in rows:
@@ -117,7 +127,10 @@ def _filter_candidates_under_policy(
             max_open = float(policy_dict.get("w2s_max_open_pct", 6.8)) * float(r["board_scale"])
             if not min_open <= r["open_pct"] <= max_open or r["auction_ratio"] < policy_dict.get("w2s_min_auction_ratio_pct", 6.0):
                 continue
-        if sid != "strat_06_seal_quality" and dist_v > max_dist:
+        # 仅在实时策略实际消费此阈值时重放；持仓高抛本就需要较大正偏离。
+        if sid == "strat_01_leader_arb" and dist_v > min(LEADER_MAX_DIST_VWAP_PCT, max_dist):
+            continue
+        if sid in ("strat_02_weak_to_strong", "strat_04_first_yin_rebound", "strat_05_tail_t1") and dist_v > max_dist:
             continue
         if sid == "strat_05_tail_t1" and (above_r < tail_above or ret5 > tail_ret5):
             continue
@@ -128,15 +141,15 @@ def _filter_candidates_under_policy(
         m_val = float(mults.get(sid, 1.0))
         adj_c = base_c * m_val
         if is_cooled:
-            adj_c = min(adj_c, 62.0)
+            adj_c = min(adj_c, cool_cap)
         p_dump = r.get("lhb_p_dump")
         p_lock = r.get("lhb_p_lock")
         if p_dump is not None and float(p_dump) >= 0.45:
             adj_c -= dump_w * (float(p_dump) - 0.30)
         elif p_lock is not None and float(p_lock) >= 0.48:
             adj_c += lock_w * (float(p_lock) - 0.35)
-        adj_c = round(max(10.0, min(99.0, adj_c)), 1)
-        if sid == "strat_07_holding_t0" or adj_c >= min_conf:
+        adj_c = round(max(10.0, min(cool_cap if is_cooled else 99.0, adj_c)), 1)
+        if sid == HOLDING_T0_STRATEGY or adj_c >= min_conf:
             selected.append({**r, "replayed_confidence": round(adj_c, 1)})
     return selected
 
@@ -192,45 +205,34 @@ class IntradayReplayEvaluator:
                 ).fetchall()
                 if not pending:
                     return 0
-                syms = sorted({str(r[2]) for r in pending})
-                min_td = min(str(r[0]) for r in pending)
-                ph = ", ".join(["?"] * len(syms))
-                bars = conn.execute(
-                    f"""
-                    SELECT symbol, CAST(trade_date AS VARCHAR), open, high, close,
-                           COALESCE(NULLIF(adj_factor, 0), 1.0) AS adj_f
-                    FROM daily_bars
-                    WHERE symbol IN ({ph}) AND trade_date >= CAST(? AS DATE) - INTERVAL 7 DAY AND trade_date <= ?
-                    ORDER BY symbol, trade_date ASC
-                    """,
-                    [*syms, min_td, end],
-                ).fetchall()
-
-                bars_by_sym: dict[str, list[tuple[str, float, float, float, float]]] = defaultdict(list)
-                for s, td, op, hi, cl, adj_f in bars:
-                    bars_by_sym[str(s)].append(
-                        (str(td), float(op or 0.0), float(hi or 0.0), float(cl or 0.0), float(adj_f or 1.0))
-                    )
+                # 按交易所日历定位目标日。停牌、缺线或缺复权因子时留空，不能挪用下一根 K 线。
+                targets = {}
+                for td in {row[0] for row in pending}:
+                    day = datetime.fromisoformat(td).date()
+                    if trading_calendar.is_trading_day(day):
+                        targets[td] = tuple(trading_calendar.add_trading_days(day, n).isoformat() for n in (1, 3))
+                sessions = [
+                    (sym, day)
+                    for td, _, sym, _, _ in pending if td in targets
+                    for day in (td, *targets[td]) if day <= end.isoformat()
+                ]
+                bars = self._lake.get_session_prices(sessions)
 
                 updates: list[tuple[Any, ...]] = []
                 for td, sid, sym, px, existing_t1 in pending:
-                    px_f = float(px)
-                    blist = bars_by_sym.get(str(sym)) or []
-                    future = [b for b in blist if b[0] > str(td)]
-                    if not future:
+                    base = bars.get((sym, td))
+                    if td not in targets or not base:
                         continue
-                    base_adj = next((b[4] for b in reversed(blist) if b[0] <= str(td) and b[4] > 0), 1.0)
-                    _, op1, hi1, cl1, adj1 = future[0]
-                    r1 = (adj1 / base_adj) if (base_adj > 0 and adj1 > 0) else 1.0
-                    t1_o = round((op1 * r1 / px_f - 1.0) * 100.0, 2) if op1 > 0 else None
-                    t1_h = round((hi1 * r1 / px_f - 1.0) * 100.0, 2) if hi1 > 0 else None
-                    t1_c = round((cl1 * r1 / px_f - 1.0) * 100.0, 2) if cl1 > 0 else None
-                    if len(future) >= 3 and future[2][3] > 0:
-                        r3 = (future[2][4] / base_adj) if (base_adj > 0 and future[2][4] > 0) else 1.0
-                        t3_c = round((future[2][3] * r3 / px_f - 1.0) * 100.0, 2)
-                    else:
-                        t3_c = None
-                    if t1_c is not None and (existing_t1 is None or t3_c is not None):
+                    next_day, third_day = targets[td]
+                    first = bars.get((sym, next_day))
+                    if not first:
+                        continue
+                    t1_o, t1_h, t1_c = (adjusted_return_pct(px, base[3], value, first[3]) for value in first[:3])
+                    if t1_c is None:
+                        continue
+                    third = bars.get((sym, third_day))
+                    t3_c = adjusted_return_pct(px, base[3], third[2], third[3]) if third else None
+                    if existing_t1 is None or t3_c is not None:
                         updates.append((t1_o, t1_h, t1_c, t3_c, td, sid, sym))
 
                 if updates:
@@ -261,13 +263,13 @@ class IntradayReplayEvaluator:
                            lhb_p_dump, lhb_p_lock, base_confidence, was_emitted,
                            t1_open_ret_pct, t1_high_ret_pct, t1_close_ret_pct, t3_close_ret_pct, open_pct, auction_ratio, board_scale
                     FROM intraday_candidate_features
-                    WHERE t1_close_ret_pct IS NOT NULL AND base_confidence IS NOT NULL
-                      AND trade_date >= ? AND trade_date < ?
+                    WHERE isfinite(t1_close_ret_pct) AND t1_close_ret_pct > -100 AND isfinite(base_confidence)
+                      AND trade_date >= ? AND trade_date < ? AND strategy_id != ?
                 """
                 end = trading_calendar.latest_completed_trading_day()
-                params: list[Any] = [trading_calendar.add_trading_days(end, -max(1, days)), end]
+                params: list[Any] = [trading_calendar.add_trading_days(end, -max(1, days)), end, HOLDING_T0_STRATEGY]
                 if regime != "ALL":
-                    sql += " AND (regime = ? OR regime = 'ALL')"
+                    sql += " AND regime = ?"
                     params.append(regime)
                 sql += " ORDER BY trade_date ASC"
                 rows = conn.execute(sql, params).fetchall()
@@ -303,8 +305,10 @@ class IntradayReplayEvaluator:
         cost = self._runtime_config.current.trading_cost
         return (cost.commission_rate * 2 + cost.stamp_tax_rate + cost.default_slippage_bps * 2 / 10000) * 100
 
-    async def compare_observations(self, domain, rows, current, candidate):
-        return await asyncio.to_thread(domain_replay.evaluate, domain, rows, current, candidate, self.friction_pct())
+    async def compare_observations(self, domain, rows, current, candidate, *, independent: bool = False):
+        return await asyncio.to_thread(
+            domain_replay.evaluate, domain, rows, current, candidate, self.friction_pct(), independent=independent
+        )
 
     async def simulate_policy_patch(
         self,
@@ -334,9 +338,9 @@ class IntradayReplayEvaluator:
         cand_dict = g1["candidate"]
 
         if domain in domain_replay.DOMAINS and self._policy.ledger is not None:
-            baseline = self._policy.get_policy_meta(domain, regime)["version_id"]
+            baseline = g1["base_version_id"]
             rows = await self._policy.ledger.load(domain, regime, days, since)
-            result = await self.compare_observations(domain, rows, champ_dict, cand_dict)
+            result = await self.compare_observations(domain, rows, champ_dict, cand_dict, independent=since is not None)
             return dict(as_of=datetime.now(CN_TZ).isoformat(), domain=domain, regime=regime,
                         gate1_passed=True, baseline_version=baseline, diff=g1["diff"], **result)
 
@@ -347,7 +351,20 @@ class IntradayReplayEvaluator:
             def metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 return _compute_signal_metrics(rows, cost=cost)
 
+            affected = changed_strategy_ids(g1["diff"], cooled=cand_dict.get("cooled_strategies"))
+            unsupported = unverified_matrix_fields(g1["diff"])
+            note = " 持仓做 T 或撤单提醒不适用开仓 T+1 验证，相关改动需人工核对。" if unsupported else ""
+            if affected == set() and unsupported:
+                return {
+                    "as_of": datetime.now(CN_TZ).isoformat(), "domain": domain, "regime": regime,
+                    "gate1_passed": True, "gate2_passed": True, "baseline_version": g1["base_version_id"],
+                    "evidence_mode": "manual_only", "evidence_passed": False, "requires_manual_approval": True,
+                    "sample_count": 0, "diff": g1["diff"], "unsupported_fields": unsupported,
+                    "verdict": note.strip(),
+                }
             dataset = await self.load_replay_dataset(regime=regime, days=days)
+            if affected is not None:
+                dataset = [r for r in dataset if r["strategy_id"] in affected]
             if len(dataset) < 12:
                 return {
                     "as_of": datetime.now(CN_TZ).strftime("%Y-%m-%d %H:%M:%S"),
@@ -356,6 +373,8 @@ class IntradayReplayEvaluator:
                     "gate1_passed": True,
                     "gate2_passed": True,
                     "evidence_mode": "cold_start_shadow_required",
+                    "unsupported_fields": unsupported,
+                    "baseline_version": g1["base_version_id"],
                     "sample_count": len(dataset),
                     "diff": g1["diff"],
                     "champion": metrics(_filter_candidates_under_policy(dataset, champ_dict)),
@@ -363,7 +382,7 @@ class IntradayReplayEvaluator:
                     "oos_folds": [],
                     "plateau_ratio_pct": None,
                     "requires_shadow": True,
-                    "verdict": f"当前反事实历史样本仅 {len(dataset)} 条（冷启动期），已通过 Gate 1 安全护栏，建议先进入 Shadow 影子赛马积累实盘证据。",
+                    "verdict": f"受影响策略仅有 {len(dataset)} 条候选样本，通过安全检查，建议先启动影子观察。{note}",
                 }
 
             champ_hits = _filter_candidates_under_policy(dataset, champ_dict)
@@ -451,8 +470,10 @@ class IntradayReplayEvaluator:
                 "gate1_passed": True,
                 "gate2_passed": gate2_ok,
                 "evidence_mode": "counterfactual_intraday_replay",
+                "baseline_version": g1["base_version_id"],
                 "portfolio": portfolio,
-                "requires_manual_approval": not portfolio["passed"],
+                "requires_manual_approval": bool(unsupported) or not portfolio["passed"],
+                "unsupported_fields": unsupported,
                 "sample_count": len(dataset),
                 "diff": g1["diff"],
                 "champion": champ_all,
@@ -461,7 +482,7 @@ class IntradayReplayEvaluator:
                 "oos_folds": folds_out,
                 "plateau_ratio_pct": plateau_ratio,
                 "requires_shadow": True,
-                "verdict": verdict + (
+                "verdict": verdict + note + (
                     " 次日开盘组合验证未通过。" if portfolio["status"] == "evaluated" and not portfolio["passed"]
                     else " 组合成交样本不足，仅限人工观察。" if not portfolio["passed"] else " 次日开盘组合验证通过。"
                 ),
@@ -497,9 +518,10 @@ class IntradayReplayEvaluator:
                         """, [since or trading_calendar.add_trading_days(end, -days), end]
                     ).fetchall()
                 dates = sorted({row[0] for row in rows})
-                held_out = set(dates[len(dates) // 2:])
-                rows = [row for row in rows if row[0] in held_out]
-                if len(rows) < 15 or len(dates) < 12:
+                if since is None:
+                    held_out = set(dates[len(dates) // 2:])
+                    rows = [row for row in rows if row[0] in held_out]
+                if len(rows) < 15 or len(dates) < domain_replay.MIN_PAIRED_DAYS:
                     return {"samples": len(rows), "champ_ic": None, "cand_ic": None}
 
                 def _score_corr(cfg: dict[str, Any], sample: list) -> float:
@@ -543,6 +565,7 @@ class IntradayReplayEvaluator:
                 "gate1_passed": True,
                 "gate2_passed": gate2_ok,
                 "evidence_mode": "lhb_trajectory_ic_replay",
+                "baseline_version": g1["base_version_id"],
                 "oos_sign_p": lhb_eval.get("p"), "evidence_passed": gate2_ok, "requires_manual_approval": True,
                 "sample_count": lhb_eval["samples"],
                 "diff": g1["diff"],
@@ -564,6 +587,7 @@ class IntradayReplayEvaluator:
             "gate1_passed": True,
             "gate2_passed": True,
             "evidence_mode": "guardrail_only_manual_shadow",
+            "baseline_version": g1["base_version_id"],
             "requires_manual_approval": True,
             "sample_count": 0,
             "diff": g1["diff"],

@@ -1,10 +1,4 @@
-"""AlphaPulse 标准 MCP Stdio 传输桥接器（供 Claude Desktop / Cursor / 其他本地项目以子进程接入）。
-
-支持两种运行模式：
-1. 轻量代理模式（默认）：通过本机 HTTP 将 stdin 的 JSON-RPC 2.0 帧转发至运行中的 AlphaPulse 后端
-   `/api/v1/mcp/rpc`，零冷启动耗时且共享同一份内存缓存与 DuckDB 连接；
-2. 独立进程模式（`--standalone`）：在当前进程内直接启动 `AppContainer`，无需预先启动 HTTP 服务。
-"""
+"""仅向主后端转发 MCP 请求，代理不初始化存储或调度。"""
 
 from __future__ import annotations
 
@@ -12,9 +6,14 @@ import asyncio
 import json
 import sys
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from loguru import logger
+
+from app import API_PREFIX
+
+_RPC_PATH = f"{API_PREFIX}/mcp/rpc"
 
 
 def _configure_stderr_logging() -> None:
@@ -28,35 +27,40 @@ def _write_jsonrpc_line(obj: dict[str, Any] | list[dict[str, Any]]) -> None:
     sys.stdout.flush()
 
 
+def validate_endpoint(url: str) -> None:
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or parsed.hostname not in {"127.0.0.1", "::1", "localhost"}
+        or parsed.username is not None
+        or parsed.path != _RPC_PATH
+        or parsed.query or parsed.fragment
+    ):
+        raise ValueError(f"stdio 仅允许转发到本机主服务的 {_RPC_PATH}")
+
+
 async def run_mcp_stdio(
     *,
     rpc_url: str | None = None,
     api_key: str = "",
-    standalone: bool = False,
 ) -> None:
     """运行基于 stdin/stdout 的行分隔 JSON-RPC 2.0 MCP 服务循环。"""
     _configure_stderr_logging()
 
-    container = None
-    http_client: httpx.AsyncClient | None = None
+    http_client = None
     try:
-        if standalone:
-            from app.container import AppContainer
+        from app.core.config import get_settings
 
-            container = AppContainer()
-            await container.startup()
-        else:
-            from app.core.config import get_settings
-
-            rpc_url = rpc_url or get_settings().mcp_rpc_url
-            headers = {"Content-Type": "application/json"}
-            if api_key.strip():
-                headers["Authorization"] = f"Bearer {api_key.strip()}"
-            http_client = httpx.AsyncClient(
-                headers=headers,
-                timeout=httpx.Timeout(60.0, connect=5.0),
-                trust_env=False,
-            )
+        rpc_url = rpc_url or get_settings().mcp_rpc_url
+        validate_endpoint(rpc_url)
+        headers = {"Content-Type": "application/json"}
+        if api_key.strip():
+            headers["Authorization"] = f"Bearer {api_key.strip()}"
+        http_client = httpx.AsyncClient(
+            headers=headers,
+            timeout=httpx.Timeout(60.0, connect=5.0),
+            trust_env=False,
+        )
 
         loop = asyncio.get_running_loop()
         while True:
@@ -79,33 +83,26 @@ async def run_mcp_stdio(
                 )
                 continue
 
-            if standalone and container is not None:
-                resp = await container.mcp_server.handle_jsonrpc_payload(msg)
-                if resp is not None:
-                    _write_jsonrpc_line(resp)
-            elif http_client is not None:
-                try:
-                    r = await http_client.post(rpc_url, json=msg)
-                    if r.status_code == 202 or not r.content:
-                        continue
-                    r.raise_for_status()
-                    _write_jsonrpc_line(r.json())
-                except Exception as exc:  # noqa: BLE001
-                    req_id = msg.get("id") if isinstance(msg, dict) else None
-                    if isinstance(msg, dict) and str(msg.get("method") or "").startswith("notifications/"):
-                        continue
-                    _write_jsonrpc_line(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {
-                                "code": -32000,
-                                "message": f"无法连接 AlphaPulse HTTP MCP 端点 ({rpc_url}): {exc}",
-                            },
-                        }
-                    )
+            try:
+                r = await http_client.post(rpc_url, json=msg)
+                if r.status_code == 202 or not r.content:
+                    continue
+                r.raise_for_status()
+                _write_jsonrpc_line(r.json())
+            except Exception as exc:  # noqa: BLE001
+                req_id = msg.get("id") if isinstance(msg, dict) else None
+                if isinstance(msg, dict) and str(msg.get("method") or "").startswith("notifications/"):
+                    continue
+                _write_jsonrpc_line(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {
+                            "code": -32000,
+                            "message": f"请启动新版 AlphaPulse 主服务并检查 MCP 端点 ({rpc_url}): {exc}",
+                        },
+                    }
+                )
     finally:
         if http_client is not None:
             await http_client.aclose()
-        if container is not None:
-            await container.shutdown()

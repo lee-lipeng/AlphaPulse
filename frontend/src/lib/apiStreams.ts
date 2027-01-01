@@ -1,12 +1,9 @@
 import { consumeSSEStream } from "./sse";
 import type {
   AgentReportEvent,
-  CopilotActionCardData,
-  CopilotDynamicGroupSavedCardData,
-  CopilotSavedStrategyCardData,
+  CopilotActionRef,
   DebateDossierMeta,
 } from "../types/market";
-import type { CopilotProposalCardData } from "../types/evolution";
 import type { MacroICAgentReport } from "../types/globalMacro";
 
 
@@ -168,10 +165,8 @@ export async function streamCopilotChat(
       summary?: string;
       error?: string;
     }) => void;
-    onProposalCard?: (card: CopilotProposalCardData) => void;
-    onActionCard?: (card: CopilotActionCardData) => void;
-    onStrategySaved?: (strategy: CopilotSavedStrategyCardData) => void;
-    onDynamicGroupSaved?: (group: CopilotDynamicGroupSavedCardData) => void;
+    onView?: (view: string, expires: number) => void;
+    onActionCard?: (card: CopilotActionRef) => void;
     onDelta: (chunk: string) => void;
     onDone?: (info?: {
       run_id?: string;
@@ -231,14 +226,10 @@ export async function streamCopilotChat(
           summary: evt.summary ? String(evt.summary) : undefined,
           error: evt.error ? String(evt.error) : undefined,
         });
-      } else if (t === "proposal_card" && evt.proposal && handlers.onProposalCard) {
-        handlers.onProposalCard(evt.proposal as unknown as CopilotProposalCardData);
-      } else if (t === "action_card" && evt.card && handlers.onActionCard) {
-        handlers.onActionCard(evt.card as unknown as CopilotActionCardData);
-      } else if (t === "strategy_saved" && evt.strategy && handlers.onStrategySaved) {
-        handlers.onStrategySaved(evt.strategy as unknown as CopilotSavedStrategyCardData);
-      } else if (t === "dynamic_group_saved" && evt.group && handlers.onDynamicGroupSaved) {
-        handlers.onDynamicGroupSaved(evt.group as unknown as CopilotDynamicGroupSavedCardData);
+      } else if (t === "view.suggested" && typeof evt.view === "string" && typeof evt.expires === "number") {
+        handlers.onView?.(evt.view,evt.expires);
+      } else if (t === "action.pending" && typeof evt.card_id === "string" && handlers.onActionCard) {
+        handlers.onActionCard({ card_id: evt.card_id, expires: Number(evt.expires) });
       } else if (t === "delta" && evt.content) {
         handlers.onDelta(String(evt.content));
       } else if (t === "error") {

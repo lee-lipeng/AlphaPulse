@@ -1,5 +1,5 @@
 /**
- * TradingView Lightweight Charts 三窗格专业 K 线 / 分时 VWAP 工作台（v3.0 · IND-01 ~ 05）：
+ * TradingView Lightweight Charts 三窗格专业 K 线 / 分时 VWAP 工作台（IND-01 ~ 05）：
  * 1. 窗格 1（主图 ~56%）：K 线或分时 VWAP + 昨收基准虚线 + MA(5/10/20/30/60/120/250)/BOLL/EXPMA/BBI/SAR +
  *    A股涨停/炸板/跌停 K 线染色开关 + 未回补跳空缺口带 + 神奇九转(TD 1~9) + 5 种持久化画线工具；
  * 2. 窗格 2（独立量能窗格 ~18%）：VOL/AMT 成交量柱 + MAVOL5 / MAVOL10 双均量线 + 倍量柱/百日地量柱标记；

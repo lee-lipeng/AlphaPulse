@@ -8,12 +8,13 @@
 5. agent     —— AI 分析师智能体插件
 6. tool      —— 统一 AI / MCP / OpenAPI 数据工具插件
 
-外部用户只需在仓库根目录 `plugins/<category>/` 下放置 Python 模块，
-并在模块内实现 `register(manager)` 函数即可被系统自动发现与加载，无需改动内核代码。
+仅审核通过的模块可在 `plugins/<category>/` 下放置 Python 模块，
+并在模块内实现 `register(manager)` 函数并登记指纹后可自动发现与加载，无需改动内核代码。
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import sys
 from collections.abc import Sequence
@@ -49,6 +50,7 @@ class PluginDescriptor:
     description: str = ""
     author: str = "AlphaPulse"
     instance: Any = field(default=None, repr=False)
+    bundled: bool = field(default=False, init=False)
 
     def to_public_dict(self) -> dict[str, Any]:
         """导出供前端展示的序列化结构（剔除运行时对象引用）。"""
@@ -67,7 +69,9 @@ class PluginDescriptor:
 class PluginManager:
     """微内核插件生命周期与注册中心。"""
 
-    def __init__(self) -> None:
+    def __init__(self, trusted_hashes: tuple[str, ...] = ()) -> None:
+        self.trusted_hashes = frozenset(trusted_hashes)
+        self._registering_bundle = False
         self._registry: dict[PluginCategory, dict[str, PluginDescriptor]] = {
             cat: {} for cat in PluginCategory
         }
@@ -84,6 +88,7 @@ class PluginManager:
             raise ValueError(
                 f"外部插件禁止覆盖内置核心插件 [{descriptor.category.value}:{descriptor.plugin_id}]"
             )
+        descriptor.bundled = self._registering_bundle
         self._registry[descriptor.category][descriptor.plugin_id] = descriptor
         logger.info(
             f"插件已注册 [{descriptor.category.value}] {descriptor.plugin_id} "
@@ -145,7 +150,7 @@ class PluginManager:
             return 0
 
         for cat in PluginCategory:
-            merged_files: dict[str, Path] = {}
+            merged_files: dict[str, tuple[Path, bytes, bool]] = {}
             for root in ordered_roots:
                 cat_dir = root / cat.value
                 if not cat_dir.exists():
@@ -153,10 +158,21 @@ class PluginManager:
                 for py_file in sorted(cat_dir.glob("*.py")):
                     if py_file.name.startswith("_"):
                         continue
-                    merged_files[py_file.name] = py_file
+                    # 未获授权的 Python 模块在导入阶段就可能产生副作用。
+                    if py_file.is_symlink() or not py_file.resolve().is_relative_to(root.resolve()):
+                        continue
+                    payload = py_file.read_bytes()
+                    digest = hashlib.sha256(payload.replace(b"\r\n", b"\n")).hexdigest()
+                    from app.core.bundled_plugins import BUNDLED
+                    bundled = BUNDLED.get(f"{cat.value}/{py_file.name}") == digest
+                    if digest not in self.trusted_hashes and not bundled:
+                        self._load_errors.append({"category": cat.value, "file": py_file.name,
+                                                  "error": "未受信任的插件，未执行"})
+                        continue
+                    merged_files[py_file.name] = py_file, payload, bundled
 
             for filename in sorted(merged_files):
-                py_file = merged_files[filename]
+                py_file, payload, bundled = merged_files[filename]
                 try:
                     module_name = f"alphapulse_ext_{cat.value}_{py_file.stem}"
                     sys.modules.pop(module_name, None)
@@ -165,12 +181,17 @@ class PluginManager:
                         continue
                     module = importlib.util.module_from_spec(spec)
                     sys.modules[module_name] = module
-                    spec.loader.exec_module(module)
+                    exec(compile(payload, str(py_file), "exec"), module.__dict__)
                     register_fn = getattr(module, "register", None) or getattr(
                         module, "register_plugin", None
                     )
                     if callable(register_fn):
-                        register_fn(self)
+                        # 只有经随包清单核验的内容可获得额外的只读上下文，不能凭作者或文件名判断。
+                        self._registering_bundle = bundled
+                        try:
+                            register_fn(self)
+                        finally:
+                            self._registering_bundle = False
                         loaded += 1
                     else:
                         msg = "未定义 register(manager) 入口函数"
@@ -193,6 +214,8 @@ class PluginManager:
         fallback_roots: Sequence[Path] = (),
     ) -> dict[str, Any]:
         """热重载外部插件目录：保留用户启停状态，返回旧外部实例供调用方安全关闭资源。"""
+        previous = self._registry
+        self._registry = {cat: entries.copy() for cat, entries in previous.items()}
         saved_enabled: dict[tuple[PluginCategory, str], bool] = {}
         old_instances: list[Any] = []
         removed = 0
@@ -207,6 +230,10 @@ class PluginManager:
                 removed += 1
 
         loaded = self.discover_external_plugins(plugins_root, fallback_roots=fallback_roots)
+        if self._load_errors:
+            self._registry = previous
+            return {"loaded": 0, "removed": 0, "total": len(self.list_all()),
+                    "load_errors": self.get_load_errors(), "_old_instances": []}
         for (cat, pid), was_enabled in saved_enabled.items():
             desc = self.get(cat, pid)
             if desc is not None and not desc.builtin:

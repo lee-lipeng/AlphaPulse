@@ -859,7 +859,8 @@ async def test_fuyao_batch_index_sync_and_stock_intel_tool(tmp_path: Path) -> No
                         "report_period": "2026Q3",
                         "summary": {
                             "notice_type": "FINANCIAL_REPORT",
-                            "items": [{"title": "营收稳增", "content": "核心产品稳健放量。"}],
+                            "items": [{"title": "营收稳增", "content": "核心产品稳健放量。" * 20,
+                                       "api_key": "hidden"}],
                         },
                     },
                 },
@@ -876,7 +877,7 @@ async def test_fuyao_batch_index_sync_and_stock_intel_tool(tmp_path: Path) -> No
                                 "id": "1_999",
                                 "title": "白酒龙头获机构调研关注",
                                 "source": "同花顺iNews",
-                                "summary": "多家机构调研渠道动销情况。",
+                                "summary": "多家机构调研渠道动销情况。" * 15,
                                 "jump_url": "https://news.10jqka.com.cn/test.shtml",
                             }
                         ]
@@ -936,12 +937,16 @@ async def test_fuyao_batch_index_sync_and_stock_intel_tool(tmp_path: Path) -> No
         # 2. 验证 AI 工具 `get_fuyao_stock_intel` 并发拉取公告解读与分时新闻
         registry = AlphaPulseToolRegistry(_MiniContainer())  # type: ignore[arg-type]
         register_builtin_tools(registry)
-        res = await registry.execute("get_fuyao_stock_intel", {"symbol": "600519.SH"})
+        res = await registry.execute("analysis_intel", {"symbol": "600519.SH"})
         assert res.ok is True
         assert res.data["configured"] is True
         assert res.data["notices"][0]["seq"] == "60233885"
         assert res.data["latest_notice_interpretation"]["report_period"] == "2026Q3"
-        assert len(res.data["timeline_news"]) == 1
+        assert res.data["symbol"] == "600519.SH"
+        assert res.data["latest_notice_interpretation"]["summary"]["items"][0]["content"] == "核心产品稳健放量。" * 20
+        assert res.data["timeline_news"][0]["summary"] == "多家机构调研渠道动销情况。" * 15
+        assert res.data["dragon_tiger_institution"]["trade_date"] == "2026-12-24"
+        assert "hidden" not in str(res.data) and "http" not in str(res.data)
     finally:
         await prov.close()
         await db.close()

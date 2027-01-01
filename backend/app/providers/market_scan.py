@@ -2,15 +2,38 @@
 
 import math
 from collections import defaultdict
-from datetime import date
+from datetime import date, time
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.symbol import Exchange, normalize_symbol
-from app.providers.base import BaseDataProvider, QuoteSnapshot
+from app.providers.base import BaseDataProvider, QuoteSnapshot, SecurityInfo
 
 MIN_MARKET_COVERAGE = 0.90
 # 仅大规模目录适用北交所新旧代码并存规则，避免丢弃用户指定的小批量旧代码。
 MIN_BJ_CURRENT_CODES = 200
+
+
+# 只用于拦截截断响应和缺失整板，不据此推算具体在市数量。
+LISTING_MARKETS = {"SH": 1_500, "SZ": 2_000, "BJ": MIN_BJ_CURRENT_CODES}
+
+
+def valid_listing_group(market: str, rows: list[SecurityInfo]) -> bool:
+    if len(rows) < LISTING_MARKETS[market] or len({r.symbol for r in rows}) != len(rows):
+        return False
+    return all(
+        r.exchange == market and r.symbol == f"{r.code}.{market}"
+        and r.name.strip() and not r.is_index and normalize_symbol(r.symbol).is_a_share
+        for r in rows
+    )
+
+
+def is_session_quote(q: QuoteSnapshot, day: date) -> bool:
+    """历史证券也可能收到当日 09:00 或 09:10 的初始化快照，不能据此判定在市。"""
+    stamp = q.exchange_timestamp
+    if not stamp or not stamp.tzinfo or not math.isfinite(q.price) or q.price <= 0:
+        return False
+    ts = stamp.astimezone(CN_TZ)
+    return ts.date() == day and ts.time() >= time(9, 25)
 
 
 class MarketScan:
@@ -49,7 +72,8 @@ class MarketScan:
         if not (math.isfinite(quote.price) and math.isfinite(quote.prev_close)):
             return False
         if self.required_session:
-            return quote.is_final_for(self.required_session)
+            # 先核实原始时刻，路由完成量额核对后再校验最终覆盖率。
+            return quote.is_final_for(self.required_session) or quote.needs_turnover_check(self.required_session)
         if not provider.has_exchange_time:
             return True
         ts = quote.exchange_timestamp

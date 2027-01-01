@@ -8,6 +8,7 @@ from loguru import logger
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.http import GLOBAL_V8_LOCK
+from app.operations.scope import observing
 from app.storage.lake import run_lake_async
 
 from .macro_timing_common import (
@@ -16,17 +17,20 @@ from .macro_timing_common import (
 
 
 class MacroTimingEngineValuationMixin:
-    async def _compute_erp_valuation(self) -> dict[str, Any]:
+    async def _compute_erp_valuation(self, *, sync_target: date | None = None) -> dict[str, Any]:
         """结合中债 10 年期国债收益率与沪深300真实滚动 PE_TTM 核算 5 年 ERP 分位（OPT-07 & FIX-07）。"""
-        cached = await self._cache.get("macro:erp_valuation_v2")
-        if cached is not None:
-            return cached
-
-        # 单飞并发锁：避免多请求并发穿透慢速外网与 V8 引擎
-        async with self._erp_lock:
+        # 首页只读查询可以缓存展示结果，但它不能证明历史序列已持久化。
+        if sync_target is None:
             cached = await self._cache.get("macro:erp_valuation_v2")
             if cached is not None:
                 return cached
+
+        # 单飞并发锁：避免多请求并发穿透慢速外网与 V8 引擎
+        async with self._erp_lock:
+            if sync_target is None:
+                cached = await self._cache.get("macro:erp_valuation_v2")
+                if cached is not None:
+                    return cached
 
             lake_hist = await run_lake_async(
                 self._lake, lambda: self._lake.get_macro_pe_history(limit=1300)
@@ -34,9 +38,17 @@ class MacroTimingEngineValuationMixin:
             latest_lake_dt = str(lake_hist[-1]["trade_date"])[:10] if lake_hist else ""
             valid_erp_cnt = sum(1 for r in lake_hist if r.get("erp_pct") is not None)
             fresh_cutoff = (date.today() - timedelta(days=5)).isoformat()
-            need_remote = not (latest_lake_dt >= fresh_cutoff and valid_erp_cnt >= 30)
-
-            sync_res = await _fetch_erp_series(need_remote, valid_erp_cnt)
+            if sync_target is not None:
+                # 优先复用首页刚取得的完整原始序列。缺目标日时即使旧数据在 5 日内也必须追平。
+                sync_res = await self._cache.get("macro:erp_pending_series") or {}
+                target = sync_target.isoformat()
+                if target not in sync_res.get("pe_by_dt", {}) or target not in sync_res.get("bond_by_dt", {}):
+                    sync_res = await _fetch_erp_series(True, valid_erp_cnt)
+            else:
+                need_remote = not (latest_lake_dt >= fresh_cutoff and valid_erp_cnt >= 30)
+                sync_res = await _fetch_erp_series(need_remote, valid_erp_cnt)
+                if observing.get() and sync_res.get("pe_by_dt") and sync_res.get("bond_by_dt"):
+                    await self._cache.set("macro:erp_pending_series", sync_res, ttl_seconds=1800.0)
 
             bond_by_dt: dict[str, tuple[float, float]] = sync_res.get("bond_by_dt") or {}
             pe_by_dt: dict[str, float] = sync_res.get("pe_by_dt") or {}
@@ -66,7 +78,7 @@ class MacroTimingEngineValuationMixin:
                         y_val: float | None = last_y
                     else:
                         # 增量同步时保留库内既有已核验历史国债/ERP 行，不被 NULL 覆盖
-                        if valid_erp_cnt >= 250 and d_s in existing_valid_dts:
+                        if d_s in existing_valid_dts:
                             continue
                         y_val = None
                     erp_val = (
@@ -86,13 +98,18 @@ class MacroTimingEngineValuationMixin:
                             "erp_pct": erp_val,
                         }
                     )
-                if upsert_rows:
+                if upsert_rows and not observing.get():
                     try:
                         await run_lake_async(
                             self._lake, self._lake.upsert_macro_market_daily, upsert_rows
                         )
                     except Exception as exc:  # noqa: BLE001
+                        if sync_target is not None:
+                            raise
                         logger.debug(f"缓存沪深300真实 PE 至 DuckDB 跳过: {exc}")
+                    if sync_target is not None:
+                        await self._cache.delete("macro:erp_pending_series")
+                        await self._cache.delete("macro:overview_v2")
                 lake_hist = await run_lake_async(
                     self._lake, lambda: self._lake.get_macro_pe_history(limit=1300)
                 )

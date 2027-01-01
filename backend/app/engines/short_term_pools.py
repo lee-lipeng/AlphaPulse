@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
+from app.core.calendar import CN_TZ
 from app.core.symbol import (
     MarketBoard,
     calc_limit_prices,
@@ -28,18 +29,25 @@ class LimitState(NamedTuple):
 
 
 def limit_state(q: QuoteSnapshot) -> LimitState:
-    """首页和情绪页共享触板口径。盘口有量时，涨停必须有买单且没有可成交卖单。"""
-    upper, lower = calc_limit_prices(q.prev_close, q.symbol, q.name)
+    """首页和情绪页共享触板口径。有盘口量时须单边封单，另一侧没有可成交报价。"""
+    stamp = q.exchange_timestamp
+    day = stamp.astimezone(CN_TZ).date() if stamp and stamp.tzinfo else None
+    upper, lower = calc_limit_prices(q.prev_close, q.symbol, q.name, trade_date=day)
     at_upper = upper > 0 and q.price >= upper - PRICE_TOLERANCE and q.pct_chg > 0
-    if at_upper and (
+    at_lower = lower > 0 and q.price <= lower + PRICE_TOLERANCE and q.pct_chg < 0
+    if (at_upper or at_lower) and (
         any(lv.volume_lots > 0 for lv in q.bids) or any(lv.volume_lots > 0 for lv in q.asks)
     ):
         bid = q.bids[0] if q.bids else None
         ask = q.asks[0] if q.asks else None
-        at_upper = bool(bid and bid.volume_lots > 0) and not (
-            ask and ask.volume_lots > 0 and ask.price <= upper
-        )
-    at_lower = lower > 0 and q.price <= lower + PRICE_TOLERANCE and q.pct_chg < 0
+        if at_upper:
+            at_upper = bool(bid and bid.volume_lots > 0) and not (
+                ask and ask.volume_lots > 0 and ask.price <= upper
+            )
+        if at_lower:
+            at_lower = bool(ask and ask.volume_lots > 0) and not (
+                bid and bid.volume_lots > 0 and bid.price >= lower
+            )
     broken = not at_upper and upper > 0 and q.high >= upper - PRICE_TOLERANCE
     return LimitState(at_upper, at_lower, broken)
 
@@ -53,20 +61,22 @@ def supplement_pools(
     limit_down_pool: Pool,
     *,
     bse_only: bool,
+    supplement_st: bool = False,
 ) -> None:
-    """保留官方记录的首封时间和开板次数。全量回退与北交所补充共用一次扫描。"""
+    """保留专题池的首封时间和开板次数，缺少北交所或 ST 时按行情补全。"""
     up_seen, broken_seen, down_seen = (
         {row["symbol"] for row in pool} for pool in (limit_up_pool, broken_pool, limit_down_pool)
     )
     for q in stock_quotes:
         if q.volume <= 0 or q.prev_close <= 0:
             continue
-        if bse_only and normalize_symbol(q.symbol).board != MarketBoard.BSE:
+        bse = normalize_symbol(q.symbol).board == MarketBoard.BSE
+        if bse_only and not bse and not (supplement_st and "ST" in q.name.upper()):
             continue
         up, down, broken = limit_state(q)
         if not (up or down or broken):
             continue
-        theme = ind_map.get(q.symbol) or ("北交所" if bse_only else "A股标的")
+        theme = ind_map.get(q.symbol) or ("北交所" if bse else "A股标的")
         item = {
             "symbol": q.symbol,
             "name": q.name,

@@ -33,7 +33,7 @@ export function renderDataLake(state: NonNullable<ReturnType<typeof useSettingsP
           size="sm"
           loading={busyAction === "lake-eod"}
           onClick={() => void handleLakeAction("eod")}
-          title="将今日全市场 5,300+ 只股票收盘价、涨跌幅与主力资金同步至本地数据库"
+          title="盘后结算完成后将已核验的日线和估值快照同步至本地数据库"
         >
           同步今日收盘快照
         </Button>
@@ -139,7 +139,7 @@ export function renderDataLake(state: NonNullable<ReturnType<typeof useSettingsP
         本地隐私数据加密备份与还原（PBKDF2 + AES-256-GCM）
       </span>
     }
-    meta="涵盖自选股、模拟持仓、买卖流水、交易错题本、复盘手记、自定义策略与预警规则（绝不导出任何 API Key 密钥）"
+    meta="涵盖自选及动态分组、模拟账本与本金、日志和复盘、策略与回测摘要、预警、作战计划、黑名单、席位标签及联盯分组。排除接口密钥、通知凭据和审批会话。"
   >
     <div className="grid grid-cols-1 gap-4 p-3.5 text-xs md:grid-cols-2">
       <div className="space-y-2.5 rounded-sm border border-line bg-canvas p-3">

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -20,12 +21,12 @@ from sqlalchemy import select
 from app.core.calendar import CN_TZ, MarketSession, trading_calendar
 from app.core.symbol import MarketBoard, calc_limit_prices, normalize_symbol, normalize_theme_name
 from app.engines.market_sync import MarketSyncService
-from app.providers.base import QuoteSnapshot
+from app.operations.scope import observing
+from app.providers.base import QuoteSnapshot, SecurityInfo
 from app.providers.router import DataRouter
 from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
-from app.storage.listings import eligible_clause
 from app.storage.models import Security
 
 from .universe_breadth import MarketUniverseEngineBreadthMixin
@@ -38,6 +39,9 @@ from .universe_common import StockMicroMetrics as StockMicroMetrics
 from .universe_common import _elapsed_trading_minutes as _elapsed_trading_minutes
 from .universe_common import compute_adaptive_vwap as compute_adaptive_vwap
 from .universe_common import is_noise_concept as is_noise_concept
+
+# 与全市场日线覆盖判定一致，冷启动种子和残缺目录不能作为统计母体。
+_MIN_EQUITY_DIRECTORY = 3_500
 
 
 class MarketUniverseEngine(
@@ -66,29 +70,52 @@ class MarketUniverseEngine(
         self._latest_micro_map: dict[str, StockMicroMetrics] = {}
         self._latest_quotes: list[QuoteSnapshot] = []
 
-    async def get_equity_directory(self, exclude_bse: bool = False) -> list[Security]:
-        """获取全市场 A 股股票目录；若库内仅为冷启动种子（<500只），自动异步补齐 5300+ 目录。"""
-        async def load_equities() -> list[Security]:
-            stmt = select(Security).where(Security.is_index.is_(False), Security.board != MarketBoard.ETF.value,
-                                          eligible_clause(Security.symbol, trading_calendar.today_cn()))
-            async with self._db.read_session() as sess:
-                return list((await sess.scalars(stmt)).all())
+    async def _local_equities(self) -> list[Security]:
+        async with self._db.read_session() as sess:
+            query = select(Security).where(
+                Security.current_filter(), Security.is_index.is_(False), Security.board != MarketBoard.ETF.value,
+            )
+            return list((await sess.execute(query)).scalars())
 
-        equities = await load_equities()
-        if len(equities) < 500 and time.monotonic() >= self._dir_retry_after:
+    async def _read_equity_directory(self) -> list[SecurityInfo]:
+        """全新安装的只读会话可在内存中取得证券目录，不借查询触发写库。"""
+        items, _ = await self._router.fetch_security_list()
+        unique = {
+            item.symbol: item for item in items
+            if not item.is_index and item.board != MarketBoard.ETF.value
+        }
+        return list(unique.values())
+
+    async def get_equity_directory(self, exclude_bse: bool = False) -> Sequence[Security | SecurityInfo]:
+        """取全市场股票目录。样本不足时返回不可用，避免把自选种子当成全市场。"""
+        # 首页多个视图同时缺少目录时共用一次只读扫描。同步后的复查仍直接读库。
+        equities: Sequence[Security | SecurityInfo] = await self._cache.singleflight(
+            "universe:local_equities", self._local_equities,
+        )
+        if len(equities) < _MIN_EQUITY_DIRECTORY:
             async with self._dir_lock:
-                equities = await load_equities()
-                if len(equities) < 500 and time.monotonic() >= self._dir_retry_after:
-                    try:
-                        await self._market_sync.sync_security_directory()
-                        self._dir_retry_after = 0.0
-                        equities = await load_equities()
-                    except Exception as exc:  # noqa: BLE001
-                        self._dir_retry_after = time.monotonic() + 60.0
-                        logger.warning(f"自动补齐全市场证券目录暂未成功，保留已有种子目录: {exc}")
+                if time.monotonic() < self._dir_retry_after:
+                    return []
+                try:
+                    if observing.get():
+                        equities = await self._cache.get_or_swr(
+                            "universe:directory:preview", self._read_equity_directory,
+                            ttl_seconds=300, stale_ttl_seconds=300,
+                            validator=lambda rows: len(rows) >= _MIN_EQUITY_DIRECTORY,
+                        )
+                    else:
+                        equities = await self._local_equities()
+                        if len(equities) < _MIN_EQUITY_DIRECTORY:
+                            await self._market_sync.sync_security_directory()
+                            equities = await self._local_equities()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"全市场证券目录暂不可用: {exc}")
+                if len(equities) < _MIN_EQUITY_DIRECTORY:
+                    self._dir_retry_after = time.monotonic() + 60.0
+                    return []
 
         if exclude_bse:
-            equities = [e for e in equities if e.board != MarketBoard.BSE.value]
+            return [e for e in equities if e.board != MarketBoard.BSE.value]
         return equities
 
     async def get_name_and_industry_maps(self) -> tuple[dict[str, str], dict[str, str]]:
@@ -96,10 +123,17 @@ class MarketUniverseEngine(
         cached = await self._cache.get("universe:meta_maps")
         if cached is not None:
             return cached
+        # 目录不足时观察请求只补内存，维护请求可落库，不能共用带副作用的加载任务。
+        return await self._cache.singleflight(
+            f"universe:meta_maps:{observing.get()}", self._build_meta_maps,
+        )
+
+    async def _build_meta_maps(self) -> tuple[dict[str, str], dict[str, str]]:
         equities = await self.get_equity_directory(exclude_bse=False)
         name_map = {e.symbol: e.name for e in equities if e.name}
         ind_map = {e.symbol: normalize_theme_name(e.industry) for e in equities if e.industry}
-        await self._cache.set("universe:meta_maps", (name_map, ind_map), ttl_seconds=600.0)
+        if equities:
+            await self._cache.set("universe:meta_maps", (name_map, ind_map), ttl_seconds=600.0)
         return name_map, ind_map
 
     async def get_market_snapshot(
@@ -127,7 +161,7 @@ class MarketUniverseEngine(
             async with self._snap_lock:
                 symbols = await self._cache.get_or_swr(
                     f"universe:scan_symbols:{eff_day}", _symbols, ttl_seconds=300,
-                    stale_ttl_seconds=300, validator=lambda codes: len(codes) >= 500,
+                    stale_ttl_seconds=300, validator=lambda codes: len(codes) >= _MIN_EQUITY_DIRECTORY,
                     force_refresh=force_refresh or require_settled,
                 )
                 if not symbols:
@@ -451,8 +485,8 @@ class MarketUniverseEngine(
     def get_seal_history(self, symbol: str, trade_date: str | None = None) -> list[dict[str, Any]]:
         """返回指定标的当日内存记录的买一封单金额分时轨迹（用于个股分时微结构副图）。"""
         hist_map = getattr(self, "_seal_history", None) or {}
-        if trade_date and trade_date in hist_map:
-            return list(hist_map[trade_date].get(symbol) or [])
+        if trade_date:
+            return list(hist_map.get(trade_date, {}).get(symbol) or [])
         if hist_map:
             latest_td = max(hist_map.keys())
             return list(hist_map[latest_td].get(symbol) or [])

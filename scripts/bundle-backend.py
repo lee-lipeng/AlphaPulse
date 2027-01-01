@@ -2,7 +2,7 @@
 """AlphaPulse 全量一体桌面端后端打包脚本。
 
 将独立的 python-build-standalone (CPython 3.12) 运行时、纯生产依赖（按 backend/uv.lock 锁定）
-以及非 editable 形态的 alphapulse-backend（内置 14 个官方插件）组装为完全可重定位、
+以及非 editable 形态的 alphapulse-backend（内置官方插件）组装为完全可重定位、
 零目录联接（Junction/Symlink）、零系统 Python 依赖的单归档资源：
   - desktop/src-tauri/resources/backend-runtime.tar.gz
   - desktop/src-tauri/resources/backend-runtime.manifest.json
@@ -201,6 +201,41 @@ def _is_cached_bundle_valid(fingerprint: str) -> bool:
     return _sha256_file(archive_path) == expected_sha
 
 
+def _guard_windows_socket_shutdown(lib_dir: Path) -> None:
+    """仅在随包的 Windows 标准库副本中补回 CPython gh-160429 的关闭保护。
+
+    对端在关闭过程中重置连接会中断后续 close 和服务器解绑，使服务没有在途任务仍等待超时。
+    上游已保护的版本不匹配旧代码，保持原样。保留其余异常和实际请求失败。
+    https://github.com/python/cpython/pull/160909
+    """
+    module = lib_dir / "asyncio" / "proactor_events.py"
+    raw = module.read_bytes()
+    newline = b"\r\n" if b"\r\n" in raw else b"\n"
+    shutdown = b"                self._sock.shutdown(socket.SHUT_RDWR)"
+    before = newline.join((
+        b"            if hasattr(self._sock, 'shutdown') and self._sock.fileno() != -1:",
+        shutdown,
+        b"            self._sock.close()",
+    ))
+    if before not in raw:
+        return
+    if raw.count(before) != 1:
+        raise RuntimeError("随包 Python 关闭逻辑出现多个匹配点，请检查运行时版本")
+    guarded = newline.join((
+        b"                try:",
+        b"    " + shutdown,
+        b"                except ConnectionResetError:",
+        b"                    pass",
+    ))
+    updated = raw.replace(before, before.replace(shutdown, guarded))
+    compile(updated, str(module), "exec")
+    # 替换暂存文件，避免原地写入可能存在的硬链接。
+    with tempfile.NamedTemporaryFile(dir=module.parent, delete=False) as temp:
+        temp.write(updated)
+    Path(temp.name).replace(module)
+    print("[bundle-backend] 已为 Windows 运行时应用 CPython gh-160429 关闭保护", flush=True)
+
+
 def _copy_pruned_python(python_home: Path, dst_runtime: Path) -> Path:
     """将独立 Python 运行时拷贝至 staging 目录并剔除无用 GUI/开发头文件。"""
     dst_runtime.mkdir(parents=True, exist_ok=True)
@@ -231,6 +266,7 @@ def _copy_pruned_python(python_home: Path, dst_runtime: Path) -> Path:
                         shutil.rmtree(p, ignore_errors=True)
                     else:
                         p.unlink(missing_ok=True)
+        _guard_windows_socket_shutdown(lib_dir)
         python_exe = dst_runtime / "python.exe"
     else:
         py_lib_candidates = sorted((dst_runtime / "lib").glob("python3.*"))
@@ -271,7 +307,6 @@ def _install_backend_into_runtime(uv_bin: str, python_exe: Path, work_dir: Path)
             "export",
             "--frozen",
             "--no-dev",
-            "--no-hashes",
             "--no-emit-project",
             "--output-file",
             str(req_file),
@@ -290,19 +325,19 @@ def _install_backend_into_runtime(uv_bin: str, python_exe: Path, work_dir: Path)
             "--python",
             str(python_exe),
             "--no-compile",
+            "--require-hashes",
             "-r",
             str(req_file),
         ],
         cwd=BACKEND_DIR,
     )
 
-    print("[bundle-backend] 构建并安装 alphapulse-backend 正式 wheel（含 14 个官方插件）...", flush=True)
+    print("[bundle-backend] 构建并安装 alphapulse-backend 正式 wheel（含经清单核验的官方插件）...", flush=True)
     _run(
         [uv_bin, "build", "--wheel", "--out-dir", str(wheel_dir)],
         cwd=BACKEND_DIR,
     )
-    wheels = sorted(wheel_dir.glob("alphapulse_backend-*.whl"))
-    if not wheels:
+    if not any(wheel_dir.glob("alphapulse_backend-*.whl")):
         raise RuntimeError(f"未找到构建生成的 alphapulse_backend wheel（目录：{wheel_dir}）")
 
     _run(
@@ -316,10 +351,29 @@ def _install_backend_into_runtime(uv_bin: str, python_exe: Path, work_dir: Path)
             str(python_exe),
             "--no-deps",
             "--no-compile",
-            str(wheels[-1]),
+            # 仅从本次构建目录解析版本，避免把本地 wheel 路径写入 direct_url.json。
+            "--no-index",
+            "--find-links",
+            str(wheel_dir),
+            f"alphapulse-backend=={_read_backend_version()}",
         ],
         cwd=BACKEND_DIR,
     )
+
+
+def _normalize_tokenizer_tables(site_packages: Path) -> None:
+    """仅在暂存运行时将 LiteLLM 附带的 BPE 词表还原为原始 LF，避免首次请求联网重取。"""
+    cache = site_packages / "litellm" / "litellm_core_utils" / "tokenizers"
+    for table in cache.iterdir():
+        if not table.is_file() or len(table.name) != 40 or not all(c in "0123456789abcdef" for c in table.name):
+            continue
+        raw = table.read_bytes()
+        if b"\r\n" not in raw:
+            continue
+        # uv 可能将运行时文件与安装缓存硬链接。替换目录项，不在原文件上重写。
+        with tempfile.NamedTemporaryFile(dir=cache, delete=False) as temp:
+            temp.write(raw.replace(b"\r\n", b"\n"))
+        Path(temp.name).replace(table)
 
 
 def _prune_and_verify_relocatability(runtime_dir: Path, python_exe: Path) -> None:
@@ -335,6 +389,7 @@ def _prune_and_verify_relocatability(runtime_dir: Path, python_exe: Path) -> Non
         else next((runtime_dir / "lib").glob("python3.*")) / "site-packages"
     )
 
+    _normalize_tokenizer_tables(site_packages)
     repo_str = str(REPO_ROOT).lower()
     for root, dirs, files in os.walk(runtime_dir, topdown=True):
         root_path = Path(root)
@@ -367,7 +422,7 @@ def _prune_and_verify_relocatability(runtime_dir: Path, python_exe: Path) -> Non
     # 预编译启动高频核心包 .pyc（降低每次冷启动 AST 解析耗时，同时保持压缩包体积克制）
     print("[bundle-backend] 预编译启动核心模块字节码 (.pyc)...", flush=True)
     targets = [
-        str(site_packages / pkg)
+        str((site_packages / pkg).relative_to(runtime_dir))
         for pkg in _PRECOMPILE_CORE_PACKAGES
         if (site_packages / pkg).exists()
     ]
@@ -375,9 +430,11 @@ def _prune_and_verify_relocatability(runtime_dir: Path, python_exe: Path) -> Non
         compile_code = (
             "import compileall, sys\n"
             "for p in sys.argv[1:]:\n"
-            "    compileall.compile_dir(p, quiet=1, optimize=0, force=True)\n"
+            "    if not compileall.compile_dir(p, quiet=1, optimize=0, force=True):\n"
+            "        raise SystemExit(1)\n"
         )
-        _run([str(python_exe), "-c", compile_code, *targets], cwd=runtime_dir)
+        # 只创建显式指定的相对路径字节码。编译器自身加载标准库时不能留下含构建机路径的缓存。
+        _run([str(python_exe), "-B", "-c", compile_code, *targets], cwd=runtime_dir)
 
 
 def _smoke_test_runtime(python_exe: Path, runtime_dir: Path) -> None:
@@ -387,7 +444,10 @@ def _smoke_test_runtime(python_exe: Path, runtime_dir: Path) -> None:
         smoke_env = {
             k: v
             for k, v in os.environ.items()
-            if k.upper() not in {"PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "ALPHAPULSE_PLUGINS_DIR"}
+            if not k.upper().startswith("ALPHAPULSE_") and k.upper() not in {
+                "PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV",
+                "CUSTOM_TIKTOKEN_CACHE_DIR", "TIKTOKEN_CACHE_DIR", "DATA_GYM_CACHE_DIR",
+            }
         }
         smoke_env.update(
             {
@@ -397,16 +457,33 @@ def _smoke_test_runtime(python_exe: Path, runtime_dir: Path) -> None:
                 "LITELLM_LOCAL_MODEL_COST_MAP": "True",
                 "ALPHAPULSE_ENV": "test",
                 "ALPHAPULSE_AUTO_SYNC_ENABLED": "false",
-                "ALPHAPULSE_HOME_DIR": tmp_home,
-                "ALPHAPULSE_DATA_DIR": str(Path(tmp_home) / "data"),
-                "ALPHAPULSE_PLUGINS_DIR": str(Path(tmp_home) / "plugins"),
+                "ALPHAPULSE_V1_HOME_DIR": tmp_home,
+                "ALPHAPULSE_V1_DATA_DIR": str(Path(tmp_home) / "data"),
+                "ALPHAPULSE_V1_PLUGINS_DIR": str(Path(tmp_home) / "plugins"),
             }
         )
         check_code = r"""
-import pathlib, sys
+import os, pathlib, sys
+import tiktoken, tiktoken.load
+from importlib.util import find_spec
+
+# 先验证随包词表。禁止依赖开发机缓存或网络修复坏文件后误判为通过。
+def reject_download(*args, **kwargs):
+    raise RuntimeError("随包分词表缺失或未通过校验，禁止打包时下载替代文件")
+
+tiktoken.load.read_file = reject_download
+cache = pathlib.Path(find_spec("litellm").origin).parent / "litellm_core_utils" / "tokenizers"
+assert cache.resolve().is_relative_to(pathlib.Path(sys.argv[1]).resolve())
+os.environ["TIKTOKEN_CACHE_DIR"] = str(cache)
+for name in ("cl100k_base", "o200k_base", "p50k_base"):
+    encoder = tiktoken.get_encoding(name)
+    assert encoder.decode(encoder.encode("AlphaPulse 行情")) == "AlphaPulse 行情"
+print("TOKENIZERS_OFFLINE_OK")
+
 import app, app.cli, app.main
-import duckdb, polars, numpy, pandas, sqlalchemy, aiosqlite, httpx, litellm, akshare, baostock, apscheduler, cryptography, loguru, watchfiles, pypinyin, uvicorn
+import duckdb, polars, numpy, pandas, sqlalchemy, aiosqlite, asyncpg, httpx, litellm, akshare, baostock, apscheduler, cryptography, loguru, watchfiles, pypinyin, uvicorn
 from app.core.config import get_settings
+from app.core.bundled_plugins import BUNDLED
 from app.core.plugin_manager import PluginManager
 
 runtime_root = pathlib.Path(sys.argv[1]).resolve()
@@ -417,15 +494,16 @@ settings = get_settings()
 assert settings.bundled_plugins_dir is not None and settings.bundled_plugins_dir.is_dir(), "缺少内置官方插件目录"
 pm = PluginManager()
 loaded = pm.discover_external_plugins(settings.plugins_dir, fallback_roots=(settings.bundled_plugins_dir,))
-assert loaded >= 14, f"内置官方插件加载数量异常: {loaded}, errors={pm.get_load_errors()}"
+assert BUNDLED and loaded == len(BUNDLED), f"内置官方插件加载数量异常: {loaded}, errors={pm.get_load_errors()}"
 assert not pm.get_load_errors(), f"内置官方插件加载报错: {pm.get_load_errors()}"
 
 fastapi_app = app.main.create_app()
+assert app.__version__ == settings.app_version == fastapi_app.version == sys.argv[2], "随包版本不一致"
 assert fastapi_app.title == "AlphaPulse API"
-print(f"SMOKE_OK app={app_file} bundled_plugins={loaded}")
+print(f"SMOKE_OK app={app_file} version={app.__version__} bundled_plugins={loaded}")
 """
         out = _run(
-            [str(python_exe), "-c", check_code, str(runtime_dir)],
+            [str(python_exe), "-c", check_code, str(runtime_dir), _read_backend_version()],
             cwd=Path(tmp_home),
             env=smoke_env,
         )
@@ -438,6 +516,7 @@ def _pack_archive(runtime_dir: Path, archive_path: Path, compress_level: int) ->
     tmp_archive = archive_path.with_suffix(".gz.tmp")
     file_count = 0
     uncompressed_bytes = 0
+    build_paths = (str(runtime_dir).encode(), runtime_dir.as_posix().encode())
 
     with tarfile.open(
         tmp_archive,
@@ -453,6 +532,12 @@ def _pack_archive(runtime_dir: Path, archive_path: Path, compress_level: int) ->
             for fname in files:
                 fpath = root_path / fname
                 rel = fpath.relative_to(runtime_dir).as_posix()
+                if fpath.suffix == ".pyc" or fname == "direct_url.json":
+                    content = fpath.read_bytes()
+                    if any(path in content for path in build_paths) or (
+                        fname == "direct_url.json" and b"file:" in content
+                    ):
+                        raise RuntimeError(f"运行时残留构建机路径: {rel}")
                 uncompressed_bytes += fpath.stat().st_size
                 tf.add(fpath, arcname=rel, recursive=False)
                 file_count += 1

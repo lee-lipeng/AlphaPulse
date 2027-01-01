@@ -347,7 +347,9 @@ def test_official_plugins_discovery_indicator_meta_and_hot_reload(tmp_path: Path
         "    m.register(PluginDescriptor(plugin_id='dyn_test', name='动态测试指标', category=PluginCategory.INDICATOR, builtin=False, instance=DynInd()))\n",
         encoding="utf-8",
     )
-    pm2 = PluginManager()
+    import hashlib
+    assert PluginManager().discover_external_plugins(tmp_path) == 0
+    pm2 = PluginManager((hashlib.sha256(plugin_file.read_text("utf8").encode()).hexdigest(),))
     assert pm2.reload_external_plugins(tmp_path)["loaded"] == 1
     assert pm2.get(PluginCategory.INDICATOR, "dyn_test") is not None
     plugin_file.unlink()
@@ -396,6 +398,9 @@ def test_bundled_plugins_fallback_and_user_override(tmp_path: Path) -> None:
     )
 
     assert pm.set_enabled(PluginCategory.NOTIFIER, "telegram", False) is True
+    import hashlib
+    pm.trusted_hashes = frozenset(hashlib.sha256(f.read_text("utf8").encode()).hexdigest()
+                                 for f in user_plugins_dir.glob("*/*.py"))
     stats = pm.reload_external_plugins(user_plugins_dir, fallback_roots=(REPO_PLUGINS_DIR,))
     assert stats["loaded"] == 15
     assert stats["load_errors"] == []

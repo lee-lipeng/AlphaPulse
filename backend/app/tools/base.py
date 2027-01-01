@@ -1,10 +1,10 @@
 """AlphaPulse 统一数据工具（Tool）抽象契约、结果结构与智能压缩序列化器。
 
 设计原则（单一事实源）：
-- 所有面向 AI Function Calling、对外 MCP Server、以及 Open REST Tool Gateway (`/api/v1/tools/*`) 的数据能力
+- 所有面向 AI Function Calling、对外 MCP Server、以及 Open REST Tool Gateway (`/api/v1/extensions/*`) 的数据能力
   均统一用 `ToolDefinition` 描述，避免重复维护多套 Schema 与调用分发逻辑；
 - 第三方开发者可通过继承 `BaseDataTool` 并在 `plugins/tools/*.py` 中以 `PluginCategory.TOOL` 注册，
-  零改动即可同时接入内部 AI 助手、外部 MCP 客户端与 REST 工具网关。
+  按契约与授权接入内部 AI 助手和 REST 网关。MCP 仅发布显式授权的操作。
 """
 
 from __future__ import annotations
@@ -40,8 +40,22 @@ class ToolDefinition:
     access_level: ToolAccessLevel = "read_only"
     timeout_sec: float = 25.0
     summarizer: ToolSummarizer | None = None
+    eligible: bool = True
+    external: bool = False
+    private_context: bool = False
     builtin: bool = True
     version: str = "1.0.0"
+
+    @property
+    def gateway_readable(self) -> bool:
+        """开放查询网关不接收私有上下文或变更操作。"""
+        return (
+            self.read_only
+            and self.eligible
+            and self.access_level == "read_only"
+            and not self.private_context
+            and (not self.builtin or self.external)
+        )
 
     def to_openai_tool(self) -> dict[str, Any]:
         """导出为标准 OpenAI / LiteLLM Function Calling 工具定义。"""
@@ -87,9 +101,46 @@ class ToolDefinition:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class PluginContext:
+    """仅向已审查的进程内插件提供有限查询。不可当成 Python 沙箱。"""
+
+    resolve_symbol: Callable
+    lake: Any = None
+    data_router: Any = None
+    global_macro_engine: Any = None
+    memory_service: Any = None
+
+    @classmethod
+    def build(cls, app, grants):
+        from types import SimpleNamespace
+
+        from app.tools.facade import resolve_symbol_or_name
+
+        def view(service, *methods):
+            target = getattr(app, service, None)
+            return SimpleNamespace(**{m: getattr(target, m) for m in methods if hasattr(target, m)}) if target else None
+
+        async def resolve(symbol):
+            return await resolve_symbol_or_name(app, symbol)
+
+        context = {}
+        if "bars" in grants:
+            context["lake"] = view("lake", "get_daily_bars_batch", "list_mature_symbols", "list_covered_symbols")
+        if "quotes" in grants:
+            context["data_router"] = view("data_router", "fetch_daily_bars", "fetch_spot_quotes")
+            context["global_macro_engine"] = view("global_macro_engine", "get_overview")
+        if "reflection" in grants:
+            context["memory_service"] = view("memory_service", "recall_context")
+        return cls(resolve, **context)
+
+
 class BaseDataTool(ABC):
     """外部数据工具插件抽象基类（供 `plugins/tools/*.py` 继承注册）。"""
 
+    input_model: ClassVar[type | None] = None
+    result_model: ClassVar[type | None] = None
+    grants: tuple[str, ...] = ()
     tool_name: str = ""
     label: str = ""
     category: str = "external"
@@ -103,14 +154,14 @@ class BaseDataTool(ABC):
     version: str = "1.0.0"
 
     @abstractmethod
-    async def execute(self, container: AppContainer, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def execute(self, container: PluginContext, arguments: dict[str, Any]) -> dict[str, Any]:
         """执行工具逻辑并返回可 JSON 序列化的结构化字典。"""
 
     def summarize(self, result: dict[str, Any]) -> str:
         """可选：生成一行中文摘要，用于在 AI 助手工具调用卡片上展示。"""
         return f"{self.label or self.tool_name} 已返回数据"
 
-    def to_definition(self) -> ToolDefinition:
+    def to_definition(self, *, bundled: bool = False) -> ToolDefinition:
         """将插件类转换为统一 `ToolDefinition`。"""
         if not self.tool_name:
             raise ValueError(f"工具插件 {type(self).__name__} 未定义 tool_name")
@@ -119,15 +170,52 @@ class BaseDataTool(ABC):
             if (not self.read_only and self.access_level == "read_only")
             else self.access_level
         )
+        grants = frozenset(self.grants)
+        private_context = bool(grants - {"bars", "quotes"})
+
+        from app.operations import project, searchable_fields
+        from app.operations.scope import observing
+
+        signature = self.input_model.model_json_schema() if self.input_model else self.input_schema
+        projection = self.result_model.model_json_schema() if self.result_model else None
+        tags = set(self.tags)
+        if self.input_model:
+            tags.update(searchable_fields(signature))
+        if projection:
+            tags.update(searchable_fields(projection))
+
+        async def invoke(app, args):
+            token = observing.set(True) if self.read_only else None
+            try:
+                if self.input_model:
+                    # execute 接收字典，必须与输入模型实例一样能访问声明的默认值。
+                    args = self.input_model.model_validate(args, extra="forbid").model_dump()
+                result = await self.execute(PluginContext.build(app, grants), args)
+                if self.result_model:
+                    output = self.result_model.model_validate(result).model_dump(mode="json", exclude_unset=True)
+                    return project(output, projection)
+                return result
+            finally:
+                if token is not None:
+                    observing.reset(token)
+
         return ToolDefinition(
             name=self.tool_name,
             label=self.label or self.tool_name,
             category=self.category,
             description=self.description or self.label or self.tool_name,
-            input_schema=self.input_schema,
-            handler=self.execute,
+            input_schema=signature,
+            eligible=bool(
+                self.input_model
+                and self.result_model
+                and self.read_only
+                and resolved_access == "read_only"
+                and (not grants or bundled)
+            ),
+            private_context=private_context,
+            handler=invoke,
             pages=tuple(self.pages),
-            tags=tuple(self.tags),
+            tags=tuple(sorted(tags)),
             read_only=self.read_only,
             access_level=resolved_access,
             timeout_sec=self.timeout_sec,
@@ -135,6 +223,10 @@ class BaseDataTool(ABC):
             builtin=False,
             version=self.version,
         )
+
+
+class ChronologicalSeries(list):
+    """按时间正序返回的序列，二次压缩时必须保留末尾的最新观测。"""
 
 
 def compact_for_llm(obj: Any, *, max_list_items: int = 35, max_str_len: int = 600, depth: int = 0) -> Any:
@@ -146,12 +238,17 @@ def compact_for_llm(obj: Any, *, max_list_items: int = 35, max_str_len: int = 60
             return obj[: max_str_len - 1] + "…"
         return obj
     if isinstance(obj, list):
+        recent = isinstance(obj, ChronologicalSeries)
+        window = obj[-max_list_items:] if recent else obj[:max_list_items]
         trimmed = [
             compact_for_llm(item, max_list_items=max_list_items, max_str_len=max_str_len, depth=depth + 1)
-            for item in obj[:max_list_items]
+            for item in window
         ]
         if len(obj) > max_list_items:
-            trimmed.append({"_omitted_count": len(obj) - max_list_items})
+            if recent:
+                trimmed.insert(0, {"_omitted_before": len(obj) - max_list_items})
+            else:
+                trimmed.append({"_omitted_count": len(obj) - max_list_items})
         return trimmed
     if isinstance(obj, dict):
         return {
@@ -170,7 +267,7 @@ def serialize_tool_payload_for_llm(payload: dict[str, Any], max_chars: int = 120
         return raw, False
 
     # 分级结构化收紧列表长度，尽量不破坏 JSON 结构与关键汇总字段
-    for max_items, max_str in ((25, 420), (15, 280), (8, 180), (4, 120)):
+    for max_items, max_str in ((25, 420), (15, 280), (8, 180), (4, 120), (1, 80)):
         compacted = compact_for_llm(payload, max_list_items=max_items, max_str_len=max_str)
         if isinstance(compacted, dict):
             compacted["_compacted"] = True
@@ -178,12 +275,26 @@ def serialize_tool_payload_for_llm(payload: dict[str, Any], max_chars: int = 120
         if len(text) <= max_chars:
             return text, True
 
-    # 极端兜底：保留外层摘要键并显式标注截断
-    fallback = {
-        "_truncated": True,
-        "preview": raw[: max(512, max_chars - 120)] + "…",
-    }
-    return json.dumps(fallback, ensure_ascii=False), True
+    # 仍超预算时保留已压缩结果的首尾。二次 JSON 转义也占用预算。
+    if max_chars < 2:
+        raise ValueError("JSON 对象至少需要两个字符")
+    fallback = '{"_truncated":true}'
+    if len(fallback) > max_chars:
+        return "{}", True
+    lo, hi = 1, max_chars // 2
+    while lo <= hi:
+        size = (lo + hi) // 2
+        candidate = json.dumps(
+            {"_truncated": True, "preview": text[:size] + "…" + text[-size:]},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        if len(candidate) <= max_chars:
+            fallback = candidate
+            lo = size + 1
+        else:
+            hi = size - 1
+    return fallback, True
 
 
 @dataclass(slots=True)
@@ -225,5 +336,7 @@ class ToolExecutionResult:
                 },
                 ensure_ascii=False,
             )
+        if isinstance(self.data, dict) and "action_card" in self.data:
+            return json.dumps({"pending": True, "message": "草案已交由页面确认，尚未执行。"}, ensure_ascii=False)
         text, _ = serialize_tool_payload_for_llm(self.data or {}, max_chars=max_chars)
         return text

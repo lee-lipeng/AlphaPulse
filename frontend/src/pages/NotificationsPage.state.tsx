@@ -206,9 +206,9 @@ export function useNotificationsPageState() {
   // 同日同类刷屏预警折叠聚合（例如盘中 IM 贴水或单票连续跌停每 15 分钟重复触发）
   const displayedLogs = useMemo(() => {
     if (!foldRepeatLogs) {
-      return logs.map((log) => ({ log, repeatCount: 1 }));
+      return logs.map((log) => ({ log, repeatCount: 1, items: [log] }));
     }
-    const grouped: Array<{ log: (typeof logs)[number]; repeatCount: number }> = [];
+    const grouped: Array<{ log: (typeof logs)[number]; repeatCount: number; items: Array<(typeof logs)[number]> }> = [];
     const indexByKey = new Map<string, number>();
     const normalizeKey = (log: (typeof logs)[number]) => {
       const day = String(log.created_at || "").slice(0, 10);
@@ -224,9 +224,10 @@ export function useNotificationsPageState() {
       const hit = indexByKey.get(k);
       if (hit !== undefined) {
         grouped[hit].repeatCount += 1;
+        grouped[hit].items.push(log);
       } else {
         indexByKey.set(k, grouped.length);
-        grouped.push({ log, repeatCount: 1 });
+        grouped.push({ log, repeatCount: 1, items: [log] });
       }
     }
     return grouped;

@@ -16,6 +16,8 @@ import math
 from datetime import date, datetime
 from typing import Any
 
+import httpx
+
 from app.core.calendar import CN_TZ
 from app.core.http import (
     MultiHostRotator,
@@ -34,9 +36,11 @@ from app.providers.base import (
     BaseDataProvider,
     DailyBar,
     DataCapability,
+    IntradayTape,
     QuoteSnapshot,
     SecurityInfo,
 )
+from app.providers.builtin.intraday_ticks import parse_eastmoney_ticks
 
 from .eastmoney_common import _A_SHARE_FS as _A_SHARE_FS
 from .eastmoney_common import _EM_UT_FLOW as _EM_UT_FLOW
@@ -74,6 +78,7 @@ class EastmoneyDirectProvider(
     requires_api_key = False
     capabilities = {
         DataCapability.LIMIT_UP_POOL,
+        DataCapability.INTRADAY_TICKS,
         DataCapability.DRAGON_TIGER,
         DataCapability.CAPITAL_FLOW,
     }
@@ -95,6 +100,22 @@ class EastmoneyDirectProvider(
                 "Connection": "close",
             },
         )
+
+    async def fetch_intraday_ticks(self, symbol: str, limit: int = 50) -> IntradayTape:
+        """东财返回分笔行情的价格与手数，使用本站短连接，避免闲置连接被重置。"""
+        norm = normalize_symbol(symbol)
+        shanghai = norm.exchange == "SH"
+        response = await self._client.get(
+            "https://push2ex.eastmoney.com/getStockFenShi",
+            params={
+                "pagesize": max(limit, 20), "ut": _EM_UT_KLINE,
+                "dpt": "wzfscj", "pageindex": 0, "id": f"{norm.code}{1 if shanghai else 2}",
+                "sort": 2, "ft": 1, "code": norm.code, "market": int(shanghai),
+            },
+            timeout=httpx.Timeout(3.2, connect=1.5),
+        )
+        response.raise_for_status()
+        return parse_eastmoney_ticks(norm, response.json(), limit)
 
     def _row_to_snapshot(
         self, row: dict[str, Any], norm: NormalizedSymbol, now_dt: datetime

@@ -17,10 +17,21 @@ class TriggerReportsBackfillResponse(ResponsePayload):
     calibration: None | dict[str, Any] = None
 
 
+class ScreenCondition(ResponsePayload):
+    field: str
+    op: str
+    value: int | float | str | list[int | float | str] | None = None
+
+
+class ScreenExpression(ResponsePayload):
+    logic: str | None = None
+    rules: list[ScreenCondition] | None = None
+
+
 class ParseNlScreenResponse(ResponsePayload):
     name: str | None = None
     explanation: str | None = None
-    dsl: dict[str, Any] | None = None
+    dsl: ScreenExpression | None = None
     parser_mode: str | None = None
 
 

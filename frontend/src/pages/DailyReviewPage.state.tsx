@@ -259,6 +259,7 @@ export function useDailyReviewPageState() {
           },
           onError: (msg) => {
             if (abortRef.current !== ctrl) return;
+            setAiText(data?.ai_summary || "");
             toast.error(msg);
             setStreaming(false);
           },
@@ -267,6 +268,7 @@ export function useDailyReviewPageState() {
       );
     } catch (err) {
       if (abortRef.current !== ctrl) return;
+      setAiText(data?.ai_summary || "");
       if ((err as Error).name !== "AbortError") {
         toast.error((err as Error).message || "AI 复盘生成中断");
       }

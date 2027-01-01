@@ -13,6 +13,14 @@ from typing import Any, TypeVar
 
 _T = TypeVar("_T")
 
+BREADTH_MIN_BARS = 15
+BREADTH_MIN_STOCKS = 2500
+
+
+def breadth_required_samples(min_stocks_per_day: int = BREADTH_MIN_STOCKS) -> int:
+    """宽度计算和补齐进度共用同一有效样本门槛。"""
+    return max(1, int(min_stocks_per_day * 0.8))
+
 
 async def run_lake_async[T](lake: Any, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     """安全卸载 DuckDB 同步调用至专用线程池；兼容轻量单测桩未实现 `run_async` 的场景。"""
@@ -32,6 +40,7 @@ _ALLOWED_LAKE_TABLES: frozenset[str] = frozenset(
         "etf_share_daily",
         "market_breadth_daily",
         "daily_valuation_snapshot",
+        "daily_equity_turnover",
         "capital_flow_daily",
         "macro_market_daily",
         "global_macro_series",
@@ -53,6 +62,7 @@ _ALLOWED_LAKE_TABLES: frozenset[str] = frozenset(
         "lhb_seat_profiles_dynamic",
         "lhb_seat_cooccurrence",
         "intraday_candidate_features",
+        "policy_observations",
         "regime_history_daily",
         "lake_meta",
     }

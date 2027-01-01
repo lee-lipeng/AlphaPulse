@@ -172,6 +172,80 @@ def test_tencent_auction_virtual_match_unmatched_star_and_native_limits() -> Non
     assert q.down_limit == pytest.approx(40.0)
 
 
+def test_tencent_and_sina_auction_unmatched_when_raw_price_populated() -> None:
+    """集合竞价实盘交叉验证回归：虚拟成交价已写入 raw_price(>0) 时仍须提取二档未匹配量，且连续竞价绝不误判。"""
+    from app.providers.builtin.sina import SinaQuoteProvider
+
+    norm = normalize_symbol("688981.SH")
+
+    # 1. 腾讯：中芯国际 09:20 集合竞价 raw_price=107.00（非 0），卖二价=0、量=280 手
+    tencent = TencentQuoteProvider()
+    parts = ["0"] * 52
+    parts[0] = "1"
+    parts[1] = "中芯国际"
+    parts[2] = "688981"
+    parts[3] = "107.00"
+    parts[4] = "105.00"
+    parts[5] = "0.00"
+    parts[6] = "0"
+    parts[9] = "107.00"
+    parts[10] = "1500"
+    parts[11] = "0.00"
+    parts[12] = "0"
+    parts[19] = "107.00"
+    parts[20] = "1500"
+    parts[21] = "0.00"
+    parts[22] = "280"
+    parts[30] = "20261230092015"
+    q_tx = tencent._parse_quote_chunk(f'v_sh688981="{"~".join(parts)}";', {"sh688981": norm})[0]
+    assert q_tx.price == pytest.approx(107.0)
+    assert q_tx.auction_unmatched_bid_lots is None
+    assert q_tx.auction_unmatched_ask_lots == pytest.approx(280.0)
+
+    # 2. 腾讯：14:58 尾盘集合竞价 raw_price>0 且买二价=0、量=420 手
+    parts_close = list(parts)
+    parts_close[12] = "420"
+    parts_close[22] = "0"
+    parts_close[30] = "20261230145830"
+    q_tx_close = tencent._parse_quote_chunk(
+        f'v_sh688981="{"~".join(parts_close)}";', {"sh688981": norm}
+    )[0]
+    assert q_tx_close.auction_unmatched_bid_lots == pytest.approx(420.0)
+    assert q_tx_close.auction_unmatched_ask_lots is None
+
+    # 3. 腾讯连续竞价负向保护：10:15 正常价差下即使二档出现畸形价=0/量>0，也绝不误判为竞价未匹配量
+    parts_cont = list(parts)
+    parts_cont[9] = "106.99"
+    parts_cont[19] = "107.01"
+    parts_cont[30] = "20261230101500"
+    q_tx_cont = tencent._parse_quote_chunk(
+        f'v_sh688981="{"~".join(parts_cont)}";', {"sh688981": norm}
+    )[0]
+    assert q_tx_cont.auction_unmatched_bid_lots is None
+    assert q_tx_cont.auction_unmatched_ask_lots is None
+
+    # 4. 新浪交叉验证：raw_price=107.00 时卖二 28020 股仍应解析为 280.2 手，连续竞价同样不误判
+    sina = SinaQuoteProvider()
+    sina_auction = (
+        'var hq_str_sh688981="中芯国际,0.00,105.00,107.00,0.00,0.00,107.00,107.00,'
+        "0,0.00,150000,107.00,0,0.00,0,0.00,0,0.00,0,0.00,"
+        '150000,107.00,28020,0.00,0,0.00,0,0.00,0,0.00,2026-12-30,09:20:15,00";'
+    )
+    q_sina = sina._parse_hq_lines(sina_auction, {"sh688981": norm})[0]
+    assert q_sina.price == pytest.approx(107.0)
+    assert q_sina.auction_unmatched_bid_lots is None
+    assert q_sina.auction_unmatched_ask_lots == pytest.approx(280.2)
+
+    sina_cont = (
+        'var hq_str_sh688981="中芯国际,107.00,105.00,107.00,108.00,106.00,106.99,107.01,'
+        "100000,10700000.00,150000,106.99,0,0.00,0,0.00,0,0.00,0,0.00,"
+        '150000,107.01,28020,0.00,0,0.00,0,0.00,0,0.00,2026-12-30,10:15:00,00";'
+    )
+    q_sina_cont = sina._parse_hq_lines(sina_cont, {"sh688981": norm})[0]
+    assert q_sina_cont.auction_unmatched_bid_lots is None
+    assert q_sina_cont.auction_unmatched_ask_lots is None
+
+
 @pytest.mark.asyncio
 async def test_cross_source_missing_orderbook_no_false_seal_decay(tmp_path: Path) -> None:
     """盘口快照与无五档全市场快照交替刷新时，绝不能产生 -100% 虚假封单撤单告警。"""
@@ -295,6 +369,8 @@ async def test_live_override_blacklist_signal_action_and_compare_groups(tmp_path
 
     bl = await eng.add_blacklist("000001.SZ", name="平安银行", reason="跟风坑票", days=3)
     assert bl["symbol"] == "000001.SZ"
+    assert (await eng.add_blacklist("000001.SZ", days=3))["reason"] == "跟风坑票"
+    assert (await eng.add_blacklist("000001.SZ", reason="", days=3))["reason"] == ""
     bl_items = await eng.list_blacklist()
     assert any(x["symbol"] == "000001.SZ" for x in bl_items)
     assert await eng.remove_blacklist("000001.SZ") is True
@@ -561,7 +637,23 @@ async def test_auction_0919_today_bucket_and_cancel_rate_curve(tmp_path: Path) -
         ]
     )
 
+    from app.operations import project
+    from app.schemas.short_term import GetStockAuctionCurveResponse
+    from app.tools.base import ChronologicalSeries
+
+    day = date.fromisoformat(td)
+    other = "600519.SH"
+    sample = lake.get_auction_ticks(day, "0919_trial")[sym]
+    lake.upsert_auction_ticks([{**sample, "symbol": other, "tick_time": "09:19:50"}])
+    assert set(lake.get_auction_ticks(day, "0919_trial", symbol=sym)) == {sym}
+    assert set(lake.get_auction_ticks(day)["0919_trial"]) == {sym, other}
+    fallback = await st.get_auction_curve(other, trade_date_str=td)
+    assert fallback["has_fine_curve"] is False
+    assert [p["tick_time"] for p in fallback["points"]] == ["09:19:50"]
     curve = await st.get_auction_curve(sym, trade_date_str=td)
+    visible = project(curve, GetStockAuctionCurveResponse.model_json_schema())
+    assert isinstance(visible["points"], ChronologicalSeries)
+    assert visible["points"][-1]["tick_time"] == "09:24:40"
     assert curve["has_fine_curve"] is True
     assert len(curve["points"]) == 4
     assert curve["cancel_rate_pct"] == pytest.approx(-60.0)

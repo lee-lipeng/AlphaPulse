@@ -4,7 +4,7 @@
 - W2-02: 推送渠道 1~2 位 / 9~10 位密钥脱敏保活、configured_secrets 顶层输出与 has_* 污染清理
 - W2-03: get_sentiment_cycle 连板天梯 board_level/min_boards 对齐与四池压缩字段白名单补全
 - W2-04: get_national_etf_flow 1e8 量纲修正及 get_news_catalyst / get_stock_trade_plan / get_anomaly_and_capital 字段对齐
-- W2-05: /ws/market 半开连接单侧协程退出后立即取消对侧协程并注销连接槽位
+- W2-05: /ws/v1/market 半开连接单侧协程退出后立即取消对侧协程并注销连接槽位
 - W2-06: async 路径统一通过 lake.run_async 卸载 DuckDB 同步读写
 - W2-07: safe_json_dumps 递归清洗 NaN/Inf/numpy 标量并覆盖 4 条 SSE 流式接口
 - W2-09: AutomationConfigPatch 定时字段与 APScheduler 联动、页面新旧中文名与 national_etf 别名、新闻工具公告源/分类参数、自选分组 strip 判重
@@ -35,7 +35,6 @@ from app.main import create_app
 from app.providers.base import QuoteSnapshot
 from app.storage.models import NotifyChannel
 from app.tools.facade import query_kline_with_indicators, query_stock_fundamentals
-from app.tools.registry import PAGE_TOOL_MAPPING, resolve_page_id
 
 REPO_PLUGINS_DIR = Path(__file__).resolve().parents[2] / "plugins"
 
@@ -95,48 +94,9 @@ def test_w2_07_safe_json_dumps_nan_inf_and_numpy() -> None:
     assert parsed["nested"][1][1]["arr"] == [1.5, None, None]
 
 
-def test_w2_09_page_mapping_labels_aliases_and_plugins() -> None:
-    """验证 12 个升级版工作台标题、旧版中文标题、national_etf 别名与插件 pages 一致性。"""
-    new_label_expectations = {
-        "行情首页": "overview",
-        "盘中机会": "intraday",
-        "集合竞价": "auction",
-        "资金异动": "anomaly",
-        "涨停连板": "sentiment",
-        "趋势与板块": "trend",
-        "ETF与国家队": "national",
-        "期权与期指": "options",
-        "资讯与公告": "news",
-        "个股分析": "technical",
-        "条件选股": "screener",
-        "AI 深度研报": "agents",
-        "每日复盘": "review",
-        "预警与推送": "notifications",
-        "系统设置": "settings",
-    }
-    for label, expected_pid in new_label_expectations.items():
-        assert PAGE_TOOL_MAPPING[expected_pid]["label"] == label
-        assert resolve_page_id(label) == expected_pid
-
-    legacy_expectations = {
-        "市场全景": "overview",
-        "盘中实战策略": "intraday",
-        "异动与资金": "anomaly",
-        "连板与情绪": "sentiment",
-        "趋势与左右侧": "trend",
-        "国家队与宽基": "national",
-        "national_etf": "national",
-        "NATIONAL_ETF": "national",
-        "期权与机构多空": "options",
-        "消息与公告": "news",
-        "策略选股工厂": "screener",
-        "多角色投研": "agents",
-        "推送通道": "notifications",
-        "系统配置": "settings",
-    }
-    for alias, expected_pid in legacy_expectations.items():
-        assert resolve_page_id(alias) == expected_pid
-
+def test_public_domain_and_plugin_metadata() -> None:
+    from app.operations import discover
+    assert {"analysis_news", "analysis_sentiment", "macro_catalog"} <= discover().keys()
     pm = PluginManager()
     pm.discover_external_plugins(REPO_PLUGINS_DIR)
     etf_desc = pm.get(PluginCategory.TOOL, "get_etf_momentum_rotation")
@@ -164,7 +124,7 @@ async def test_w2_02_and_w2_09_notify_secrets_automation_and_watchlist(
     app = create_app()
     transport = ASGITransport(app=app)
     try:
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
+        async with AsyncClient(transport=transport, base_url="http://test",headers={"Origin":"http://test","X-AP-Session":"a"*48}) as client:
             # --- 1. W2-02: 10 位与 2 位密钥脱敏保活 + has_* 污染清理 ---
             ten_char_secret = "1234567890"  # SecretCipher.mask -> "1234**7890" (仅 2 个 *)
             webhook_url = "https://open.feishu.cn/open-apis/bot/v2/hook/abcdef123456"
@@ -271,7 +231,7 @@ async def test_w2_02_and_w2_09_notify_secrets_automation_and_watchlist(
                 assert "601899.SH 已在分组 [自选股] 中" in r_dup.json()["detail"]
 
             # 自定义自选分组创建、放入标的、删除后标的自动归入默认「自选股」且默认分组不可删除
-            r_grp_new = await client.post("/api/v1/watchlist/groups", json={"name": "AI算力"})
+            r_grp_new = await client.post("/api/v1/operations/watchlist_create_group", json={"name": "AI算力"}, headers={"Origin": "http://test", "X-AP-Session": "a"*32})
             assert r_grp_new.status_code == 200
             assert "AI算力" in r_grp_new.json()["groups"]
             assert r_grp_new.json()["groups"][0] == "自选股"
@@ -372,9 +332,7 @@ async def test_w2_03_w2_04_and_w2_09_builtin_tools_contracts(
     try:
         # 挂载国家队页面外部插件验证 page="national" 可直接检索到两个官方工具插件
         nat_tools = {t.name for t in container.tool_registry.list_definitions(page="national")}
-        assert {"get_national_etf_flow", "get_etf_momentum_rotation", "get_convertible_bond_radar"}.issubset(
-            nat_tools
-        )
+        assert {"get_etf_momentum_rotation", "get_convertible_bond_radar"} <= nat_tools
 
         # --- W2-03: get_sentiment_cycle 真实引擎 board_level 与四池字段 ---
         async def _stub_sentiment_ladder(exclude_st: bool = True) -> dict[str, Any]:
@@ -463,7 +421,7 @@ async def test_w2_03_w2_04_and_w2_09_builtin_tools_contracts(
             container.short_term_engine, "get_sentiment_and_ladder", _stub_sentiment_ladder
         )
         sent_res = await container.tool_registry.execute(
-            "get_sentiment_cycle", {"min_boards": 3, "include_pools": True}
+            "analysis_sentiment", {"min_boards": 3, "include_pools": True}
         )
         assert sent_res.ok and sent_res.data is not None
         assert len(sent_res.data["ladder"]) == 1
@@ -485,13 +443,12 @@ async def test_w2_03_w2_04_and_w2_09_builtin_tools_contracts(
             }
 
         monkeypatch.setattr(container.national_etf_engine, "get_overview", _stub_etf_overview)
-        etf_res = await container.tool_registry.execute("get_national_etf_flow", {})
+        etf_res = await container.tool_registry.execute("analysis_national_etf", {})
         assert etf_res.ok
-        assert "+12.50亿" in etf_res.summary
-        assert "1250000000" not in etf_res.summary
+        assert etf_res.data["total_net_flow_5d_yi"] == 12.5
 
         # --- W2-04 + W2-09: get_news_catalyst S 级摘要、上市公司公告枚举与 category/hide_noise 透传 ---
-        news_defn = container.tool_registry.get_definition("get_news_catalyst")
+        news_defn = container.tool_registry.get_definition("analysis_news")
         assert news_defn is not None
         props = news_defn.input_schema["properties"]
         assert "上市公司公告" in props["source"]["enum"]
@@ -503,41 +460,37 @@ async def test_w2_03_w2_04_and_w2_09_builtin_tools_contracts(
         async def _stub_news_feed(**kwargs: Any) -> dict[str, Any]:
             captured_news_kwargs.update(kwargs)
             return {
-                "items": [{"id": 1, "title": "重大合同中标公告", "importance": "S", "sentiment": "bullish"}],
+                "items": [{
+                    "id": 1, "title": "重大合同中标公告" * 18, "content": "详细说明" * 75,
+                    "importance": "S", "sentiment": "bullish", "token": "hidden",
+                    "live_symbols": [{"symbol": "600519.SH", "price": 900.0, "api_key": "hidden"}],
+                }],
                 "stats": {"total": 1, "S": 1, "bullish": 1},
             }
 
         monkeypatch.setattr(container.news_engine, "get_news_feed", _stub_news_feed)
         news_res = await container.tool_registry.execute(
-            "get_news_catalyst",
+            "analysis_news",
             {"source": "上市公司公告", "category": "公司公告", "hide_noise": False},
         )
         assert news_res.ok
         assert captured_news_kwargs["source_filter"] == "上市公司公告"
         assert captured_news_kwargs["category"] == "公司公告"
         assert captured_news_kwargs["hide_noise"] is False
-        assert "S级 1 / 利好 1" in news_res.summary
-
-        # --- W2-04: get_stock_trade_plan verdict_label 摘要 ---
-        async def _stub_trade_plan(symbol: str) -> dict[str, Any]:
-            return {
-                "symbol": symbol,
-                "name": "贵州茅台",
-                "verdict_label": "分歧回踩低吸",
-                "verdict_code": "BUY_DIP",
-            }
-
-        monkeypatch.setattr(container.trade_advisor, "build_stock_trade_plan", _stub_trade_plan)
-        plan_res = await container.tool_registry.execute("get_stock_trade_plan", {"symbol": "600519.SH"})
-        assert plan_res.ok
-        assert "分歧回踩低吸" in plan_res.summary
+        assert news_res.data["stats"]["S"] == 1 and news_res.data["stats"]["bullish"] == 1
+        article = news_res.data["items"][0]
+        assert article["title"] == "重大合同中标公告" * 18 and article["content"] == "详细说明" * 75
+        assert article["live_symbols"][0]["price"] == 900.0 and "hidden" not in str(article)
+        # 读操作不能调用会记录决策的旧交易计划。
+        assert not (await container.tool_registry.execute("get_stock_trade_plan", {"symbol": "600519.SH"})).ok
 
         # --- W2-04: get_anomaly_and_capital 按异动 type 关键词过滤 ---
         async def _stub_anomaly_flow() -> dict[str, Any]:
             return {
                 "data_status": "live",
                 "anomalies": [
-                    {"symbol": "002261.SZ", "name": "拓维信息", "theme": "算力", "type": "火箭发射"},
+                    {"symbol": "002261.SZ", "name": "拓维信息", "theme": "算力", "type": "火箭发射",
+                     "detail": "3分钟大涨4.2%", "analysis_reason": "题材催化" * 40, "token": "hidden"},
                     {"symbol": "600001.SH", "name": "其他样本", "theme": "消费", "type": "大笔卖出"},
                 ],
                 "sector_flows": [],
@@ -549,11 +502,14 @@ async def test_w2_03_w2_04_and_w2_09_builtin_tools_contracts(
             container.short_term_engine, "get_anomaly_and_capital_flow", _stub_anomaly_flow
         )
         anom_res = await container.tool_registry.execute(
-            "get_anomaly_and_capital", {"theme": "火箭发射"}
+            "analysis_flows", {"theme": "火箭发射"}
         )
         assert anom_res.ok and anom_res.data is not None
         assert len(anom_res.data["anomalies"]) == 1
-        assert anom_res.data["anomalies"][0]["symbol"] == "002261.SZ"
+        event = anom_res.data["anomalies"][0]
+        assert event["symbol"] == "002261.SZ" and event["type"] == "火箭发射"
+        assert event["detail"] == "3分钟大涨4.2%" and event["analysis_reason"] == "题材催化" * 40
+        assert "hidden" not in str(event)
     finally:
         await container.shutdown()
 
@@ -652,14 +608,11 @@ async def test_w2_06_async_paths_offload_duckdb_via_run_async(
     monkeypatch.setattr(container.lake, "run_async", _tracked_run_async)
 
     try:
-        # 1. builtin: get_data_lake_health & get_system_overview
-        r_health = await container.tool_registry.execute("get_data_lake_health", {})
-        assert r_health.ok
-        assert "get_health_dashboard" in dispatched_fns
-
-        r_sys = await container.tool_registry.execute("get_system_overview", {})
-        assert r_sys.ok
+        # 健康数据只向助手提供受限数值。实际查询仍需在数据湖工作线程执行。
+        health = await container.tool_registry.execute("system_coverage", {})
+        assert health.ok and "get_health_dashboard" in dispatched_fns
         assert "get_stats_cached" in dispatched_fns
+        assert "path" not in str(health.data)
 
         # 2. facade: query_kline_with_indicators 盘后融合和落湖在数据湖工作线程中执行。
         eff_td = date(2026, 12, 8)

@@ -313,7 +313,7 @@ export function OpenApiToolDebugModal({ state }: OpenApiToolDebugModalProps) {
                   {!isRunningRest && <Play className="h-3 w-3" />}
                   执行 Open REST
                 </Button>
-                <Button
+                {editingTool.mcp_exposed && <Button
                   size="sm"
                   loading={isRunningMcp}
                   disabled={Boolean(busyKey)}
@@ -322,7 +322,7 @@ export function OpenApiToolDebugModal({ state }: OpenApiToolDebugModalProps) {
                 >
                   {!isRunningMcp && <Terminal className="h-3 w-3" />}
                   执行 MCP RPC
-                </Button>
+                </Button>}
               </div>
               <div className="flex items-center justify-between text-[11px] text-faint">
                 <span>
@@ -407,18 +407,18 @@ export function OpenApiToolDebugModal({ state }: OpenApiToolDebugModalProps) {
             ) : (
               <div className="mt-3 flex min-h-[240px] flex-1 flex-col items-center justify-center gap-3 rounded-xs border border-dashed border-line bg-canvas/40 px-6 py-8 text-center">
                 <div className="space-y-1">
-                  <div className="text-xs font-medium text-fg-strong">等待发起双协议试调</div>
+                  <div className="text-xs font-medium text-fg-strong">等待试调</div>
                   <p className="text-2xs text-muted">
-                    在左侧编辑 JSON 入参后，点击「执行 Open REST」或「执行 MCP RPC」即可同屏对比返回结果。
+                    {editingTool.mcp_exposed ? "编辑参数后，选择 Open REST 或 MCP RPC 查看结果。" : "此扩展仅支持 Open REST 调用。"}
                   </p>
                 </div>
                 <div className="num w-full max-w-md space-y-1 rounded-xs border border-line bg-panel/70 px-3 py-2 text-left text-2xs text-muted">
                   <div className="truncate">
-                    <span className="text-accent">REST</span> · POST /api/v1/tools/{editingTool.name}/invoke
+                    <span className="text-accent">REST</span> · POST /api/v1/extensions/{editingTool.name}/read
                   </div>
-                  <div className="truncate">
+                  {editingTool.mcp_exposed && <div className="truncate">
                     <span className="text-ok">MCP</span> · POST /api/v1/mcp/rpc [tools/call]
-                  </div>
+                  </div>}
                 </div>
               </div>
             )}

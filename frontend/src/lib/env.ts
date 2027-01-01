@@ -7,8 +7,10 @@
  * - 独立分离部署：通过 VITE_API_BASE_URL 覆盖为任意后端基址。
  */
 
+export { version as APP_VERSION } from "../../package.json";
+
 const DEFAULT_DESKTOP_API_BASE = "http://127.0.0.1:18000";
-const EXTERNAL_API_KEY_STORAGE_KEY = "alphapulse.external_api_key";
+const EXTERNAL_API_KEY_STORAGE_KEY = "alphapulse.v1.external_api_key";
 
 /** 官方桌面端 GitHub Releases 更新页面固定地址 */
 export const GITHUB_RELEASES_URL = "https://github.com/lee-lipeng/AlphaPulse/releases";
@@ -315,4 +317,32 @@ export function sanitizeExternalUrl(raw?: string | null): string | null {
     return null;
   }
   return null;
+}
+
+/** 每个标签页使用独立会话，将业务查询快照、对话和草案绑定到同一主体。 */
+export function interactionHeaders(includeKey = true): Record<string, string> {
+  const key = "alphapulse.v1.interactive";
+  let token = sessionStorage.getItem(key);
+  if (!token) {
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    token = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    sessionStorage.setItem(key, token);
+  }
+  const secret = getInteractionKey();
+  return { "X-AP-Session": token, ...(secret && includeKey ? { "X-AP-UI-Key": secret } : {}) };
+}
+
+export function getInteractionKey() {
+  return sessionStorage.getItem("alphapulse.v1.uiKey") ?? "";
+}
+
+export function setInteractionKey(value: string) {
+  if (value.trim()) sessionStorage.setItem("alphapulse.v1.uiKey", value.trim());
+  else sessionStorage.removeItem("alphapulse.v1.uiKey");
+}
+
+/** 公开读取可以成功，但助手仍可能缺少个人查询和审批权限。 */
+export function reportAccess(response: Response) {
+  const mode = response.status === 401 ? "locked" : response.headers.get("X-AP-Access");
+  if (mode) window.dispatchEvent(new CustomEvent("ap-access", { detail: mode }));
 }

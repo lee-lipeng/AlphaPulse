@@ -6,6 +6,7 @@ from datetime import date
 from typing import Any
 
 from app.core.config_center import TradingCostConfig
+from app.core.policy_models import HOLDING_T0_STRATEGY
 from app.engines.execution_prices import execution_series, observed_session_timeline
 from app.engines.screener import ScreenerEngine
 from app.storage.lake import MarketDataLake
@@ -17,6 +18,9 @@ def compare_portfolios(
     champion: list[dict[str, Any]], candidate: list[dict[str, Any]],
     costs: TradingCostConfig, end: date, listing_periods: dict[str, list[ListingFact]] | None = None,
 ) -> dict[str, Any]:
+    # 正/倒 T 是持仓内的双向操作，不能当作次日开盘买入指令。
+    champion = [row for row in champion if row.get("strategy_id") != HOLDING_T0_STRATEGY]
+    candidate = [row for row in candidate if row.get("strategy_id") != HOLDING_T0_STRATEGY]
     observations = champion + candidate
     missing = {"status": "insufficient_data", "passed": False, "execution": "next_open"}
     if not champion or not candidate:

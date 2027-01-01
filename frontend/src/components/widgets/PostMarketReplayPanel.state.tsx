@@ -177,9 +177,13 @@ export function usePostMarketReplayPanelState({ tradeDate, enabled = true }: Pro
     setArchiving(true);
     try {
       const res = await api.triggerPostReplayArchive1m(tradeDate);
-      toast.ok(
-        `已归档 ${res.archive.symbols} 只核心股 ${res.archive.bars_written} 条 1m 分时，更新 ${res.genes.written} 只股性基因`
-      );
+      const { archive } = res;
+      const message = `${archive.trade_date} 已归档 ${archive.archived_symbols}/${archive.symbols} 只、${archive.bars_written} 条 1m 分时，更新 ${res.genes.written} 只股性基因`;
+      if (archive.missing_symbols.length) {
+        toast.warn(`${message}，${archive.missing_symbols.length} 只缺少当日分时`);
+      } else {
+        toast.ok(message);
+      }
       void replayQuery.refetch();
     } catch (err) {
       toast.error((err as Error).message || "分时归档失败");

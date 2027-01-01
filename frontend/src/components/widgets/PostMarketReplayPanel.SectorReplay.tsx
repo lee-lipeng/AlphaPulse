@@ -154,6 +154,9 @@ export function renderSectorReplay(state: NonNullable<ReturnType<typeof usePostM
                             >
                               {p.profile_tag}
                             </span>
+                            <span className="text-2xs text-faint">
+                              {p.source_name} · {p.trade_date} · {p.is_3day_list ? "三日榜" : "单日榜"}
+                            </span>
                             {p.reason && (
                               <span className="text-2xs text-faint">{p.reason}</span>
                             )}

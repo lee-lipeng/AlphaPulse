@@ -11,11 +11,14 @@ import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any
 
 import duckdb
 from loguru import logger
+
+from app.operations.scope import lake_write
 
 from .lake_bars import MarketDataLakeBarsMixin
 from .lake_common import _ALLOWED_LAKE_TABLES as _ALLOWED_LAKE_TABLES
@@ -72,6 +75,7 @@ class MarketDataLake(
         return self._read_executor
 
     @contextmanager
+    @lake_write
     def write_connection(self) -> Iterator[duckdb.DuckDBPyConnection]:
         """串行执行需要共用主连接的读改写操作，由数据湖管理锁的生命周期。"""
         with self._lock:
@@ -84,12 +88,12 @@ class MarketDataLake(
     async def run_read_async(self, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
         """在并发只读线程池执行 DuckDB 查询，避免与重型写入或统计任务发生队头阻塞。"""
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._get_read_executor(), lambda: fn(*args, **kwargs))
+        return await loop.run_in_executor(self._get_read_executor(), copy_context().run, lambda: fn(*args, **kwargs))
 
     async def run_async(self, fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
         """在专用工作线程上执行 DuckDB 同步查询/写入，防止阻塞 AsyncIO 主事件循环。"""
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._get_executor(), lambda: fn(*args, **kwargs))
+        return await loop.run_in_executor(self._get_executor(), copy_context().run, lambda: fn(*args, **kwargs))
 
 
     def checkpoint(self) -> bool:

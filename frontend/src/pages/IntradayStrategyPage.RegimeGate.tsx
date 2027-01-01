@@ -26,6 +26,12 @@ export function renderRegimeGate(state: NonNullable<ReturnType<typeof useIntrada
                 <span className="num text-md font-semibold text-fg-strong">
                   总闸门 {gate.gate_score.toFixed(1)} / 100
                 </span>
+                {!!gate.index_adjustment && gate.unadjusted_gate_score != null && (
+                  <span className="num text-xs text-muted">
+                    基准 {gate.unadjusted_gate_score.toFixed(1)} 分，宽基修正 {gate.index_adjustment > 0 ? "+" : ""}{gate.index_adjustment.toFixed(1)} 分
+                    {gate.index_quote_as_of && ` · 最早报价 ${gate.index_quote_as_of.slice(-8)}`}
+                  </span>
+                )}
                 <span
                   className="tag num"
                   title="短线进攻闸门（日内/打板专用总控仓位），与「趋势与板块」的中线配置仓位口径区分"

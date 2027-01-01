@@ -1,6 +1,6 @@
 /**
  * 全天候多资产插件工具箱面板（MultiAssetToolboxPanel）：
- * 直接通过统一开放工具网关 `/api/v1/tools/{name}/invoke` 驱动两个官方插件：
+ * 直接通过统一开放工具网关 `/api/v1/extensions/{name}/read` 驱动两个官方插件：
  * 1. `get_etf_momentum_rotation` —— 全天候 ETF 动量轮动（对数斜率×R² + RSRS 择时 + 跨境溢价风险）
  * 2. `get_convertible_bond_radar` —— 可转债双低排行 / 强赎红灯 / 下修博弈 / 高弹性 T+0 联动
  */

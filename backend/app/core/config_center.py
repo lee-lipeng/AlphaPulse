@@ -137,13 +137,14 @@ def _default_broad_etf_catalog() -> list[EtfCatalogItem]:
 def default_scheduler_jobs() -> dict[str, SchedulerJobConfig]:
     """后台定时任务的声明式默认配置（支持线上启停与改频次）。"""
     return {
-        "daily_security_directory_sync": SchedulerJobConfig(trigger="cron", cron_expr="08:35", description="巨潮官方全市场证券目录刷新"),
+        "daily_security_directory_sync": SchedulerJobConfig(trigger="cron", cron_expr="08:35", description="沪深北交易所在市证券目录刷新"),
         "auction_capture_0919_trial": SchedulerJobConfig(trigger="cron", cron_expr="09:19:50", description="集合竞价 09:19 试盘切片定格"),
         "auction_capture_0920_locked": SchedulerJobConfig(trigger="cron", cron_expr="09:20:08", description="集合竞价 09:20 不可撤单定格"),
         "auction_capture_0925_final": SchedulerJobConfig(trigger="cron", cron_expr="09:25:05", description="集合竞价 09:25 最终开盘定格"),
         "auto_personal_tactical_brief_push": SchedulerJobConfig(trigger="cron", cron_expr="08:45", description="盘前个人战术简报推送"),
         "auto_auction_brief_push": SchedulerJobConfig(trigger="cron", cron_expr="09:26", description="集合竞价雷达简报推送"),
         "auto_intraday_alerts_poll": SchedulerJobConfig(trigger="interval", interval_seconds=60, description="盘中综合结构风控巡检"),
+        "dynamic_watchlist_refresh": SchedulerJobConfig(trigger="interval", interval_seconds=15, description="交易时段按订阅间隔重算动态自选分组"),
         "auto_watchlist_price_alerts_poll": SchedulerJobConfig(trigger="interval", interval_seconds=15, description="自选股目标价格触达检测"),
         "auto_fast_micro_alerts_poll": SchedulerJobConfig(trigger="interval", interval_seconds=10, description="盘中高频微观防炸/止损预警"),
         "auto_auction_curve_capture": SchedulerJobConfig(trigger="cron", cron_expr="09:15-09:25/10s", description="竞价微结构 10s 曲线采集"),
@@ -151,7 +152,7 @@ def default_scheduler_jobs() -> dict[str, SchedulerJobConfig]:
         "intraday_sector_sentiment_timeline_poll": SchedulerJobConfig(trigger="interval", interval_seconds=60, description="盘中板块强度与情绪微观采样"),
         "intraday_tail_t1_signal_archive": SchedulerJobConfig(trigger="cron", cron_expr="14:45", description="尾盘 T+1 信号归档"),
         "daily_eod_focus_replay_archive": SchedulerJobConfig(trigger="cron", cron_expr="15:08", description="核心梯队 1m 分时与股性基因落湖"),
-        "daily_ai_report_tn_backfill": SchedulerJobConfig(trigger="cron", cron_expr="15:20", description="AI 研报 T+3/5/10 胜率回填"),
+        "daily_ai_report_tn_backfill": SchedulerJobConfig(trigger="cron", cron_expr="15:40", description="AI 研报 T+3/5/10 胜率回填"),
         "daily_security_concepts_sync": SchedulerJobConfig(trigger="cron", cron_expr="15:25", description="细分题材概念映射同步"),
         "daily_eod_full_market_lake_sync": SchedulerJobConfig(trigger="cron", cron_expr="15:35", description="全市场数据湖收盘追赶落湖"),
         "auto_daily_review_push": SchedulerJobConfig(trigger="cron", cron_expr="15:35", description="每日收盘复盘简报推送"),

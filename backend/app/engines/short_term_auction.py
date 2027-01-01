@@ -140,7 +140,7 @@ class ShortTermEngineAuctionMixin:
             td = trading_calendar.effective_data_trading_day(dt_now)
 
         points = await self._lake.run_async(lambda: self._lake.get_auction_curve_ticks(sym, td))
-        ticks_by_phase = await self._lake.run_async(lambda: self._lake.get_auction_ticks(td))
+        ticks_by_phase = await self._lake.run_async(lambda: self._lake.get_auction_ticks(td, symbol=sym))
         # 若分秒点不足，用三时点定格切片补齐关键锚点
         if not points:
             for ph in ("0919_trial", "0920_locked", "0925_final"):
