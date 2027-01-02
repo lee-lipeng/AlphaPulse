@@ -91,4 +91,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # Windows 英文环境的管道默认使用 CP1252，输出中文时也要让构建工具收到完整结果。
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     sys.exit(main())

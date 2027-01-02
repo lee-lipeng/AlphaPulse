@@ -1,8 +1,11 @@
 """以工作区清单验证发布版本，防止桌面更新、服务版本和界面标识各自漂移。"""
 
 import json
+import os
 import runpy
 import shutil
+import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -83,6 +86,18 @@ def test_invalid_release_version_rejected_before_writing(tmp_path, invalid):
     sync = runpy.run_path(str(ROOT / "scripts/sync-version.py"))["sync"]
     with pytest.raises(ValueError, match="VERSION"):
         sync(tmp_path)
+
+
+def test_version_check_can_report_to_english_windows_pipe(tmp_path):
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/sync-version.py"), "--check"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252:strict"},
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+    )
+    assert __version__ in result.stdout and "版本一致" in result.stdout
 
 
 def test_business_routes_use_current_epoch():
