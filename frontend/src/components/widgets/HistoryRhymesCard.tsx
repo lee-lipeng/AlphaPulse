@@ -175,7 +175,7 @@ export function HistoryRhymesCard({ symbol }: { symbol: string }) {
                 className="rounded-[var(--radius-sm)] border border-line bg-surface px-2.5 py-2"
               >
                 <div className="text-2xs text-faint">{item.label}</div>
-                <div className="num mt-1 flex items-baseline justify-between gap-1">
+                <div className="num mt-1 flex flex-wrap items-baseline justify-between gap-x-1 gap-y-0.5">
                   <span className="text-sm font-semibold text-fg-strong">
                     {item.wr != null ? `${item.wr.toFixed(0)}%` : "—"}
                   </span>

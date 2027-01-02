@@ -287,8 +287,8 @@ export function useMultiMonitorState() {
   }, [sentimentQuery.data?.pools?.limit_up]);
 
   const gridCls = layout === "2x2"
-    ? "grid-cols-1 md:grid-cols-2"
-    : "grid-cols-1 md:grid-cols-2 xl:grid-cols-3";
+    ? "grid-cols-1 @[600px]/main:grid-cols-2"
+    : "grid-cols-1 @[600px]/main:grid-cols-2 @[1080px]/main:grid-cols-3";
   const peekList = visibleSlots.map((s) => ({ symbol: s.symbol, name: s.name }));
 
   return {

@@ -87,7 +87,7 @@ export function renderMacroSignals(state: NonNullable<ReturnType<typeof useGloba
                 }
               >
                 <div className="space-y-3 p-3">
-                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                  <div className="grid grid-cols-2 gap-2 @[540px]/main:grid-cols-3 @[1080px]/main:grid-cols-6">
                     {[
                       { label: "USD 净流动性", val: fmtVal(data.liquidity.usd_net_liquidity.net_liquidity_b, "B", 1), sub: `13W ${fmtSigned(data.liquidity.usd_net_liquidity.delta_13w_b, "B", 0)}` },
                       {
@@ -137,9 +137,9 @@ export function renderMacroSignals(state: NonNullable<ReturnType<typeof useGloba
               </Panel>
 
               {/* 中国内生信用脉冲（100% 无代理可用）+ G4 央行扩表脉冲 */}
-              <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+              <div className="grid grid-cols-1 gap-4 @[1200px]/main:grid-cols-12">
                 <Panel
-                  className="xl:col-span-7"
+                  className="@[1200px]/main:col-span-7"
                   title="中国货币供应（M1 / M2 剪刀差）与内生信用脉冲"
                   meta={`100% 国内无代理直连 · 截至 ${data.liquidity.china_credit_pulse.as_of || "待同步"}`}
                 >
@@ -194,7 +194,7 @@ export function renderMacroSignals(state: NonNullable<ReturnType<typeof useGloba
                 </Panel>
 
                 <Panel
-                  className="xl:col-span-5"
+                  className="@[1200px]/main:col-span-5"
                   title="G5 主要央行广义流动性脉冲（Fed · ECB · BoJ · PBoC · BoE）"
                   meta="≥3 家同步扩表构成强顺风，≥3 家缩表构成估值逆风"
                 >
@@ -266,9 +266,9 @@ export function renderMacroSignals(state: NonNullable<ReturnType<typeof useGloba
               <FedWatchPathPanel fedwatch={data.rates.fedwatch} />
 
               {/* 美中收益率曲线 + 美债10Y三因子拆解 */}
-              <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+              <div className="grid grid-cols-1 gap-4 @[1200px]/main:grid-cols-12">
                 <Panel
-                  className="xl:col-span-5"
+                  className="@[1200px]/main:col-span-5"
                   title="美中主权收益率曲线与 20 日曲线形态"
                   meta={`US ${data.rates.us_curve.as_of || "—"} · CN ${data.rates.cn_curve.as_of || "—"}${data.rates.spreads.eu_10y != null ? ` · 欧元区10Y ${data.rates.spreads.eu_10y.toFixed(2)}%` : ""}`}
                 >
@@ -288,7 +288,7 @@ export function renderMacroSignals(state: NonNullable<ReturnType<typeof useGloba
                 </Panel>
 
                 <Panel
-                  className="xl:col-span-7"
+                  className="@[1200px]/main:col-span-7"
                   title="美债 10Y 三因子结构拆解（名义 = TIPS 实际利率 + 盈亏平衡通胀 · 叠加期限溢价）"
                   meta="美国财政部官方每日 TIPS 直连 + Rates Desk 剖析"
                 >
@@ -372,9 +372,9 @@ export function renderMacroSignals(state: NonNullable<ReturnType<typeof useGloba
           {activeTab === "cycle" && (
             <div className="space-y-4">
               {/* 桥水增长-通胀动态轨迹 + 衰退信用雷达 */}
-              <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+              <div className="grid grid-cols-1 gap-4 @[1200px]/main:grid-cols-12">
                 <Panel
-                  className="xl:col-span-6"
+                  className="@[1200px]/main:col-span-6"
                   title="桥水增长-通胀四象限动态周期时钟（近 12 个月轨迹）"
                   meta={data.cycle_risk.quadrant.label}
                 >
@@ -412,7 +412,7 @@ export function renderMacroSignals(state: NonNullable<ReturnType<typeof useGloba
                 </Panel>
 
                 <Panel
-                  className="xl:col-span-6"
+                  className="@[1200px]/main:col-span-6"
                   title="华尔街衰退预警、信用利差与财政债务雷达"
                   meta={data.cycle_risk.risk_regime_label}
                 >

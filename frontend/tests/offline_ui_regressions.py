@@ -243,7 +243,14 @@ async def review(b):
     day = p.get_by_label("选择复盘交易日")
     note = p.get_by_role("textbox", name="个人复盘手记", exact=True)
     await expect(note).to_have_value("OLD_A")
+    await p.get_by_role("button", name="④ 错题日志与交割").click()
+    await expect(p.locator("#review-step-journal .panel-title").first).to_be_in_viewport(ratio=1)
     await note.fill("SAVED_A")
+    await p.get_by_role("link", name="宏观资讯", exact=True).click()
+    warning = p.get_by_role("alertdialog")
+    await expect(warning).to_be_in_viewport(ratio=1)
+    await warning.get_by_role("button", name="留在此页").click()
+    await expect(note).to_have_value("SAVED_A")
     await p.get_by_role("button", name="生成复盘", exact=True).click()
     await expect(p.get_by_text("模型输出未完整结束", exact=True)).to_be_visible()
     await expect(p.get_by_text("已保存的完整复盘", exact=True)).to_be_visible()
@@ -275,7 +282,24 @@ async def missing_review(b):
     await p.get_by_label("选择复盘交易日").select_option(DT2)
     await expect(p.get_by_role("textbox", name="个人复盘手记", exact=True)).to_have_count(0)
     await expect(p.get_by_role("button", name="推送复盘至飞书/渠道")).to_be_disabled()
-    await expect(p.get_by_text("缺少该日历史快照", exact=True)).to_be_visible()
+    await expect(p.get_by_role("button", name="④ 错题日志与交割")).to_be_disabled()
+    await expect(p.get_by_text("缺少该日历史快照", exact=True)).to_be_in_viewport(ratio=1)
+    await p.get_by_role("button", name="返回最近已归档交易日").click()
+    await expect(p.get_by_role("textbox", name="个人复盘手记", exact=True)).to_have_value("OLD_A")
+    assert not m.writes
+    await p.close()
+
+    # 休市时默认交易日也可能没有归档，错误与重试入口应直接出现在页首。
+    m = QA()
+    m.review_status[DT1] = 404
+    p = await m.setup(b, "/review", width=1024)
+    missing = p.get_by_role("alert").filter(has_text="缺少该日历史快照")
+    await expect(missing).to_be_in_viewport(ratio=1)
+    await expect(missing.get_by_role("button", name="返回最近已归档交易日")).to_have_count(0)
+    m.review_status.clear()
+    await missing.get_by_role("button", name="重试").click()
+    await expect(p.get_by_role("textbox", name="个人复盘手记", exact=True)).to_have_value("OLD_A")
+    await expect(missing).to_have_count(0)
     assert not m.writes
     assert not m.errors, m.errors
     await p.close()
@@ -956,9 +980,128 @@ async def workspace_tabs(b):
                 await p.wait_for_timeout(350)
                 overflow = await main.evaluate("e => [e, document.documentElement].map(x => x.scrollWidth - x.clientWidth)")
                 assert max(overflow) <= 1 and not m.errors, (p.url, opened, overflow, m.errors)
+                if count:
+                    # 连接提示可能在两次取值之间收起，两条边界需要在同一帧读取。
+                    bottom, top = await tab.evaluate("""e => [
+                        e.closest('[role="tablist"]').getBoundingClientRect().bottom,
+                        document.querySelector('main').getBoundingClientRect().top
+                    ]""")
+                    assert bottom <= top, (p.url, opened, bottom, top)
                 if opened:
                     await dialog.get_by_role("button", name="关闭任务中心").click()
         await p.close()
+
+
+async def workspace_layers(b):
+    """长列表滚动后，工作台页签、顶栏菜单和回顶按钮各自可点，Esc 只关闭最上层。"""
+    class NewsQA(QA):
+        count = 32
+
+        async def req(self, route):
+            path = urlparse(route.request.url).path
+            if path.endswith("/system/health"):
+                return await route.fulfill(json={
+                    "session": "closed", "is_market_live": False, "providers": [], "lake_stats": {},
+                })
+            if path.endswith("/research/news"):
+                return await route.fulfill(json={
+                    "items": [
+                        {"id": i, "title": f"快讯样本第 {i} 条", "source": "财联社电报",
+                         "importance": "B", "sentiment": "neutral", "symbols": [], "themes": []}
+                        for i in range(self.count, 0, -1)
+                    ],
+                    "updated_at": "16:50:00",
+                })
+            return await super().req(route)
+
+    m = NewsQA()
+    p = await m.setup(b, "/macro?tab=news", width=1440)
+    main = p.locator("main")
+    dock = p.get_by_role("dialog", name="任务与审批中心")
+    back = p.get_by_role("button", name="回到页面顶部")
+    await p.get_by_text("快讯样本第 1 条", exact=True).wait_for()
+    before = await main.bounding_box()
+    await main.evaluate("e => e.scrollTop = 800")
+    await expect(back).to_be_visible()
+    assert (await main.bounding_box())["y"] == before["y"]
+    await p.get_by_role("button", name="任务与审批中心").click()
+    await expect(dock).to_be_visible()
+    assert await back.evaluate("""e => {
+        const btn = e.getBoundingClientRect(), area = document.querySelector("main").getBoundingClientRect();
+        return btn.bottom <= area.top && btn.right <= area.right;
+    }""")
+
+    for width, height in [(1440, 930), (640, 600), (390, 500)]:
+        await p.set_viewport_size({"width": width, "height": height})
+        if width < 768:
+            assert (await dock.bounding_box())["width"] == width
+        for trigger, label in [("切换终端主题皮肤与外观", "终端主题调色盘"), ("查看盘中实时预警通知", "盘中实时告警中心")]:
+            button = p.get_by_role("button", name=trigger)
+            menu = p.get_by_role("dialog", name=label)
+            await button.click()
+            await expect(menu).to_be_in_viewport(ratio=1)
+            # 检查菜单左上角的实际命中元素，单看可见性无法发现被别的层盖住。
+            await menu.click(position={"x": 20, "y": 16}, trial=True)
+            await menu.get_by_role("button").first.click(trial=True)
+            await p.keyboard.press("Escape")
+            await expect(menu).to_have_count(0)
+            await expect(button).to_be_focused()
+            await expect(dock).to_be_visible()
+    await p.keyboard.press("Escape")
+    await expect(dock).to_have_count(0)
+    assert await main.evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+    m.count += 1
+    await p.keyboard.press("r")
+    notice = p.get_by_role("button", name=re.compile("收到 1 条新电报"))
+    await expect(notice).to_be_visible()
+    assert await notice.evaluate("""e => e.getBoundingClientRect().bottom <=
+        document.querySelector("main").getBoundingClientRect().top""")
+    await back.click()
+    await expect(notice).to_have_count(0)
+    await expect(back).to_have_count(0)
+    assert not m.errors, m.errors
+    await p.close()
+
+
+async def workspace_keyboard(b):
+    """键盘切换菜单、窄屏页签和快捷导航时，焦点与浮层状态保持一致。"""
+    m = QA()
+    p = await m.setup(b, "/settings?tab=openapi", width=320, clock=True)
+    tabs = p.get_by_role("tablist", name="工作台视图切换")
+    active = tabs.get_by_role("tab", selected=True)
+    await active.focus()
+    for key, target in [("Home", "终端外观"), ("ArrowLeft", "开放 API"), ("ArrowRight", "终端外观"), ("End", "开放 API")]:
+        await p.keyboard.press(key)
+        await expect(active).to_contain_text(target)
+        await expect(active).to_be_focused()
+        # 字体宽度含小数，浏览器的横向滚动位置取整到像素。
+        assert await active.evaluate("""e => {
+            const tab = e.getBoundingClientRect(), list = e.parentElement.getBoundingClientRect();
+            return tab.left >= list.left - 1 && tab.right <= list.right + 1;
+        }"""), key
+
+    await p.get_by_role("button", name="切换终端主题皮肤与外观").click()
+    await p.get_by_role("button", name="查看盘中实时预警通知").press("Enter")
+    await expect(p.get_by_role("dialog", name="盘中实时告警中心")).to_be_visible()
+    await expect(p.get_by_role("dialog", name="终端主题调色盘")).to_have_count(0)
+    await p.keyboard.press("Escape")
+    await p.get_by_role("button", name="任务与审批中心").click()
+    dock = p.get_by_role("dialog", name="任务与审批中心")
+    await p.get_by_role("button", name="打开导航菜单").click()
+    await p.keyboard.press("Escape")
+    await expect(p.get_by_role("complementary", name="主工作台导航")).to_have_count(0)
+    await expect(dock).to_be_visible()
+    hint = p.get_by_text("直达工作台", exact=True)
+    await p.keyboard.press("g")
+    await expect(hint).to_be_visible()
+    await p.clock.fast_forward(2500)
+    await expect(hint).to_have_count(0)
+    await p.keyboard.press("g")
+    await p.keyboard.press("Escape")
+    await expect(hint).to_have_count(0)
+    await expect(dock).to_be_visible()
+    assert not m.errors, m.errors
+    await p.close()
 
 
 async def workspaces(b):
@@ -1099,7 +1242,8 @@ async def overview_budget(b):
                         },
                     },
                 } if path.endswith("market") else {
-                    "logs": {"items": []}, "plan": {"items": []}, "portfolio": {"positions": []},
+                    "logs": {"items": []}, "plan": {"items": []},
+                    "portfolio": {"positions": [], "total_unrealized_pnl": 12345.67},
                     "watchlist": {"items": []}, "deck": deck(None),
                 }
                 return await r.fulfill(json=data)
@@ -1174,6 +1318,21 @@ async def overview_budget(b):
     await composer.press("Enter")
     await expect(p.get_by_text("口径已核对", exact=True)).to_have_count(2)
     assert set(references[-1]) == {"deck-refreshed", "breadth-false"}, references
+    await p.keyboard.press("Control+j")
+    await expect(composer).to_be_hidden()
+    await p.set_viewport_size({"width": 390, "height": 800})
+    await expect(p.get_by_role("radiogroup", name="首页内容切换")).to_contain_text("12345.67")
+    assert await p.locator("main").evaluate("e => e.scrollWidth <= e.clientWidth + 1")
+    await p.locator("main").evaluate("m => m.scrollTop = m.scrollHeight")
+    back = p.get_by_role("button", name="回到页面顶部")
+    await expect(back).to_be_visible()
+    assert await back.evaluate("""e => {
+        const m = document.querySelector("main"), btn = e.getBoundingClientRect();
+        return btn.left >= m.firstElementChild.getBoundingClientRect().right &&
+            btn.right <= m.getBoundingClientRect().left + m.clientWidth + 1;
+    }""")
+    await back.click()
+    await expect(back).to_have_count(0)
     assert not m.writes, m.writes
     assert not m.errors, m.errors
     await p.close()
@@ -1206,8 +1365,8 @@ async def desktop_deferred_home(b):
                 if self.requests.count(u.path) == 1:
                     return await r.fulfill(status=408, headers=headers, json={"detail": "自选查询超时"})
                 data = {
-                    "quote_source": "unavailable", "groups": ["自选股"],
-                    "items": [{"id": 1, "symbol": A, "name": "TEST_A", "group_name": "自选股", "quote": None}],
+                    "quote_source": "QA", "groups": ["自选股"],
+                    "items": [{"id": 1, "symbol": A, "name": "TEST_A", "group_name": "自选股", "quote": quote(A, 100, 123)}],
                 }
             elif u.path.endswith(("/overview/market", "/dynamic-groups", "/indices")):
                 data = {"items": []}
@@ -1216,7 +1375,7 @@ async def desktop_deferred_home(b):
             return await r.fulfill(headers=headers, json=data)
 
     mock = DesktopHomeQA()
-    page = await mock.setup(b, "/", clock=True, init_script="""
+    page = await mock.setup(b, "/", width=1024, clock=True, init_script="""
         const started = Date.now;
         window.__TAURI_INTERNALS__ = {
           async invoke(cmd) {
@@ -1252,9 +1411,47 @@ async def desktop_deferred_home(b):
             await page.clock.fast_forward(2_000)
         await expect(banner).to_be_hidden()
         assert mock.requests.count(groups) == initial + 1
+        # 桌面最小窗口需要给原生窗口按钮留位，打开侧栏也应能完整读取自选行情。
+        nav = page.locator("header nav a")
+        await expect(nav).to_have_count(9)
+        assert await nav.first.evaluate("a => a.parentElement.scrollWidth <= a.parentElement.clientWidth + 1")
+        await page.get_by_role("button", name="任务与审批中心").click()
+        await expect(page.get_by_role("dialog", name="任务与审批中心")).to_be_visible()
+        table = page.locator("main table").filter(has_text="快捷操作")
+        await expect(table.get_by_text(A, exact=True)).to_be_visible()
+        assert await table.evaluate("""t => {
+            const area = t.parentElement;
+            const cells = [...t.tBodies[0].rows[0].cells].filter(c => c.offsetWidth);
+            return area.scrollWidth <= area.clientWidth + 1 && cells.every((c, i) =>
+                i === 0 || c.getBoundingClientRect().left >= cells[i-1].getBoundingClientRect().right - 1);
+        }""")
+        await check_quick_alert_keyboard(page, table)
         assert not mock.errors, mock.errors
     finally:
         await page.close()
+
+
+async def check_quick_alert_keyboard(page, table):
+    """键盘激活预设只填价，取消新分组和预警时依次退出，保留任务中心。"""
+    writes = []
+    page.on("request", lambda r: writes.append(r.method) if "/watchlist" in r.url and r.method not in ("GET", "OPTIONS") else None)
+    trigger = table.get_by_role("button", name=f"快捷设预警 {A}")
+    await trigger.click()
+    popup = page.get_by_role("dialog", name=f"快捷设预警 {A}")
+    await expect(popup).to_be_in_viewport(ratio=1)
+    await popup.get_by_role("button", name="+3%", exact=True).press("Enter")
+    await expect(popup.get_by_role("spinbutton").first).to_have_value("103.00")
+    await popup.get_by_role("button", name="新分组").press("Enter")
+    group = popup.get_by_placeholder("新分组名")
+    await expect(group).to_be_focused()
+    await page.keyboard.press("Escape")
+    await expect(group).to_have_count(0)
+    await expect(popup).to_be_visible()
+    await page.keyboard.press("Escape")
+    await expect(popup).to_have_count(0)
+    await expect(trigger).to_be_focused()
+    await expect(page.get_by_role("dialog", name="任务与审批中心")).to_be_visible()
+    assert not writes, writes
 
 
 async def dynamic_submission(b):
@@ -2130,7 +2327,7 @@ async def delayed_panels(b):
         assert not m.errors, m.errors
 
 
-TESTS = (dynamic_submission, delayed_panels, provider_layout, sector_timeline, operation_pagination, extension_catalog, operation_center, operation_resume, assistant_operations, assistant_reference_refresh, workspaces, workspace_tabs, factor_picker, plugin_rescan, virtual_screener, job_retry_identity, overview_budget, desktop_deferred_home, review, missing_review, switch, sizer, socket, intraday_ticks, settings, eod_receipt, desktop_updater, mobile, watchlist_first_write, watchlist_search, legacy_routes, live_alerts_detail)
+TESTS = (dynamic_submission, delayed_panels, provider_layout, sector_timeline, operation_pagination, extension_catalog, operation_center, operation_resume, assistant_operations, assistant_reference_refresh, workspaces, workspace_tabs, workspace_layers, workspace_keyboard, factor_picker, plugin_rescan, virtual_screener, job_retry_identity, overview_budget, desktop_deferred_home, review, missing_review, switch, sizer, socket, intraday_ticks, settings, eod_receipt, desktop_updater, mobile, watchlist_first_write, watchlist_search, legacy_routes, live_alerts_detail)
 
 
 async def run():

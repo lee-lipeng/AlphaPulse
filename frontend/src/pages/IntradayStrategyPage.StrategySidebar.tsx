@@ -5,7 +5,7 @@ import type { useIntradayStrategyPageState } from "./IntradayStrategyPage.state"
 export function renderStrategySidebar(state: NonNullable<ReturnType<typeof useIntradayStrategyPageState>>) {
   const { navigate, openLinkage, openPeek, rightTab, setRightTab, data } = state;
   return (
-    <div className="space-y-4 @[1080px]/main:col-span-4">
+    <div className="min-w-0 space-y-4 @[1360px]/main:col-span-3 @[1560px]/main:col-span-4">
       {/* 主线题材五维共振作战矩阵（OPT-23） */}
       <section className="panel">
         <div className="panel-head">

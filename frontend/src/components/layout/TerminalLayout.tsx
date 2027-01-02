@@ -23,7 +23,7 @@ import {
   type DesktopUpdateStatus,
 } from "../../lib/env";
 import { useDesktopUpdater } from "../../stores/desktopUpdater";
-import { hasActiveOverlay } from "../../stores/overlayStack";
+import { hasActiveOverlay, isTopOverlay, useOverlayDismiss } from "../../stores/overlayStack";
 import { useCopilotContext } from "../../stores/copilotContext";
 import { useLinkageDrawer } from "../../stores/linkageDrawer";
 import { useQuickPeek } from "../../stores/quickPeek";
@@ -81,8 +81,8 @@ export function TerminalLayout() {
   const pendingCopilotPrompt = useCopilotContext((s) => s.pendingPrompt);
 
   const mainRef = useRef<HTMLElement | null>(null);
+  const [hubBarHost, setHubBarHost] = useState<HTMLDivElement | null>(null);
   const scrollPositionsRef = useRef<Map<string, number>>(new Map());
-  const chordTimerRef = useRef<number | undefined>(undefined);
 
   const [lastSymbol, setLastSymbol] = useState<string>(() => {
     try {
@@ -194,20 +194,26 @@ export function TerminalLayout() {
   const [helpOpen, setHelpOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [chordArmed, setChordArmed] = useState(false);
+  const closeMobileNav = useCallback(() => setMobileNavOpen(false), []);
+  const disarmChord = useCallback(() => setChordArmed(false), []);
+  useOverlayDismiss("mobile-nav", mobileNavOpen, closeMobileNav);
+  useOverlayDismiss("workspace-chord", chordArmed, disarmChord);
 
-  // 路由切换或按 Esc 时自动收起窄屏侧边抽屉
-  useEffect(() => {
-    setMobileNavOpen(false);
-  }, [location.pathname]);
+  useEffect(closeMobileNav, [location.pathname, closeMobileNav]);
 
   useEffect(() => {
     if (!mobileNavOpen) return;
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMobileNavOpen(false);
-    };
-    window.addEventListener("keydown", onEsc);
-    return () => window.removeEventListener("keydown", onEsc);
-  }, [mobileNavOpen]);
+    const desktop = window.matchMedia("(min-width: 48rem)");
+    desktop.addEventListener("change", closeMobileNav);
+    return () => desktop.removeEventListener("change", closeMobileNav);
+  }, [mobileNavOpen, closeMobileNav]);
+
+  // 计时器跟随待命状态，避免键盘监听器重新绑定时提前清掉刚启动的计时器。
+  useEffect(() => {
+    if (!chordArmed) return;
+    const timer = window.setTimeout(disarmChord, 2400);
+    return () => window.clearTimeout(timer);
+  }, [chordArmed, disarmChord]);
 
   // 同步界面密度与 6 套主题皮肤至根元素
   useEffect(() => {
@@ -349,11 +355,6 @@ export function TerminalLayout() {
 
   // 全局键盘快捷键：Ctrl+K / Ctrl+J / [ / ? / R / G+模块键
   useEffect(() => {
-    const disarmChord = () => {
-      window.clearTimeout(chordTimerRef.current);
-      setChordArmed(false);
-    };
-
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inEditable =
@@ -383,7 +384,7 @@ export function TerminalLayout() {
         e.altKey ||
         cmdOpen ||
         helpOpen ||
-        hasActiveOverlay()
+        (hasActiveOverlay() && !isTopOverlay("workspace-chord"))
       ) {
         return;
       }
@@ -391,11 +392,6 @@ export function TerminalLayout() {
       const upper = e.key.toUpperCase();
 
       if (chordArmed) {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          disarmChord();
-          return;
-        }
         e.preventDefault();
         disarmChord();
         const hit = flatNavItems.find((item) => item.chordKey === upper);
@@ -420,18 +416,14 @@ export function TerminalLayout() {
       } else if (upper === "G" && !e.shiftKey) {
         e.preventDefault();
         setChordArmed(true);
-        window.clearTimeout(chordTimerRef.current);
-        chordTimerRef.current = window.setTimeout(() => setChordArmed(false), 2400);
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.clearTimeout(chordTimerRef.current);
-      window.removeEventListener("keydown", onKeyDown);
-    };
+    return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     chordArmed,
+    disarmChord,
     cmdOpen,
     helpOpen,
     flatNavItems,
@@ -447,7 +439,7 @@ export function TerminalLayout() {
       <Sidebar
         collapsed={false}
         mobileOpen={mobileNavOpen}
-        onCloseMobile={() => setMobileNavOpen(false)}
+        onCloseMobile={closeMobileNav}
         onToggle={toggleSidebar}
         navGroups={navGroups}
         health={health}
@@ -470,19 +462,29 @@ export function TerminalLayout() {
       />
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <main
-          ref={mainRef}
-          onScroll={(e) => {
-            scrollPositionsRef.current.set(location.key, e.currentTarget.scrollTop);
-          }}
-          className="@container/main main-scroll-shell min-w-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6 2xl:px-7"
-        >
-          <div className="mx-auto w-full max-w-[2400px]">
-            <ErrorBoundary resetKey={location.pathname}>
-              <Outlet />
-            </ErrorBoundary>
+        <div className="relative flex min-w-0 flex-1 flex-col">
+          {/* 页签独占一行，主区的滚动、锚点和键盘聚焦都以页签下缘为起点。 */}
+          <div className="mx-auto flex w-full max-w-[calc(2400px+3.5rem)] shrink-0 items-center gap-2 bg-canvas px-3 sm:px-6 2xl:px-7">
+            <div
+              ref={setHubBarHost}
+              className="hub-tabbar peer @container/hub flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-3 empty:hidden"
+            />
+            <ScrollToTopButton mainRef={mainRef} resetKey={location.pathname} />
           </div>
-        </main>
+          <main
+            ref={mainRef}
+            onScroll={(e) => {
+              scrollPositionsRef.current.set(location.key, e.currentTarget.scrollTop);
+            }}
+            className="@container/main main-scroll-shell min-h-0 flex-1 overflow-y-auto border-line px-6 py-4 has-[.fey-hub-content]:border-t has-[.fey-hub-content]:pt-2 max-sm:pl-3 max-sm:has-[.fey-hub-content]:pr-3 2xl:px-7"
+          >
+            <div className="mx-auto w-full max-w-[2400px]">
+              <ErrorBoundary resetKey={location.pathname}>
+                <Outlet context={hubBarHost} />
+              </ErrorBoundary>
+            </div>
+          </main>
+        </div>
 
         <ActivityCenter
           trigger={activityTrigger}
@@ -516,17 +518,11 @@ export function TerminalLayout() {
         armed={chordArmed}
         items={flatNavItems}
         onSelect={(to) => {
-          window.clearTimeout(chordTimerRef.current);
-          setChordArmed(false);
+          disarmChord();
           navigate(to);
         }}
-        onCancel={() => {
-          window.clearTimeout(chordTimerRef.current);
-          setChordArmed(false);
-        }}
+        onCancel={disarmChord}
       />
-
-      <ScrollToTopButton mainRef={mainRef} resetKey={location.pathname} />
 
       <StockContextMenu />
 

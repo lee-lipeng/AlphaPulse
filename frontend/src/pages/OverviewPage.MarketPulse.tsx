@@ -74,10 +74,12 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
         <section className="panel overflow-hidden">
           <div
             data-peek-group="core-indices"
-            className="grid grid-cols-2 gap-px bg-line @[580px]/main:grid-cols-3 @[960px]/main:grid-cols-5"
+            className="grid grid-cols-2 gap-px bg-line @[580px]/main:grid-cols-6 @[960px]/main:grid-cols-5"
           >
-            {liveIndices.map((idx) => {
+            {liveIndices.map((idx, index) => {
               const cls = trendClass(idx.pct_chg);
+              // 中等宽度下，末行只剩一张时把最后四张排成两行。
+              const pair = liveIndices.length % 3 === 1 && index >= liveIndices.length - 4;
               return (
                 <button
                   key={idx.symbol}
@@ -85,7 +87,9 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                   data-peek-symbol={idx.symbol}
                   data-peek-name={idx.name}
                   onClick={() => navigate(`/technical/${encodeURIComponent(idx.symbol)}`)}
-                  className="flex flex-col justify-between bg-panel/85 px-3.5 py-2.5 text-left transition-colors hover:bg-hover/70"
+                  className={`flex flex-col justify-between bg-panel/85 px-3.5 py-2.5 text-left transition-colors hover:bg-hover/70 @[960px]/main:col-span-1 ${
+                    pair ? "@[580px]/main:col-span-3" : "@[580px]/main:col-span-2"
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-1.5">
                     <span className="truncate text-xs font-medium text-fg-strong">
@@ -125,6 +129,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
       {/* 工作台视图分页条：减少首屏长滚动，同时保留一键全展开 */}
       <div className="flex min-h-[32px] flex-wrap items-center justify-between gap-2">
         <Segmented<"watch" | "portfolio" | "all">
+          wrap
           ariaLabel="首页内容切换"
           value={lowerDeckTab}
           onChange={setLowerDeckTab}
@@ -394,11 +399,11 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
             />
           ) : (
             <div className="overflow-x-auto">
-              <table className="dt">
+              <table className="dt @max-[880px]:[&_th]:px-1.5 @max-[880px]:[&_td]:px-1.5">
                 <thead>
                   <tr>
                     <th>标的</th>
-                    <th className="w-[120px] text-center @[780px]:w-[136px]">分时走势</th>
+                    <th className="w-[88px] text-center @[720px]:w-[120px] @[780px]:w-[136px]">分时走势</th>
                     <SortableTh
                       label="最新价"
                       field="price"
@@ -436,7 +441,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                       onToggle={toggleSort}
                       className="hidden @[1000px]:table-cell"
                     />
-                    <th className="sticky right-0 z-10 w-24 border-l border-line bg-panel text-right">
+                    <th className="w-24 border-l border-line text-right">
                       快捷操作
                     </th>
                   </tr>
@@ -478,8 +483,8 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                           <td className="whitespace-nowrap">
                             <div className="flex items-center gap-2.5">
                               <StockAvatar symbol={row.symbol} name={row.name} size="sm" />
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
+                              <div className="min-w-0 max-w-[136px] @[720px]:max-w-[188px] @[880px]:max-w-[240px] @[1200px]:max-w-[420px]">
+                                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                                   <span className="font-medium text-fg-strong">{row.name}</span>
                                   <button
                                     type="button"
@@ -505,13 +510,13 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                                         {row.score != null ? `${row.score.toFixed(0)}分` : "动态命中"}
                                       </span>
                                       {row.theme && (
-                                        <span className="rounded-full bg-surface px-1.5 py-0.2 text-2xs text-muted">
+                                        <span className="max-w-full truncate rounded-full bg-surface px-1.5 py-0.2 text-2xs text-muted" title={row.theme}>
                                           {row.theme}
                                         </span>
                                       )}
                                     </>
                                   ) : (
-                                    <span className="rounded-full bg-surface px-1.5 py-0.2 text-2xs text-muted">
+                                    <span className="max-w-full truncate rounded-full bg-surface px-1.5 py-0.2 text-2xs text-muted" title={row.group_name || DEFAULT_WATCHLIST_GROUP}>
                                       {row.group_name || DEFAULT_WATCHLIST_GROUP}
                                     </span>
                                   )}
@@ -526,7 +531,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                                 </div>
                                 {row.note && (
                                   <div
-                                    className="max-w-[240px] truncate text-2xs text-faint @[1080px]:max-w-[420px]"
+                                    className="truncate text-2xs text-faint"
                                     title={formatCompactReason(row.note, isDynRow)}
                                   >
                                     {formatCompactReason(row.note, isDynRow)}
@@ -535,8 +540,8 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                               </div>
                             </div>
                           </td>
-                          <td className="w-[120px] py-1.5 @[780px]:w-[136px]">
-                            <div className="mx-auto w-[108px] @[780px]:w-[124px]">
+                          <td className="w-[88px] py-1.5 @[720px]:w-[120px] @[780px]:w-[136px]">
+                            <div className="mx-auto w-[76px] @[720px]:w-[108px] @[780px]:w-[124px]">
                               <IntradaySparkline
                                 points={spark?.points}
                                 events={spark?.events}
@@ -575,7 +580,7 @@ export function renderMarketPulse(state: NonNullable<ReturnType<typeof useOvervi
                             {formatMarketCapYi(q?.total_mv)}
                           </td>
                           <td
-                            className="sticky right-0 z-10 border-l border-line bg-panel whitespace-nowrap text-right group-hover:bg-raised"
+                            className="border-l border-line whitespace-nowrap text-right"
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="inline-flex items-center justify-end gap-1">

@@ -1,7 +1,7 @@
 /**
  * 终端辅助微交互浮层组（ChordHudAndScrollTop）：
  * - ChordPaletteHud：按下 G 键待命期间，于视口底部居中浮现 Fey 磨砂快捷键导航胶囊，支持按键直达或鼠标点选；
- * - ScrollToTopButton：主内容区滚动超过 480px 时在右下角（底栏之上）柔和淡入平滑回顶胶囊。
+ * - ScrollToTopButton：工作台在页签行预留入口，独立页使用正文与滚动条之间的留白。
  */
 
 import { useEffect, useState, type RefObject } from "react";
@@ -26,7 +26,7 @@ export function ChordPaletteHud({
     <div
       role="status"
       aria-live="polite"
-      style={{ zIndex: "var(--z-popover)" }}
+      style={{ zIndex: "var(--z-dropdown)" }}
       className="pointer-events-none fixed inset-x-0 bottom-11 flex justify-center px-3"
     >
       <div className="fey-glass animate-overlay-in pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1 rounded-full px-3 py-1.5 shadow-xl">
@@ -78,8 +78,6 @@ export function ScrollToTopButton({
     return () => el.removeEventListener("scroll", sync);
   }, [mainRef, resetKey]);
 
-  if (!visible) return null;
-
   return (
     <button
       type="button"
@@ -89,10 +87,12 @@ export function ScrollToTopButton({
       aria-label="回到页面顶部"
       title="平滑回到页面顶部"
       style={{ zIndex: "var(--z-sticky)" }}
-      className="fey-glass animate-overlay-in fixed bottom-10 right-5 inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium text-fg-strong shadow-lg transition-colors hover:border-accent hover:text-accent"
+      className={`fey-glass inline-flex shrink-0 items-center justify-center gap-1 rounded-full p-1.5 text-xs font-medium text-fg-strong transition-colors peer-empty:absolute peer-empty:right-[7px] peer-empty:bottom-3 peer-empty:h-9 peer-empty:w-5 peer-empty:px-0 peer-empty:[&>span]:hidden hover:border-accent hover:text-accent sm:px-3 ${
+        visible ? "animate-overlay-in" : "invisible"
+      }`}
     >
       <ArrowUp className="h-3.5 w-3.5 text-accent" />
-      <span>顶部</span>
+      <span className="hidden sm:inline">顶部</span>
     </button>
   );
 }

@@ -58,9 +58,9 @@ export function GlobalMacroFlowsTab({
   return (
     <div className="space-y-4">
       {/* 顶排：Open-RAI 跨资产风险偏好 + 日元套息脆弱度仪表盘 */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+      <div className="grid grid-cols-1 gap-4 @[1200px]/main:grid-cols-12">
         <Panel
-          className="xl:col-span-7"
+          className="@[1200px]/main:col-span-7"
           title={
             <span className="inline-flex items-center gap-1.5">
               <Activity className="h-3.5 w-3.5 text-accent" />
@@ -125,7 +125,7 @@ export function GlobalMacroFlowsTab({
         </Panel>
 
         <Panel
-          className="xl:col-span-5"
+          className="@[1200px]/main:col-span-5"
           title={
             <span className="inline-flex items-center gap-1.5">
               <Flame className="h-3.5 w-3.5 text-warn" />
@@ -241,8 +241,8 @@ export function GlobalMacroFlowsTab({
             暂无 CFTC COT 持仓数据，请点击右上角「全量同步」直连 CFTC 官方历史库拉取 11 大合约近 3 年持仓。
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-4 p-3 xl:grid-cols-12">
-            <div className="overflow-x-auto xl:col-span-7">
+          <div className="grid grid-cols-1 gap-4 p-3 @[1200px]/main:grid-cols-12">
+            <div className="overflow-x-auto @[1200px]/main:col-span-7">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-line text-2xs text-faint">
                   <tr>
@@ -335,7 +335,7 @@ export function GlobalMacroFlowsTab({
               </table>
             </div>
 
-            <div className="rounded-sm border border-line bg-canvas p-2.5 xl:col-span-5">
+            <div className="rounded-sm border border-line bg-canvas p-2.5 @[1200px]/main:col-span-5">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-fg-strong">
                   {cotHistoryQuery.data?.market_name || "COT 历史净头寸钻取"}（近 3 年周度）
@@ -361,9 +361,9 @@ export function GlobalMacroFlowsTab({
       </Panel>
 
       {/* 底排：全球 13 只核心 ETF 跨境动量排行 + 5 大华尔街跨资产比率 */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+      <div className="grid grid-cols-1 gap-4 @[1200px]/main:grid-cols-12">
         <Panel
-          className="xl:col-span-7"
+          className="@[1200px]/main:col-span-7"
           title={
             <span className="inline-flex items-center gap-1.5">
               <TrendingUp className="h-3.5 w-3.5 text-ok" />
@@ -416,7 +416,7 @@ export function GlobalMacroFlowsTab({
         </Panel>
 
         <Panel
-          className="xl:col-span-5"
+          className="@[1200px]/main:col-span-5"
           title={
             <span className="inline-flex items-center gap-1.5">
               <ArrowUpRight className="h-3.5 w-3.5 text-warn" />

@@ -70,7 +70,7 @@ export function AuctionPage() {
 
         {bm && (
           <section className="panel overflow-hidden">
-            <div className="grid grid-cols-2 gap-px bg-line sm:grid-cols-3 lg:grid-cols-6">
+            <div className="grid grid-cols-2 gap-px bg-line @[480px]/main:grid-cols-3 @[840px]/main:grid-cols-6">
               <div className="bg-panel px-3.5 py-2.5">
                 <div className="text-xs text-faint">早盘竞价定调</div>
                 <div className="mt-1 text-md font-semibold text-fg-strong">{bm.verdict}</div>
@@ -165,9 +165,9 @@ export function AuctionPage() {
           </section>
         )}
 
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+        <div className="grid grid-cols-1 gap-4 @[1080px]/main:grid-cols-12">
           {/* 左侧两阶段竞价异动榜单 */}
-          <section className="panel xl:col-span-8">
+          <section className="panel min-w-0 @[1080px]/main:col-span-8">
             <div className="panel-head flex-wrap gap-2 py-1.5">
               <div className="flex items-center gap-2">
                 <span className="panel-title">两阶段竞价明细</span>
@@ -218,7 +218,7 @@ export function AuctionPage() {
             </div>
 
             <div className="min-h-[380px] overflow-x-auto">
-              <table className="dt [&_th]:px-1.5 [&_td]:px-1.5">
+              <table className="dt [&_th]:px-1 [&_td]:px-1 @[680px]/main:[&_th]:px-1.5 @[680px]/main:[&_td]:px-1.5">
                 <thead>
                   <tr>
                     <th>标的 / 题材</th>
@@ -243,7 +243,7 @@ export function AuctionPage() {
                       direction={sortDir}
                       onToggle={toggleSort}
                     />
-                    <th className="sticky right-0 z-10 border-l border-line bg-panel text-right">
+                    <th className="border-l border-line text-right">
                       定性 / 操作
                     </th>
                   </tr>
@@ -388,7 +388,7 @@ export function AuctionPage() {
                             </div>
                           </td>
                           <td
-                            className="sticky right-0 z-10 border-l border-line bg-panel whitespace-nowrap text-right group-hover:bg-raised"
+                            className="border-l border-line whitespace-nowrap text-right"
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="inline-flex items-center justify-end gap-1">
@@ -500,7 +500,7 @@ export function AuctionPage() {
           </section>
 
           {/* 右侧板块竞价强度排行 */}
-          <section className="panel xl:col-span-4">
+          <section className="panel min-w-0 @[1080px]/main:col-span-4">
             <div className="panel-head">
               <span className="panel-title">板块竞价强度</span>
               <span className="panel-meta">按均值排序</span>

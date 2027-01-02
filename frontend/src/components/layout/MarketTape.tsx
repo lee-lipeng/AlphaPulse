@@ -4,7 +4,7 @@
  * - 接入 TickCell 报价闪烁，跨页面常驻盘面涨跌脉搏。
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { SlidersHorizontal } from "lucide-react";
@@ -12,6 +12,7 @@ import { useMarketBreadth } from "../../hooks/useMarketBreadth";
 import { preferSocketQuote, useMarketSocket } from "../../hooks/useMarketSocket";
 import { api } from "../../lib/api";
 import { formatPct, formatPrice, trendClass } from "../../lib/format";
+import { usePopoverDismiss } from "../../stores/overlayStack";
 import type { QuoteSnapshot } from "../../types/market";
 import { TickCell } from "../ui/TickCell";
 
@@ -65,23 +66,8 @@ export function MarketTape({ placement = "top" }: { placement?: "top" | "bottom"
     }
   }, [customSyms]);
 
-  useEffect(() => {
-    if (!pickerOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) {
-        setPickerOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPickerOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [pickerOpen]);
+  const closePicker = useCallback(() => setPickerOpen(false), []);
+  usePopoverDismiss("market-tape-picker", pickerOpen, pickerRef, closePicker);
 
   const wsSubSyms = useMemo(
     () => Array.from(new Set([...customSyms, "000001.SH", "000852.SH"])),
@@ -219,6 +205,7 @@ export function MarketTape({ placement = "top" }: { placement?: "top" | "bottom"
         }`}
         title="自定义常驻指数磁带（最多选 4 个）"
         aria-label="自定义顶栏指数磁带"
+        aria-expanded={pickerOpen}
       >
         <SlidersHorizontal className="h-3 w-3" />
       </button>
@@ -226,7 +213,7 @@ export function MarketTape({ placement = "top" }: { placement?: "top" | "bottom"
       {pickerOpen && (
         <div
           style={{ zIndex: "var(--z-dropdown)" }}
-          className={`overlay-surface animate-overlay-in absolute w-60 p-2.5 text-xs ${
+          className={`overlay-surface animate-overlay-in absolute max-h-[calc(100dvh-40px)] w-60 overflow-y-auto bg-overlay p-2.5 text-xs ${
             isBottom ? "bottom-8 left-0" : "top-9 left-1/2 -translate-x-1/2"
           }`}
         >

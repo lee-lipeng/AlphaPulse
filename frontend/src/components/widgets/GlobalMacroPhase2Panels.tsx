@@ -158,11 +158,11 @@ export function FedWatchPathPanel({ fedwatch }: { fedwatch?: FedWatchPanel }) {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 xl:grid-cols-12">
-            <div className="xl:col-span-6">
+          <div className="grid grid-cols-1 gap-3 @[1200px]/main:grid-cols-12">
+            <div className="@[1200px]/main:col-span-6">
               <div ref={chartRef} className="h-[235px] w-full" />
             </div>
-            <div className="overflow-x-auto xl:col-span-6">
+            <div className="overflow-x-auto @[1200px]/main:col-span-6">
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-line text-2xs text-faint">
                   <tr>
@@ -269,9 +269,9 @@ export function OecdImfBisPanel({
 
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+      <div className="grid grid-cols-1 gap-4 @[1200px]/main:grid-cols-12">
         <Panel
-          className="xl:col-span-7"
+          className="@[1200px]/main:col-span-7"
           title={
             <span className="inline-flex items-center gap-1.5">
               <Activity className="h-3.5 w-3.5 text-ok" />
@@ -320,7 +320,7 @@ export function OecdImfBisPanel({
         </Panel>
 
         <Panel
-          className="xl:col-span-5"
+          className="@[1200px]/main:col-span-5"
           title={
             <span className="inline-flex items-center gap-1.5">
               <Scale className="h-3.5 w-3.5 text-warn" />

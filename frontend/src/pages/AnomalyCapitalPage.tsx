@@ -147,7 +147,7 @@ export function AnomalyCapitalPage() {
       >
         {liq && macro && (
           <section className="panel overflow-hidden">
-            <div className="grid grid-cols-2 gap-px bg-line sm:grid-cols-3 lg:grid-cols-6">
+            <div className="grid grid-cols-2 gap-px bg-line @[510px]/main:grid-cols-3 @[1020px]/main:grid-cols-6">
               <div className="bg-panel px-3.5 py-2.5">
                 <div className="text-xs text-faint">三市当前总成交</div>
                 <div className="num mt-1 text-lg font-semibold text-fg-strong">
@@ -160,7 +160,7 @@ export function AnomalyCapitalPage() {
                     ? "全天实际成交 (较5日均)"
                     : "预计全天成交 (较5日均)"}
                 </div>
-                <div className="num mt-1 flex items-baseline gap-1.5">
+                <div className="num mt-1 flex flex-wrap items-baseline gap-x-1.5">
                   <span className="text-lg font-semibold text-fg-strong">
                     {formatAmount(liq.predicted_full_day_amount)}
                   </span>

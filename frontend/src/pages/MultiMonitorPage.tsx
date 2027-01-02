@@ -58,7 +58,7 @@ export function MultiMonitorPage() {
 
       {/* 顶控条：极速加票 + 一键载入预设组 */}
       <section className="panel flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-        <form onSubmit={(e) => void handleAddSymbol(e)} className="flex items-center gap-1.5">
+        <form onSubmit={(e) => void handleAddSymbol(e)} className="flex min-w-0 max-w-full items-center gap-1.5">
           <SecuritySearchInput
             controlSize="sm"
             showSearchIcon
@@ -228,8 +228,8 @@ export function MultiMonitorPage() {
                 }`}
               >
                 {/* 卡片顶栏：名称 + 实时跳动价 + 快捷联动 */}
-                <div className="flex items-center justify-between gap-2 border-b border-line bg-surface/50 px-2.5 py-1.5">
-                  <div className="flex min-w-0 items-baseline gap-1.5">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-line bg-surface/50 px-2.5 py-1.5">
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-1">
                     <button
                       type="button"
                       onClick={() => navigate(`/technical/${encodeURIComponent(slot.symbol)}`)}
@@ -265,7 +265,7 @@ export function MultiMonitorPage() {
                     )}
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
                     <TickCell
                       value={livePrice || undefined}
                       className={`num text-xs font-semibold ${pctCls}`}

@@ -4,8 +4,9 @@
  * - 内联集成界面密度（标准 / 紧凑）与涨跌语义色（红涨绿跌 / 绿涨红跌 / 红涨蓝跌）快捷切换。
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Check, Palette, RotateCcw } from "lucide-react";
+import { usePopoverDismiss } from "../../stores/overlayStack";
 import {
   CUSTOM_QUOTE_PRESETS,
   DEFAULT_CUSTOM_QUOTE_COLORS,
@@ -35,28 +36,11 @@ export function ThemePopover() {
   const setDensity = useSettings((s) => s.setDensity);
   const setShowBottomTape = useSettings((s) => s.setShowBottomTape);
 
-  // 点击外部或按 Escape 关闭浮层并还原未保存的悬停预览
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        applyTheme(theme, quoteColorMode, customQuoteColors);
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        applyTheme(theme, quoteColorMode, customQuoteColors);
-        setOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [open, theme, quoteColorMode, customQuoteColors]);
+  const closePopover = useCallback(() => {
+    applyTheme(theme, quoteColorMode, customQuoteColors);
+    setOpen(false);
+  }, [theme, quoteColorMode, customQuoteColors]);
+  usePopoverDismiss("theme-popover", open, containerRef, closePopover);
 
   const handleSelectTheme = (id: ThemeId) => {
     setTheme(id);
@@ -66,12 +50,12 @@ export function ThemePopover() {
   const activeThemeMeta = THEME_CATALOG.find((t) => t.id === theme) || THEME_CATALOG[0];
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="flex h-full items-center md:relative">
       <IconButton
         aria-label="切换终端主题皮肤与外观"
         aria-expanded={open}
         title="切换 6 套终端主题皮肤、自定义涨跌色与界面密度"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => open ? closePopover() : setOpen(true)}
         className={open ? "border-accent text-accent" : ""}
       >
         <Palette className="h-3.5 w-3.5" />
@@ -81,8 +65,7 @@ export function ThemePopover() {
         <div
           role="dialog"
           aria-label="终端主题调色盘"
-          style={{ zIndex: "var(--z-dropdown)" }}
-          className="overlay-surface animate-overlay-in absolute right-0 top-9 max-h-[calc(100vh-56px)] w-[min(332px,calc(100vw-16px))] overflow-y-auto p-3"
+          className="overlay-surface topbar-popover animate-overlay-in w-[332px] overflow-y-auto p-3"
           onMouseLeave={() => applyTheme(theme, quoteColorMode, customQuoteColors)}
         >
           <div className="mb-2 flex items-center justify-between">

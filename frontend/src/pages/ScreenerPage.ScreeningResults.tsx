@@ -30,7 +30,7 @@ export function renderScreeningResults(state: NonNullable<ReturnType<typeof useS
     : undefined;
   return (
     <section className="panel">
-      <div className="panel-head">
+      <div className="panel-head flex-wrap">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
           <span className="panel-title">策略命中标的池</span>
           <span className="num panel-meta">

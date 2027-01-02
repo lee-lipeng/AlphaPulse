@@ -186,8 +186,8 @@ export function GlobalMacroPage() {
       ) : (
         <>
           {/* 顶部 5 枚核心宏观总控仪表 */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
-            <div className="panel p-3">
+          <div className="grid grid-cols-1 gap-3 @[460px]/main:grid-cols-2 @[610px]/main:grid-cols-6 @[1100px]/main:grid-cols-5">
+            <div className="panel p-3 @[460px]/main:col-span-2 @[1100px]/main:col-span-1">
               <div className="flex items-center justify-between text-2xs text-faint">
                 <span className="inline-flex items-center gap-1">
                   <Droplets className="h-3.5 w-3.5 text-accent" />
@@ -207,7 +207,7 @@ export function GlobalMacroPage() {
               </div>
             </div>
 
-            <div className="panel p-3">
+            <div className="panel p-3 @[610px]/main:col-span-2 @[1100px]/main:col-span-1">
               <div className="flex items-center justify-between text-2xs text-faint">
                 <span className="inline-flex items-center gap-1">
                   <Compass className="h-3.5 w-3.5 text-ok" />
@@ -226,7 +226,7 @@ export function GlobalMacroPage() {
               </div>
             </div>
 
-            <div className="panel p-3">
+            <div className="panel p-3 @[610px]/main:col-span-2 @[1100px]/main:col-span-1">
               <div className="flex items-center justify-between text-2xs text-faint">
                 <span className="inline-flex items-center gap-1">
                   <DollarSign className="h-3.5 w-3.5 text-warn" />
@@ -245,7 +245,7 @@ export function GlobalMacroPage() {
               </div>
             </div>
 
-            <div className="panel p-3">
+            <div className="panel p-3 @[610px]/main:col-span-3 @[1100px]/main:col-span-1">
               <div className="flex items-center justify-between text-2xs text-faint">
                 <span className="inline-flex items-center gap-1">
                   <Activity className="h-3.5 w-3.5 text-accent" />
@@ -253,7 +253,7 @@ export function GlobalMacroPage() {
                 </span>
                 <span className="num">VIX {fmtVal(data.cycle_risk.recession_credit_radar.vix, "", 1)}</span>
               </div>
-              <div className="mt-1.5 flex items-baseline gap-2">
+              <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2 gap-y-1">
                 <span
                   className={`num text-lg font-bold leading-none ${
                     (data.banner.open_rai_score ?? 0) <= -1.5
@@ -265,7 +265,7 @@ export function GlobalMacroPage() {
                 >
                   {data.banner.open_rai_score != null ? fmtSigned(data.banner.open_rai_score, "", 2) : "—"}
                 </span>
-                <span className="truncate text-xs font-medium text-fg-strong">
+                <span className="text-xs font-medium text-fg-strong">
                   {(data.banner.open_rai_label || "待同步").split(" (")[0]}
                 </span>
               </div>
@@ -275,7 +275,7 @@ export function GlobalMacroPage() {
               </div>
             </div>
 
-            <div className="panel p-3">
+            <div className="panel p-3 @[610px]/main:col-span-3 @[1100px]/main:col-span-1">
               <div className="flex items-center justify-between text-2xs text-faint">
                 <span className="inline-flex items-center gap-1">
                   <ShieldAlert className="h-3.5 w-3.5 text-danger" />
@@ -298,12 +298,12 @@ export function GlobalMacroPage() {
                 const partial = presentCnt < l5Inputs.length - 1;
                 return (
                   <>
-                    <div className="mt-1.5 flex items-baseline gap-2">
+                    <div className="mt-1.5 flex flex-wrap items-baseline gap-x-2 gap-y-1">
                       <span className={`num text-lg font-bold leading-none ${riskColorClass(data.banner.risk_temperature)}`}>
                         {data.banner.risk_temperature.toFixed(0)}
                       </span>
-                      <span className="text-2xs text-faint">/ 100</span>
-                      <span className="truncate text-xs font-medium text-fg-strong">
+                      <span className="text-2xs whitespace-nowrap text-faint">/ 100</span>
+                      <span className="text-xs font-medium text-fg-strong">
                         {data.banner.risk_regime_label.split("（")[0]}
                       </span>
                       {partial && (

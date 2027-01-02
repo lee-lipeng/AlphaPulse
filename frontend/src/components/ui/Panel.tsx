@@ -70,7 +70,7 @@ export function Panel({
         <div
           className={`panel-head flex-wrap ${collapsed ? "border-b-0" : ""}`}
         >
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             {collapsible && (
               <button
                 type="button"
@@ -86,8 +86,8 @@ export function Panel({
                 )}
               </button>
             )}
-            {title && <span className="panel-title">{title}</span>}
-            {meta && <span className="panel-meta truncate">{meta}</span>}
+            {title && <span className="panel-title min-w-0 wrap-anywhere whitespace-normal">{title}</span>}
+            {meta && <span className="panel-meta min-w-0 wrap-anywhere whitespace-normal">{meta}</span>}
           </div>
           {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
         </div>

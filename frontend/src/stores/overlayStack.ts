@@ -4,7 +4,7 @@
  * - 模态浮层支持 Tab 焦点循环陷阱（useFocusTrap）并在关闭时将焦点归还触发元素。
  */
 
-import { useEffect, type RefObject } from "react";
+import { useCallback, useEffect, type RefObject } from "react";
 
 interface StackEntry {
   id: string;
@@ -56,6 +56,41 @@ export function useOverlayDismiss(id: string, active: boolean, onClose: () => vo
       if (idx >= 0) stack.splice(idx, 1);
     };
   }, [id, active, onClose]);
+}
+
+/** 顶底栏菜单只在栈顶时响应外部点击，按 Esc 关闭后把焦点交还给开关。 */
+export function usePopoverDismiss(
+  id: string,
+  active: boolean,
+  container: RefObject<HTMLElement | null>,
+  onClose: () => void
+) {
+  const dismiss = useCallback(() => {
+    onClose();
+    container.current?.querySelector<HTMLButtonElement>("button[aria-expanded]")?.focus({ preventScroll: true });
+  }, [container, onClose]);
+  useOverlayDismiss(id, active, dismiss);
+
+  useEffect(() => {
+    if (!active) return;
+    const root = container.current;
+    if (!root) return;
+    const onOutside = (event: Event) => {
+      if (isTopOverlay(id) && !root.contains(event.target as Node)) onClose();
+    };
+    // 切到窄屏时底部行情栏会隐藏，隐藏的弹层不能继续拦截快捷键。
+    const observer = new ResizeObserver(() => {
+      if (!root.getClientRects().length) onClose();
+    });
+    observer.observe(root);
+    window.addEventListener("pointerdown", onOutside);
+    window.addEventListener("focusin", onOutside);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("pointerdown", onOutside);
+      window.removeEventListener("focusin", onOutside);
+    };
+  }, [active, container, id, onClose]);
 }
 
 const FOCUSABLE_SELECTOR =

@@ -12,8 +12,8 @@ export function renderAuctionCandidates(state: NonNullable<ReturnType<typeof use
     handleStartAI, handleAddWatchToPlan,
   } = state;
   return (
-    <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-      <div className="min-w-0 space-y-4 xl:col-span-7">
+    <div className="grid grid-cols-1 gap-4 @[1200px]/main:grid-cols-12">
+      <div className="min-w-0 space-y-4 @[1200px]/main:col-span-7">
         <Panel title="次日竞价锚定观察池" meta="空间高标 + 容量主力核心（含当日分时走势）">
           <div className="overflow-x-auto">
             <table className="dt">
@@ -24,7 +24,7 @@ export function renderAuctionCandidates(state: NonNullable<ReturnType<typeof use
                   <th>梯队角色</th>
                   <th className="text-right">今日表现</th>
                   <th>次日竞价锚定纪律</th>
-                  <th className="sticky right-0 z-10 w-12 border-l border-line bg-panel text-right">
+                  <th className="w-12 border-l border-line text-right">
                     计划
                   </th>
                 </tr>
@@ -79,7 +79,7 @@ export function renderAuctionCandidates(state: NonNullable<ReturnType<typeof use
                         <div className="line-clamp-3">{w.anchor_rule}</div>
                       </td>
                       <td
-                        className="sticky right-0 z-10 border-l border-line bg-panel text-right group-hover:bg-raised"
+                        className="border-l border-line text-right"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <button
@@ -223,7 +223,7 @@ export function renderAuctionCandidates(state: NonNullable<ReturnType<typeof use
       {/* 右侧：AI 每日深度复盘生成 */}
       <Panel
         fill
-        className="min-h-[420px] xl:col-span-5 xl:max-h-[520px]"
+        className="min-h-[420px] @[1200px]/main:col-span-5 @[1200px]/main:max-h-[520px]"
         title="AI 深度复盘综述"
         actions={
           <div className="flex items-center gap-2">

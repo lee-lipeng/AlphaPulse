@@ -19,6 +19,7 @@ import {
   Settings,
   WifiOff,
 } from "lucide-react";
+import { useActiveNavScroll } from "../../hooks/useActiveNavScroll";
 import { useMarketConnection, useMarketSocket } from "../../hooks/useMarketSocket";
 import { api } from "../../lib/api";
 import { evaluatePlanLiveState } from "../../lib/battlePlanEval";
@@ -166,6 +167,7 @@ export function TopBar({
 }: Props) {
   const navigate = useNavigate();
   const location = useLocation();
+  const navRef = useActiveNavScroll(location.pathname);
   const fetchingCount = useIsFetching();
   const wsConn = useMarketConnection();
   const copilotRunning = useCopilotContext((s) => s.isRunning);
@@ -222,6 +224,8 @@ export function TopBar({
         : "var(--color-accent)";
 
   const isDesktop = isTauriRuntime();
+  // 桌面端还要给窗口控制键预留宽度，窄窗口优先保留九个工作台入口。
+  const auxiliaryLabel = isDesktop ? "min-[72rem]:inline" : "sm:inline";
   const isSettingsActive = location.pathname.startsWith("/settings");
   const updateStatus = useDesktopUpdater((s) => s.status);
   const updateInstalling = useDesktopUpdater((s) => s.installing);
@@ -281,7 +285,7 @@ export function TopBar({
                 className="h-4 w-4 rounded-xs object-contain"
               />
             </span>
-            <span className="hidden text-sm font-semibold tracking-tight text-fg-strong sm:inline">
+            <span className={`hidden text-sm font-semibold tracking-tight text-fg-strong ${auxiliaryLabel}`}>
               AlphaPulse
             </span>
           </button>
@@ -301,32 +305,34 @@ export function TopBar({
         <nav
           aria-label="主工作台灵动导航"
           data-no-drag
-          className="fey-glass no-scrollbar hidden max-w-full min-w-0 items-center gap-0.5 overflow-x-auto rounded-full px-1.5 py-1 md:flex"
+          className="fey-glass hidden min-w-0 items-center gap-0.5 rounded-full px-1.5 py-1 md:flex"
         >
-          {primaryNavItems.map((item) => {
-            const isTechnicalRoute =
-              item.id === "technical" &&
-              (location.pathname.startsWith("/stock") ||
-                location.pathname.startsWith("/technical"));
-            return (
-              <NavLink
-                key={item.id}
-                to={item.to}
-                end={item.to === "/"}
-                title={`${item.label} (快捷键 G ${item.chordKey})`}
-                className={({ isActive }) => {
-                  const active = isActive || isTechnicalRoute;
-                  return `shrink-0 rounded-full px-1.5 py-1 text-xs whitespace-nowrap transition-colors lg:px-2 xl:px-2.5 ${
-                    active
-                      ? "bg-accent-soft font-semibold text-accent-strong"
-                      : "text-muted hover:bg-hover/70 hover:text-fg-strong"
-                  }`;
-                }}
-              >
-                {item.shortLabel}
-              </NavLink>
-            );
-          })}
+          <div ref={navRef} className="flex min-w-0 items-center gap-0.5 overflow-x-auto">
+            {primaryNavItems.map((item) => {
+              const isTechnicalRoute =
+                item.id === "technical" &&
+                (location.pathname.startsWith("/stock") ||
+                  location.pathname.startsWith("/technical"));
+              return (
+                <NavLink
+                  key={item.id}
+                  to={item.to}
+                  end={item.to === "/"}
+                  title={`${item.label} (快捷键 G ${item.chordKey})`}
+                  className={({ isActive }) => {
+                    const active = isActive || isTechnicalRoute;
+                    return `shrink-0 rounded-full px-1.5 py-1 text-xs whitespace-nowrap transition-colors min-[74rem]:px-2 xl:px-2.5 ${
+                      active
+                        ? "bg-accent-soft font-semibold text-accent-strong"
+                        : "text-muted hover:bg-hover/70 hover:text-fg-strong"
+                    }`;
+                  }}
+                >
+                  {item.shortLabel}
+                </NavLink>
+              );
+            })}
+          </div>
           <span className="mx-1 h-3.5 w-px shrink-0 bg-line-strong" aria-hidden="true" />
           <button
             type="button"
@@ -342,7 +348,7 @@ export function TopBar({
         </nav>
 
         {/* 右侧：窄屏搜索 + 计划提醒 + G键提示 + 告警铃铛 + 主题 + 设置齿轮 + 右侧停靠坞 + 窗口按钮 */}
-        <div data-no-drag className="flex shrink-0 items-center gap-1.5 text-sm">
+        <div data-no-drag className="flex h-full shrink-0 items-center gap-1.5 text-sm max-[360px]:gap-0.5">
           <IconButton
             aria-label="搜证券 / 命令"
             title="搜证券 / 命令 (Ctrl+K)"
@@ -353,7 +359,7 @@ export function TopBar({
           </IconButton>
 
           {chordArmed && (
-            <span className="num rounded-full border border-accent bg-accent-soft px-2 py-0.5 text-2xs font-medium text-accent-strong">
+            <span className="num hidden rounded-full border border-accent bg-accent-soft px-2 py-0.5 text-2xs font-medium text-accent-strong sm:inline">
               G- …
             </span>
           )}
@@ -475,7 +481,7 @@ export function TopBar({
             ) : (
               <Bot className="h-3.5 w-3.5 text-accent" />
             )}
-            <span className="hidden sm:inline">AI助手</span>
+            <span className={`hidden ${auxiliaryLabel}`}>AI助手</span>
             {copilotRunning && !copilotOpen && (
               <span
                 aria-hidden="true"

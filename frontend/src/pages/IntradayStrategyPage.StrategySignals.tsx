@@ -12,10 +12,9 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
   } = state;
   return (<>
 
-        {/* 中段 8+4 布局（容器查询自适应，展开 AI 副驾时自动纵向堆叠避免表格挤压） */}
-        <div className="grid grid-cols-1 gap-4 @[1080px]/main:grid-cols-12">
-          {/* 左主栏 8 列 */}
-          <div className="space-y-3 @[1080px]/main:col-span-8">
+        {/* 优先给信号表留出可读宽度，侧栏在空间不足时排到下方。 */}
+        <div className="grid grid-cols-1 gap-4 @[1360px]/main:grid-cols-12">
+          <div className="min-w-0 space-y-3 @[1360px]/main:col-span-9 @[1560px]/main:col-span-8">
             {/* 7 大策略切换条（4+3 两行舒适排布保证策略全称清晰不截断；禁用策略置灰带锁仍可点开查看原因） */}
             <section className="panel p-2.5">
               <div className="grid grid-cols-2 gap-1.5 @[560px]/main:grid-cols-3 @[860px]/main:grid-cols-4">
@@ -113,8 +112,8 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
                     : ""}
                 </span>
               </div>
-              <div className="overflow-x-auto">
-                <table className="dt [&_th]:px-2 [&_td]:px-2">
+              <div className="@container/signals overflow-x-auto">
+                <table className="dt [&_th]:px-1.5 [&_td]:px-1.5">
                   <thead>
                     <tr>
                       <th>首触 / 标的</th>
@@ -155,7 +154,7 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
                         direction={sortDir}
                         onToggle={toggleSort}
                       />
-                      <th className="whitespace-nowrap border-l border-line bg-panel text-right 2xl:sticky 2xl:right-0 2xl:z-10">
+                      <th className="border-l border-line text-right">
                         风控联动
                       </th>
                     </tr>
@@ -189,7 +188,7 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
                             }`}
                           >
                             <td className="min-w-[180px] max-w-[240px]">
-                              <div className="flex items-center gap-1.5 whitespace-nowrap">
+                              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 whitespace-nowrap">
                                 <span className="num text-2xs text-faint">{sig.triggered_at}</span>
                                 <span className="font-medium text-fg-strong">{sig.name}</span>
                                 <span className="num text-2xs text-muted">{sig.symbol}</span>
@@ -334,10 +333,10 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
                               </MicroBar>
                             </td>
                             <td
-                              className="border-l border-line whitespace-nowrap bg-panel text-right group-hover:bg-raised 2xl:sticky 2xl:right-0 2xl:z-10"
+                              className="border-l border-line py-1 text-right whitespace-nowrap"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              <div className="inline-flex items-center justify-end gap-1">
+                              <div className="inline-flex max-w-[154px] flex-wrap items-center justify-end gap-1 @[1100px]/signals:max-w-[224px] @[1280px]/signals:max-w-none">
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -408,7 +407,7 @@ export function renderStrategySignals(state: NonNullable<ReturnType<typeof useIn
             </section>
           </div>
 
-          {/* 右辅栏 4 列：上半区主线五维矩阵 + 下半区防炸雷达与持仓做 T */}
+          {/* 右辅栏：主线五维矩阵、防炸雷达与持仓做 T */}
           {renderStrategySidebar(state)}
         </div>
 

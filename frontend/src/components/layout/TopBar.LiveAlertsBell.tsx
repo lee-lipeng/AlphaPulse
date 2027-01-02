@@ -4,7 +4,7 @@ import { Bell, CheckCheck, ChevronRight, Trash2 } from "lucide-react";
 import { api } from "../../lib/api";
 import { formatLocalTime, parseBackendTimestampMs } from "../../lib/format";
 import { useMarketSocketStore, type LiveAlertEvent } from "../../stores/marketSocket";
-import { useOverlayDismiss } from "../../stores/overlayStack";
+import { usePopoverDismiss } from "../../stores/overlayStack";
 import {
   AlertDetailModal,
   formatAlertTopic,
@@ -130,22 +130,14 @@ export function LiveAlertsBell() {
     setSelectedAlerts(items);
   }, []);
 
-  useOverlayDismiss("live-alerts-popover", open, closePopover);
+  usePopoverDismiss("live-alerts-popover", open, boxRef, closePopover);
 
   useEffect(() => {
-    if (!open) return;
-    markRead();
-    const onDown = (e: MouseEvent) => {
-      if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-    };
+    if (open) markRead();
   }, [open, markRead]);
 
   return (
-    <div ref={boxRef} className="relative flex items-center gap-1.5">
+    <div ref={boxRef} className="flex h-full items-center gap-1.5 md:relative">
       {activeP0Banner && (
         <div className="hidden max-w-[320px] animate-pulse items-center gap-1.5 rounded-xs border border-danger/60 bg-danger/15 px-2 py-0.5 text-2xs text-danger lg:inline-flex">
           <button
@@ -189,13 +181,9 @@ export function LiveAlertsBell() {
         <div
           role="dialog"
           aria-label="盘中实时告警中心"
-          style={{
-            zIndex: "var(--z-dropdown)",
-            background: "color-mix(in srgb, var(--color-overlay) 96%, transparent)",
-          }}
-          className="overlay-surface animate-overlay-in absolute right-0 top-10 w-[356px] overflow-hidden shadow-2xl"
+          className="overlay-surface topbar-popover animate-overlay-in flex w-[356px] flex-col overflow-hidden shadow-2xl"
         >
-          <div className="flex items-center justify-between border-b border-line bg-surface/60 px-3 py-2">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b border-line bg-surface/60 px-3 py-2">
             <span className="text-xs font-semibold text-fg-strong">
               实时告警流 ({alerts.length})
             </span>

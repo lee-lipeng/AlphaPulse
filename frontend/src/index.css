@@ -551,6 +551,13 @@
     border-top-right-radius: calc(var(--radius-panel) - 1px);
   }
 
+  /* 主区域足够宽时，分栏内的单张卡片仍可能很窄。 */
+  .panel-head:has(> .panel-title + .panel-meta),
+  .panel-head > :has(> .panel-title + .panel-meta) {
+    flex-wrap: wrap;
+    row-gap: 0.25rem;
+  }
+
   .panel-title {
     font-size: var(--text-sm);
     font-weight: 600;
@@ -934,9 +941,10 @@
 
   .kv {
     display: flex;
+    flex-wrap: wrap;
     align-items: baseline;
     justify-content: space-between;
-    gap: 12px;
+    gap: 2px 12px;
     padding: 7px 0;
     font-size: var(--text-sm);
     border-bottom: 1px dashed var(--color-line);
@@ -951,12 +959,34 @@
     white-space: nowrap;
   }
 
+  .kv > span:last-child {
+    margin-inline-start: auto;
+  }
+
   .overlay-surface {
     background: var(--fey-glass-bg);
     border: 1px solid var(--color-line-strong);
     border-radius: var(--radius-panel);
     box-shadow: inset 0 1px 0 var(--surface-highlight), var(--shadow-overlay);
     backdrop-filter: blur(22px);
+  }
+
+  /* 窄屏相对整条顶栏定位，避免按图标右对齐时左侧菜单被窗口裁掉。 */
+  .topbar-popover {
+    position: absolute;
+    z-index: var(--z-dropdown);
+    top: calc(100% + 4px);
+    right: 0;
+    max-width: calc(100vw - 16px);
+    max-height: calc(100dvh - 64px);
+    background: var(--color-overlay);
+    backdrop-filter: none;
+  }
+
+  @media (width < 48rem) {
+    .topbar-popover {
+      right: 8px;
+    }
   }
 
   .skeleton-block {
@@ -1085,19 +1115,14 @@
 }
 
 @layer utilities {
-  /* 开放接口工作台按主区域的实际高度布局，兼容缩放、换行的页签和并排抽屉。 */
+  /* 主滚动区已扣除工作台页签和内边距，开放接口面板直接占用剩余高度。 */
   .main-scroll-shell:has(.open-api-center) {
     container-type: size;
   }
 
   @container main (max-width: 42rem) {
-    .open-api-center > .panel-head > :has(> .panel-meta) {
-      flex-wrap: wrap;
-      row-gap: 0.25rem;
-    }
-
-    .open-api-center > .panel-head .panel-meta {
-      flex-basis: 100%;
+    .panel-head .panel-title,
+    .panel-head .panel-title + .panel-meta {
       white-space: normal;
       overflow-wrap: anywhere;
     }
@@ -1105,7 +1130,7 @@
 
   @container main (min-width: 60rem) and (min-height: 36rem) {
     .open-api-center:has(> .panel-scroll-stable) {
-      height: calc(100cqh - var(--hub-sticky-top, 2rem) - 0.25rem);
+      height: 100cqh;
     }
 
     .open-api-center .open-api-tools {

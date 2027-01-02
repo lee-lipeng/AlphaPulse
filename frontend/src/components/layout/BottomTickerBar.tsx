@@ -29,7 +29,7 @@ export function BottomTickerBar({ health, onOpenShortcutHelp }: Props) {
   return (
     <footer
       aria-label="底部实时行情与系统脉冲条"
-      className="hidden h-7 shrink-0 select-none items-center justify-between gap-3 border-t border-line px-4 text-2xs backdrop-blur-md sm:flex"
+      className="relative z-[15] hidden h-7 shrink-0 select-none items-center justify-between gap-3 border-t border-line px-4 text-2xs backdrop-blur-md sm:flex"
       style={{ background: "var(--fey-glass-bg)" }}
     >
       <MarketTape placement="bottom" />

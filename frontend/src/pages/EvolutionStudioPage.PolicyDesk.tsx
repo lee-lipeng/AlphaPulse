@@ -15,6 +15,7 @@ export function renderPolicyDesk(state: NonNullable<ReturnType<typeof useEvoluti
             {/* 主导航 Tabs */}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <Segmented
+                wrap
                 value={tab}
                 onChange={(v) => setTab(v as StudioTab)}
                 options={[

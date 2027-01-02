@@ -6,6 +6,7 @@
  */
 
 import { AlertTriangle, Download, RefreshCw, Send } from "lucide-react";
+import { WorkspaceBar } from "../components/layout/WorkspaceHub";
 import { ErrorBoundary } from "../components/ui/ErrorBoundary";
 import { DecisionReplayPanel } from "../components/widgets/DecisionReplayPanel";
 import { MarketDeepInsightCard } from "../components/widgets/MarketDeepInsightCard";
@@ -13,7 +14,7 @@ import { PostMarketReplayPanel } from "../components/widgets/PostMarketReplayPan
 import { PreMarketBattlePlanPanel } from "../components/widgets/PreMarketBattlePlanPanel";
 import { PlanComplianceCard } from "../components/widgets/PlanComplianceCard";
 import { ReviewCalendarCard } from "../components/widgets/ReviewCalendarCard";
-import { Button, DataState, PageHeader, Select, SkeletonMetrics } from "../components/ui/primitives";
+import { Button, PageHeader, Select, SkeletonMetrics } from "../components/ui/primitives";
 import { api } from "../lib/api";
 import { buildDailyReviewMarkdown, downloadTextFile, markdownToStandaloneHtml } from "../lib/exportDoc";
 import { formatAmount, formatPct, trendClass } from "../lib/format";
@@ -28,6 +29,8 @@ export function DailyReviewPage() {
     response, data, loadedDate, canEdit, changeDate, requestDate, blocker, handleSaveNote,
     handlePushCard, displayDate, childTradeDate, selectableDates, s, liq,
   } = state;
+  const reviewError = !data && (reviewQuery.error?.message || (response && "响应日期与所选复盘交易日不一致"));
+  const fallbackDate = availableDates.find((date) => date !== selectedDate);
 
   return (
     <div className="space-y-4">
@@ -128,7 +131,7 @@ export function DailyReviewPage() {
               : `个人复盘手记有尚未保存的修改，是否先保存再切换至 ${pendingDate}？`}
           </span>
           <div className="flex flex-wrap items-center gap-2">
-            <Button size="sm" disabled={savingNote} onClick={() => {
+            <Button size="sm" autoFocus disabled={savingNote} onClick={() => {
               setPendingDate("");
               if (blocker.state === "blocked") blocker.reset();
             }}>
@@ -151,70 +154,50 @@ export function DailyReviewPage() {
         </div>
       )}
 
-      {/* 四步盘后复盘快捷导航锚点条（全幅实体背景紧贴顶栏 tab 下缘，杜绝后方卡片与边角样式泄露） */}
-      <nav
-        aria-label="盘后复盘四步导航"
-        style={{ top: "calc(var(--hub-sticky-top, -1rem) - 1px)" }}
-        className="sticky z-[15] -mx-3 border-y border-line bg-panel px-3 py-2 text-xs shadow-[0_6px_16px_rgb(0_0_0/0.24)] sm:-mx-6 sm:px-6 2xl:-mx-7 2xl:px-7"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+      <WorkspaceBar>
+        <nav aria-label="盘后复盘四步导航" className="flex min-w-0 max-w-full items-center gap-2 py-1.5 text-xs">
+          <div className="hidden shrink-0 items-center gap-2 @[54rem]/hub:flex">
             <span className="h-3.5 w-1 rounded-full bg-accent" aria-hidden="true" />
             <span className="font-semibold text-fg-strong">超短复盘流水线</span>
           </div>
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
             {[
-              ["review-step-sentiment", "① 情绪定性与大盘"],
-              ["review-step-plan", "② 明日作战计划单"],
-              ["review-step-replay", "③ 梯队与分时联动"],
-              ["review-step-journal", "④ 错题日志与交割"],
-            ].map(([id, label]) => (
+              ["review-step-sentiment", "① 情绪定性与大盘", "① 情绪"],
+              ["review-step-plan", "② 明日作战计划单", "② 计划"],
+              ["review-step-replay", "③ 梯队与分时联动", "③ 联动"],
+              ["review-step-journal", "④ 错题日志与交割", "④ 日志"],
+            ].map(([id, label, shortLabel]) => (
               <button
                 key={id}
                 type="button"
-                onClick={(e) => {
-                  const el = document.getElementById(id);
-                  if (!el) return;
-                  const scroller = document.querySelector("main");
-                  const navEl = e.currentTarget.closest("nav");
-                  const tabbarEl = document.querySelector(".hub-tabbar");
-                  const stickyOffset =
-                    (tabbarEl?.getBoundingClientRect().height ?? 0) +
-                    (navEl?.getBoundingClientRect().height ?? 40) +
-                    12;
-                  if (scroller && scroller.scrollHeight > scroller.clientHeight + 20) {
-                    const targetTop =
-                      el.getBoundingClientRect().top -
-                      scroller.getBoundingClientRect().top +
-                      scroller.scrollTop -
-                      stickyOffset;
-                    scroller.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
-                  } else {
-                    el.scrollIntoView({ behavior: "smooth", block: "start" });
-                  }
-                }}
-                className="rounded-full border border-line bg-canvas px-2.5 py-1 text-2xs font-medium text-muted transition-colors hover:border-accent/60 hover:bg-accent-soft/50 hover:text-fg-strong"
+                aria-label={label}
+                title={label}
+                disabled={id === "review-step-journal" && !data}
+                onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                className="shrink-0 rounded-full border border-line bg-canvas px-2.5 py-1 text-2xs font-medium text-muted transition-colors enabled:hover:border-accent/60 enabled:hover:bg-accent-soft/50 enabled:hover:text-fg-strong focus-visible:-outline-offset-1 disabled:opacity-50"
               >
-                {label}
+                <span className="hidden @[32rem]/hub:inline">{label}</span>
+                <span className="@[32rem]/hub:hidden">{shortLabel}</span>
               </button>
             ))}
           </div>
-        </div>
-      </nav>
+        </nav>
+      </WorkspaceBar>
 
-      {/* 历史日期无归档时给出优雅回退提示而非阻断整页 */}
-      {reviewQuery.isError && selectedDate && (
-        <div className="panel flex flex-wrap items-center justify-between gap-2 border-l-2 border-l-[var(--color-warn)] px-3.5 py-2.5 text-xs">
-          <span className="text-warn">
-            {selectedDate} 暂无本地完整复盘归档（可能为非交易日或当日未运行同步）。
-          </span>
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => changeDate(availableDates[0] || "")}
-          >
-            返回最近已归档交易日
-          </Button>
+      {/* 默认交易日也可能没有归档，首屏展示实际原因，保留下方可单独读取的日历和回放。 */}
+      {reviewError && (
+        <div role="alert" className="panel flex flex-wrap items-center justify-between gap-2 border-l-2 border-l-[var(--color-warn)] px-3.5 py-2.5 text-xs">
+          <span className="text-warn">{reviewError}</span>
+          <div className="flex items-center gap-2">
+            {fallbackDate && (
+              <Button size="sm" onClick={() => changeDate(fallbackDate)}>
+                返回最近已归档交易日
+              </Button>
+            )}
+            <Button size="sm" loading={reviewQuery.isFetching} onClick={() => void reviewQuery.refetch()}>
+              重试
+            </Button>
+          </div>
         </div>
       )}
 
@@ -260,7 +243,7 @@ export function DailyReviewPage() {
       )}
 
       {/* v4.0 月度交易盈亏日历热力图与纪律体检：点击任意日期即可时空穿梭 */}
-      <div id="review-step-sentiment" className="scroll-mt-24">
+      <div id="review-step-sentiment" className="scroll-mt-2">
         <ErrorBoundary resetKey="review-calendar">
           <ReviewCalendarCard
             selectedDate={displayDate}
@@ -278,7 +261,7 @@ export function DailyReviewPage() {
       </ErrorBoundary>
 
       {/* OPT-25：盘前作战图一屏聚合面板（含可交互作战计划表 BattlePlanSheet） + 知行合一复盘闭环卡 */}
-      <div id="review-step-plan" className="scroll-mt-24 space-y-4">
+      <div id="review-step-plan" className="scroll-mt-2 space-y-4">
         <PreMarketBattlePlanPanel tradeDate={childTradeDate} disableAutoRefresh={true} />
         {displayDate && (
           <ErrorBoundary resetKey={`plan-compliance-${displayDate}`}>
@@ -288,7 +271,7 @@ export function DailyReviewPage() {
       </div>
 
       {/* 盘后分时联动复盘（首屏并行拉取默认交易日，历史切换时按 userPickedDate 精准拉取） */}
-      <div id="review-step-replay" className="scroll-mt-24">
+      <div id="review-step-replay" className="scroll-mt-2">
         <ErrorBoundary resetKey={`post-replay-${childTradeDate || "latest"}`}>
           <PostMarketReplayPanel tradeDate={childTradeDate} enabled={true} />
         </ErrorBoundary>
@@ -301,60 +284,56 @@ export function DailyReviewPage() {
         </ErrorBoundary>
       </div>
 
-      <DataState
-        loading={reviewQuery.isLoading && !data}
-        error={!data ? reviewQuery.error || (response ? "响应日期与所选复盘交易日不一致" : null) : null}
-        onRetry={() => void reviewQuery.refetch()}
-        skeleton={<SkeletonMetrics cols={5} />}
-      >
-        {s && liq && (
-          <section className="panel-hero overflow-hidden">
-            <div className="grid grid-cols-2 gap-px bg-line @[720px]/main:grid-cols-3 @[1020px]/main:grid-cols-5">
-              <div className="bg-panel px-3.5 py-2.5">
-                <div className="text-xs text-faint">情绪周期定位</div>
-                <div className="mt-1 text-md font-semibold text-fg-strong">
-                  {s.stage} <span className="num text-accent">({s.score}分)</span>
-                </div>
-              </div>
-              <div className="bg-panel px-3.5 py-2.5">
-                <div className="text-xs text-faint">
-                  {data?.session === "post_market" || data?.session === "closed"
-                    ? "全天实际成交额"
-                    : "预计全天成交额"}
-                </div>
-                <div className="num mt-1 text-md font-semibold text-fg-strong">
-                  {formatAmount(liq.predicted_full_day_amount)}{" "}
-                  <span className={`text-xs ${trendClass(liq.vs_baseline_pct)}`}>
-                    ({formatPct(liq.vs_baseline_pct)})
-                  </span>
-                </div>
-              </div>
-              <div className="bg-panel px-3.5 py-2.5">
-                <div className="text-xs text-faint">最高连板 / 涨跌停比</div>
-                <div className="num mt-1 text-md font-semibold">
-                  <span className="text-accent">{s.max_continuous_board}板</span> ·{" "}
-                  <span className="up">{s.limit_up_count}</span> /{" "}
-                  <span className="down">{s.limit_down_count}</span>
-                </div>
-              </div>
-              <div className="bg-panel px-3.5 py-2.5">
-                <div className="text-xs text-faint">昨日涨停溢价 / 炸板率</div>
-                <div className="num mt-1 text-md font-semibold">
-                  <span className={trendClass(s.prev_zt_premium)}>
-                    {formatPct(s.prev_zt_premium)}
-                  </span>{" "}
-                  · <span className="text-muted">{s.broken_board_rate}%</span>
-                </div>
-              </div>
-              <div className="col-span-2 bg-panel px-3.5 py-2.5 @[720px]/main:col-span-2 @[1020px]/main:col-span-1">
-                <div className="text-xs text-faint">建议仓位纪律</div>
-                <div className="mt-1 text-sm leading-snug font-medium text-fg-strong">
-                  {s.position_advice}
-                </div>
+      {reviewQuery.isLoading && !data && <SkeletonMetrics cols={5} />}
+      {s && liq && (
+        <section className="panel-hero overflow-hidden">
+          <div className="grid grid-cols-2 gap-px bg-line @[720px]/main:grid-cols-3 @[1020px]/main:grid-cols-5">
+            <div className="bg-panel px-3.5 py-2.5">
+              <div className="text-xs text-faint">情绪周期定位</div>
+              <div className="mt-1 text-md font-semibold text-fg-strong">
+                {s.stage} <span className="num text-accent">({s.score}分)</span>
               </div>
             </div>
-          </section>
-        )}{renderAuctionWatch(state)}</DataState>
+            <div className="bg-panel px-3.5 py-2.5">
+              <div className="text-xs text-faint">
+                {data?.session === "post_market" || data?.session === "closed"
+                  ? "全天实际成交额"
+                  : "预计全天成交额"}
+              </div>
+              <div className="num mt-1 text-md font-semibold text-fg-strong">
+                {formatAmount(liq.predicted_full_day_amount)}{" "}
+                <span className={`text-xs ${trendClass(liq.vs_baseline_pct)}`}>
+                  ({formatPct(liq.vs_baseline_pct)})
+                </span>
+              </div>
+            </div>
+            <div className="bg-panel px-3.5 py-2.5">
+              <div className="text-xs text-faint">最高连板 / 涨跌停比</div>
+              <div className="num mt-1 text-md font-semibold">
+                <span className="text-accent">{s.max_continuous_board}板</span> ·{" "}
+                <span className="up">{s.limit_up_count}</span> /{" "}
+                <span className="down">{s.limit_down_count}</span>
+              </div>
+            </div>
+            <div className="bg-panel px-3.5 py-2.5">
+              <div className="text-xs text-faint">昨日涨停溢价 / 炸板率</div>
+              <div className="num mt-1 text-md font-semibold">
+                <span className={trendClass(s.prev_zt_premium)}>
+                  {formatPct(s.prev_zt_premium)}
+                </span>{" "}
+                · <span className="text-muted">{s.broken_board_rate}%</span>
+              </div>
+            </div>
+            <div className="col-span-2 bg-panel px-3.5 py-2.5 @[720px]/main:col-span-2 @[1020px]/main:col-span-1">
+              <div className="text-xs text-faint">建议仓位纪律</div>
+              <div className="mt-1 text-sm leading-snug font-medium text-fg-strong">
+                {s.position_advice}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+      {data && renderAuctionWatch(state)}
     </div>
   );
 }

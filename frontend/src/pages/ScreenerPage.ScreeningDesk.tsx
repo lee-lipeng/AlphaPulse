@@ -133,6 +133,7 @@ export function renderScreeningDesk(state: NonNullable<ReturnType<typeof useScre
       {/* 工作台三模式分段切换：避免单页长滚动，按使用流程聚焦 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Segmented<"dsl" | "multifactor" | "backtest">
+          wrap
           ariaLabel="选股功能切换"
           value={screenerTab}
           onChange={setScreenerTab}

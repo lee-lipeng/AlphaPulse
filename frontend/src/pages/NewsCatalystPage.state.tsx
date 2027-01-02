@@ -196,6 +196,18 @@ export function useNewsCatalystPageState() {
     setUnseenCount(0);
   }, [filterKey]);
 
+  // 手动滚回页首或使用全局回顶按钮时，同样清除新电报提示。
+  useEffect(() => {
+    if (!unseenCount) return;
+    const main = document.querySelector("main");
+    if (!main) return;
+    const clearAtTop = () => {
+      if (main.scrollTop <= 1) setUnseenCount(0);
+    };
+    main.addEventListener("scroll", clearAtTop, { passive: true });
+    return () => main.removeEventListener("scroll", clearAtTop);
+  }, [unseenCount]);
+
   // 新快讯检测：跳过 isPlaceholderData 过渡帧，仅在同一筛选条件下的真实后台轮询到达新电报时提示
   useEffect(() => {
     if (!data?.items || newsQuery.isPlaceholderData) return;

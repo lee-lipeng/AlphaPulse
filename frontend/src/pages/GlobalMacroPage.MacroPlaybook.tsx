@@ -20,14 +20,14 @@ export function renderMacroPlaybook(state: NonNullable<ReturnType<typeof useGlob
           }
           meta="100% 国内免代理毫秒级直连"
         >
-          <div className="grid grid-cols-2 gap-2 p-3 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="grid grid-cols-2 gap-2 p-3 @[540px]/main:grid-cols-3 @[720px]/main:grid-cols-4 @[1080px]/main:grid-cols-6">
             {data.cross_asset_anchors.map((a) => (
               <div key={a.code} className="rounded-sm border border-line bg-canvas px-2.5 py-2">
                 <div className="flex items-center justify-between gap-1 text-2xs text-faint">
                   <span className="truncate">{a.name}</span>
                   <span className="shrink-0">{a.category}</span>
                 </div>
-                <div className="mt-1 flex items-baseline justify-between gap-2">
+                <div className="mt-1 flex flex-wrap items-baseline justify-between gap-x-2">
                   <span className="num text-sm font-semibold text-fg-strong">{a.price}</span>
                   <span className={`num text-xs font-medium ${pctClass(a.pct_chg)}`}>
                     {a.pct_chg > 0 ? "+" : ""}
@@ -41,9 +41,9 @@ export function renderMacroPlaybook(state: NonNullable<ReturnType<typeof useGlob
       )}
 
       {/* Tier 1 全球 10 大资产传导矩阵 + Tier 2 A股与全天候落地 */}
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+      <div className="grid grid-cols-1 gap-4 @[1200px]/main:grid-cols-12">
         <Panel
-          className="xl:col-span-7"
+          className="@[1200px]/main:col-span-7"
           title="Tier 1 · 全球 10 大资产与股市顺逆风评分（核心定价层）"
           meta="融合流动性、TIPS 实际利率、增长-通胀象限与美元微笑（透明可审计因子打分）"
         >
@@ -95,7 +95,7 @@ export function renderMacroPlaybook(state: NonNullable<ReturnType<typeof useGlob
           </div>
         </Panel>
 
-        <div className="space-y-4 xl:col-span-5">
+        <div className="space-y-4 @[1200px]/main:col-span-5">
           {/* Tier 2: A股与国内全天候落地映射 */}
           <Panel
             title="Tier 2 · 港A股风格倾斜与内外共振诊断"

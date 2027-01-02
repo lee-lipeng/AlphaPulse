@@ -7,6 +7,7 @@
  */
 
 import { ArrowUp, Filter, Radar, Search, Star, X, Zap } from "lucide-react";
+import { WorkspaceBar } from "../components/layout/WorkspaceHub";
 import {
   AutoRefreshControl,
   Button,
@@ -49,19 +50,19 @@ export function NewsCatalystPage() {
       </PageHeader>
 
       {unseenCount > 0 && (
-        <div className="pointer-events-none sticky top-1 z-20 -mb-7 flex justify-center">
+        <WorkspaceBar>
           <button
             type="button"
             onClick={() => {
               document.querySelector("main")?.scrollTo({ top: 0, behavior: "smooth" });
               setUnseenCount(0);
             }}
-            className="overlay-surface pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-accent-strong"
+            className="my-1 inline-flex items-center gap-1.5 rounded-full bg-accent-soft px-3 py-1 text-xs font-medium text-accent-strong hover:bg-accent/25"
           >
             <ArrowUp className="h-3.5 w-3.5" />
             收到 {unseenCount} 条新电报，点击回到顶部
           </button>
-        </div>
+        </WorkspaceBar>
       )}
 
       <DataState
@@ -73,17 +74,17 @@ export function NewsCatalystPage() {
         {/* 顶部 KPI 概览：严格与当前作用域一致，点击即可一键筛选 */}
         {stats && (
           <section className="panel overflow-hidden">
-            <div className="grid grid-cols-2 gap-px bg-line sm:grid-cols-5">
+            <div className="grid grid-cols-2 gap-px bg-line @[720px]/main:grid-cols-5">
               <button
                 type="button"
                 onClick={() => {
                   setImportance("ALL");
                   setSentiment("ALL");
                 }}
-                className="bg-panel px-3.5 py-2.5 text-left transition-colors hover:bg-raised"
+                className="col-span-2 flex flex-wrap items-center justify-between gap-x-2 bg-panel px-3.5 py-2.5 text-left transition-colors hover:bg-raised @[720px]/main:col-span-1 @[720px]/main:block"
               >
                 <div className="text-xs text-faint">当前视图去重资讯</div>
-                <div className="num mt-1 flex items-baseline gap-2 whitespace-nowrap">
+                <div className="num flex flex-wrap items-baseline gap-x-2 @[720px]/main:mt-1">
                   <span className="text-lg font-semibold text-fg-strong">
                     {processedNews.totalDeduped} 条
                   </span>
@@ -143,8 +144,9 @@ export function NewsCatalystPage() {
         <section className="panel">
           {/* 筛选栏第 1 行：恒定计数数据源切换 + 关键词检索 */}
           <div className="panel-head flex-wrap gap-2 py-2">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
               <Segmented
+                wrap
                 size="sm"
                 ariaLabel="资讯来源过滤"
                 value={sourceFilter}
@@ -185,16 +187,16 @@ export function NewsCatalystPage() {
                 e.preventDefault();
                 setAppliedKeyword(keywordInput.trim());
               }}
-              className="flex items-center gap-1.5"
+              className="flex min-w-0 max-w-full items-center gap-1.5"
             >
-              <div className="relative">
+              <div className="relative min-w-0">
                 <Input
                   controlSize="sm"
                   value={keywordInput}
                   onChange={(e) => setKeywordInput(e.target.value)}
                   placeholder="关键词 / 题材，如 增持、半导体…"
                   aria-label="快讯关键词检索"
-                  className="w-52 pr-6"
+                  className="w-52 max-w-full pr-6"
                 />
                 {keywordInput && (
                   <button
@@ -220,6 +222,7 @@ export function NewsCatalystPage() {
           {/* 筛选栏第 2 行：业务分类 + 人气噪音屏蔽开关（独立成行，彻底消除切换时单双行回折跳动） */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-canvas/50 px-3.5 py-1.5">
             <Segmented
+              wrap
               size="sm"
               ariaLabel="业务分类过滤"
               value={category}
@@ -273,8 +276,9 @@ export function NewsCatalystPage() {
 
           {/* 筛选栏第 3 行：重要级别 + 多空情绪 + 稳定展示计数 */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line bg-canvas/30 px-3.5 py-1.5">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
               <Segmented
+                wrap
                 size="sm"
                 ariaLabel="重要级别过滤"
                 value={importance}
@@ -288,6 +292,7 @@ export function NewsCatalystPage() {
                 ]}
               />
               <Segmented
+                wrap
                 size="sm"
                 ariaLabel="多空情绪过滤"
                 value={sentiment}

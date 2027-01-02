@@ -4,7 +4,7 @@
  * - 预设 +3% / +5% / -3% / 涨停 / 跌停 快捷填充按钮，零跳转完成盘中决策落库。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bell, Check, ClipboardPlus, Plus, Radar } from "lucide-react";
@@ -13,6 +13,7 @@ import { refreshWatchlistAfterWrite } from "../../lib/queryClient";
 import { priceDigitsOf } from "../../lib/format";
 import { toast } from "../../stores/toast";
 import { useMarketSocketStore } from "../../stores/marketSocket";
+import { useOverlayDismiss } from "../../stores/overlayStack";
 
 export const DEFAULT_WATCHLIST_GROUP = "自选股";
 
@@ -56,9 +57,21 @@ export function QuickAlertPopover({
   const [below, setBelow] = useState(initialBelow != null ? String(initialBelow) : "");
   const [note, setNote] = useState(initialNote || "");
   const [busy, setBusy] = useState(false);
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const [pos, setPos] = useState({ top: 0, left: 0 });
+  const popupId = useId();
   const boxRef = useRef<HTMLDivElement | null>(null);
   const popRef = useRef<HTMLDivElement | null>(null);
+  const dismiss = useCallback(() => {
+    if (addingGroup) {
+      setAddingGroup(false);
+      setNewGroupInput("");
+      popRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    setOpen(false);
+    boxRef.current?.querySelector("button")?.focus({ preventScroll: true });
+  }, [addingGroup]);
+  useOverlayDismiss(popupId, open, dismiss);
 
   const wlQuery = useQuery({
     queryKey: ["watchlist"],
@@ -83,19 +96,33 @@ export function QuickAlertPopover({
     return ordered;
   }, [wlQuery.data?.groups, wlQuery.data?.items, initialGroup, group]);
 
-  const updatePos = useCallback(() => {
+  useLayoutEffect(() => {
     const el = boxRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const popW = 280;
-    const popH = 264;
-    const pad = 10;
-    const left = Math.max(pad, Math.min(window.innerWidth - popW - pad, rect.right - popW));
-    const belowSpace = window.innerHeight - rect.bottom;
-    const rawTop = belowSpace > popH + 8 ? rect.bottom + 6 : rect.top - popH - 6;
-    const top = Math.max(pad, Math.min(window.innerHeight - popH - pad, rawTop));
-    setPos({ top, left });
-  }, []);
+    const pop = popRef.current;
+    if (!open || !el || !pop) return;
+    // 分组和价格预设会改变内容高度，按渲染尺寸决定展开方向。
+    const updatePos = () => {
+      const rect = el.getBoundingClientRect();
+      const pad = 10;
+      const left = Math.max(pad, Math.min(window.innerWidth - pop.offsetWidth - pad, rect.right - pop.offsetWidth));
+      const below = window.innerHeight - rect.bottom;
+      const placeBelow = below >= pop.offsetHeight + pad + 6 || below >= rect.top;
+      const rawTop = placeBelow ? rect.bottom + 6 : rect.top - pop.offsetHeight - 6;
+      const top = Math.max(pad, Math.min(window.innerHeight - pop.offsetHeight - pad, rawTop));
+      setPos(prev => prev.top === top && prev.left === left ? prev : { top, left });
+    };
+    updatePos();
+    pop.focus({ preventScroll: true });
+    const observer = new ResizeObserver(updatePos);
+    observer.observe(pop);
+    window.addEventListener("scroll", updatePos, true);
+    window.addEventListener("resize", updatePos);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("scroll", updatePos, true);
+      window.removeEventListener("resize", updatePos);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -105,8 +132,7 @@ export function QuickAlertPopover({
     setAbove(initialAbove != null ? String(initialAbove) : "");
     setBelow(initialBelow != null ? String(initialBelow) : "");
     setNote(initialNote || "");
-    updatePos();
-    const onDown = (e: MouseEvent) => {
+    const onOutside = (e: Event) => {
       const target = e.target as Node;
       if (
         boxRef.current &&
@@ -116,21 +142,13 @@ export function QuickAlertPopover({
         setOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    const onReposition = () => updatePos();
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("scroll", onReposition, true);
-    window.addEventListener("resize", onReposition);
+    window.addEventListener("pointerdown", onOutside);
+    window.addEventListener("focusin", onOutside);
     return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("scroll", onReposition, true);
-      window.removeEventListener("resize", onReposition);
+      window.removeEventListener("pointerdown", onOutside);
+      window.removeEventListener("focusin", onOutside);
     };
-  }, [open, initialGroup, initialAbove, initialBelow, initialNote, updatePos]);
+  }, [open, initialGroup, initialAbove, initialBelow, initialNote]);
 
   const applyPctPreset = (which: "above" | "below", pct: number) => {
     if (livePrice <= 0) {
@@ -244,10 +262,10 @@ export function QuickAlertPopover({
     <div ref={boxRef} className="relative inline-block" onClick={(e) => e.stopPropagation()}>
       <button
         type="button"
-        onClick={() => {
-          if (!open) updatePos();
-          setOpen((v) => !v);
-        }}
+        onClick={() => setOpen((v) => !v)}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-controls={open ? popupId : undefined}
         className={
           compact
             ? "inline-flex items-center rounded-xs border border-line-strong bg-canvas px-1 py-0.5 text-2xs leading-tight text-muted transition-colors hover:border-accent hover:text-accent"
@@ -261,16 +279,20 @@ export function QuickAlertPopover({
       </button>
 
       {open &&
-        pos &&
         typeof document !== "undefined" &&
         createPortal(
           <div
             ref={popRef}
+            id={popupId}
+            role="dialog"
+            aria-label={`快捷设预警 ${symbol}`}
+            tabIndex={-1}
             onClick={(e) => e.stopPropagation()}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              // 按钮的 Enter 只触发自身操作，中文输入法选词也不能提交预警。
+              if (e.key === "Enter" && e.target instanceof HTMLInputElement && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
-                void handleSaveAlert();
+                if (!busy && !e.repeat) void handleSaveAlert();
               }
             }}
             style={{
@@ -279,7 +301,7 @@ export function QuickAlertPopover({
               top: `${pos.top}px`,
               left: `${pos.left}px`,
             }}
-            className="overlay-surface animate-overlay-in w-[280px] space-y-2.5 p-3 text-left shadow-xl"
+            className="overlay-surface animate-overlay-in max-h-[calc(100dvh-20px)] w-[280px] max-w-[calc(100vw-20px)] space-y-2.5 overflow-y-auto p-3 text-left shadow-xl"
           >
           <div className="flex items-center justify-between border-b border-line pb-1.5">
             <span className="truncate text-xs font-semibold text-fg-strong">
@@ -315,7 +337,7 @@ export function QuickAlertPopover({
                     value={newGroupInput}
                     onChange={(e) => setNewGroupInput(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === "Enter") {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                         e.preventDefault();
                         e.stopPropagation();
                         const clean = newGroupInput.trim();
@@ -324,10 +346,6 @@ export function QuickAlertPopover({
                           setAddingGroup(false);
                           setNewGroupInput("");
                         }
-                      } else if (e.key === "Escape") {
-                        e.stopPropagation();
-                        setAddingGroup(false);
-                        setNewGroupInput("");
                       }
                     }}
                     placeholder="新分组名"

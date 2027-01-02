@@ -11,9 +11,9 @@ export function renderDerivativesCharts(state: NonNullable<ReturnType<typeof use
   } = state;
   return (<>
         {/* 主区第一行：左 9 大股票期权每日统计 + PCR/QVIX 曲线；右 中金所机构每日多空单雷达 */}
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+        <div className="grid grid-cols-1 gap-4 @[1200px]/main:grid-cols-12">
           {/* 左侧：9 大场内股票期权每日统计与 PCR/QVIX 趋势 */}
-          <div className="space-y-4 xl:col-span-6">
+          <div className="space-y-4 @[1200px]/main:col-span-6">
             <Panel
               title={
                 <span className="inline-flex items-center gap-1.5">
@@ -182,7 +182,7 @@ export function renderDerivativesCharts(state: NonNullable<ReturnType<typeof use
           </div>
 
           {/* 右侧：中金所每日机构多空单雷达（IF/IH/IC/IM + IO/MO/HO） */}
-          <div className="space-y-4 xl:col-span-6">
+          <div className="@container space-y-4 @[1200px]/main:col-span-6">
             <Panel
               title={
                 <span className="inline-flex items-center gap-1.5">
@@ -231,7 +231,7 @@ export function renderDerivativesCharts(state: NonNullable<ReturnType<typeof use
 
               {/* 头部重点机构多空速览条（点击切换下方历史追踪席位） */}
               {(inst?.key_brokers ?? []).length > 0 && (
-                <div className="grid grid-cols-2 gap-1.5 border-b border-line bg-canvas/50 px-3 py-2 sm:grid-cols-5">
+                <div className="grid grid-cols-2 gap-1.5 border-b border-line bg-canvas/50 px-3 py-2 @[560px]:grid-cols-5">
                   {(inst?.key_brokers ?? []).slice(0, 5).map((b) => {
                     const selected = b.broker === focusBroker;
                     return (

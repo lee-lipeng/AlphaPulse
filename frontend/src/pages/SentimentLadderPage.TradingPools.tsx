@@ -155,7 +155,7 @@ export function renderTradingPools(state: NonNullable<ReturnType<typeof useSenti
                           direction={limitUpSort.sortDir}
                           onToggle={limitUpSort.toggleSort}
                         />
-                        <th className="sticky right-0 z-10 border-l border-line bg-panel text-right">
+                        <th className="border-l border-line text-right">
                           操作
                         </th>
                       </tr>
@@ -242,7 +242,7 @@ export function renderTradingPools(state: NonNullable<ReturnType<typeof useSenti
                             )}
                           </td>
                           <td
-                            className="sticky right-0 z-10 border-l border-line bg-panel whitespace-nowrap text-right group-hover:bg-raised"
+                            className="border-l border-line whitespace-nowrap text-right"
                             onClick={(e) => e.stopPropagation()}
                           >
                             <div className="inline-flex items-center gap-1">

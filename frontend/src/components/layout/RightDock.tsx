@@ -36,7 +36,7 @@ export function RightDock({ kind, open = true, children }: {
   return (
     <div
       style={{ width: resize.clampedWidth }}
-      className={`relative my-2.5 mr-2.5 h-[calc(100%-20px)] shrink-0 max-sm:absolute max-sm:inset-0 max-sm:z-40 max-sm:m-0 max-sm:h-full max-sm:w-full! ${open ? "flex" : "hidden"}`}
+      className={`relative my-2.5 mr-2.5 h-[calc(100%-20px)] shrink-0 max-md:absolute max-md:inset-0 max-md:z-[15] max-md:m-0 max-md:h-full max-md:w-full! max-md:bg-canvas ${open ? "flex" : "hidden"}`}
     >
       <div
         role="separator"
@@ -50,7 +50,7 @@ export function RightDock({ kind, open = true, children }: {
         onMouseDown={resize.startResize}
         onDoubleClick={resize.resetWidth}
         onKeyDown={resize.handleResizeKeyDown}
-        className="group/resize absolute inset-y-2 -left-1.5 z-20 flex w-3 cursor-col-resize max-sm:hidden items-center justify-center focus-visible:outline-none"
+        className="group/resize absolute inset-y-2 -left-1.5 z-10 flex w-3 cursor-col-resize max-md:hidden items-center justify-center focus-visible:outline-none"
       >
         <span className={`h-full w-[2px] rounded-full transition-colors ${
           resize.isResizing

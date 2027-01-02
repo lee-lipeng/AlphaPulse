@@ -1,9 +1,7 @@
-import { useCopilotContext } from "../../stores/copilotContext";
 /**
  * 极简机构终端 2.0 · 复合工作台导航壳（WorkspaceHub）：
  * - 通过 URL `?tab=` 持久化当前子视图，支持后退恢复与旧路由无损重定向；
- * - 采用单行低噪吸顶 Tab 条 + 按需 Suspense 懒加载，在不丢失任何专业深度的前提下
- *   将 19 个零散侧栏页面收束为 10 个高内聚工作台。
+ * - 页签渲染到主滚动区上方，子视图按需懒加载。
  */
 
 import {
@@ -11,14 +9,15 @@ import {
   useCallback,
   useEffect,
   useMemo,
-  useRef,
-  useState,
   type ComponentType,
-  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
-import { useLocation, useSearchParams } from "react-router-dom";
+import { createPortal } from "react-dom";
+import { useLocation, useOutletContext, useSearchParams } from "react-router-dom";
 import type { LucideIcon } from "lucide-react";
+import { useActiveNavScroll } from "../../hooks/useActiveNavScroll";
+import { useCopilotContext } from "../../stores/copilotContext";
 import { hasActiveOverlay } from "../../stores/overlayStack";
 import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { SkeletonMetrics, SkeletonTable } from "../ui/primitives";
@@ -41,6 +40,12 @@ interface WorkspaceHubProps {
   tabs: HubTabDef[];
   /** 可选右侧紧凑附加操作槽 */
   trailing?: ReactNode;
+}
+
+/** 页签和子页快捷操作共享预留行，空间不足时各自换行，避免浮在数据上。 */
+export function WorkspaceBar({ children }: { children: ReactNode }) {
+  const host = useOutletContext<HTMLDivElement | null>();
+  return host ? createPortal(children, host) : <>{children}</>;
 }
 
 function TabSkeleton() {
@@ -83,22 +88,7 @@ export function WorkspaceHub({
     return () => useCopilotContext.setState({ activeView: "" });
   }, [activeTab.id]);
 
-  const tabbarRef = useRef<HTMLDivElement | null>(null);
-  const [tabbarHeight, setTabbarHeight] = useState(41);
-
-  useEffect(() => {
-    const el = tabbarRef.current;
-    if (!el) return;
-    const syncHeight = () => {
-      const h = Math.round(el.getBoundingClientRect().height);
-      if (h > 0) setTabbarHeight(h);
-    };
-    syncHeight();
-    if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(syncHeight);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const tabbarRef = useActiveNavScroll(activeTab.id);
 
   useEffect(() => {
     if (rawTab && !validIds.has(rawTab)) {
@@ -150,16 +140,32 @@ export function WorkspaceHub({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [tabs, selectTab]);
 
+  const handleTabKey = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const count = tabs.length;
+    let next: number;
+    switch (event.key) {
+      case "ArrowLeft": next = (index + count - 1) % count; break;
+      case "ArrowRight": next = (index + 1) % count; break;
+      case "Home": next = 0; break;
+      case "End": next = count - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    const buttons = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    buttons?.[next]?.focus();
+    selectTab(tabs[next].id);
+  };
+
   return (
-    <div className="space-y-4">
-      <div
-        ref={tabbarRef}
-        role="tablist"
-        aria-label="工作台视图切换"
-        className="hub-tabbar sticky -top-4 z-20 -mx-3 -mt-4 mb-1 flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2 backdrop-blur-md sm:-mx-6 sm:px-6 2xl:-mx-7 2xl:px-7"
-        style={{ background: "color-mix(in srgb, var(--color-canvas) 96%, transparent)" }}
-      >
-        <div className="flex flex-wrap items-center gap-4">
+    <>
+      <WorkspaceBar>
+        <div
+          ref={tabbarRef}
+          role="tablist"
+          aria-label="工作台视图切换"
+          className="flex min-w-0 max-w-full items-center gap-2 overflow-x-auto py-2 sm:gap-4"
+        >
           {tabs.map((tab, idx) => {
             const Icon = tab.icon;
             const isActive = tab.id === activeTab.id;
@@ -169,13 +175,15 @@ export function WorkspaceHub({
                 type="button"
                 role="tab"
                 aria-selected={isActive}
+                tabIndex={isActive ? 0 : -1}
                 onClick={() => selectTab(tab.id)}
+                onKeyDown={(event) => handleTabKey(event, idx)}
                 title={idx < 5 ? `${tab.label} (快捷键 Alt+${idx + 1})` : tab.label}
-                className="fey-subtab inline-flex items-center gap-1.5 px-1 py-1 text-xs font-medium"
+                className="fey-subtab inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-1 py-1 text-xs font-medium focus-visible:-outline-offset-1"
               >
                 {Icon && (
                   <Icon
-                    className={`h-3.5 w-3.5 shrink-0 ${isActive ? "text-accent" : "opacity-75"}`}
+                    className={`h-3.5 w-3.5 shrink-0 max-[360px]:hidden ${isActive ? "text-accent" : "opacity-75"}`}
                     aria-hidden="true"
                   />
                 )}
@@ -189,18 +197,14 @@ export function WorkspaceHub({
             );
           })}
         </div>
-        {trailing && <div className="flex items-center gap-2">{trailing}</div>}
-      </div>
-
-      <div
-        className="fey-hub-content"
-        style={{ "--hub-sticky-top": `calc(${tabbarHeight}px - 1rem)` } as CSSProperties}
-      >
+        {trailing && <div className="flex shrink-0 items-center gap-2">{trailing}</div>}
+      </WorkspaceBar>
+      <div className="fey-hub-content">
         <ErrorBoundary resetKey={activeTab.id}>
           <Suspense fallback={<TabSkeleton />}>{activeTab.render()}</Suspense>
         </ErrorBoundary>
       </div>
-    </div>
+    </>
   );
 }
 

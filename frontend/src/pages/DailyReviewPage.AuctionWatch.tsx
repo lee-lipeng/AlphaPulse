@@ -27,9 +27,9 @@ export function renderAuctionWatch(state: NonNullable<ReturnType<typeof useDaily
         {renderAuctionCandidates(state)}
 
         {/* 底部：个人交易日志与错题本盈亏归因 */}
-        <section id="review-step-journal" className="panel min-w-0 scroll-mt-14 overflow-hidden">
+        <section id="review-step-journal" className="panel min-w-0 scroll-mt-2 overflow-hidden">
           <div className="panel-head flex-wrap gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="panel-title">个人交易日志与错题本归因</span>
               <Button
                 size="sm"

@@ -15,9 +15,9 @@ export function renderFlowAnalysis(state: NonNullable<ReturnType<typeof useNatio
 
         {/* 第二行：国家队深度动向推演（波段成本锚 + 风格偏好） + 疑似大额出手时间轴/三因子监测 */}
         {deep && (
-          <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
+          <div className="grid grid-cols-1 gap-4 @[1200px]/main:grid-cols-12">
             <Panel
-              className="min-w-0 xl:col-span-7"
+              className="@container min-w-0 @[1200px]/main:col-span-7"
               title="国家队深度动向推演 · 成本锚、水位分位与风格偏好"
               meta={`核心8大护盘锚总规模 ${deep.core_aum_yi.toFixed(0)} 亿 · 平均水位 ${deep.avg_position_pct.toFixed(1)}% · 估算浮盈 ${deep.avg_floating_pnl_pct > 0 ? "+" : ""}${deep.avg_floating_pnl_pct.toFixed(2)}%`}
               bodyClassName="p-3.5 space-y-3"
@@ -183,21 +183,21 @@ export function renderFlowAnalysis(state: NonNullable<ReturnType<typeof useNatio
               </div>
 
               {/* 风格资金结构对比 */}
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-2 @[700px]:grid-cols-4">
                 {deep.style_preference.map((sp) => (
                   <div
                     key={sp.group}
                     className="min-w-0 rounded-sm border border-line bg-canvas px-2.5 py-2 text-xs"
                   >
                     <div className="truncate font-medium text-fg-strong">{sp.group}</div>
-                    <div className="num mt-1 flex items-center justify-between gap-1 text-2xs text-muted">
+                    <div className="num mt-1 flex flex-wrap items-center justify-between gap-x-1 text-2xs text-muted">
                       <span className="whitespace-nowrap">20日净流</span>
                       <span className={`whitespace-nowrap font-semibold ${trendClass(sp.flow_20d_yi)}`}>
                         {sp.flow_20d_yi > 0 ? "+" : ""}
                         {sp.flow_20d_yi.toFixed(1)}亿
                       </span>
                     </div>
-                    <div className="num flex items-center justify-between gap-1 text-2xs text-faint">
+                    <div className="num flex flex-wrap items-center justify-between gap-x-1 text-2xs text-faint">
                       <span className="whitespace-nowrap">60日/规模</span>
                       <span className="whitespace-nowrap">
                         <span className={trendClass(sp.flow_60d_yi)}>
@@ -217,7 +217,7 @@ export function renderFlowAnalysis(state: NonNullable<ReturnType<typeof useNatio
             </Panel>
 
             <Panel
-              className="min-w-0 xl:col-span-5"
+              className="min-w-0 @[1200px]/main:col-span-5"
               title={
                 rightSubTab === "events"
                   ? "疑似国家队大额出手时间轴"
