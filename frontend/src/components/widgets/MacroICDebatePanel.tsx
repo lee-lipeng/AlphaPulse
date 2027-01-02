@@ -5,6 +5,7 @@
  * - 第三阶段：全球宏观首席策略官（Global CIO）签发结构化配置策略书，支持 Markdown 一键导出。
  */
 
+import type { ModelTier } from "../../types/market";
 import { useEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -41,7 +42,7 @@ function stanceBadgeClass(stance?: string): string {
 export function MacroICDebatePanel() {
   const queryClient = useQueryClient();
   const [focusQuestion, setFocusQuestion] = useState("");
-  const [tier, setTier] = useState<"default" | "fast" | "reasoning">("default");
+  const [tier, setTier] = useState<ModelTier>("default");
   const [useLlm, setUseLlm] = useState(true);
   const [running, setRunning] = useState(false);
   const [showArchive, setShowArchive] = useState(false);
@@ -303,19 +304,19 @@ export function MacroICDebatePanel() {
               placeholder="可选：输入你关心的全球宏观议题（留空则执行全景投委会例会）..."
             />
           </div>
-          <Segmented
+          <Segmented<ModelTier | "quant">
             value={useLlm ? tier : "quant"}
             onChange={(val) => {
               if (val === "quant") {
                 setUseLlm(false);
               } else {
                 setUseLlm(true);
-                setTier(val as "default" | "fast" | "reasoning");
+                setTier(val);
               }
             }}
             options={[
-              { value: "default", label: "主力大模型" },
-              { value: "reasoning", label: "深度推理" },
+              { value: "default", label: "主力模型" },
+              { value: "fast", label: "快速模型" },
               { value: "quant", label: "极速纯量化" },
             ]}
           />

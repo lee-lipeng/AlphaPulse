@@ -133,8 +133,34 @@ async def test_job_list_includes_running_and_requested_receipts_beyond_latest_pa
     assert len(rows) == 52 and [row["job_id"] for row in rows[-2:]] == ["j1", "j0"]
     assert all("result" not in row and "arguments" not in row for row in rows)
     assert (await client.get(path, params=params, headers=OTHER)).json() == {"items": []}
+    page = (await client.get(path, params={**params, "page": 11, "page_size": 5})).json()
+    assert page["total"] == 53
+    assert [row["job_id"] for row in page["items"]] == ["j2", "j1", "j0"]
+    assert [row["job_id"] for row in page["tracking"]] == ["j52"]
+    other = await client.get(path, params={**params, "page_size": 5}, headers=OTHER)
+    assert other.json() == {"items": [], "tracking": [], "total": 0}
+    assert (await client.get(path, params={"page_size": 51})).status_code == 422
     for invalid in [["x" * 49], ["j1"] * 65, [""]]:
         assert (await client.get(path, params={"tracked": invalid})).status_code == 422
+
+
+async def test_history_pages_are_independent_localized_and_scoped(runtime):
+    client, c = runtime
+    spec = discover()["system_trigger_lake_hydrate"]
+    for _ in range(4):
+        await draft(c, spec.name, batch_size=20)
+    path = "/api/v1/actions"
+    first = (await client.get(path, params={"approval_size": 2, "event_size": 3})).json()
+    second = (await client.get(path, params={
+        "approval_size": 2, "approval_page": 2, "event_size": 3, "event_page": 2,
+    })).json()
+    assert first["approval_total"] == first["event_total"] == 4
+    assert len(second["items"]) == 2 and len(second["events"]) == 1
+    assert len({r["card_id"] for r in first["items"] + second["items"]}) == 4
+    assert len({r["id"] for r in first["events"] + second["events"]}) == 4
+    assert second["events"][0]["title"] == spec.title
+    assert (await client.get(path, headers=OTHER)).json()["event_total"] == 0
+    assert (await client.get(path, params={"event_page": 0})).status_code == 422
 
 
 async def test_concurrent_enqueue_respects_capacity_and_unique_position(runtime):

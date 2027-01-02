@@ -51,6 +51,7 @@ from .sector_linkage_common import _circ_mv_yi as _circ_mv_yi
 from .sector_linkage_common import _extract_hhmm as _extract_hhmm
 from .sector_linkage_common import _order_book_pressure as _order_book_pressure
 from .sector_linkage_common import _pearson as _pearson
+from .sector_linkage_common import sector_flow_cache_key
 from .sector_linkage_compare import SectorLinkageEngineCompareMixin
 from .sector_linkage_history import SectorLinkageEngineHistoryMixin
 from .sector_linkage_radar import SectorLinkageEngineRadarMixin
@@ -84,8 +85,7 @@ class SectorLinkageEngine(
         self._short_term = short_term_engine
         self._intraday = intraday_strategy_engine
 
-        self._last_capture_ts: float = 0.0
-        self._last_hot_ts: float = 0.0
+        self._last_capture_slot: tuple[str, str] | None = None
         self._prev_hot_ranks: dict[str, int] = {}
         self._capture_lock = asyncio.Lock()
         # 停牌/退市/无活跃快照标的的负面短缓存：symbol -> expires_at_mono，防止重复打穿全部实时源
@@ -190,11 +190,29 @@ class SectorLinkageEngine(
             return (concept_name if len(merged_fuzzy) > len(concept_syms.get(matched_name, [])) else matched_name), merged_fuzzy
         return concept_name, []
 
+    def _leading_sector_members(
+        self, flows: list[dict[str, Any]], concept_syms: dict[str, list[str]]
+    ) -> tuple[str, list[str]]:
+        """仅用于未指定标的的对比查询。有的来源先列概念再列行业，首行未必可比。"""
+        for row in sorted(flows, key=lambda item: float(item.get("main_net_inflow") or 0), reverse=True):
+            theme = row["theme"]
+            _, members = self._resolve_peer_symbols(theme, concept_syms)
+            if len(members) >= 2:
+                return theme, members
+        return "", []
+
+    async def get_leading_sector_members(self) -> tuple[str, list[str]]:
+        """与板块联动共用当前资金榜及成分股映射，不依赖个人关注列表。"""
+        _, concept_syms, _, ind_map = await self._load_concept_members_and_map()
+        flows, _, _ = await self._fetch_dual_sector_flows(ind_map)
+        return self._leading_sector_members(flows, concept_syms)
+
     async def _fetch_dual_sector_flows(
-        self, ind_map: dict[str, str]
+        self, ind_map: dict[str, str], *, now: datetime | None = None
     ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], str]:
         """并发拉取概念 + 行业双口径真实主力资金流（东财优先，冷却时无缝切新浪概念+行业+个股双通道）。"""
-        cached = await self._cache.get("linkage:dual_sector_flows")
+        key = sector_flow_cache_key(now or datetime.now(CN_TZ))
+        cached = await self._cache.get(key)
         if cached is not None:
             return cached
 
@@ -241,7 +259,7 @@ class SectorLinkageEngine(
 
         # 2. 若东财仅瞬时抖动未返回板块，优先复用 120 秒内最近一次有效东财板块快照，避免跨源切新浪导致分时赛跑命名断层
         if not sectors:
-            em_sticky = await self._cache.get("linkage:dual_sector_flows:em_sticky")
+            em_sticky = await self._cache.get(f"{key}:em_sticky")
             if em_sticky is not None:
                 sticky_sectors, sticky_stk, sticky_src = em_sticky
                 if sticky_sectors:
@@ -289,17 +307,18 @@ class SectorLinkageEngine(
         src = "+".join(dict.fromkeys(sources_used)) if sources_used else "unavailable"
         res = (sectors, stock_flow_map, src)
         ttl = 25.0 if sectors else 10.0
-        await self._cache.set("linkage:dual_sector_flows", res, ttl_seconds=ttl, stale_ttl_seconds=600.0)
+        await self._cache.set(key, res, ttl_seconds=ttl, stale_ttl_seconds=600.0)
         if sectors and any(s.startswith("eastmoney") for s in sources_used):
             await self._cache.set(
-                "linkage:dual_sector_flows:em_sticky", res, ttl_seconds=120.0, stale_ttl_seconds=300.0
+                f"{key}:em_sticky", res, ttl_seconds=120.0, stale_ttl_seconds=300.0
             )
         return res
 
-    async def _ensure_quote_map(self) -> dict[str, QuoteSnapshot]:
+    async def _ensure_quote_map(self, *, sampling: bool = False) -> dict[str, QuoteSnapshot]:
         """获取全市场实时/收盘行情字典（修复 force_refresh 传参，零空字典退化）。"""
         quote_map = dict(self._universe.get_latest_quotes_map())
-        if len(quote_map) >= 100:
+        # 定时采样必须走有时效控制的行情缓存，常驻内存的上一帧可能早已过时。
+        if not sampling and len(quote_map) >= 100:
             return quote_map
         try:
             snaps, _ = await self._universe.get_market_snapshot(force_refresh=False)
@@ -307,16 +326,19 @@ class SectorLinkageEngine(
                 return {q.symbol: q for q in snaps if q.price > 0}
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"全市场快照加载异常: {exc}")
-        return quote_map
+        return {} if sampling else quote_map
 
     async def sync_hot_rank(self, now: datetime | None = None, *, force: bool = False) -> list[dict[str, Any]]:
         """同步东方财富全网个股人气榜与排名跃升，并批量关联真实最新价与涨跌幅（绝不留 0.00%）。"""
         dt_now = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
         td_str = trading_calendar.effective_data_trading_day(dt_now).isoformat()
-        now_ts = time_mod.monotonic()
 
-        if not force and (now_ts - self._last_hot_ts) < 120.0:
-            cached = await self._cache.get("linkage:hot_rank_live")
+        # 查询可以复用采样快照，但不能重置定时采样间隔或改变下一次排名比较的基准。
+        cache_key = f"linkage:hot_rank_live:{td_str}"
+        if not force:
+            cached = await self._cache.get(cache_key)
+            if cached is None and observing.get():
+                cached = await self._cache.get(f"{cache_key}:read")
             if cached is not None:
                 return cached
 
@@ -418,14 +440,13 @@ class SectorLinkageEngine(
                         "source": str(r.get("source") or "eastmoney_hot"),
                     }
                 )
+            if observing.get():
+                await self._cache.set(f"{cache_key}:read", enriched, ttl_seconds=120.0)
+                return enriched
             self._prev_hot_ranks = {x["symbol"]: x["rank"] for x in enriched}
-            self._last_hot_ts = now_ts
-            await self._cache.set(
-                "linkage:hot_rank_live", enriched, ttl_seconds=180.0, stale_ttl_seconds=3600.0
-            )
+            await self._cache.set(cache_key, enriched, ttl_seconds=120.0)
             try:
-                if not observing.get():
-                    await self._lake.run_async(self._lake.upsert_hot_rank_daily, enriched)
+                await self._lake.run_async(self._lake.upsert_hot_rank_daily, enriched)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"持久化 hot_rank_daily 跳过: {exc}")
             return enriched
@@ -451,27 +472,29 @@ class SectorLinkageEngine(
             return {"captured": False, "reason": "not_live_session"}
 
         async with self._capture_lock:
-            now_ts = time_mod.monotonic()
-            if not force and (now_ts - self._last_capture_ts) < 55.0:
+            # 竞价阶段的交易日和分钟必须来自同一时刻，不能把今天的竞价写到昨天。
+            quote_time = trading_calendar.effective_quote_datetime(dt_now)
+            td_str = quote_time.date().isoformat()
+            if quote_time.date() != trading_calendar.effective_data_trading_day(dt_now):
+                return {"captured": False, "reason": "awaiting_opening_match"}
+            hhmm = quote_time.strftime("%H:%M")
+            if not force and self._last_capture_slot == (td_str, hhmm):
                 return {"captured": False, "reason": "throttled"}
 
-            td_str = trading_calendar.effective_data_trading_day(dt_now).isoformat()
-            # 手动采样也使用有效行情时刻，午休帧不能提前占用 15:00 的收盘位置。
-            hhmm = trading_calendar.effective_quote_datetime(dt_now).strftime("%H:%M")
-
-            quote_map = await self._ensure_quote_map()
+            quote_map = await self._ensure_quote_map(sampling=True)
             if not quote_map:
                 return {"captured": False, "reason": "snapshot_failed"}
 
             micro_map = self._universe.get_microstructure_map()
             _, concept_syms, _, ind_map = await self._load_concept_members_and_map()
-            dual_sectors, _, _ = await self._fetch_dual_sector_flows(ind_map)
+            dual_sectors, _, _ = await self._fetch_dual_sector_flows(ind_map, now=dt_now)
             flow_by_theme = {s["theme"]: s for s in dual_sectors}
             total_market_amt = sum(q.amount for q in quote_map.values() if q.amount > 0)
 
             sector_rows: list[dict[str, Any]] = []
-            candidate_themes = list(flow_by_theme.keys())[:45]
-            for th in list(concept_syms.keys()):
+            # 全量保留资金榜覆盖的板块。只存流入靠前的板块会使退潮线和轮换上榜的板块断档。
+            candidate_themes = list(flow_by_theme)
+            for th in concept_syms:
                 if len(candidate_themes) >= 60:
                     break
                 if th not in flow_by_theme and len(concept_syms[th]) >= 6:
@@ -481,7 +504,7 @@ class SectorLinkageEngine(
                 _, peer_s = self._resolve_peer_symbols(th, concept_syms)
                 members = [quote_map[s] for s in peer_s if s in quote_map]
                 flow_item = flow_by_theme.get(th)
-                if len(members) < 3 and flow_item is None:
+                if len(members) < 3 and (flow_item is None or flow_item.get("avg_pct_chg") is None):
                     continue
 
                 lu_cnt = 0
@@ -511,9 +534,7 @@ class SectorLinkageEngine(
                     if flow_item is not None and flow_item.get("avg_pct_chg") is not None
                     else (sum(q.pct_chg for q in members) / len(members) if members else 0.0)
                 )
-                up_ratio = round(up_cnt / len(members) * 100.0, 1) if members else (
-                    65.0 if avg_pct > 0.5 else (35.0 if avg_pct < -0.5 else 50.0)
-                )
+                up_ratio = round(up_cnt / len(members) * 100.0, 1) if members else None
                 ret_3m = round(sum(ret3_vals) / len(ret3_vals), 2) if ret3_vals else 0.0
                 main_net = float(flow_item["main_net_inflow"]) if flow_item else 0.0
                 amt_share = (
@@ -546,14 +567,6 @@ class SectorLinkageEngine(
                     }
                 )
 
-            sector_rows.sort(
-                key=lambda r: (
-                    r["limit_up_count"] * 3.0 + abs(r["main_net_inflow"]) / 2e8 + abs(r["avg_pct"])
-                ),
-                reverse=True,
-            )
-            sector_rows = sector_rows[:35]
-
             non_st = [q for q in quote_map.values() if "ST" not in (q.name or "").upper()]
             zt_cnt = 0
             zb_cnt = 0
@@ -582,8 +595,8 @@ class SectorLinkageEngine(
 
             prev_zt_prem = 0.0
             yw_diff = 0.0
-            score = 50.0
-            stage = "混沌震荡"
+            score = None
+            stage = "暂缺情绪评分"
             try:
                 breadth = await self._universe.get_market_breadth_distribution()
                 yw_diff = float(breadth.get("yellow_white_diff") or 0.0)
@@ -593,8 +606,11 @@ class SectorLinkageEngine(
                 try:
                     sl = await self._short_term.get_sentiment_and_ladder(exclude_st=True)
                     sent = sl.get("sentiment") or {}
-                    score = float(sent.get("score") or score)
-                    stage = str(sent.get("stage") or stage)
+                    if str(sl.get("trade_date") or td_str)[:10] != td_str or sl.get("data_status") == "unavailable":
+                        sent = {}
+                    if sent.get("score") is not None:
+                        score = float(sent["score"])
+                        stage = str(sent.get("stage") or "阶段未知")
                     prev_zt_prem = float(sent.get("prev_zt_premium") or 0.0)
                     zt_cnt = max(zt_cnt, int(sent.get("limit_up_count") or 0))
                     dt_cnt = max(dt_cnt, int(sent.get("limit_down_count") or 0))
@@ -607,7 +623,7 @@ class SectorLinkageEngine(
             sent_row = {
                 "trade_date": td_str,
                 "tick_time": hhmm,
-                "score": round(score, 1),
+                "score": round(score, 1) if score is not None else None,
                 "stage": stage,
                 "limit_up_count": zt_cnt,
                 "broken_count": zb_cnt,
@@ -623,13 +639,16 @@ class SectorLinkageEngine(
 
             # 数据湖写入失败必须回传作业层，不能标记已成功采样或占用限流窗口。
             await self._lake.run_async(self._lake.upsert_intraday_sector_timeline, sector_rows)
-            await self._lake.run_async(self._lake.upsert_intraday_sentiment_timeline, [sent_row])
+            # 情绪依赖未就绪时保留已有记录，不能把缺测写成固定的 50 分。
+            if score is not None:
+                await self._lake.run_async(self._lake.upsert_intraday_sentiment_timeline, [sent_row])
+            self._last_capture_slot = (td_str, hhmm)
+            await self._cache.invalidate_prefix(f"linkage:radar:{td_str}:")
+            await self._cache.invalidate_prefix(f"linkage:samples:{td_str}:")
             recorded = 0
             if is_live and self._intraday is not None:
                 recorded = await self._intraday.capture_live_signals(dt_now)
 
-            self._last_capture_ts = now_ts
-            await self._cache.delete(f"linkage:radar:{td_str}")
             try:
                 await self.sync_hot_rank(now=dt_now, force=False)
             except Exception:  # noqa: BLE001

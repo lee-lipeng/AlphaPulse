@@ -16,7 +16,7 @@ import {
   ShieldAlert,
   XCircle,
 } from "lucide-react";
-import { announceJob, ApiError, requestJson, type JobTicket } from "../../lib/apiClient";
+import { announceApprovalChange, announceJob, ApiError, requestJson, type JobTicket } from "../../lib/apiClient";
 import type { CopilotActionCardData } from "../../types/market";
 import { Button } from "../ui/Button";
 
@@ -132,7 +132,7 @@ export function ApprovalCard({ initial }: { initial: Pick<CopilotActionCardData,
       });
       client.setQueryData(queryKey, next);
       setDraft({});
-      void client.invalidateQueries({ queryKey: ["operation-history"] });
+      announceApprovalChange();
       const task = next.result?.pending_job ?? next.result;
       if (task?.job_id) announceJob(task as JobTicket);
       if (next.status === "committed") {
@@ -143,6 +143,7 @@ export function ApprovalCard({ initial }: { initial: Pick<CopilotActionCardData,
         // 服务重启或其他窗口改过版本后，重新展示差异，禁止自动重提。
         setDraft({});
         await client.invalidateQueries({ queryKey });
+        announceApprovalChange();
       }
       setError((e as Error).message);
       void client.invalidateQueries({ queryKey });

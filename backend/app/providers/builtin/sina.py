@@ -501,6 +501,7 @@ class SinaQuoteProvider(BaseDataProvider):
                         {
                             "theme": str(r.get("name") or "").strip(),
                             "sector_type": "industry",
+                            "sina_node": str(r.get("category") or ""),
                             "avg_pct_chg": round(raw_avg_chg * 100.0, 2) if raw_avg_chg is not None else None,
                             "main_net_inflow": round(net_v, 2),
                             "main_net_ratio": ratio_pct,
@@ -585,7 +586,7 @@ class SinaQuoteProvider(BaseDataProvider):
 
     async def fetch_concept_capital_flows_fast(self, limit: int = 80) -> list[dict[str, Any]]:
         """调用新浪 MoneyFlow 概念板块接口（fenlei=1）作为东财冷却时的真实概念资金流备源。"""
-        from app.engines.universe import is_noise_concept
+        from app.engines.universe_common import is_noise_concept, select_sector_flow_extremes
 
         bk_url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/MoneyFlow.ssl_bkzj_bk"
         in_r, out_r = await asyncio.gather(
@@ -633,7 +634,8 @@ class SinaQuoteProvider(BaseDataProvider):
                 row_cf = {
                     "theme": name,
                     "sector_type": "concept",
-                    "avg_pct_chg": round(raw_avg_chg * 100.0, 2) if raw_avg_chg is not None else 0.0,
+                    "sina_node": str(r.get("category") or ""),
+                    "avg_pct_chg": round(raw_avg_chg * 100.0, 2) if raw_avg_chg is not None else None,
                     "main_net_inflow": round(net_v, 2),
                     "main_net_ratio": ratio_pct,
                     "total_amount": round(tot_v, 2),
@@ -643,8 +645,31 @@ class SinaQuoteProvider(BaseDataProvider):
                 prev = by_theme.get(name)
                 if prev is None or abs(net_v) > abs(prev["main_net_inflow"]):
                     by_theme[name] = row_cf
-        ordered = sorted(by_theme.values(), key=lambda x: x["main_net_inflow"], reverse=True)
-        return ordered[: max(limit, 60)]
+        return select_sector_flow_extremes(list(by_theme.values()), max(limit, 60))
+
+    async def fetch_sector_members(self, node: str) -> list[str]:
+        """用资金榜返回的行业或概念节点取成交额靠前的成分股，避免按板块简称猜测代码。"""
+        if not node.startswith(("new_", "gn_")) or not node.replace("_", "").isalnum():
+            return []
+        await self._bucket.acquire()
+        response = await self._client.get(
+            "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData",
+            params={"node": node, "page": "1", "num": "12", "sort": "amount", "asc": "0", "symbol": "", "_s_r_a": "page"},
+            timeout=3.5,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        symbols: list[str] = []
+        for row in rows if isinstance(rows, list) else ():
+            if not isinstance(row, dict) or _to_f(row.get("amount")) <= 0:
+                continue
+            try:
+                symbol = normalize_symbol(str(row.get("symbol") or ""))
+            except ValueError:
+                continue
+            if symbol.is_a_share and symbol.standard not in symbols:
+                symbols.append(symbol.standard)
+        return symbols
 
     async def close(self) -> None:
         await self._client.aclose()

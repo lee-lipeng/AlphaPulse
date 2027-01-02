@@ -85,6 +85,12 @@ async def test_phase2_scheduler_registry_respects_runtime_config_disable(tmp_pat
         first = trigger.get_next_fire_time(None, datetime(2026, 1, 1, tzinfo=CN_TZ))
         second = trigger.get_next_fire_time(first, first)
         assert (first.hour, first.minute, second.hour, second.minute) == (7, 10, 16, 30)
+        diagnostics = await system.system_diagnostics()
+        scheduled = {j["id"]: j for j in diagnostics["scheduler_jobs"]}
+        assert all(j["description"] and j["description"] != j["id"] for j in scheduled.values())
+        assert scheduled["auction_capture_0920_locked"]["cron_expr"] == "09:21:08"
+        assert scheduled["global_macro_daily_sync"]["cron_expr"] == "07:10,16:30"
+        assert scheduled["auto_intraday_alerts_poll"]["interval_seconds"] == 47
         assert c.cache.stats()["max_items"] == 800
         args = dict(liquidity={"usd_net_liquidity": {}}, rates={"us10y_decomposition": {}},
                     cycle_risk={"recession_credit_radar": {"vix": 30}}, anchors=[])

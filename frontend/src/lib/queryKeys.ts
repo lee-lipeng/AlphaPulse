@@ -19,5 +19,6 @@ export const queryKeys = {
   evolutionOverview: () => ["evolution-overview"] as const,
   evolutionSynergy: (days = 45) => ["evolution-synergy-report", days] as const,
   notifyLogs: (limit = 40) => ["notify-logs", limit] as const,
+  dataTool: <T extends unknown[]>(...args: T) => ["data-tool", ...args] as const,
   mcpStatus: () => ["mcp-status"] as const,
 } as const;

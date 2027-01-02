@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Literal
 
 from fastapi import HTTPException, Query
 from pydantic import BaseModel, Field
 
 from app.container import get_container
+from app.core.calendar import trading_calendar
 from app.domains import changes
 from app.domains.fields import SESSION_COLUMNS
 from app.operations import QueryRouter
@@ -124,12 +126,13 @@ async def get_signal_history(
 
 @router.query(
     "/linkage-compare",
+    publish_tool=True,
     columns=SESSION_COLUMNS,
     response_model=responses.GetSectorLinkageCompareResponse,
     response_model_exclude_unset=True,
 )
 async def get_sector_linkage_compare(
-    concept: str = Query("", description="目标细分概念或行业板块名称（留空则按 symbol 或最强主线自动匹配）"),
+    concept: str = Query("", description="目标概念或行业板块（留空则按 symbol 匹配，两者均无时优先选有成分股可比较的资金净流入领先板块）"),
     symbol: str = Query("", description="可选焦点个股代码或名称"),
     trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD（盘后或历史日直读归档分时）"),
     include_bars: bool = Query(True, description="是否附带核心角色同步 1m 归一化分时曲线"),
@@ -149,6 +152,7 @@ async def get_sector_linkage_compare(
 
 @router.query(
     "/sector-radar",
+    publish_tool=True,
     columns=SESSION_COLUMNS,
     response_model=responses.GetSectorIntradayRadarResponse,
     response_model_exclude_unset=True,
@@ -156,7 +160,7 @@ async def get_sector_linkage_compare(
 async def get_sector_intraday_radar(
     trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD，默认当前有效交易日"),
 ) -> dict[str, Any]:
-    """获取盘中板块资金进攻/退潮双翼雷达、全天强度分时赛跑、跷跷板、电风扇轮动、情绪微观轨、负反馈墙与决策指引。"""
+    """获取盘中板块资金进攻/退潮双翼雷达、全天强度分时赛跑、跷跷板、电风扇轮动、情绪微观轨与负反馈墙。"""
     c = get_container()
     try:
         return await c.sector_linkage_engine.get_intraday_radar(trade_date=trade_date)
@@ -164,10 +168,26 @@ async def get_sector_intraday_radar(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+@router.query(
+    "/sector-minute-samples",
+    publish_tool=True,
+    columns=SESSION_COLUMNS,
+    response_model=responses.SectorMinuteSamples,
+    response_model_exclude_unset=True,
+)
+async def get_sector_minute_samples(trade_date: date | None = None) -> dict[str, Any]:
+    """查询同一交易日的板块指数分时、成分股等权分时和样本红盘率，默认当前有效交易日。"""
+    day = trade_date or trading_calendar.effective_data_trading_day()
+    try:
+        return await get_container().sector_linkage_engine.get_sector_minute_samples(day.isoformat())
+    except AllProvidersFailedError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @router.job(
     "/capture-frame",
     columns=SESSION_COLUMNS,
-    invalidates=["intraday-overview", "intraday-signal-history"],
+    invalidates=["intraday-overview", "intraday-signal-history", "intraday-sector-radar", "sector-minute-samples", "sector-linkage-compare", "post-market-replay"],
     response_model=responses.TriggerIntradayTimelineCaptureResponse,
     response_model_exclude_unset=True,
 )
@@ -179,6 +199,7 @@ async def trigger_intraday_timeline_capture() -> dict[str, Any]:
 
 @router.query(
     "/batch-1m",
+    publish_tool=True,
     columns=SESSION_COLUMNS,
     response_model=responses.GetBatchIntraday1MResponse,
     response_model_exclude_unset=True,
@@ -229,7 +250,7 @@ async def reset_intraday_live_override() -> dict[str, Any]:
     response_model_exclude_unset=True,
 )
 async def act_on_intraday_signal(signal_id: str, req: SignalActionRequest) -> dict[str, Any]:
-    """对盘中策略信号执行一键处置（忽略 / 标记已上车 / 追踪 / 恢复 / 拉黑标的）。"""
+    """处理盘中策略信号。可忽略、标记已上车、追踪、恢复或拉黑标的。"""
     c = get_container()
     try:
         if req.action == "blacklisted":

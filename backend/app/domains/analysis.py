@@ -8,9 +8,11 @@ from pydantic import BaseModel, Field, ValidationError
 from app.core.symbol import normalize_symbol
 from app.domains.fields import QUOTE_COLUMNS
 from app.operations import Domain, Input
+from app.operations.scope import public_only
 from app.schemas.research import GetNewsFeedResponse
 from app.schemas.short_term import GetAnomalyAndCapitalResponse, PoolStock, SentimentMetrics
 from app.tools.facade import resolve_symbol_or_name
+from app.tools.research_queries import query_national_etf, query_news_feed
 from app.tools.tool_payloads import _compact_pool_item
 
 domain = Domain("analysis", columns=QUOTE_COLUMNS)
@@ -50,7 +52,7 @@ class Sentiment(BaseModel):
     data_status: str | None = None
 
 
-@domain.query("sentiment", "连板高度与连板梯队、涨停板、炸板、龙虎榜和短线情绪，支持按题材筛选")
+@domain.query("sentiment", "连板高度与连板梯队、涨停板、炸板、龙虎榜和短线情绪，支持按题材筛选", publish_tool=True)
 async def sentiment(ctx, args: SentimentFilter) -> Sentiment:
     return Sentiment.model_validate(await _ladder(ctx, args.model_dump()))
 
@@ -64,7 +66,7 @@ class Flows(GetAnomalyAndCapitalResponse):
     main_net_inflow_unit: Literal["元"]
 
 
-@domain.query("flows", "查看板块资金流向、主题和盘中异动，主力净流入 main_net_inflow 单位元")
+@domain.query("flows", "按题材筛选板块资金流向和盘中异动，主力净流入单位元", publish_tool=True)
 async def flows(ctx, args: FlowFilter) -> Flows:
     return Flows.model_validate(await _flows(ctx, args.model_dump()))
 
@@ -82,13 +84,13 @@ class NewsFilter(Input):
     limit: int = Field(30, ge=1, le=100)
 
 
-@domain.query("news", "个股消息、新闻、公司公告和题材催化")
+@domain.query("news", "个股消息、新闻、公司公告和题材催化", publish_tool=True)
 async def news(ctx, args: NewsFilter) -> GetNewsFeedResponse:
-    return GetNewsFeedResponse.model_validate(await _news(ctx, args.model_dump()))
+    return GetNewsFeedResponse.model_validate(await query_news_feed(ctx, **args.model_dump()))
 
 
 class Symbol(Input):
-    symbol: str = Field(min_length=1, max_length=24)
+    symbol: str = Field(min_length=1, max_length=24, examples=["600519.SH"])
 
 
 class Notice(BaseModel):
@@ -154,7 +156,7 @@ class InstitutionSummary(InstitutionTrade):
 class Intel(BaseModel):
     """仅投影已声明的公告、交易与监管字段，不转发服务商链接和原始响应。"""
 
-    configured: bool
+    configured: bool = Field(json_schema_extra={"local_only": True})
     symbol: str | None = None
     name: str | None = None
     message: str | None = None
@@ -166,7 +168,7 @@ class Intel(BaseModel):
     dragon_tiger_institution: InstitutionSummary | None = None
 
 
-@domain.query("intel", "查询指定股票的扶摇公告解读和分时新闻")
+@domain.query("intel", "查询指定股票的扶摇公告解读和分时新闻", publish_tool=True)
 async def intel(ctx, args: Symbol) -> Intel:
     return Intel.model_validate(await _intel(ctx, args.model_dump()))
 
@@ -190,14 +192,20 @@ class EtfFlow(BaseModel):
     etf_matrix: list[dict]
 
 
-@domain.query("national_etf", "国家队 ETF 资金动向及持仓报告期，净流量单位亿元")
+@domain.query("national_etf", "国家队 ETF 资金动向及持仓报告期，净流量单位亿元", publish_tool=True)
 async def etf(ctx, args: EtfRequest) -> EtfFlow:
-    data = await _etf(ctx, args.model_dump())
-    flow = (data.get("summary") or {}).get("total_net_flow_5d")
-    # 汇总覆盖全部基金，单只基金历史缺失不影响已有汇总。无份额证据时不能采信占位零。
-    if flow == 0 and not data["focus_series_recent"] and not data["shares_as_of"]:
-        flow = None
-    return EtfFlow(**data, total_net_flow_5d_yi=flow / 1e8 if flow is not None else None)
+    data = await query_national_etf(ctx, **args.model_dump())
+    return EtfFlow(
+        data_status=data.get("data_status"),
+        shares_as_of=data.get("shares_as_of"),
+        as_of=data.get("as_of"),
+        focus_symbol=data.get("focus_symbol") or args.focus_symbol,
+        active_report_period=data.get("active_report_period"),
+        window_days=data.get("window_days") or args.window_days,
+        focus_series_recent=(data.get("focus_series") or [])[-10:],
+        total_net_flow_5d_yi=data["summary"]["total_net_flow_5d_yi"],
+        etf_matrix=data.get("etf_matrix") or [],
+    )
 
 
 async def _ladder(c: Any, args: dict[str, Any]) -> dict[str, Any]:
@@ -340,68 +348,14 @@ async def _flows(c: Any, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _news(c: Any, args: dict[str, Any]) -> dict[str, Any]:
-    importance = str(args.get("importance") or "ALL").strip()
-    sentiment = str(args.get("sentiment") or "ALL").strip()
-    source = str(args.get("source") or "ALL").strip()
-    category = str(args.get("category") or "ALL").strip()
-    raw_hide_noise = args.get("hide_noise")
-    hide_noise = True if raw_hide_noise is None else bool(raw_hide_noise)
-    keyword = str(args.get("keyword") or "").strip()
-    raw_sym = str(args.get("symbol") or "").strip()
-    std_sym = ""
-    if raw_sym:
-        try:
-            std_sym, resolved_name = await resolve_symbol_or_name(c, raw_sym)
-            # 若用户传入中文名且无 keyword，按标的代码查不到时可回退用名称做关键词
-            if not keyword and resolved_name and resolved_name != std_sym:
-                pass
-        except Exception:  # noqa: BLE001
-            std_sym = raw_sym
-    limit = args["limit"]
-    refresh = bool(args.get("refresh", False))
-
-    res = await c.news_engine.get_news_feed(
-        importance=importance,
-        sentiment=sentiment,
-        source_filter=source,
-        category=category,
-        hide_noise=hide_noise,
-        keyword=keyword,
-        symbol=std_sym,
-        limit=limit,
-        force_refresh=refresh,
-    )
-    # 若指定了个股代码但精确代码关联为空，尝试按股票中文名再补查一次关键词电报
-    if std_sym and not res.get("items") and not keyword:
-        try:
-            _, stock_name = await resolve_symbol_or_name(c, std_sym)
-            if stock_name and stock_name != std_sym:
-                fallback_res = await c.news_engine.get_news_feed(
-                    importance=importance,
-                    sentiment=sentiment,
-                    source_filter=source,
-                    category=category,
-                    hide_noise=hide_noise,
-                    keyword=stock_name,
-                    limit=limit,
-                    force_refresh=False,
-                )
-                if fallback_res.get("items"):
-                    fallback_res["matched_by"] = f"keyword:{stock_name}"
-                    return fallback_res
-        except Exception:  # noqa: BLE001
-            pass
-    return res
-
-
 async def _intel(c: Any, args: dict[str, Any]) -> dict[str, Any]:
     """聚合扶摇 REST 独占个股深度情报（分时新闻、公告与官方结构化解读、机构龙虎榜、异动解读与监管监控）。"""
     prov = c.data_router.get_provider("fuyao")
     if prov is None or not prov.is_available() or not hasattr(prov, "fetch_stock_notices"):
         return {
             "configured": False,
-            "message": "尚未配置同花顺·扶摇 API Key 或今日额度已满，无法拉取扶摇个股深度情报。",
+            "message": "暂时无法获取个股深度情报。" if public_only.get()
+            else "尚未配置同花顺·扶摇 API Key 或今日额度已满，无法拉取扶摇个股深度情报。",
         }
     raw_query = str(args.get("symbol") or args.get("query") or "").strip()
     if not raw_query:
@@ -480,42 +434,4 @@ async def _intel(c: Any, args: dict[str, Any]) -> dict[str, Any]:
         "latest_notice_interpretation": detail,
         "timeline_news": timeline[:8],
         **({"message": "部分数据暂不可用：" + "、".join(sorted(unavailable))} if unavailable else {}),
-    }
-
-
-async def _etf(c: Any, args: dict[str, Any]) -> dict[str, Any]:
-    focus = str(args.get("focus_symbol") or "510300.SH").strip()
-    try:
-        focus, _ = await resolve_symbol_or_name(c, focus)
-    except Exception:  # noqa: BLE001
-        pass
-    holder_category = str(args.get("holder_category") or "ALL").strip()
-    window_days = max(20, min(int(args.get("window_days") or 120), 600))
-    report_period = str(args.get("report_period") or "LATEST").strip()
-    refresh = bool(args.get("refresh", False))
-
-    data = await c.national_etf_engine.get_overview(
-        focus_symbol=focus,
-        holder_category=holder_category,
-        window_days=window_days,
-        report_period=report_period,
-        force_refresh=refresh,
-    )
-    return {
-        "data_status": data.get("data_status"),
-        "holdings_status": data.get("holdings_status"),
-        "as_of": data.get("as_of"),
-        "shares_as_of": data.get("shares_as_of"),
-        "focus_symbol": data.get("focus_symbol") or focus,
-        "focus_index_name": data.get("focus_index_name"),
-        "window_days": data.get("window_days") or window_days,
-        "active_report_period": data.get("active_report_period"),
-        "summary": data.get("summary"),
-        "volume_analysis": data.get("volume_analysis"),
-        "index_aggregates": data.get("index_aggregates") or [],
-        "intervention_monitor": data.get("intervention_monitor"),
-        "deep_analysis": data.get("deep_analysis"),
-        "etf_matrix": data.get("etf_matrix") or [],
-        "focus_series_recent": (data.get("focus_series") or [])[-10:],
-        "national_holdings": (data.get("national_holdings") or [])[:25],
     }

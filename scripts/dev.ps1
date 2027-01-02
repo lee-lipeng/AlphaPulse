@@ -5,6 +5,9 @@
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
+uv run --python 3.12 "$RepoRoot/scripts/sync-version.py"
+if ($LASTEXITCODE -ne 0) { throw "应用版本同步失败" }
+
 Write-Host "[AlphaPulse] 检查并同步后端 Python 3.12 环境 (uv)..." -ForegroundColor Cyan
 Push-Location "$RepoRoot\backend"
 try {

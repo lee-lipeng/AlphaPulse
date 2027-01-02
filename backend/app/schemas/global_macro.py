@@ -40,11 +40,11 @@ class CotPosition(ResponsePayload):
 
 class GetGlobalMacroOverviewResponse(ResponsePayload):
     as_of: str | None = None
-    data_mode: str | None = None
-    data_mode_label: str | None = None
-    sync_in_progress: bool | None = None
-    last_sync_at: str | None = None
-    lake_stats: dict[str, Any] | None = None
+    data_mode: str | None = Field(None, json_schema_extra={"local_only": True})
+    data_mode_label: str | None = Field(None, json_schema_extra={"local_only": True})
+    sync_in_progress: bool | None = Field(None, json_schema_extra={"local_only": True})
+    last_sync_at: str | None = Field(None, json_schema_extra={"local_only": True})
+    lake_stats: dict[str, Any] | None = Field(None, json_schema_extra={"local_only": True})
     network: dict[str, Any] | None = Field(None, json_schema_extra={"private": True})
     banner: dict[str, Any] | None = None
     liquidity: dict[str, Any] | None = None

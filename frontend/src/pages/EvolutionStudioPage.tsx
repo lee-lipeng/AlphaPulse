@@ -21,7 +21,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import type { EvolutionAutonomyLevel, EvolutionRegimeCode } from "../types/evolution";
-import { ArcGauge, Button, ConfirmPopover, DataState, PageHeader, Panel, Segmented } from "../components/ui/primitives";
+import { ArcGauge, Button, ConfirmPopover, DataState, PageHeader, Panel, Segmented, SkeletonMetrics, SkeletonTable } from "../components/ui/primitives";
 import { labelPolicyField, REGIME_OPTIONS, AUTONOMY_OPTIONS, STATUS_BADGE } from "./EvolutionStudioPage.state";
 import { renderSeatDynamics } from "./EvolutionStudioPage.SeatDynamics";
 import { renderPolicyDesk } from "./EvolutionStudioPage.PolicyDesk";
@@ -92,6 +92,14 @@ export function EvolutionStudioPage() {
 
       <DataState
         loading={overviewQuery.isLoading}
+        skeleton={
+          <div className="space-y-3">
+            <SkeletonMetrics cols={4} />
+            <Panel title="策略运行状态" meta={<span role="status">正在读取进化数据…</span>}>
+              <SkeletonTable rows={5} cols={4} />
+            </Panel>
+          </div>
+        }
         error={overviewQuery.error ? (overviewQuery.error as Error).message : null}
         empty={!ov}
         onRetry={() => void overviewQuery.refetch()}

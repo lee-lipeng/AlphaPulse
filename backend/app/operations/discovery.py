@@ -72,23 +72,35 @@ class RunTools:
         )
         self.registry = registry
         self.page = page
-        self.options = (
-            {
-                t.name: t
-                for t in registry.list_definitions()
-                if t.eligible
-                and (t.read_only or current_owner.get())
-                and (not getattr(t, "private_context", False) or current_owner.get())
-                and (not public_only.get() or t.external)
-            }
-            if enabled
-            else {}
-        )
+        self.enabled = enabled
+        self.options = {}
+        self.granted: set[str] = set()
         self.granted = {t.name for t in self.rank(query)[:9]}
         self.remaining = 16
         self.deadline = time.monotonic() + 180
 
+    def refresh_options(self):
+        """热停用或替换同名插件后，旧的授权和旧结果均不再适用。"""
+        from .actions import current_owner
+        from .scope import public_only
+
+        options = (
+            {
+                t.name: t
+                for t in self.registry.list_definitions()
+                if t.eligible
+                and (t.data_readable or (not t.read_only and current_owner.get()))
+                and (not getattr(t, "private_context", False) or current_owner.get())
+                and (not public_only.get() or t.mcp_readable)
+            }
+            if self.enabled
+            else {}
+        )
+        self.granted = {n for n in self.granted if n in options and options[n] is self.options.get(n)}
+        self.options = options
+
     def rank(self, query):
+        self.refresh_options()
         words = terms(query)
 
         def score(t):
@@ -106,6 +118,7 @@ class RunTools:
         return sorted(self.options.values(), key=score, reverse=True)
 
     def schemas(self):
+        self.refresh_options()
         refs = (
             [
                 {
@@ -231,6 +244,7 @@ class RunTools:
         )
         if not isinstance(calls, list) or not 1 <= len(calls) <= min(4, self.remaining):
             return reply(error="批次或调用预算超限")
+        self.refresh_options()
         pending = []
         for call in calls:
             if not isinstance(call, dict) or set(call) != {"name", "arguments"}:
@@ -239,15 +253,15 @@ class RunTools:
             if not isinstance(key, str) or key not in self.granted or not isinstance(args, dict):
                 return reply(error="请先检索获授权的操作")
             op = self.options[key]
-            if self.registry.get_definition(key) is not op or (
-                name == "batch" and op.access_level != "read_only"
-            ):
+            if name == "batch" and op.access_level != "read_only":
                 return reply(error="操作已失效或不允许批量执行")
             if args.get("refresh") or args.get("force_refresh"):
                 return reply(error="助手不允许强制刷新")
-            pending.append((key, args))
+            pending.append((op, args))
         self.remaining -= len(pending)
-        results = await asyncio.gather(*(self.registry.execute(k, args) for k, args in pending))
+        results = await asyncio.gather(*(
+            self.registry.execute(op.name, args, expected=op) for op, args in pending
+        ))
         if name != "batch":
             return results[0]
 

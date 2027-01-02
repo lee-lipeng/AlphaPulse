@@ -156,7 +156,7 @@ async def list_policy_domains(regime: str | None = Query(None)) -> dict[str, Any
     response_model_exclude_unset=True,
 )
 async def simulate_policy_patch(domain: str, req: PolicySimulateRequest) -> dict[str, Any]:
-    """对指定策略域补丁执行 Gate 1 L0 护栏 + Gate 2 反事实重放与参数高原检定。"""
+    """模拟策略参数调整并校验风险。执行两级护栏、反事实重放与参数高原检定。"""
     c = get_container()
     return await c.replay_evaluator.simulate_policy_patch(
         domain=domain,

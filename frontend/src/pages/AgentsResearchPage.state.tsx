@@ -5,7 +5,7 @@ import { api, streamMultiAgentDebate } from "../lib/api";
 import { validateSymbolCode } from "../lib/validation";
 import { useOverlayDismiss } from "../stores/overlayStack";
 import { toast } from "../stores/toast";
-import type { AgentReportEvent, ArchivedResearchReportItem, DebateDossierMeta } from "../types/market";
+import type { AgentReportEvent, ArchivedResearchReportItem, DebateDossierMeta, ModelTier } from "../types/market";
 
 const PRESET_TARGETS = [
   { symbol: "688981.SH", name: "中芯国际" },
@@ -34,7 +34,7 @@ export function useAgentsResearchPageState() {
 
   const [symbol, setSymbol] = useState(querySymbol || "688981.SH");
   const [engineMode, setEngineMode] = useState<"llm" | "quant">("llm");
-  const [tier, setTier] = useState<"default" | "fast" | "reasoning">("default");
+  const [tier, setTier] = useState<ModelTier>("default");
   const [running, setRunning] = useState(false);
   const [failed, setFailed] = useState(false);
   const [stageText, setStageText] = useState("");

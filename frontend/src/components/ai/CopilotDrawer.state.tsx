@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { useRightDockResize } from "../../hooks/useRightDockResize";
 import { api, streamCopilotChat } from "../../lib/api";
+import { announceApprovalChange } from "../../lib/apiClient";
 import { interactionHeaders } from "../../lib/env";
 import { collectLivePageState, useCopilotContext } from "../../stores/copilotContext";
-import { COPILOT_DEFAULT_WIDTH, COPILOT_MIN_WIDTH, useSettings } from "../../stores/settings";
 import { toast } from "../../stores/toast";
 import type {
   CopilotActionRef,
@@ -14,6 +13,7 @@ import type {
   CopilotQueuedMessage,
   CopilotSteerNote,
   CopilotToolTrace,
+  ModelTier,
 } from "../../types/market";
 import { ToolTraceList } from "./CopilotDrawer.ToolTraceList";
 
@@ -287,22 +287,6 @@ function savePersistedSessions(sessions: CopilotSession[], activeId: string) {
 export { ToolTraceList };
 
 export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol = "" }: Props) {
-  const storedWidth = useSettings((s) => s.copilotWidth);
-  const setStoredWidth = useSettings((s) => s.setCopilotWidth);
-  const {
-    clampedWidth: width,
-    minWidth,
-    maxWidth,
-    isResizing,
-    startResize,
-    resetWidth,
-    handleResizeKeyDown,
-  } = useRightDockResize({
-    width: storedWidth,
-    setWidth: setStoredWidth,
-    minWidth: COPILOT_MIN_WIDTH,
-    defaultWidth: COPILOT_DEFAULT_WIDTH,
-  });
   const location = useLocation();
   const queryClient = useQueryClient();
 
@@ -323,7 +307,7 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
   const entries = activeSession?.entries ?? [];
 
   const [input, setInput] = useState("");
-  const [tier, setTier] = useState<"default" | "fast" | "reasoning">("default");
+  const [tier, setTier] = useState<ModelTier>("default");
   const [enableTools, setEnableTools] = useState(true);
   const [streaming, setStreaming] = useState(false);
   const [liveStatusMessage, setLiveStatusMessage] = useState("");
@@ -655,6 +639,7 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
               updateAssistant(last => ({ ...last, view: { id, expires, focus: liveCtx.focusSymbol } }));
             },
             onActionCard: (card) => {
+              announceApprovalChange();
               updateAssistant((last) => {
                 const prevCards = last.actionCards || [];
                 if (prevCards.some((c) => c.card_id === card.card_id)) return last;
@@ -1309,7 +1294,6 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
     onClose,
     pageContext,
     focusSymbol,
-    width,
     sessions,
     activeSessionId,
     entries,
@@ -1349,12 +1333,6 @@ export function useCopilotDrawerState({ open, onClose, pageContext, focusSymbol 
     deleteSession,
     clearCurrentSession,
     exportCurrentSessionMarkdown,
-    minWidth,
-    maxWidth,
-    isResizing,
-    startResize,
-    resetWidth,
-    handleResizeKeyDown,
     hasAnyMessage,
     lastAssistantMeta,
     lastUserPrompt,

@@ -1,3 +1,4 @@
+import { CAPABILITY_LABELS } from "../../lib/dataCatalog";
 import { Copy } from "lucide-react";
 import { Button, Segmented } from "../ui/primitives";
 import { useOpenApiCenterPanelState } from "./OpenApiCenterPanel.state";
@@ -5,17 +6,19 @@ import { useOpenApiCenterPanelState } from "./OpenApiCenterPanel.state";
 export function renderToolDebugger(state: ReturnType<typeof useOpenApiCenterPanelState>) {
   const {
     activeSymbol, mcpStatus, integrationTab, setIntegrationTab, busyKey, fuyaoProbe,
-    fuyaoLocal, snippetText, handleCopy, runReadResource,
+    fuyaoLocal, snippetText, handleCopy, runReadResource, dsSummary,
   } = state;
   return (
-    <div className="space-y-3 xl:col-span-5">
+    <div className="min-h-0 min-w-0 space-y-3 break-words @min-[60rem]/main:col-span-5 @min-[60rem]/main:overflow-y-auto">
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-sm font-medium text-fg-strong">
             外部项目 / AI 客户端接入配置
           </span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
             <Segmented<"http" | "stdio" | "rest" | "curl">
+              wrap
+              ariaLabel="选择接入方式"
               size="sm"
               value={integrationTab}
               onChange={setIntegrationTab}
@@ -35,7 +38,7 @@ export function renderToolDebugger(state: ReturnType<typeof useOpenApiCenterPane
             </Button>
           </div>
         </div>
-        <pre className="num max-h-56 overflow-auto rounded-sm border border-line bg-canvas p-3 text-2xs text-muted">
+        <pre className="num max-h-[34dvh] overflow-auto rounded-sm border border-line bg-canvas p-3 text-2xs text-muted">
           {snippetText}
         </pre>
         {mcpStatus?.tools_rest_endpoint && (
@@ -57,12 +60,16 @@ export function renderToolDebugger(state: ReturnType<typeof useOpenApiCenterPane
         <div className="rounded-sm border border-line bg-canvas p-3 text-xs">
           <div className="flex items-center justify-between gap-2">
             <span className="font-medium text-fg-strong">
-              MCP 只读数据资源 URI（{mcpStatus?.resources?.length || 0} 项 +{" "}
-              {mcpStatus?.resource_templates?.length || 0} 模板）
+              MCP 只读资源（{mcpStatus?.resources?.length} 项
+              {mcpStatus?.resource_templates?.length ? ` + ${mcpStatus.resource_templates.length} 个模板` : ""}）
             </span>
-            <span className="text-2xs text-faint">点击直接触发 resources/read</span>
+            <span className="text-2xs text-faint">可直接读取</span>
           </div>
-          <div className="mt-2 max-h-44 space-y-1 overflow-y-auto">
+          <div
+            className="mt-2 max-h-72 space-y-1 overflow-y-auto"
+            role="region"
+            aria-label="MCP 只读资源列表"
+          >
             {(mcpStatus?.resources || []).map((r) => {
               const isReading = busyKey === `res:${r.uri}`;
               return (
@@ -71,8 +78,8 @@ export function renderToolDebugger(state: ReturnType<typeof useOpenApiCenterPane
                   className="flex items-center justify-between gap-2 rounded-xs px-1.5 py-1 text-2xs hover:bg-panel"
                 >
                   <div className="min-w-0 flex-1">
-                    <div className="num truncate text-accent">{r.uri}</div>
-                    <div className="truncate text-muted">{r.name}</div>
+                    <div className="truncate text-fg" title={r.name}>{r.name}</div>
+                    <div className="num truncate text-faint" title={r.uri}>{r.uri}</div>
                   </div>
                   <Button
                     size="sm"
@@ -172,6 +179,49 @@ export function renderToolDebugger(state: ReturnType<typeof useOpenApiCenterPane
           </div>
         )}
       </div>
+
+      {dsSummary && (
+        <div className="rounded-sm border border-line bg-canvas p-3">
+          <div className="mb-2 flex items-center justify-between text-xs">
+            <span className="font-medium text-fg-strong">数据源状态</span>
+            <span className="text-faint">按优先级排列 · 平均响应时间</span>
+          </div>
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(12rem,100%),1fr))] gap-1.5">
+            {dsSummary.providers.map((p) => {
+              const healthy = p.enabled && p.available && p.circuit_state === "closed";
+              const shortName = p.short_name || p.name || p.provider_id;
+              return (
+                <span
+                  key={p.provider_id}
+                  title={[
+                    p.name, p.description,
+                    "整板扫描：" + (p.scan_markets?.join(" / ") || "不支持"),
+                    "熔断状态：" + p.circuit_state + " · 调用 " + p.total_calls + " 次 · 失败 " + p.total_failures + " 次",
+                    p.total_calls ? "平均耗时 " + p.avg_latency_ms + "ms" : "尚无调用样本",
+                    "能力：" + p.capabilities.map((key) => CAPABILITY_LABELS[key] ?? key).join("、"), p.last_error,
+                  ].filter(Boolean).join("\n")}
+                  className={`flex min-w-0 items-center gap-1 rounded-xs border px-2 py-1 text-2xs ${
+                    healthy
+                      ? "border-line bg-panel text-fg"
+                      : "border-[var(--color-warn)] bg-panel text-warn"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                      healthy ? "bg-[var(--color-ok)]" : "bg-[var(--color-warn)]"
+                    }`}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{shortName}</span>
+                  <span className="num shrink-0 text-faint">
+                    {!p.enabled ? "已关闭" : !p.available ? "待配置" : !healthy ? "暂不可用"
+                      : p.total_calls > 0 ? `${Math.round(p.avg_latency_ms)}ms` : "就绪"}
+                  </span>
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

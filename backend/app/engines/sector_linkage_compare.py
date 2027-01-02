@@ -12,6 +12,7 @@ from app.core.symbol import (
     normalize_symbol,
     normalize_theme_name,
 )
+from app.engines.sector_linkage_common import is_current_quote_day
 from app.engines.universe import (
     compute_adaptive_vwap,
 )
@@ -37,7 +38,7 @@ class SectorLinkageEngineCompareMixin:
         dt_now = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
         effective_td = trading_calendar.effective_data_trading_day(dt_now).isoformat()
         target_td = (trade_date or effective_td).strip()[:10]
-        is_historical = target_td != effective_td
+        is_historical = not is_current_quote_day(target_td, dt_now)
 
         sym_concepts, concept_syms, name_map, ind_map = await self._load_concept_members_and_map()
 
@@ -48,7 +49,7 @@ class SectorLinkageEngineCompareMixin:
         quote_map = await self._ensure_quote_map() if not is_historical else {}
         micro_map = self._universe.get_microstructure_map() if not is_historical else {}
         dual_sectors, stock_flow_map, flow_src = (
-            await self._fetch_dual_sector_flows(ind_map)
+            await self._fetch_dual_sector_flows(ind_map, now=dt_now)
             if not is_historical
             else ([], {}, "historical_archive")
         )
@@ -70,13 +71,16 @@ class SectorLinkageEngineCompareMixin:
 
             clean_concept = max(related_concepts, key=_concept_rank)
 
-        if not clean_concept and dual_sectors:
-            clean_concept = dual_sectors[0]["theme"]
-        if not clean_concept and concept_syms:
-            clean_concept = next(iter(concept_syms.keys()))
-
-        resolved_concept, peer_syms = self._resolve_peer_symbols(clean_concept, concept_syms)
-        clean_concept = resolved_concept or clean_concept
+        peer_syms = []
+        if not clean_concept and dual_sectors and not symbol.strip():
+            clean_concept, peer_syms = self._leading_sector_members(dual_sectors, concept_syms)
+        if not peer_syms:
+            if not clean_concept and dual_sectors:
+                clean_concept = dual_sectors[0]["theme"]
+            if not clean_concept and concept_syms:
+                clean_concept = next(iter(concept_syms))
+            resolved_concept, peer_syms = self._resolve_peer_symbols(clean_concept, concept_syms)
+            clean_concept = resolved_concept or clean_concept
 
         if focus_sym and focus_sym not in peer_syms:
             peer_syms.insert(0, focus_sym)

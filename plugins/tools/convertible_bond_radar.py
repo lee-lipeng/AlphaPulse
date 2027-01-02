@@ -242,6 +242,7 @@ class ConvertibleBondRadarTool(BaseDataTool):
         "基于免费东方财富公共数据扫描全市场可转债，输出市场价格/溢价率中位数、"
         "双低排行、强赎杀溢价红灯预警、低价深度折价下修博弈池与低溢价 T+0 股性转债。"
     )
+    publication = "shared"
     input_model = Request
     result_model = Result
     timeout_sec: ClassVar[float] = 15.0

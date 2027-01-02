@@ -159,7 +159,7 @@ export function HistoryRhymesCard({ symbol }: { symbol: string }) {
         </div>
       ) : !data?.available ? (
         <div className="rounded-[var(--radius-sm)] border border-line bg-surface p-3 text-xs leading-relaxed text-muted">
-          {data?.message || "本地历史 K 线样本较少，请先在「系统设置 → 行情数据源与本地数据」同步历史日线。"}
+          {data?.message || "本地历史 K 线样本较少，请先在「系统设置 → 数据源与本地数据」同步历史日线。"}
         </div>
       ) : (
         <>

@@ -10,17 +10,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, ArrowUpDown, Bot, Calculator, Eye, RefreshCw, ShieldAlert, X, Zap } from "lucide-react";
 import { useBatchIntradayCurves } from "../../hooks/useBatchIntradayCurves";
 import { preferSocketQuote, useMarketSocket } from "../../hooks/useMarketSocket";
-import { useRightDockResize } from "../../hooks/useRightDockResize";
 import { api } from "../../lib/api";
 import { evaluatePlanLiveState } from "../../lib/battlePlanEval";
 import { formatPct, formatPrice, priceDigitsOf, trendClass } from "../../lib/format";
 import { useQuickPeek } from "../../stores/quickPeek";
+import { RightDock } from "./RightDock";
 import { toast } from "../../stores/toast";
-import {
-  useSettings,
-  WATCHLIST_RAIL_DEFAULT_WIDTH,
-  WATCHLIST_RAIL_MIN_WIDTH,
-} from "../../stores/settings";
 import { IntradaySparkline } from "../charts/IntradaySparkline";
 import { WatchlistAddForm } from "../widgets/WatchlistAddForm";
 import { DEFAULT_WATCHLIST_GROUP, QuickAlertPopover } from "../widgets/QuickAlertPopover";
@@ -40,22 +35,6 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const openPeek = useQuickPeek((s) => s.openPeek);
-  const storedWidth = useSettings((s) => s.watchlistRailWidth);
-  const setStoredWidth = useSettings((s) => s.setWatchlistRailWidth);
-  const {
-    clampedWidth,
-    minWidth,
-    maxWidth,
-    isResizing,
-    startResize,
-    resetWidth,
-    handleResizeKeyDown,
-  } = useRightDockResize({
-    width: storedWidth,
-    setWidth: setStoredWidth,
-    minWidth: WATCHLIST_RAIL_MIN_WIDTH,
-    defaultWidth: WATCHLIST_RAIL_DEFAULT_WIDTH,
-  });
   const [tab, setTab] = useState<"watch" | "portfolio">("watch");
   const [groupFilter, setGroupFilter] = useState<string>("ALL");
   const [refreshingDyn, setRefreshingDyn] = useState(false);
@@ -212,34 +191,7 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
   const peekPfList = positions.map((p) => ({ symbol: p.symbol, name: p.name }));
 
   return (
-    <div
-      style={{ width: clampedWidth }}
-      className="relative my-2.5 mr-2.5 flex h-[calc(100%-20px)] shrink-0"
-    >
-      {/* 左侧宽度拖拽热区（最大限制为页面宽度的 1/3） */}
-      <div
-        role="separator"
-        tabIndex={0}
-        aria-orientation="vertical"
-        aria-label="拖拽调节自选个股栏宽度"
-        aria-valuemin={minWidth}
-        aria-valuemax={maxWidth}
-        aria-valuenow={clampedWidth}
-        title="拖拽调节自选栏宽度（最大为页面宽度的 1/3，双击恢复默认）"
-        onMouseDown={startResize}
-        onDoubleClick={resetWidth}
-        onKeyDown={handleResizeKeyDown}
-        className="group/resize absolute inset-y-2 -left-1.5 z-20 flex w-3 cursor-col-resize items-center justify-center focus-visible:outline-none"
-      >
-        <span
-          className={`h-full w-[2px] rounded-full transition-colors ${
-            isResizing
-              ? "bg-accent"
-              : "bg-transparent group-hover/resize:bg-accent/65 group-focus-visible/resize:bg-accent/80"
-          }`}
-        />
-      </div>
-
+    <RightDock kind="watchlist">
       <aside
         aria-label="自选与持仓盯盘窄边栏"
         className="fey-glass flex h-full w-full flex-col overflow-hidden rounded-[var(--radius-panel)]"
@@ -720,6 +672,6 @@ export function WatchlistMiniRail({ open, onClose, onSwitchToCopilot }: Props) {
       </div>
       <RedlineSandboxModal symbol={redlineSym} onClose={() => setRedlineSym(null)} />
       </aside>
-    </div>
+    </RightDock>
   );
 }

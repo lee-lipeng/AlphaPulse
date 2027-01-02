@@ -23,11 +23,12 @@ from collections.abc import AsyncIterator
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 from sqlalchemy import select
 
+from app.ai.llm_config import ModelTier
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.symbol import CORE_INDICES
 from app.engines.market_sync import MAINSTREAM_ETFS
@@ -510,7 +511,7 @@ class CopilotAgentService:
         question: str,
         page_context: str = "市场全景",
         focus_symbol: str = "",
-        tier: Literal["default", "fast", "reasoning"] = "default",
+        tier: ModelTier = "default",
         history: list[dict[str, Any]] | None = None,
         page_state: dict[str, Any] | None = None,
         enable_tools: bool = True,
@@ -544,7 +545,7 @@ class CopilotAgentService:
         question: str,
         page_context: str,
         focus_symbol: str,
-        tier: Literal["default", "fast", "reasoning"],
+        tier: ModelTier,
         history: list[dict[str, Any]] | None,
         page_state: dict[str, Any] | None,
         enable_tools: bool,
@@ -568,13 +569,9 @@ class CopilotAgentService:
         if enable_tools and requested_refs and not run_tools.refs:
             state["snapshot_status"] = "页面快照不可用，如需核对原结果请刷新页面"
         openai_tools = run_tools.schemas() if enable_tools else []
-        cfg = self._c.llm_config_mgr.current if getattr(self._c, "llm_config_mgr", None) else None
-        model_label = cfg.default_model if cfg else "unknown"
-        gateway_mode = cfg.gateway_mode if cfg else "unknown"
-        if cfg and tier == "fast" and cfg.fast_model:
-            model_label = cfg.fast_model
-        elif cfg and tier == "reasoning" and cfg.reasoning_model:
-            model_label = cfg.reasoning_model
+        manager = getattr(self._c, "llm_config_mgr", None)
+        model_label = manager.resolve_model(tier) if manager else "unknown"
+        gateway_mode = manager.current.gateway_mode if manager else "unknown"
 
         yield {
             "type": "meta",
@@ -631,7 +628,7 @@ class CopilotAgentService:
 
         used_tools: list[str] = []
         executed_results: list[ToolExecutionResult] = []
-        dedup_cache: dict[str, ToolExecutionResult] = {}
+        dedup_cache: dict[str, tuple[object, ToolExecutionResult]] = {}
         per_tool_counts: Counter[str] = Counter()
         applied_steers: list[str] = []
         pending_followup_steers: list[str] = []
@@ -932,8 +929,10 @@ class CopilotAgentService:
                 skipped_positions: set[int] = set()
                 projected_total = total_calls
                 first_positions: dict[str, int] = {}
+                definitions = {}
                 duplicates: dict[int, int] = {}
 
+                run_tools.refresh_options()
                 for pos, tc in enumerate(round_tool_calls):
                     cid = str(tc.get("id") or f"call_{round_idx}_{pos}")
                     fn = tc.get("function") or {}
@@ -945,8 +944,9 @@ class CopilotAgentService:
                     t_label = defn.label if defn else t_name
                     cache_key = f"{t_name}:{json.dumps(t_args, sort_keys=True, ensure_ascii=False)}"
 
-                    if cache_key in dedup_cache:
-                        batch_results[pos] = dedup_cache[cache_key]
+                    cached = dedup_cache.get(cache_key)
+                    if cached and defn is not None and cached[0] is defn:
+                        batch_results[pos] = cached[1]
                         skipped_positions.add(pos)
                         continue
 
@@ -977,6 +977,7 @@ class CopilotAgentService:
                         continue
 
                     first_positions[cache_key] = pos
+                    definitions[cache_key] = defn
                     per_tool_counts.update(targets)
                     projected_total += 1
                     pending_coros.append((pos, cid, t_name, t_args, cache_key))
@@ -1028,7 +1029,7 @@ class CopilotAgentService:
                         # 尚未发现、临时失败、部分失败与权限变化必须允许后续重新执行。
                         # 已生成的同一草案只向页面发布一次，避免重复入库和重复确认。
                         if res.ok and res.tool not in {"search", "suggest_view", "view_result", "batch"}:
-                            dedup_cache[cache_key] = res
+                            dedup_cache[cache_key] = (definitions[cache_key], res)
                         batch_results[pos] = res
 
                 for pos, first in duplicates.items():

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -723,3 +726,233 @@ def test_copilot_tools_and_openapi_registered() -> None:
     tool_names = {t.name for t in registry.list_definitions()}
     assert {"intraday_sector_linkage_compare", "intraday_sector_intraday_radar"} <= tool_names
     assert "get_post_market_sentiment_replay" not in tool_names  # 旧路径隐式同步
+
+@pytest.mark.asyncio
+async def test_intraday_capture_retains_flow_universe_and_distinct_trading_minutes(tmp_path):
+    """退潮榜同样入库，午间手动采样不能覆盖收盘，同一分钟不重复采。"""
+    lake = MarketDataLake(tmp_path / "timeline.duckdb", tmp_path / "parquet")
+    lake.initialize()
+    try:
+        quotes = [_mk_quote("600519.SH", "贵州茅台", 103, 100)]
+        universe = _DummyUniverse(quotes, {})
+        universe.get_market_snapshot = AsyncMock(return_value=(quotes, "mock"))
+        engine = SectorLinkageEngine(_DummyRouter(None), lake, None, MemoryTTLCache(), universe, _DummyShortTerm({}, []))
+        flows = [{"theme": f"行业{i}", "main_net_inflow": -i * 1e6, "avg_pct_chg": -i * 0.01} for i in range(85)]
+        engine._load_concept_members_and_map = AsyncMock(return_value=({}, {}, {}, {}))
+        engine._fetch_dual_sector_flows = AsyncMock(return_value=(flows, {}, "mock"))
+        engine.sync_hot_rank = AsyncMock(return_value=[])
+
+        def at(hour, minute):
+            return datetime(2026, 12, 23, hour, minute, tzinfo=CN_TZ)
+
+        assert not (await engine.capture_intraday_timeline_frame(at(9, 20)))["captured"]
+        assert not lake.get_intraday_sentiment_timeline("2026-12-22")
+        assert (await engine.capture_intraday_timeline_frame(at(11, 29)))["sectors_written"] == 85
+        assert not (await engine.capture_intraday_timeline_frame(at(11, 29)))["captured"]
+        assert (await engine.capture_intraday_timeline_frame(at(12, 0), force=True))["tick_time"] == "11:30"
+        for prefix in ("radar", "samples"):
+            await engine._cache.set(f"linkage:{prefix}:2026-12-23:lunch_break", {"stale": True})
+        assert (await engine.capture_intraday_timeline_frame(at(13, 0)))["captured"]
+        for prefix in ("radar", "samples"):
+            assert await engine._cache.get(f"linkage:{prefix}:2026-12-23:lunch_break") is None
+        assert (await engine.capture_intraday_timeline_frame(at(13, 1)))["captured"]
+        assert (await engine.capture_intraday_timeline_frame(at(18, 20), force=True))["tick_time"] == "15:00"
+        assert universe.get_market_snapshot.await_count == 5
+        expected = ["11:29", "11:30", "13:00", "13:01", "15:00"]
+        day = "2026-12-23"
+        archived = lake.get_intraday_sector_timeline(day, ["行业84"])
+        assert [r["tick_time"] for r in archived] == expected
+        assert all(r["up_ratio"] is None for r in archived)
+        lake.upsert_intraday_sector_timeline([{**archived[0], "up_ratio": 0.0}])
+        assert lake.get_intraday_sector_timeline(day, ["行业84"])[0]["up_ratio"] == 0.0
+        assert [r["tick_time"] for r in lake.get_intraday_sentiment_timeline(day)] == expected
+        engine._short_term = None
+        await engine.capture_intraday_timeline_frame(at(18, 21), force=True)
+        assert lake.get_intraday_sentiment_timeline(day)[-1]["score"] == 68.5
+    finally:
+        lake.close()
+
+
+def test_race_does_not_substitute_alias_current_ranking_or_omit_zero():
+    from app.engines.sector_linkage_radar import _build_sector_races
+
+    now = datetime(2026, 12, 23, 15, 30, tzinfo=CN_TZ)
+    timeline = {"银行": [
+        {"tick_time": tick, "avg_pct": 1.2, "main_net_inflow": 1e8, "limit_up_count": 1}
+        for tick in ["09:31", "09:32"]
+    ]}
+    cards = [{"theme": "金融行业", "avg_pct_chg": 0.0, "main_net_inflow": 0, "limit_up_count": 0}]
+    today = _build_sector_races(timeline, ["金融行业"], set(), cards, now, "2026-12-23")
+    assert [(p["tick_time"], p["avg_pct"]) for p in today[0]["points"]] == [("15:00", 0)]
+    # 第一帧的资金流较大，但板块随后退出榜单，不应进入后一帧排名。
+    timeline["旧板块"] = [{**timeline["银行"][0], "main_net_inflow": 1e10}]
+    replay = _build_sector_races(timeline, ["金融行业"], set(), cards, now, "2026-12-22")
+    assert [r["theme"] for r in replay] == ["银行"] and len(replay[0]["points"]) == 2
+    assert _build_sector_races({}, ["金融行业"], set(), cards, now, "2026-12-22") == []
+
+
+def test_sector_samples_use_common_minutes_reference_prices_and_unique_members():
+    from app.engines.sector_linkage_timeline import _aggregate_minute_samples
+    from app.schemas.intraday import SectorMinuteSamples
+
+    def curve(pct, previous=10):
+        return {
+            "prev_close": previous,
+            "points": [{"hhmm": minute, "pct": pct} for minute in ("09:30", "09:31", "12:00", "13:00", "14:59")],
+        }
+
+    curves = {"trade_date": "2026-12-23", "series": {"a": curve(2), "b": curve(-1), "c": curve(3), "d": curve(9, 0)}}
+    curves["series"]["b"]["points"].pop(1)
+    groups = {"主线": ["a", "a", "b", "d"], "次线": ["b", "c"], "空": ["a", "d"]}
+    result = SectorMinuteSamples.model_validate(_aggregate_minute_samples(groups, curves, "13:02"))
+    assert len(result.sectors) == 2 and result.sectors[0].symbols == ["a", "b"]
+    assert [row.tick_time for row in result.sectors[0].points] == ["09:30", "13:00"]
+    assert result.sectors[0].points[0].avg_pct == 0.5
+    assert all(p.count == 3 and p.up_ratio == 66.7 and p.median_pct == 2 for p in result.breadth)
+    assert len(result.breadth) == 2
+
+
+@pytest.mark.asyncio
+async def test_official_board_minutes_validate_code_day_and_previous_close():
+    from app.providers.builtin.eastmoney import EastmoneyDirectProvider
+
+    source = EastmoneyDirectProvider()
+    try:
+        data = {
+            "code": "BK1104", "preClose": 100,
+            "trends": [
+                "2026-12-22 09:31,200,200", "2026-12-23 12:01,200,200",
+                "2026-12-23 09:31,100,102", "2026-12-23 09:32,101,0",
+                "2026-12-23 13:00,100,99", "2026-12-23 15:01,102,105",
+            ],
+        }
+        source._fetch_minute_payload = AsyncMock(return_value={"data": data})
+        result = await source.fetch_sector_minutes("BK1104", "2026-12-23")
+        assert [(r["tick_time"], r["avg_pct"]) for r in result] == [("09:31", 2), ("13:00", -1)]
+        assert not await source.fetch_sector_minutes("BK1105", "2026-12-23")
+        data["preClose"] = None
+        assert not await source.fetch_sector_minutes("BK1104", "2026-12-23")
+    finally:
+        await source.close()
+
+@pytest.mark.asyncio
+async def test_both_capital_flow_providers_keep_outflows_and_missing_prices():
+    from app.providers.builtin.eastmoney import EastmoneyDirectProvider
+    from app.providers.builtin.sina import SinaQuoteProvider
+
+    em = EastmoneyDirectProvider()
+    sina = SinaQuoteProvider()
+    try:
+        em._clist_get = AsyncMock(side_effect=[
+            {"data": {"diff": [{"f14": f"进攻板块{i}", "f62": i, "f3": 0} for i in range(1, 161)]}},
+            {"data": {"diff": [{"f14": f"退潮板块{i}", "f62": -i, "f3": "-"} for i in range(1, 51)]}},
+        ])
+        sina._client.get = AsyncMock(side_effect=[
+            SimpleNamespace(status_code=200, json=lambda: [
+                {"name": f"进攻板块{i}", "netamount": i, "avg_changeratio": 0} for i in range(1, 61)
+            ]),
+            SimpleNamespace(status_code=200, json=lambda: [
+                {"name": f"退潮板块{i}", "netamount": -i} for i in range(1, 41)
+            ]),
+        ])
+        for provider, maximum, minimum in ((em, 160, -50), (sina, 60, -40)):
+            result = await provider.fetch_concept_capital_flows_fast(limit=80)
+            assert len(result) == 80
+            assert sum(row["main_net_inflow"] < 0 for row in result) == 40
+            assert result[0]["main_net_inflow"] == maximum and result[0]["avg_pct_chg"] == 0
+            assert result[-1]["main_net_inflow"] == minimum and result[-1]["avg_pct_chg"] is None
+    finally:
+        await em.close()
+        await sina.close()
+
+
+@pytest.mark.asyncio
+async def test_member_minute_open_preserves_1300_and_next_bar():
+    from app.engines.sector_linkage_timeline import _aggregate_minute_samples
+
+    day = "2026-12-23"
+    bars = [{"time": f"{day} {tick}", "close": price} for tick, price in
+            [("11:29", 99), ("11:30", 100), ("12:01", 103), ("13:00", 101), ("13:01", 102)]]
+    router = _DummyRouter(None, {"600519.SH": bars})
+    engine = SectorLinkageEngine(router, None, None, MemoryTTLCache(), _DummyUniverse([], {}), None)
+    points, prev = await engine._load_symbol_1m_points(
+        "600519.SH", prev_close=100, target_td=day, is_historical=False,
+        archived_rows=None, sem=asyncio.Semaphore(1),
+    )
+    assert [row["hhmm"] for row in points] == ["11:29", "11:30", "13:00", "13:01"]
+    curves = {"trade_date": day, "series": {s: {"points": points, "prev_close": prev} for s in ["甲", "乙"]}}
+    result = _aggregate_minute_samples({"板块": ["甲", "乙"]}, curves, "13:00")
+    assert result["sectors"][0]["points"][-1] == {"tick_time": "13:00", "avg_pct": 1}
+    assert result["breadth"][-1]["tick_time"] == "13:00"
+
+
+@pytest.mark.asyncio
+async def test_radar_cache_session_boundary_and_archived_day(monkeypatch, tmp_path):
+    from app.engines import sector_linkage_timeline as timeline
+
+    clock = datetime(2026, 12, 23, 12, 58, tzinfo=CN_TZ)
+    monkeypatch.setattr(timeline, "datetime", SimpleNamespace(now=lambda tz: clock))
+    engine = SectorLinkageEngine(_DummyRouter(None), None, None, MemoryTTLCache(), _DummyUniverse([], {}), None)
+    core = engine._compute_intraday_radar_core
+    engine._compute_intraday_radar_core = AsyncMock(side_effect=lambda **kw: kw["dt_now"].hour)
+    assert await engine.get_intraday_radar() == 12
+    assert await engine.get_intraday_radar() == 12
+    clock = clock.replace(hour=13, minute=0)
+    assert await engine.get_intraday_radar() == 13
+    assert engine._compute_intraday_radar_core.await_count == 2
+
+    lake = MarketDataLake(tmp_path / "archive.duckdb", tmp_path / "parquet")
+    lake.initialize()
+    try:
+        engine._lake = lake
+        engine._compute_intraday_radar_core = core
+        engine._load_concept_members_and_map = AsyncMock(return_value=({}, {}, {}, {}))
+        for method in ("_ensure_quote_map", "_fetch_dual_sector_flows", "sync_hot_rank", "_build_negative_feedback_wall"):
+            setattr(engine, method, AsyncMock(side_effect=AssertionError("历史回放不能查询当日即时数据")))
+        for day, at in [("2026-12-22", clock), (None, clock.replace(hour=9, minute=20))]:
+            radar = await engine.get_intraday_radar(day, now=at)
+            assert radar["trade_date"] == "2026-12-22" and radar["flow_source"] == "historical_archive"
+            assert not radar["attack_sectors"] and not radar["retreat_sectors"] and not radar["gate"]
+            assert radar["negative_feedback_wall"] is None and radar["decision_playbook"] is None
+            assert not radar["hot_rank_top"] and not radar["fan_rotation"]
+    finally:
+        lake.close()
+
+
+@pytest.mark.asyncio
+async def test_minute_cache_rank_changes_retry_partial_and_skip_complete(monkeypatch):
+    from app.engines import sector_linkage_timeline as timeline
+
+    now = datetime(2026, 12, 23, 17, 5, tzinfo=CN_TZ)
+    day = "2026-12-23"
+    monkeypatch.setattr(timeline, "datetime", SimpleNamespace(now=lambda tz: now))
+    indices = [{"tick_time": "09:31", "avg_pct": 1}, {"tick_time": "09:32", "avg_pct": 2}]
+    provider = SimpleNamespace(
+        fetch_sector_minutes=AsyncMock(return_value=indices),
+        fetch_sector_members=AsyncMock(return_value=["600519.SH", "600036.SH"]),
+    )
+    engine = SectorLinkageEngine(_DummyRouter(provider), None, None, MemoryTTLCache(), _DummyUniverse([], {}), None)
+    groups = [{"theme": f"行业{i}", "board_code": f"BK000{i}", "points": []} for i in (1, 2)]
+    radar = {"trade_date": day, "sector_race_series": groups, "sentiment_intraday_curve": []}
+    engine.get_intraday_radar = AsyncMock(return_value=radar)
+    engine._load_concept_members_and_map = AsyncMock(return_value=({}, {}, {}, {}))
+    series = {s: {"prev_close": 10, "points": [{"hhmm": p["tick_time"], "pct": p["avg_pct"]} for p in indices]}
+              for s in ["600519.SH", "600036.SH"]}
+    engine.get_batch_intraday_1m = AsyncMock(side_effect=[
+        {"trade_date": day, "series": {}}, {"trade_date": day, "series": series},
+        {"trade_date": day, "series": series},
+    ])
+    first = await engine.get_sector_minute_samples(day)
+    assert first["sectors"] and not first["breadth"]
+    assert len((await engine.get_sector_minute_samples(day))["breadth"]) == 2
+    groups.reverse()
+    assert len((await engine.get_sector_minute_samples(day))["sectors"]) == 2
+    assert engine.get_batch_intraday_1m.await_count == 2
+    groups[0]["points"] = indices
+    await engine.get_sector_minute_samples(day)
+    assert engine.get_batch_intraday_1m.await_count == 3
+    groups[1]["points"] = indices
+    radar["sentiment_intraday_curve"] = indices
+    assert not (await engine.get_sector_minute_samples(day))["sectors"]
+    assert not (await engine.get_sector_minute_samples("2026-12-22"))["breadth"]
+    assert engine.get_batch_intraday_1m.await_count == 3

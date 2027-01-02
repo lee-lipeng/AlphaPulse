@@ -7,9 +7,10 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Clock, RotateCcw, Save, ShieldAlert, Sliders } from "lucide-react";
 import { api } from "../../lib/api";
+import { formatSchedule } from "../../lib/format";
 import { queryKeys } from "../../lib/queryKeys";
 import { toast } from "../../stores/toast";
-import { Button, ConfirmPopover, DataState, NumberInput, Panel } from "../ui/primitives";
+import { Button, ConfirmPopover, DataState, NumberInput, Panel, SkeletonTable } from "../ui/primitives";
 
 export function RuntimeConfigPanel() {
   const queryClient = useQueryClient();
@@ -85,6 +86,11 @@ export function RuntimeConfigPanel() {
   return (
     <DataState
       loading={cfgQuery.isLoading && !effective}
+      skeleton={
+        <Panel title="运行时配置中心" meta={<span role="status">正在读取配置…</span>}>
+          <SkeletonTable rows={6} cols={4} />
+        </Panel>
+      }
       error={cfgQuery.error}
       onRetry={() => void cfgQuery.refetch()}
     >
@@ -172,8 +178,7 @@ export function RuntimeConfigPanel() {
                 <thead>
                   <tr>
                     <th className="w-16">状态</th>
-                    <th>任务 ID</th>
-                    <th>功能说明</th>
+                    <th>定时任务</th>
                     <th>触发规则</th>
                   </tr>
                 </thead>
@@ -189,17 +194,12 @@ export function RuntimeConfigPanel() {
                             onChange={(e) =>
                               setJobToggles((prev) => ({ ...prev, [jid]: e.target.checked }))
                             }
-                            aria-label={`启用任务 ${jid}`}
+                            aria-label={`启用${jcfg.description || "后台定时任务"}`}
                             className="h-3.5 w-3.5 accent-[var(--color-accent)]"
                           />
                         </td>
-                        <td className="num text-xs text-fg">{jid}</td>
-                        <td className="text-xs text-muted">{jcfg.description || "—"}</td>
-                        <td className="num text-xs text-faint">
-                          {jcfg.trigger === "cron"
-                            ? `CRON ${jcfg.cron_expr || ""}`
-                            : `每 ${jcfg.interval_seconds || 60}s`}
-                        </td>
+                        <td className="text-xs text-fg">{jcfg.description || "后台定时任务"}</td>
+                        <td className="text-xs text-muted">{formatSchedule(jcfg)}</td>
                       </tr>
                     );
                   })}

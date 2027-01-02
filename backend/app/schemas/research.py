@@ -34,7 +34,7 @@ class GetTrendOverviewResponse(ResponsePayload):
     industry_rrg: None | list[dict[str, Any]] = None
     macro_overview: None | dict[str, Any] = None
     crowding_overview: None | dict[str, Any] = None
-    lake_hydration: None | dict[str, Any] = None
+    lake_hydration: None | dict[str, Any] = Field(None, json_schema_extra={"local_only": True})
 
 
 class GetMacroTimingOverviewResponse(ResponsePayload):
@@ -77,7 +77,7 @@ class GetLeftRightAnalysisResponse(ResponsePayload):
     metrics: dict[str, Any] | None = None
     radar: list[dict[str, Any]] | None = None
     risk_radar: GetStockRiskRadarResponse | None = None
-    position_sizing: None | dict[str, Any] = None
+    position_sizing: None | dict[str, Any] = Field(None, json_schema_extra={"local_only": True})
     order_book: None | dict[str, Any] = None
 
 
@@ -136,7 +136,7 @@ class NewsStock(BaseModel):
 class NewsArticleItem(BaseModel):
     """资讯与行情关联的公开字段，来源附加的链接和调试信息不进入页面快照。"""
 
-    id: int | None = None
+    id: int | None = Field(None, json_schema_extra={"local_only": True})
     source: str | None = None
     category: str | None = None
     is_noise: bool | None = None

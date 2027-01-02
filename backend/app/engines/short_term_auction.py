@@ -13,6 +13,7 @@ from app.core.symbol import (
     get_limit_pct,
     normalize_symbol,
 )
+from app.operations.scope import observing, public_only
 from app.providers.base import QuoteSnapshot
 from app.storage.models import (
     LimitUpDailyRecord,
@@ -139,7 +140,10 @@ class ShortTermEngineAuctionMixin:
         else:
             td = trading_calendar.effective_data_trading_day(dt_now)
 
-        points = await self._lake.run_async(lambda: self._lake.get_auction_curve_ticks(sym, td))
+        # 高频曲线只对含自选与持仓的重点池采集，外部仅可查全市场定时切片。
+        points = [] if public_only.get() else await self._lake.run_async(
+            lambda: self._lake.get_auction_curve_ticks(sym, td)
+        )
         ticks_by_phase = await self._lake.run_async(lambda: self._lake.get_auction_ticks(td, symbol=sym))
         # 若分秒点不足，用三时点定格切片补齐关键锚点
         if not points:
@@ -248,10 +252,11 @@ class ShortTermEngineAuctionMixin:
                 ).scalars().all()
                 recent_5d_lu_syms.update(str(s) for s in rec5_rows)
 
-            wl_syms = (await sess.execute(select(WatchlistItem.symbol))).scalars().all()
-            pf_syms = (await sess.execute(select(PortfolioPosition.symbol))).scalars().all()
-            user_focus_syms.update(str(s) for s in wl_syms)
-            user_focus_syms.update(str(s) for s in pf_syms)
+            if not public_only.get():
+                wl_syms = (await sess.execute(select(WatchlistItem.symbol))).scalars().all()
+                pf_syms = (await sess.execute(select(PortfolioPosition.symbol))).scalars().all()
+                user_focus_syms.update(str(s) for s in wl_syms)
+                user_focus_syms.update(str(s) for s in pf_syms)
 
         return prev_lu_map, prev_broken_set, prev_ld_set, recent_5d_lu_syms, user_focus_syms
 
@@ -281,7 +286,8 @@ class ShortTermEngineAuctionMixin:
         # 若正处于 09:25:00-09:29:59 撮合定盘窗口且尚未落库 0925_final，利用当前单次全市场快照自动定格
         ticks_by_phase = await self._lake.run_async(lambda: self._lake.get_auction_ticks(eff_td))
         if (
-            session == MarketSession.AUCTION_MATCH
+            not observing.get()
+            and session == MarketSession.AUCTION_MATCH
             and "0925_final" not in ticks_by_phase
             and stock_quotes
         ):
@@ -368,7 +374,7 @@ class ShortTermEngineAuctionMixin:
             )
 
             # 09:19 试盘价与 09:20 不可撤单斜率（DATA-FIX-07 & W1-20：按交易日隔离试盘缓存防跨日泄漏）
-            trial_snap = self._trial_auction_cache.get((dt_now.date().isoformat(), q.symbol))
+            trial_snap = None if public_only.get() else self._trial_auction_cache.get((dt_now.date().isoformat(), q.symbol))
             trial_pct: float | None = None
             phase2_delta: float | None = None
             if t19 and t19.get("open_pct") is not None:
@@ -644,6 +650,9 @@ class ShortTermEngineAuctionMixin:
         else:
             data_status = "live"
             status_note = f"已对齐 {eff_td.isoformat()} 真实 09:25 竞价定格切片"
+
+        if public_only.get() and data_status == "partial":
+            status_note = "当日竞价披露不完整，缺失成交额不作估算。"
 
         # 将扶摇短线风向标标签与 18 类官方竞价机会信号挂载至对应标的
         _annotate_auction_signals(

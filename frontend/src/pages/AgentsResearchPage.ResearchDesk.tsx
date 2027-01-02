@@ -47,15 +47,14 @@ export function renderResearchDesk(state: NonNullable<ReturnType<typeof useAgent
               className="w-52"
             />
             <Select
-              aria-label="推理模型档位"
+              aria-label="模型档位"
               value={tier}
-              onChange={(e) => setTier(e.target.value as "default" | "fast" | "reasoning")}
+              onChange={(e) => setTier(e.target.value === "fast" ? "fast" : "default")}
               disabled={engineMode === "quant"}
               className="w-auto"
             >
               <option value="default">主力模型</option>
               <option value="fast">快速模型</option>
-              <option value="reasoning">深度推理模型</option>
             </Select>
             {running ? (
               <Button

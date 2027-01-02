@@ -47,6 +47,7 @@ export const operationPaths = {
   intraday_seal_radar: "/api/v1/intraday/seal-radar",
   intraday_sector_intraday_radar: "/api/v1/intraday/sector-radar",
   intraday_sector_linkage_compare: "/api/v1/intraday/linkage-compare",
+  intraday_sector_minute_samples: "/api/v1/intraday/sector-minute-samples",
   intraday_signal_history: "/api/v1/intraday/signal-history",
   intraday_trigger_intraday_timeline_capture: "/api/v1/intraday/capture-frame",
   macro_catalog: "/api/v1/operations/macro_catalog",
@@ -57,11 +58,17 @@ export const operationPaths = {
   market_command_deck: "/api/v1/market/command-deck",
   market_core_indices: "/api/v1/market/indices",
   market_cross_layer_resonance: "/api/v1/market/cross-layer-resonance",
+  market_daily_bars: "/api/v1/operations/market_daily_bars",
   market_deep_market_insight: "/api/v1/market/deep-insight",
+  market_equity_directory: "/api/v1/operations/market_equity_directory",
+  market_equity_snapshot: "/api/v1/operations/market_equity_snapshot",
   market_equity_turnovers: "/api/v1/market/equity-turnovers",
+  market_historical_minutes: "/api/v1/operations/market_historical_minutes",
   market_history_rhymes: "/api/v1/market/history-rhymes/{symbol}",
   market_intraday_ticks: "/api/v1/market/ticks/{symbol}",
   market_kline_with_indicators: "/api/v1/market/kline/{symbol}",
+  market_lhb_details: "/api/v1/operations/market_lhb_details",
+  market_lhb_list: "/api/v1/operations/market_lhb_list",
   market_macro_market_analogues: "/api/v1/market/macro-analogues",
   market_multi_period_resonance: "/api/v1/market/resonance/{symbol}",
   market_run_pre_trade_checklist: "/api/v1/market/pre-trade-check/{symbol}",
@@ -177,6 +184,7 @@ export type InvalidationKey =
   | "global-macro-strip"
   | "intraday-blacklist"
   | "intraday-overview"
+  | "intraday-sector-radar"
   | "intraday-signal-history"
   | "lhb-branch-labels"
   | "lhb-seat-profiles"
@@ -194,6 +202,8 @@ export type InvalidationKey =
   | "post-market-replay"
   | "review-calendar"
   | "screener-strategies"
+  | "sector-linkage-compare"
+  | "sector-minute-samples"
   | "security-search"
   | "sentiment-ladder"
   | "system-lake-health"

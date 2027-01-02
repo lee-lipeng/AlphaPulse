@@ -15,6 +15,9 @@ foreach ($cmd in @("uv", "npm", "cargo")) {
     }
 }
 
+uv run --python 3.12 "$RepoRoot/scripts/sync-version.py"
+if ($LASTEXITCODE -ne 0) { throw "应用版本同步失败" }
+
 Write-Host "[AlphaPulse Desktop] 1/4 校验并同步后端依赖..." -ForegroundColor Cyan
 Push-Location "$RepoRoot\backend"
 try {

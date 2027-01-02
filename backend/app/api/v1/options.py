@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import HTTPException, Query
+from fastapi import HTTPException, Path, Query
 from pydantic import BaseModel, Field, field_validator
 
 from app.container import get_container
@@ -38,6 +38,7 @@ class OptionsSyncRequest(BaseModel):
 
 @router.query(
     "/overview",
+    publish_tool=True,
     columns=OPTION_COLUMNS,
     response_model=responses.GetOptionsOverviewResponse,
     response_model_exclude_unset=True,
@@ -68,7 +69,7 @@ async def get_options_overview(
     response_model_exclude_unset=True,
 )
 async def get_option_chain(
-    underlying: str,
+    underlying: str = Path(examples=["510300.SH"]),
     expiry_month: str | None = Query(default=None, description="期权到期月份，如 2026-12"),
 ) -> dict[str, Any]:
     """查询上证50、沪深300等标的的期权链，支持按 ETF 和月份筛选，返回 T 型报价、Greeks、Max Pain、持仓墙与净 Gamma 敞口。"""
@@ -81,6 +82,7 @@ async def get_option_chain(
 
 @router.query(
     "/institutions",
+    publish_tool=True,
     columns=QUOTE_COLUMNS,
     response_model=responses.GetCffexInstitutionsResponse,
     response_model_exclude_unset=True,
@@ -103,6 +105,7 @@ async def get_cffex_institutions(
 
 @router.query(
     "/stock/{symbol}",
+    publish_tool=True,
     columns=OPTION_COLUMNS,
     response_model=responses.GetStockDerivativesFusionResponse,
     response_model_exclude_unset=True,
@@ -124,7 +127,7 @@ async def get_stock_derivatives_fusion(symbol: str) -> dict[str, Any]:
     response_model_exclude_unset=True,
 )
 async def sync_daily_options_data(req: OptionsSyncRequest) -> dict[str, Any]:
-    """手动触发将每日 9 大股票期权统计、中金所 7 品种机构多空持仓与期权龙虎榜落入 DuckDB 数据湖。"""
+    """同步股票期权、机构持仓和期权龙虎榜。将每日股票期权统计和中金所机构多空持仓等数据写入本地行情库。"""
     c = get_container()
     body = req
     return await c.options_engine.sync_daily_options_to_lake(

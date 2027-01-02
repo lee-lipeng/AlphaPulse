@@ -45,7 +45,7 @@ ALPHAPULSE_ENV=production ALPHAPULSE_STATIC_DIR=../frontend/dist \
   uv run --locked --no-dev --python 3.12 alphapulse --host 127.0.0.1 --port 18000
 ```
 
-浏览器直接打开 [本机服务](http://127.0.0.1:18000)。如需文件配置，后端从启动工作目录读取 `.env.v1`，以上命令对应 `backend/.env.v1`。开发模式的前后端分开运行，见[首页](../README.md#开始使用)。
+浏览器直接打开 [本机服务](http://127.0.0.1:18000)。如需文件配置，后端从启动工作目录读取 `.env.v1`，以上命令对应 `backend/.env.v1`。开发模式的前后端分开运行，见[首页](../README.md#快速开始)。
 
 ## 数据目录
 
@@ -60,6 +60,16 @@ ALPHAPULSE_ENV=production ALPHAPULSE_STATIC_DIR=../frontend/dist \
 - **PostgreSQL**　通过 `ALPHAPULSE_V1_DATABASE_URL` 指定 `postgresql+asyncpg` 连接。账号的有效搜索路径只指向一个专用且非 `public` 的 schema，首次初始化时须为空。一个 schema 同时只允许一个主服务。行情库仍在本地。
 - **个人备份**　在设置页导出带独立口令的 `.apbak`。它只包含[允许备份的业务字段](../backend/app/core/backup.py)，不含行情、凭据、审批会话和后台作业。合并保留本机同键记录，覆盖仅替换清单范围内的数据。还原失败会回滚。
 - **完整备份**　停止服务后复制数据目录、配置目录和用户插件。使用 PostgreSQL 时另行备份对应数据库。密钥与密文分开保护，勿将个人数据、配置或备份提交到仓库。
+
+### 历史成交价补数
+
+组合回测使用复权 K 线生成信号，使用独立的不复权行情模拟成交、股数、现金、止损与持仓估值。若回测提示缺少不复权成交价，先停止使用同一数据目录的服务，在 `backend/` 下按需补录目标证券和已结束交易日的数据：
+
+```sh
+uv run --locked alphapulse backfill-execution 600519.SH 000858.SZ --start 2014-01-01 --end 2014-12-31
+```
+
+该命令仅写入独立成交行情表，不覆盖图表 K 线数据。
 
 ## 远程访问与排障
 

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryKeys } from "../../lib/queryKeys";
 import { api } from "../../lib/api";
 import { refreshWatchlistAfterWrite } from "../../lib/queryClient";
 import { toast } from "../../stores/toast";
@@ -144,13 +145,13 @@ export function useMultiAssetToolboxPanelState() {
   };
 
   const etfQuery = useQuery({
-    queryKey: ["plugin-etf-rotation", lookback],
+    queryKey: queryKeys.dataTool("get_etf_momentum_rotation", lookback),
     enabled: subTool === "etf",
     placeholderData: keepPreviousData,
     staleTime: 120_000,
-    queryFn: async ({ signal }) => {
+    queryFn: async ({ signal, queryKey: [, tool] }) => {
       const res = await api.invokeDataTool(
-        "get_etf_momentum_rotation",
+        tool,
         { lookback_days: Number(lookback), top_n: 3 },
         { signal }
       );
@@ -160,12 +161,12 @@ export function useMultiAssetToolboxPanelState() {
   });
 
   const cbQuery = useQuery({
-    queryKey: ["plugin-cb-radar", maxDl],
+    queryKey: queryKeys.dataTool("get_convertible_bond_radar", maxDl),
     enabled: subTool === "cb",
     placeholderData: keepPreviousData,
     staleTime: 180_000,
     retry: 0,
-    queryFn: async ({ signal }) => {
+    queryFn: async ({ signal, queryKey: [, tool] }) => {
       // 给易限流的东财可转债公共接口增加 12 秒前端熔断超时，避免无限停留在灰色骨架屏
       const controller = new AbortController();
       const onParentAbort = () => controller.abort();
@@ -173,7 +174,7 @@ export function useMultiAssetToolboxPanelState() {
       const timer = window.setTimeout(() => controller.abort(), 12_000);
       try {
         const res = await api.invokeDataTool(
-          "get_convertible_bond_radar",
+          tool,
           { max_double_low: Number(maxDl), limit: 25 },
           { signal: controller.signal }
         );

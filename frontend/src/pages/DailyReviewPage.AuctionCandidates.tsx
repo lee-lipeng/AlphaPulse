@@ -231,12 +231,11 @@ export function renderAuctionCandidates(state: NonNullable<ReturnType<typeof use
               aria-label="复盘模型档位"
               controlSize="sm"
               value={tier}
-              onChange={(e) => setTier(e.target.value as "default" | "fast" | "reasoning")}
+              onChange={(e) => setTier(e.target.value === "fast" ? "fast" : "default")}
               className="w-auto"
             >
               <option value="default">主力模型</option>
               <option value="fast">快速模型</option>
-              <option value="reasoning">推理模型</option>
             </Select>
             {streaming ? (
               <Button

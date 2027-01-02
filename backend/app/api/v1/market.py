@@ -53,6 +53,7 @@ async def get_core_indices() -> dict[str, Any]:
 
 @router.query(
     "/breadth-distribution",
+    publish_tool=True,
     columns=MARKET_COLUMNS,
     response_model=responses.GetMarketBreadthDistributionResponse,
     response_model_exclude_unset=True,
@@ -131,12 +132,13 @@ async def get_auto_sync_status() -> dict[str, Any]:
 async def trigger_auto_sync_now(
     force: bool = Query(False, description="是否强制重新核验全部环节"),
 ) -> dict[str, Any]:
-    """可选手动触发一次后台全链路自动入库追平（默认系统已于启动、盘后与每30分钟自动执行）。"""
+    """立即同步行情并补齐本地数据。系统也会在启动、盘后与每 30 分钟自动执行。"""
     return await get_container().auto_sync.run_catchup_cycle(force=force, reason="manual")
 
 
 @router.query(
     "/risk-radar/{symbol}",
+    publish_tool=True,
     columns=READ_COLUMNS,
     response_model=responses.GetStockRiskRadarResponse,
     response_model_exclude_unset=True,
@@ -170,7 +172,7 @@ def _batch_symbols(symbols: str, *, equities_only: bool = False) -> list[str]:
     response_model_exclude_unset=True,
 )
 async def get_equity_turnovers(
-    symbols: str = Query(..., max_length=1600, description="逗号分隔的沪深北 A 股代码，最多 120 只"),
+    symbols: str = Query(..., max_length=1600, examples=["600519.SH"], description="逗号分隔的沪深北 A 股代码，最多 120 只"),
     trade_date: str | None = Query(None, pattern=r"^\d{4}-\d{2}-\d{2}$", description="交易日 YYYY-MM-DD，默认最近已收盘日"),
 ) -> dict[str, Any]:
     """查询 A 股盘后归档的竞价、盘后定价、大宗交易、全天成交量额及来源精度。仅有汇总，未提供成交笔数。缺项不代表零，禁止把分项与全天合计相加。"""
@@ -207,7 +209,9 @@ async def get_equity_turnovers(
     response_model_exclude_unset=True,
 )
 async def get_batch_quotes(
-    symbols: str = Query(..., max_length=1600, description="逗号分隔，最多120只证券，例如 600519.SH,300750.SZ"),
+    symbols: str = Query(
+        ..., max_length=1600, examples=["600519.SH"], description="逗号分隔，最多120只证券，例如 600519.SH,300750.SZ"
+    ),
 ) -> dict[str, Any]:
     """批量获取实时盘口、最新价、昨收、涨跌幅、成交量额和盘后定价。成交口径见 turnover_scope，行情源时间见 exchange_timestamp。updated_at 仅为展示时刻。"""
     c = get_container()
@@ -254,6 +258,7 @@ async def search_securities(
 
 @router.query(
     "/kline/{symbol}",
+    publish_tool=True,
     columns=MARKET_COLUMNS,
     response_model=responses.GetKlineWithIndicatorsResponse,
     response_model_exclude_unset=True,
@@ -291,6 +296,7 @@ async def get_kline_with_indicators(
 
 @router.query(
     "/ticks/{symbol}",
+    publish_tool=True,
     columns=QUOTE_COLUMNS,
     response_model=responses.GetIntradayTicksResponse,
     response_model_exclude_unset=True,
@@ -355,6 +361,7 @@ async def run_pre_trade_checklist(
 
 @router.query(
     "/resonance/{symbol}",
+    publish_tool=True,
     columns=QUOTE_COLUMNS,
     response_model=responses.GetMultiPeriodResonanceResponse,
     response_model_exclude_unset=True,
@@ -370,6 +377,7 @@ async def get_multi_period_resonance(symbol: str) -> dict[str, Any]:
 
 @router.query(
     "/fundamentals/{symbol}",
+    publish_tool=True,
     columns=QUOTE_COLUMNS,
     response_model=responses.GetStockFundamentalsResponse,
     response_model_exclude_unset=True,
@@ -448,6 +456,7 @@ async def get_history_rhymes(
 
 @router.query(
     "/theme-leaders",
+    publish_tool=True,
     columns=QUOTE_COLUMNS,
     response_model=responses.GetSameThemeLeadersResponse,
     response_model_exclude_unset=True,
@@ -457,7 +466,7 @@ async def get_same_theme_leaders(
     symbol: str = Query("", description="参考焦点个股代码（用于标注当前标的身位与龙头差距）"),
     limit: int = Query(16, ge=5, le=40),
 ) -> dict[str, Any]:
-    """同题材四维身位比价雷达（涨停前排 / 20cm 弹性先锋 / 容量中军 / 后排跟随）。"""
+    """查询同题材龙头、中军和跟随股，未指定题材和证券时选择有成分股可比较的资金净流入领先板块。"""
     try:
         return await get_theme_leaders(
             get_container(),
@@ -498,7 +507,7 @@ async def trigger_reconcile_sentiment(
     force: bool = Query(True, description="是否强制重新核验最近官方四池与全市场日线情绪数据"),
     lookback_days: int = Query(45, ge=15, le=90, description="校准回看交易日数"),
 ) -> dict[str, Any]:
-    """手动触发历史情绪周期零虚构校准（清洗脏行 + 官方四池核验 + 本地 5300 股日线精算）。"""
+    """校准历史市场情绪数据。清理异常记录，核对官方四池与本地日线。"""
     c = get_container()
     await c.cache.delete("sentiment_reconciler:checked")
     return await reconcile_sentiment_history(c, lookback_days=lookback_days, force=force)

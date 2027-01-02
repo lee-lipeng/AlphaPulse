@@ -29,6 +29,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useOverlayDismiss } from "../../stores/overlayStack";
+import { RightDock } from "../layout/RightDock";
 import { toast } from "../../stores/toast";
 import { Select } from "../ui/FormControls";
 import { MarkdownLite } from "../ui/MarkdownLite";
@@ -74,7 +75,6 @@ export function CopilotDrawer(
     onClose,
     pageContext,
     focusSymbol,
-    width,
     sessions,
     activeSessionId,
     entries,
@@ -113,46 +113,13 @@ export function CopilotDrawer(
     deleteSession,
     clearCurrentSession,
     exportCurrentSessionMarkdown,
-    minWidth,
-    maxWidth,
-    isResizing,
-    startResize,
-    resetWidth,
-    handleResizeKeyDown,
     hasAnyMessage,
     lastAssistantMeta,
     lastUserPrompt,
   } = state;
 
   return (
-    <div
-      style={{ width }}
-      className={`relative my-2.5 mr-2.5 h-[calc(100%-20px)] shrink-0 ${open ? "flex" : "hidden"}`}
-    >
-      {/* 左侧宽度拖拽热区（最大限制为页面宽度的 1/3） */}
-      <div
-        role="separator"
-        tabIndex={0}
-        aria-orientation="vertical"
-        aria-label="拖拽调节 AI 助手宽度"
-        aria-valuemin={minWidth}
-        aria-valuemax={maxWidth}
-        aria-valuenow={width}
-        title="拖拽调节 AI 助手宽度（最大为页面宽度的 1/3，双击恢复默认）"
-        onMouseDown={startResize}
-        onDoubleClick={resetWidth}
-        onKeyDown={handleResizeKeyDown}
-        className="group/resize absolute inset-y-2 -left-1.5 z-20 flex w-3 cursor-col-resize items-center justify-center focus-visible:outline-none"
-      >
-        <span
-          className={`h-full w-[2px] rounded-full transition-colors ${
-            isResizing
-              ? "bg-accent"
-              : "bg-transparent group-hover/resize:bg-accent/65 group-focus-visible/resize:bg-accent/80"
-          }`}
-        />
-      </div>
-
+    <RightDock kind="copilot" open={open}>
       <aside
         aria-label="AI 助手"
         aria-hidden={!open}
@@ -254,13 +221,12 @@ export function CopilotDrawer(
               aria-label="模型档位"
               value={tier}
               disabled={streaming}
-              onChange={(e) => setTier(e.target.value as "default" | "fast" | "reasoning")}
+              onChange={(e) => setTier(e.target.value === "fast" ? "fast" : "default")}
               className="select select-sm h-6 pr-5 text-2xs text-muted"
-              title="选择 AI 助手推理档位"
+              title="选择 AI 助手模型"
             >
               <option value="default">主力</option>
               <option value="fast">快速</option>
-              <option value="reasoning">推理</option>
             </Select>
 
             <button
@@ -759,6 +725,6 @@ export function CopilotDrawer(
         onResumeQueue={resumeQueue}
       />
       </aside>
-    </div>
+    </RightDock>
   );
 }

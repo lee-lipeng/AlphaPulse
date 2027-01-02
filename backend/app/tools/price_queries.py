@@ -13,6 +13,7 @@ from app.core.symbol import (
     normalize_symbol,
     normalize_theme_name,
 )
+from app.engines.universe_common import compute_adaptive_vwap
 from app.providers.router import AllProvidersFailedError
 from app.storage.models import Security, SecurityConcept
 
@@ -198,15 +199,10 @@ async def query_kline_with_indicators(
             amplitude_pct = round(
                 (quote_obj.high - quote_obj.low) / quote_obj.prev_close * 100.0, 2
             )
-        if not norm.is_index and quote_obj.volume > 0 and quote_obj.amount > 0:
-            raw_vwap = quote_obj.amount / quote_obj.volume
-            if quote_obj.low > 0 and quote_obj.high > 0:
-                if quote_obj.low * 0.95 <= raw_vwap <= quote_obj.high * 1.05:
-                    vwap_est = round(raw_vwap, 3)
-                elif quote_obj.low * 0.95 <= (raw_vwap / 100.0) <= quote_obj.high * 1.05:
-                    vwap_est = round(raw_vwap / 100.0, 3)
-            else:
-                vwap_est = round(raw_vwap, 3)
+        if not norm.is_index and quote_obj.price > 0 and quote_obj.volume > 0 and quote_obj.amount > 0:
+            vwap_est = round(compute_adaptive_vwap(
+                quote_obj.price, quote_obj.volume, quote_obj.amount, quote_obj.low, quote_obj.high
+            ), 3)
 
     return {
         "symbol": norm.standard,
@@ -564,8 +560,6 @@ async def _compute_multi_period_resonance(
         else:
             items.append({"period": "日内强弱", "signal": "指数无VWAP", "tone": "neutral"})
     elif quote and quote.price > 0 and quote.volume > 0 and quote.amount > 0:
-        from app.engines.universe import compute_adaptive_vwap
-
         vw = compute_adaptive_vwap(quote.price, quote.volume, quote.amount, quote.low, quote.high)
         if vw > 0 and abs(vw - quote.price) / quote.price <= 0.35:
             dv = round((quote.price - vw) / vw * 100.0, 2)

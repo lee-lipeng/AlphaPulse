@@ -13,11 +13,24 @@ from typing import Any, get_type_hints
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 
+from app.domains.fields import LOCAL_ONLY_COLUMNS
 from app.tools.base import ChronologicalSeries, ToolDefinition
+
+from .scope import public_only
 
 
 class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, str_max_length=1024)
+
+
+def parse_input(model: type[BaseModel], raw: Any) -> BaseModel:
+    """内置操作和外部工具共享输入约束，拒绝额外字段及嵌套的非有限数值。"""
+    try:
+        args = model.model_validate(raw, extra="forbid")
+        json.dumps(args.model_dump(mode="python"), allow_nan=False, default=str)
+        return args
+    except (ValidationError, ValueError, TypeError) as exc:
+        raise HTTPException(422, "参数不符合操作契约") from exc
 
 
 @dataclass(frozen=True)
@@ -29,7 +42,9 @@ class OperationSpec:
     handler: Callable[..., Awaitable[Any]]
     preview: Callable[..., Awaitable[dict]] | None = None
     invalidates: tuple[str, ...] = ()
+    # external 同时发布原始业务路由。publish_tool 只发布经字段投影的 REST/MCP 工具。
     external: bool = False
+    publish_tool: bool = False
     description: str = ""
     version: int = 1
     bound: bool = False
@@ -41,11 +56,11 @@ class OperationSpec:
     budget: Callable[[BaseModel], bool] | None = None
 
     def __post_init__(self):
-        if self.compute and self.external:
+        if self.compute and (self.external or self.publish_tool):
             raise ValueError("计算操作仅限交互会话")
         if self.job and (self.timeout <= 0 or not self.preview):
             raise ValueError("作业必须声明超时和预览")
-        if self.preview and (not self.invalidates or self.compute or self.external):
+        if self.preview and (not self.invalidates or self.compute or self.external or self.publish_tool):
             raise ValueError("变更必须声明刷新范围且禁止作为只读能力发布")
         if self.version < 1 or self.name in {
             "search",
@@ -64,12 +79,7 @@ class OperationSpec:
         return {"x-effect": effect, "x-external": self.external}
 
     def parse(self, raw):
-        try:
-            args = self.inputs.model_validate(raw, extra="forbid")
-            json.dumps(args.model_dump(mode="python"), allow_nan=False, default=str)
-            return args
-        except (ValidationError, ValueError, TypeError) as exc:
-            raise HTTPException(422, "参数不符合操作契约") from exc
+        return parse_input(self.inputs, raw)
 
     def check_budget(self, args):
         if self.budget and not self.budget(args):
@@ -91,11 +101,24 @@ class OperationSpec:
     def tool(self):
         projection = self.output.model_json_schema()
         signature = self.inputs.model_json_schema()
+        published = self.external or self.publish_tool
+        public_columns = self.columns - LOCAL_ONLY_COLUMNS
+        # 刷新开关只属于页面。目录和执行共用相同约束，即使手写参数也不能绕过。
+        omitted = set()
+        if published:
+            props = signature.get("properties", {})
+            omitted = props.keys() & {"force_refresh", "refresh", "persist", "auto_sync"}
+            for key in omitted:
+                if props[key].get("default") is not False:
+                    raise ValueError(f"{self.name} 的 {key} 必须默认关闭")
+                del props[key]
         for prop in signature.get("properties", {}).values():
             if prop.pop("assistant_default_only", False):
                 prop["enum"] = [prop["default"]]
 
         async def invoke(container, raw):
+            if omitted.intersection(raw):
+                raise HTTPException(422, "参数不符合操作契约")
             args = self.parse(raw)
             self.check_budget(args)
             if self.preview:
@@ -103,7 +126,7 @@ class OperationSpec:
 
                 return await propose(container.db, self, args)
             data = await self.observe(container, args)
-            return project(data, projection, columns=self.columns)
+            return project(data, projection, columns=public_columns if public_only.get() else self.columns)
 
         return ToolDefinition(
             name=self.name,
@@ -118,7 +141,7 @@ class OperationSpec:
             version=str(self.version),
             handler=invoke,
             read_only=self.preview is None,
-            external=self.external and self.preview is None,
+            external=published,
             access_level="propose_mutation"
             if self.preview
             else "sandbox_simulate"
@@ -137,7 +160,7 @@ def searchable_fields(schema):
     words, visited = set(), set()
 
     def walk(node):
-        if node.get("private"):
+        if node.get("private") or node.get("local_only"):
             return
         if "$ref" in node:
             ref = node["$ref"].split("/")[-1]
@@ -146,7 +169,7 @@ def searchable_fields(schema):
                 walk(schema["$defs"][ref])
             return
         for name, child in node.get("properties", {}).items():
-            if not child.get("private") and not _SENSITIVE.search(name):
+            if not child.get("private") and not child.get("local_only") and not _SENSITIVE.search(name):
                 words.add(name)
                 if child.get("description"):
                     words.add(child["description"])
@@ -162,6 +185,12 @@ def searchable_fields(schema):
     return tuple(sorted(words))
 
 
+def _window(data, chronological, limit):
+    # 外部数据客户端需要完整交易日分时和按请求数量返回的 K 线。助手保留原来的上下文预算。
+    size = 5000 if public_only.get() else limit
+    return data[-size:] if chronological else data[:size]
+
+
 def selected(data, columns, depth=0, *, chronological=False):
     """开放字典每层都需显式选择列，列表和嵌套深度都有上限。"""
     if depth > 5:
@@ -171,14 +200,14 @@ def selected(data, columns, depth=0, *, chronological=False):
         for k, v in data.items():
             if k in columns and not _SENSITIVE.search(k):
                 value = selected(v, columns, depth + 1, chronological=chronological)
-                if value is not None:
+                if value is not None or (v is None and public_only.get()):
                     out[k] = value
         return out
     if isinstance(data, list):
         if chronological:
             # 技术指标预热期和停牌日可为空。不能跳过空值，否则会错配 K 线和指标日期。
-            return ChronologicalSeries(selected(item, columns, depth + 1) for item in data[-150:])
-        return [v for item in data[:100] if (v := selected(item, columns, depth + 1)) is not None]
+            return ChronologicalSeries(selected(item, columns, depth + 1) for item in _window(data, True, 150))
+        return [v for item in _window(data, False, 100) if (v := selected(item, columns, depth + 1)) is not None]
     if type(data) in (float, int, bool) or (isinstance(data, str) and len(data) <= 96):
         return data
     return None
@@ -214,6 +243,8 @@ def project(data, schema, root=None, *, columns=frozenset(), chronological=False
             for key, item in data.items():
                 if not isinstance(key, str) or len(key) > 96 or _SENSITIVE.search(key):
                     continue
+                if public_only.get() and key.startswith("ext_"):
+                    continue
                 for pattern, child in patterns.items():
                     if not child.get("private") and re.fullmatch(pattern, key):
                         projected[key] = project(
@@ -229,9 +260,10 @@ def project(data, schema, root=None, *, columns=frozenset(), chronological=False
             k: project(data[k], v, root, columns=columns)
             for k, v in schema.get("properties", {}).items()
             if k in data and not v.get("private") and not _SENSITIVE.search(k)
+            and not (v.get("local_only") and public_only.get())
         }
     if isinstance(data, list):
-        window = data[-150:] if chronological else data[:150]
+        window = _window(data, chronological, 150)
         values = (project(i, schema.get("items", {}), root, columns=columns) for i in window)
         return ChronologicalSeries(values) if chronological else list(values)
     if schema.get("type") in {"integer", "number", "boolean", "string"} or "enum" in schema:
@@ -245,8 +277,10 @@ class Domain:
         self.name = name
         self.specs: list[OperationSpec] = []
 
-    def query(self, key, title, *, external=False, description=""):
-        return self._operation(key, title, external=external, description=description)
+    def query(self, key, title, *, external=False, publish_tool=False, description=""):
+        return self._operation(
+            key, title, external=external, publish_tool=publish_tool, description=description
+        )
 
     def compute(self, key, title, *, budget, description=""):
         if not callable(budget):
@@ -493,11 +527,11 @@ class QueryRouter(APIRouter):
 
         return register
 
-    def refreshable(self, path, *, invalidates, **options):
+    def refreshable(self, path, *, invalidates, publish_tool=False, **options):
         """同一份参数、两种执行上下文。仅显式提交的刷新作业允许持久化。"""
 
         def register(fn):
-            self.query(path, **options)(fn)
+            self.query(path, publish_tool=publish_tool, **options)(fn)
 
             @wraps(fn)
             async def refresh(**kwargs):
@@ -519,6 +553,7 @@ class QueryRouter(APIRouter):
         *,
         response_model,
         external=False,
+        publish_tool=False,
         compute=False,
         columns=frozenset(),
         budget=None,
@@ -559,6 +594,7 @@ class QueryRouter(APIRouter):
                 response_model,
                 handle,
                 external=external,
+                publish_tool=publish_tool,
                 bound=True,
                 compute=compute,
                 columns=frozenset(columns),
@@ -570,7 +606,7 @@ class QueryRouter(APIRouter):
             async def http(**kwargs):
                 from .results import capture
 
-                args = kwargs["req"] if compute else spec.parse(kwargs)
+                args = spec.parse(kwargs["req"] if compute else kwargs)
                 data = await spec.observe(None, args)
                 capture(spec, args, data)
                 return data

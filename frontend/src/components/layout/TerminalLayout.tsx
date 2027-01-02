@@ -34,6 +34,7 @@ import { ErrorBoundary } from "../ui/ErrorBoundary";
 import { ToastViewport } from "../ui/ToastViewport";
 import { StockContextMenu } from "../modals/StockContextMenu";
 import { buildNavGroups } from "./navConfig";
+import { ActivityCenter } from "./ActivityCenter";
 import { BottomTickerBar } from "./BottomTickerBar";
 import { ChordPaletteHud, ScrollToTopButton } from "./ChordHudAndScrollTop";
 import { Sidebar } from "./Sidebar";
@@ -91,57 +92,38 @@ export function TerminalLayout() {
     }
   });
 
-  const [copilotOpen, setCopilotOpen] = useState<boolean>(() => {
+  const [activityTrigger, setActivityTrigger] = useState<HTMLDivElement | null>(null);
+  const [activeDock, setActiveDock] = useState<"activity" | "copilot" | "watchlist" | null>(() => {
     try {
-      return window.sessionStorage.getItem(STORAGE_COPILOT_OPEN_KEY) === "1";
+      if (window.sessionStorage.getItem(STORAGE_COPILOT_OPEN_KEY) === "1") return "copilot";
+      if (window.localStorage.getItem(STORAGE_MINI_RAIL_KEY) === "1") return "watchlist";
     } catch {
-      return false;
+      // 禁用存储时仍允许本次会话切换停靠栏。
     }
+    return null;
   });
-  const [copilotMounted, setCopilotMounted] = useState<boolean>(copilotOpen);
+  const copilotOpen = activeDock === "copilot";
+  const miniRailOpen = activeDock === "watchlist";
+  const [copilotMounted, setCopilotMounted] = useState(copilotOpen);
 
   useEffect(() => {
     if (copilotOpen) setCopilotMounted(true);
-  }, [copilotOpen]);
-
-  const [miniRailOpen, setMiniRailOpen] = useState<boolean>(() => {
     try {
-      return window.localStorage.getItem(STORAGE_MINI_RAIL_KEY) === "1";
+      window.sessionStorage.setItem(STORAGE_COPILOT_OPEN_KEY, copilotOpen ? "1" : "0");
+      window.localStorage.setItem(STORAGE_MINI_RAIL_KEY, miniRailOpen ? "1" : "0");
     } catch {
-      return false;
+      // 仅影响下一次打开时的记忆。
     }
-  });
+  }, [copilotOpen, miniRailOpen]);
 
-  const closeCopilot = useCallback(() => {
-    setCopilotOpen(false);
-    try {
-      window.sessionStorage.setItem(STORAGE_COPILOT_OPEN_KEY, "0");
-    } catch {
-      // ignore
-    }
-  }, []);
-
+  const closeDock = useCallback(() => setActiveDock(null), []);
+  const setActivityOpen = useCallback((open: boolean) => setActiveDock(open ? "activity" : null), []);
   const toggleMiniRail = useCallback(() => {
-    if (copilotOpen) {
-      closeCopilot();
-      setMiniRailOpen(true);
-      try {
-        window.localStorage.setItem(STORAGE_MINI_RAIL_KEY, "1");
-      } catch {
-        // ignore
-      }
-      return;
-    }
-    setMiniRailOpen((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem(STORAGE_MINI_RAIL_KEY, next ? "1" : "0");
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }, [copilotOpen, closeCopilot]);
+    setActiveDock((prev) => prev === "watchlist" ? null : "watchlist");
+  }, []);
+  const toggleCopilot = useCallback(() => {
+    setActiveDock((prev) => prev === "copilot" ? null : "copilot");
+  }, []);
 
   // 监听桌面端 Tauri 托盘发出的安全路由事件（同时兼容 string 与 { path } 载荷，替代不安全的 eval pushState）
   useEffect(() => {
@@ -264,37 +246,8 @@ export function TerminalLayout() {
     setShowBottomTape(!showBottomTape);
   }, [showBottomTape, setShowBottomTape]);
 
-  const toggleCopilot = useCallback(() => {
-    setCopilotOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        setMiniRailOpen(false);
-        try {
-          window.localStorage.setItem(STORAGE_MINI_RAIL_KEY, "0");
-        } catch {
-          // ignore
-        }
-      }
-      try {
-        window.sessionStorage.setItem(STORAGE_COPILOT_OPEN_KEY, next ? "1" : "0");
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }, []);
-
-  // 跨模块触发「一键问 AI」时自动展开右侧 AI 停靠栏并互斥收起盯盘窄栏
   useEffect(() => {
-    if (!pendingCopilotPrompt) return;
-    setMiniRailOpen(false);
-    setCopilotOpen(true);
-    try {
-      window.localStorage.setItem(STORAGE_MINI_RAIL_KEY, "0");
-      window.sessionStorage.setItem(STORAGE_COPILOT_OPEN_KEY, "1");
-    } catch {
-      // ignore
-    }
+    if (pendingCopilotPrompt) setActiveDock("copilot");
   }, [pendingCopilotPrompt]);
 
   const navGroups = useMemo(() => buildNavGroups(lastSymbol), [lastSymbol]);
@@ -506,8 +459,9 @@ export function TerminalLayout() {
         backendPhase={desktopBackendStatus?.phase}
         backendMessage={desktopBackendStatus?.message}
         navGroups={navGroups}
+        activityTriggerRef={setActivityTrigger}
         copilotOpen={copilotOpen}
-        miniRailOpen={miniRailOpen && !copilotOpen}
+        miniRailOpen={miniRailOpen}
         chordArmed={chordArmed}
         onOpenCommand={() => setCmdOpen(true)}
         onOpenMobileNav={() => setMobileNavOpen(true)}
@@ -515,7 +469,7 @@ export function TerminalLayout() {
         onToggleMiniRail={toggleMiniRail}
       />
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         <main
           ref={mainRef}
           onScroll={(e) => {
@@ -530,17 +484,15 @@ export function TerminalLayout() {
           </div>
         </main>
 
+        <ActivityCenter
+          trigger={activityTrigger}
+          open={activeDock === "activity"}
+          onOpenChange={setActivityOpen}
+        />
         <WatchlistMiniRail
-          open={miniRailOpen && !copilotOpen}
+          open={miniRailOpen}
           onSwitchToCopilot={toggleCopilot}
-          onClose={() => {
-            setMiniRailOpen(false);
-            try {
-              window.localStorage.setItem(STORAGE_MINI_RAIL_KEY, "0");
-            } catch {
-              // ignore
-            }
-          }}
+          onClose={closeDock}
         />
 
         {copilotMounted && (
@@ -548,7 +500,7 @@ export function TerminalLayout() {
             <Suspense fallback={null}>
               <CopilotDrawer
                 open={copilotOpen}
-                onClose={closeCopilot}
+                onClose={closeDock}
                 onSwitchToWatchlist={toggleMiniRail}
                 pageContext={currentPageLabel}
                 focusSymbol={activeFocusSymbol}

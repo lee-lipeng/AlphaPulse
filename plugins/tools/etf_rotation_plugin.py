@@ -391,6 +391,7 @@ class EtfMomentumRotationTool(BaseDataTool):
         "计算 17 只全天候核心 ETF（宽基/红利/行业/黄金/国债/跨境）的对数斜率×R²动量评分、"
         "MA20 与 RSRS 择时状态以及跨境 ETF 实时溢价风险，输出当前轮动配置建议。"
     )
+    publication = "shared"
     input_model = Request
     result_model = Result
     timeout_sec: ClassVar[float] = 20.0

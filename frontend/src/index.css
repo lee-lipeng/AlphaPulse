@@ -1083,3 +1083,33 @@
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+@layer utilities {
+  /* 开放接口工作台按主区域的实际高度布局，兼容缩放、换行的页签和并排抽屉。 */
+  .main-scroll-shell:has(.open-api-center) {
+    container-type: size;
+  }
+
+  @container main (max-width: 42rem) {
+    .open-api-center > .panel-head > :has(> .panel-meta) {
+      flex-wrap: wrap;
+      row-gap: 0.25rem;
+    }
+
+    .open-api-center > .panel-head .panel-meta {
+      flex-basis: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
+
+  @container main (min-width: 60rem) and (min-height: 36rem) {
+    .open-api-center:has(> .panel-scroll-stable) {
+      height: calc(100cqh - var(--hub-sticky-top, 2rem) - 0.25rem);
+    }
+
+    .open-api-center .open-api-tools {
+      max-height: none;
+    }
+  }
+}

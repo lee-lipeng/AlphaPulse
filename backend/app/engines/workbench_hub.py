@@ -120,6 +120,8 @@ async def get_theme_leaders(
                 for s, nm in meta_rows:
                     peer_names[str(s)] = str(nm or s)
 
+    if not clean_concept and not symbol.strip():
+        clean_concept, peer_syms = await container.sector_linkage_engine.get_leading_sector_members()
     if focus_std and focus_std not in peer_syms:
         peer_syms.insert(0, focus_std)
     peer_syms = list(dict.fromkeys(peer_syms))[:100]

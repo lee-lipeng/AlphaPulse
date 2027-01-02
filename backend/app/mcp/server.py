@@ -4,8 +4,8 @@
 1. 与内部 AI 助手共享唯一事实源 `AlphaPulseToolRegistry`：仅发布明确允许 MCP 访问的只读操作；
 2. 完整实现 MCP 三大原语：
    - **Tools** (`tools/list` / `tools/call`)：返回标准 `content` 文本与现代 `structuredContent`；
-   - **Resources** (`resources/list` / `resources/templates/list` / `resources/read`)：URI 直读市场全景、连板情绪、个股档案与任意页面快照；
-   - **Prompts** (`prompts/list` / `prompts/get`)：内置个股深度研判、连板复盘、每日简报与持仓体检四套投研 Prompt 模板；
+   - **Resources** (`resources/list` / `resources/read`)：仅映射无需必填参数的已发布工具；
+   - **Prompts** (`prompts/list` / `prompts/get`)：使用公开行情的个股研判模板；
 3. 兼容 JSON-RPC 2.0 通知帧（`notifications/initialized` 等）与批处理数组，支持 Streamable HTTP 与 stdio 双传输通道。
 """
 
@@ -16,6 +16,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from app import __version__
+from app.api.sse_utils import safe_json_dumps, sanitize_json_value
 from app.tools.registry import AlphaPulseToolRegistry
 
 if TYPE_CHECKING:
@@ -63,10 +64,10 @@ class AlphaPulseMcpServer:
         """返回标准 MCP 工具定义列表。"""
         return self._registry.to_mcp_tools()
 
-    def list_resources(self) -> list[dict[str, Any]]:
+    def list_resources(self, tools: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
         return [{"uri": "alphapulse://operations/" + t["name"], "name": t["annotations"]["title"],
                  "description": t["description"], "mimeType": "application/json"}
-                for t in self.list_tools() if not t["inputSchema"].get("required")]
+                for t in (self.list_tools() if tools is None else tools) if not t["inputSchema"].get("required")]
 
     def list_resource_templates(self) -> list[dict[str, Any]]:
         """返回标准 MCP 动态资源 URI 模板列表。"""
@@ -80,10 +81,10 @@ class AlphaPulseMcpServer:
         """执行指定统一数据工具并返回结构化字典结果（外部 MCP 禁止直接触发策略提案写工具）。"""
         defn = self._registry.get_definition(name)
         if defn is None:
-            raise ValueError(f"未知的 MCP 工具: {name}")
-        if not defn.external or not defn.read_only:
-            raise PermissionError(f"安全边界拦截：外部 MCP 不允许直接执行变更提案工具 [{name}]，请在本地终端操作")
-        res = await self._registry.execute(name, arguments or {})
+            raise ValueError("未知或未授权的 MCP 工具")
+        if not defn.mcp_readable:
+            raise PermissionError("未知或未授权的 MCP 工具")
+        res = await self._registry.execute_public(defn, arguments or {})
         if not res.ok:
             raise RuntimeError(res.error or f"工具 {name} 执行失败")
         return res.data or {}
@@ -95,7 +96,7 @@ class AlphaPulseMcpServer:
             raise ValueError("未知或未授权资源")
         data = await self.call_tool(clean_uri.rsplit("/", 1)[1], {})
         return {"contents": [{"uri": clean_uri, "mimeType": "application/json",
-                              "text": json.dumps(data, ensure_ascii=False, default=str)}]}
+                              "text": safe_json_dumps(data)}]}
 
     def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         symbol = str((arguments or {}).get("symbol", "")).strip()
@@ -109,7 +110,9 @@ class AlphaPulseMcpServer:
         has_id = "id" in payload
         req_id = payload.get("id")
         method = str(payload.get("method") or "")
-        params = payload.get("params") or {}
+        params = payload.get("params", {})
+        if not isinstance(params, dict):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "params 必须是对象"}}
 
         # MCP JSON-RPC 通知帧（如 notifications/initialized）无需返回响应体
         if method.startswith("notifications/"):
@@ -135,9 +138,9 @@ class AlphaPulseMcpServer:
                         "version": __version__,
                     },
                     "instructions": (
-                        "AlphaPulse A股全维度投研数据 MCP Server。"
-                        "遇到中文股票名称可先调用 search_securities 或直接传中文名给个股工具；"
-                        "分析全市场/连板/消息/竞价/持仓时请优先调用对应实时工具并严禁编造数据。"
+                        "通过 tools/list 获取当前开放的只读工具。调用时使用返回的工具名，并遵循 inputSchema。"
+                        "若只有股票名称，先在目录中查找证券搜索工具，再用返回的证券代码查询行情。"
+                        "数据缺失时请说明原因，请勿编造行情。"
                     ),
                 }
             elif method == "ping":
@@ -150,27 +153,14 @@ class AlphaPulseMcpServer:
                 if not isinstance(tool_args, dict):
                     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "arguments 必须是对象"}}
                 defn = self._registry.get_definition(tool_name)
-                if defn is None:
+                if not defn or not defn.mcp_readable:
                     return {
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "error": {"code": -32602, "message": f"未知的 MCP 工具: {tool_name}"},
+                        "error": {"code": -32602, "message": "安全边界拦截：未知或未授权的 MCP 工具"},
                     }
-                if not defn.external or not defn.read_only:
-                    return {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {
-                            "code": -32602,
-                            "message": f"安全边界拦截：外部 MCP 不允许直接执行变更提案工具 [{tool_name}]，请在本地终端操作",
-                        },
-                    }
-                exec_res = await self._registry.execute(
-                    tool_name, tool_args
-                )
+                exec_res = await self._registry.execute_public(defn, tool_args)
                 if exec_res.ok:
-                    from app.api.sse_utils import safe_json_dumps, sanitize_json_value
-
                     tool_out = sanitize_json_value(exec_res.data or {})
                     result = {
                         "content": [
@@ -228,11 +218,11 @@ class AlphaPulseMcpServer:
                 "id": req_id,
                 "error": {"code": -32602, "message": str(exc)},
             }
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32000, "message": str(exc)},
+                "error": {"code": -32000, "message": "请求未完成，请检查参数和数据可用性"},
             }
 
     async def handle_jsonrpc_payload(

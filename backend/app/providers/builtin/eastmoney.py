@@ -430,6 +430,63 @@ class EastmoneyDirectProvider(
             )
         return bars
 
+    async def _fetch_minute_payload(self, secid: str) -> dict[str, Any]:
+        payload = await self._push2_get_json(
+            self._his_rotator,
+            "/api/qt/stock/trends2/get",
+            params={
+                "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
+                "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+                "ut": _EM_UT_KLINE,
+                "ndays": "1",
+                "iscr": "0",
+                "secid": secid,
+            },
+            per_try_timeout=3.2,
+        )
+        return payload
+
+    async def fetch_sector_minutes(self, code: str, trade_date: str) -> list[dict[str, Any]]:
+        """板块分时与昨收必须同源，且响应代码、日期都要和资金榜匹配。"""
+        if not code.startswith("BK") or not code[2:].isdigit():
+            return []
+        payload = await self._fetch_minute_payload(f"90.{code}")
+        data = payload.get("data") or {}
+        reference = _em_num(data.get("preClose"))
+        if data.get("code") != code or not math.isfinite(reference) or reference <= 0:
+            return []
+        points = {}
+        for raw in data.get("trends") or ():
+            fields = str(raw).split(",")
+            if len(fields) < 3 or not fields[0].startswith(trade_date + " "):
+                continue
+            tick, close = fields[0][11:16], _em_num(fields[2])
+            if not ("09:30" <= tick <= "11:30" or "13:00" <= tick <= "15:00"):
+                continue
+            if close > 0 and math.isfinite(close):
+                points[tick] = round((close / reference - 1) * 100, 2)
+        return [{"tick_time": tick, "avg_pct": pct} for tick, pct in sorted(points.items())]
+
+    async def fetch_sector_members(self, code: str) -> list[str]:
+        """按成交额查询资金榜中同一板块的成分，沿用专题通道的限流保护。"""
+        if not code.startswith("BK") or not code[2:].isdigit():
+            return []
+        payload = await self._clist_get({
+            "fs": f"b:{code}", "pn": "1", "pz": "12", "po": "1", "np": "1", "ut": _EM_UT_FLOW,
+            "fltt": "2", "invt": "2", "fid": "f6", "fields": "f12,f13,f14,f6",
+        })
+        symbols = []
+        for row in (payload.get("data") or {}).get("diff") or ():
+            if not isinstance(row, dict) or _em_num(row.get("f6")) <= 0:
+                continue
+            try:
+                norm = normalize_symbol(str(row.get("f12") or ""))
+            except ValueError:
+                continue
+            if norm.is_a_share and norm.standard not in symbols:
+                symbols.append(norm.standard)
+        return symbols
+
     async def fetch_period_bars(
         self,
         symbol: str,
@@ -442,19 +499,7 @@ class EastmoneyDirectProvider(
         eff_index = norm.is_index or is_index
 
         if period == "1m":
-            payload = await self._push2_get_json(
-                self._his_rotator,
-                "/api/qt/stock/trends2/get",
-                params={
-                    "fields1": "f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13",
-                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
-                    "ut": _EM_UT_KLINE,
-                    "ndays": "1",
-                    "iscr": "0",
-                    "secid": norm.eastmoney_secid,
-                },
-                per_try_timeout=3.2,
-            )
+            payload = await self._fetch_minute_payload(norm.eastmoney_secid)
             trends = ((payload.get("data") or {}).get("trends")) or []
             out_1m: list[dict[str, Any]] = []
             for item in trends:
@@ -619,12 +664,14 @@ class EastmoneyDirectProvider(
                 raw_f204 = str(r.get("f204") or "").strip()
                 raw_f128 = str(r.get("f128") or "").strip()
                 leader_name = raw_f204 or raw_f128 or "—"
+                avg_pct = _em_opt(r.get("f3"))
                 raw_leader_pct = _em_opt(r.get("f136"))
                 if raw_f204 and raw_f128 and raw_f204 != raw_f128:
                     raw_leader_pct = None
                 row_sf = {
+                    "concept_code": str(r.get("f12") or "").strip(),
                     "theme": th_clean,
-                    "avg_pct_chg": round(_em_num(r.get("f3")), 2),
+                    "avg_pct_chg": round(avg_pct, 2) if avg_pct is not None else None,
                     "main_net_inflow": round(net_v, 2),
                     "main_net_ratio": round(ratio_v, 2),
                     "total_amount": round(amt_v, 2),

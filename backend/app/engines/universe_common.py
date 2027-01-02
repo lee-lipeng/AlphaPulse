@@ -125,6 +125,16 @@ CURATED_CONCEPT_SEEDS: list[tuple[str, str, list[str]]] = [
 ]
 
 
+def select_sector_flow_extremes(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """同一榜单保留净流入和净流出两端。单侧不足时由另一侧补足，结果仍按净流入降序。"""
+    ranked = sorted(rows, key=lambda row: row["main_net_inflow"], reverse=True)
+    if len(ranked) <= limit:
+        return ranked
+    negative = sum(row["main_net_inflow"] < 0 for row in ranked)
+    tail = min(negative, max(limit // 2, limit - (len(ranked) - negative)))
+    return ranked[:limit - tail] + (ranked[-tail:] if tail else [])
+
+
 def is_noise_concept(concept_name: str) -> bool:
     """判断题材/概念标签是否属于应剔除的宽泛非业务噪音标签（OPT-23）。"""
     clean = str(concept_name or "").strip()

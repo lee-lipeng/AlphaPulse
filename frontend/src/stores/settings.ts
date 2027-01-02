@@ -198,6 +198,7 @@ interface SettingsState {
   tickFlash: boolean;
   autoRefresh: boolean;
   refreshOverrides: Record<string, RefreshOverride>;
+  activityWidth: number;
   copilotWidth: number;
   watchlistRailWidth: number;
   setTheme: (t: ThemeId) => void;
@@ -209,6 +210,7 @@ interface SettingsState {
   setTickFlash: (on: boolean) => void;
   setAutoRefresh: (on: boolean) => void;
   setRefreshOverride: (page: string, value: RefreshOverride) => void;
+  setActivityWidth: (w: number) => void;
   setCopilotWidth: (w: number) => void;
   setWatchlistRailWidth: (w: number) => void;
 }
@@ -222,6 +224,8 @@ export function getThemeSignature(s: Pick<SettingsState, "theme" | "quoteColorMo
 export const RIGHT_DOCK_MAX_VIEWPORT_RATIO = 1 / 3;
 export const WATCHLIST_RAIL_MIN_WIDTH = 268;
 export const WATCHLIST_RAIL_DEFAULT_WIDTH = 280;
+export const ACTIVITY_MIN_WIDTH = 340;
+export const ACTIVITY_DEFAULT_WIDTH = 440;
 export const COPILOT_MIN_WIDTH = 320;
 export const COPILOT_DEFAULT_WIDTH = 400;
 
@@ -247,6 +251,7 @@ export const useSettings = create<SettingsState>()(
       tickFlash: true,
       autoRefresh: true,
       refreshOverrides: {},
+      activityWidth: ACTIVITY_DEFAULT_WIDTH,
       copilotWidth: COPILOT_DEFAULT_WIDTH,
       watchlistRailWidth: WATCHLIST_RAIL_DEFAULT_WIDTH,
       setTheme: (theme) => set({ theme }),
@@ -287,6 +292,13 @@ export const useSettings = create<SettingsState>()(
           if (value === undefined) delete next[page];
           else next[page] = value;
           return { refreshOverrides: next };
+        }),
+      setActivityWidth: (w) =>
+        set({
+          activityWidth: Math.min(
+            getRightDockMaxWidth(ACTIVITY_MIN_WIDTH),
+            Math.max(ACTIVITY_MIN_WIDTH, Math.round(w))
+          ),
         }),
       setCopilotWidth: (w) =>
         set({
@@ -343,6 +355,10 @@ export const useSettings = create<SettingsState>()(
             ? (prev.quoteColorMode as QuoteColorMode)
             : currentState.quoteColorMode,
           customQuoteColors: sanitizeCustomQuoteColors(prev.customQuoteColors),
+          activityWidth:
+            typeof prev.activityWidth === "number" && Number.isFinite(prev.activityWidth)
+              ? prev.activityWidth
+              : currentState.activityWidth,
           watchlistRailWidth:
             typeof prev.watchlistRailWidth === "number" && Number.isFinite(prev.watchlistRailWidth)
               ? prev.watchlistRailWidth

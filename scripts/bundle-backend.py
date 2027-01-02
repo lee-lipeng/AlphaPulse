@@ -142,6 +142,28 @@ def _resolve_standalone_python_home() -> Path:
     )
 
 
+def _runtime_sources() -> dict[Path, Path]:
+    """映射运行时 app 内的相对路径与当前后端、官方插件源码。"""
+    return {
+        prefix / path.relative_to(root): path
+        for root, prefix in ((BACKEND_DIR / "app", Path(".")), (PLUGINS_DIR, Path("_bundled_plugins")))
+        for path in sorted(root.rglob("*.py"))
+        if "__pycache__" not in path.parts
+    }
+
+
+def _verify_runtime_sources(app_dir: Path) -> None:
+    """同版本重打也必须使用当次源码，拒绝遗漏、残留或内容过期的模块。"""
+    sources = _runtime_sources()
+    installed = {path.relative_to(app_dir) for path in app_dir.rglob("*.py")}
+    mismatch = installed ^ sources.keys()
+    if mismatch:
+        raise RuntimeError(f"运行时源码清单不一致: {sorted(mismatch)[:5]}")
+    for relative, source in sources.items():
+        if source.read_bytes() != (app_dir / relative).read_bytes():
+            raise RuntimeError(f"运行时源码内容不一致: {relative}")
+
+
 def _compute_source_fingerprint(python_home: Path, backend_version: str) -> str:
     """计算影响后端运行时产物的全部输入指纹，用于增量构建复用。"""
     h = hashlib.sha256()
@@ -154,13 +176,8 @@ def _compute_source_fingerprint(python_home: Path, backend_version: str) -> str:
         Path(__file__).resolve(),
         BACKEND_DIR / "pyproject.toml",
         BACKEND_DIR / "uv.lock",
+        *_runtime_sources().values(),
     ]
-    for base in (BACKEND_DIR / "app", PLUGINS_DIR):
-        if base.is_dir():
-            for path in sorted(base.rglob("*.py")):
-                if "__pycache__" in path.parts:
-                    continue
-                files_to_hash.append(path)
 
     for path in files_to_hash:
         if not path.is_file():
@@ -351,6 +368,8 @@ def _install_backend_into_runtime(uv_bin: str, python_exe: Path, work_dir: Path)
             str(python_exe),
             "--no-deps",
             "--no-compile",
+            # 固定路径下的同版本 wheel 可能命中上次构建缓存，仅对项目包禁用复用。
+            "--no-cache",
             # 仅从本次构建目录解析版本，避免把本地 wheel 路径写入 direct_url.json。
             "--no-index",
             "--find-links",
@@ -389,6 +408,7 @@ def _prune_and_verify_relocatability(runtime_dir: Path, python_exe: Path) -> Non
         else next((runtime_dir / "lib").glob("python3.*")) / "site-packages"
     )
 
+    _verify_runtime_sources(site_packages / "app")
     _normalize_tokenizer_tables(site_packages)
     repo_str = str(REPO_ROOT).lower()
     for root, dirs, files in os.walk(runtime_dir, topdown=True):

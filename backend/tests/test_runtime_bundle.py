@@ -9,6 +9,32 @@ from unittest.mock import Mock
 import pytest
 
 
+def test_runtime_rejects_stale_backend_and_bundled_plugins(tmp_path, monkeypatch):
+    bundle = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "bundle-backend.py"))
+    verify = bundle["_verify_runtime_sources"]
+    backend, plugins = tmp_path / "backend", tmp_path / "plugins"
+    monkeypatch.setitem(verify.__globals__, "BACKEND_DIR", backend)
+    monkeypatch.setitem(verify.__globals__, "PLUGINS_DIR", plugins)
+    (backend / "app").mkdir(parents=True)
+    plugins.mkdir()
+    (backend / "app" / "main.py").write_bytes(b"new")
+    (plugins / "demo.py").write_bytes(b"new")
+    app = tmp_path / "runtime" / "app"
+    (app / "_bundled_plugins").mkdir(parents=True)
+    (app / "main.py").write_bytes(b"new")
+    with pytest.raises(RuntimeError, match="清单不一致.*demo"):
+        verify(app)
+    plugin = app / "_bundled_plugins" / "demo.py"
+    plugin.write_bytes(b"old")
+    with pytest.raises(RuntimeError, match="内容不一致.*demo"):
+        verify(app)
+    plugin.write_bytes(b"new")
+    verify(app)
+    (app / "obsolete.py").write_bytes(b"old")
+    with pytest.raises(RuntimeError, match="清单不一致.*obsolete"):
+        verify(app)
+
+
 @pytest.mark.parametrize("name", ["compileall.pyc", "direct_url.json"])
 def test_runtime_archive_rejects_build_paths(tmp_path, name):
     bundle = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "bundle-backend.py"))

@@ -236,7 +236,7 @@ class GetKlineWithIndicatorsResponse(ResponsePayload):
     news_events: None | list[dict[str, Any]] = None
     bars: list[dict[str, Any]] | None = Field(None, json_schema_extra={"chronological": True})
     indicators: dict[CategoryKey, list[float | None]] | None = Field(None, json_schema_extra={"chronological": True})
-    plugin_indicators: None | list[dict[str, Any]] = None
+    plugin_indicators: None | list[dict[str, Any]] = Field(None, json_schema_extra={"local_only": True})
     vol_flags: None | list[None | str] = Field(None, json_schema_extra={"chronological": True})
     candle_tags: None | list[None | str] = Field(None, json_schema_extra={"chronological": True})
     td_seq: None | list[None | int | float] = Field(None, json_schema_extra={"chronological": True})

@@ -351,6 +351,9 @@ export interface SystemDiagnosticsResponse {
     id: string;
     next_run_time: string | null;
     trigger: string;
+    description?: string;
+    interval_seconds?: number | null;
+    cron_expr?: string | null;
     last_run_at?: string | null;
     last_status?: "ok" | "error" | null;
     last_duration_ms?: number | null;

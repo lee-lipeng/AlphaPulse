@@ -111,9 +111,17 @@ async def system_diagnostics() -> dict[str, Any]:
         stats_map = getattr(c, "scheduler_job_stats", {}) or {}
         for job in c.scheduler.get_jobs():
             st = stats_map.get(job.id) or {}
+            cfg = c.runtime_config.current.scheduler_jobs.get(job.id)
+            expr = cfg.cron_expr if cfg else None
+            # 简报可覆盖默认时刻，竞价也可能沿用默认秒数。单次调度按实际触发时刻展示。
+            if expr and "," not in expr and "/" not in expr and job.next_run_time:
+                expr = job.next_run_time.strftime("%H:%M:%S" if job.next_run_time.second else "%H:%M")
             jobs.append(
                 {
                     "id": job.id,
+                    "description": job.name if cfg else "后台定时任务",
+                    "interval_seconds": cfg.interval_seconds if cfg and cfg.trigger == "interval" else None,
+                    "cron_expr": expr,
                     "next_run_time": job.next_run_time.isoformat() if job.next_run_time else None,
                     "trigger": str(job.trigger),
                     "last_run_at": st.get("last_run_at"),
@@ -359,7 +367,7 @@ async def reset_runtime_config() -> dict[str, Any]:
     response_model_exclude_unset=True,
 )
 async def trigger_lake_hydrate(batch_size: int = Query(80, ge=10, le=200)) -> dict[str, Any]:
-    """行情数据湖小批量补全作业，按 batch_size 补齐活跃股历史日线。"""
+    """分批补齐活跃股历史日线。"""
     c = get_container()
     safe_batch = batch_size
     hydrated = await c.market_sync.hydrate_lake_batch(batch_size=safe_batch)

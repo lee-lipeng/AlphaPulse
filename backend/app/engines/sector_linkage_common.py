@@ -17,10 +17,23 @@
 from __future__ import annotations
 
 import math
+from datetime import datetime
 from typing import Any
 
+from app.core.calendar import trading_calendar
 from app.core.symbol import safe_float
 from app.providers.base import QuoteSnapshot
+
+
+def sector_flow_cache_key(now: datetime) -> str:
+    """资金榜、盘中策略共用同一交易日及时段的快照。"""
+    return f"linkage:dual_sector_flows:{trading_calendar.effective_data_trading_day(now)}:{trading_calendar.get_session(now).value}"
+
+
+def is_current_quote_day(target: str, now: datetime) -> bool:
+    """竞价定盘前，上一交易日的归档不能搭配今天的实时报价。"""
+    return target == trading_calendar.effective_data_trading_day(now).isoformat() == trading_calendar.effective_quote_datetime(now).date().isoformat()
+
 
 # 新浪大类行业名称 -> 东财细粒度行业/概念映射，消除跨源点击「金融行业/陶瓷行业」匹配 0 只股的问题
 _SINA_INDUSTRY_ALIAS_MAP: dict[str, tuple[str, ...]] = {

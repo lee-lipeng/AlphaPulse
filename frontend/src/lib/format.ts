@@ -215,3 +215,18 @@ export function formatLocalTime(iso: string): string {
   const p = (n: number) => String(n).padStart(2, "0");
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
+
+/** 设置与运行诊断共用同一套表达，覆盖多时点和竞价采样窗口。 */
+export function formatSchedule(job: { interval_seconds?: number | null; cron_expr?: string | null }): string {
+  const seconds = job.interval_seconds;
+  if (seconds && seconds > 0) {
+    if (seconds % 3600 === 0) return `每 ${seconds / 3600} 小时`;
+    if (seconds % 60 === 0) return `每 ${seconds / 60} 分钟`;
+    return `每 ${seconds} 秒`;
+  }
+  const expr = job.cron_expr;
+  if (!expr) return "按计划执行";
+  const range = expr.match(/^([\d:]+)-([\d:]+)\/(\d+)s$/);
+  if (range) return `每天 ${range[1]} 至 ${range[2]}，每 ${range[3]} 秒`;
+  return `每天 ${expr.split(",").join("、")}`;
+}

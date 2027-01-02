@@ -116,7 +116,7 @@ export function NationalEtfPage() {
                 <div
                   className={`num mt-1 whitespace-nowrap text-md font-semibold ${trendClass(sum.total_net_flow_1d)}`}
                 >
-                  {sum.total_net_flow_1d > 0 ? "+" : ""}
+                  {(sum.total_net_flow_1d ?? 0) > 0 ? "+" : ""}
                   {formatAmount(sum.total_net_flow_1d)}
                 </div>
               </div>
@@ -128,7 +128,7 @@ export function NationalEtfPage() {
                 <div
                   className={`num mt-1 whitespace-nowrap text-md font-semibold ${trendClass(sum.total_net_flow_5d)}`}
                 >
-                  {sum.total_net_flow_5d > 0 ? "+" : ""}
+                  {(sum.total_net_flow_5d ?? 0) > 0 ? "+" : ""}
                   {formatAmount(sum.total_net_flow_5d)}
                 </div>
               </div>
@@ -151,14 +151,14 @@ export function NationalEtfPage() {
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-2xs font-normal text-faint">大盘</span>
                     <span className={trendClass(sum.large_cap_5d)}>
-                      {sum.large_cap_5d > 0 ? "+" : ""}
+                      {(sum.large_cap_5d ?? 0) > 0 ? "+" : ""}
                       {formatAmount(sum.large_cap_5d)}
                     </span>
                   </div>
                   <div className="flex items-center justify-between gap-1">
                     <span className="text-2xs font-normal text-faint">中小</span>
                     <span className={trendClass(sum.mid_small_5d)}>
-                      {sum.mid_small_5d > 0 ? "+" : ""}
+                      {(sum.mid_small_5d ?? 0) > 0 ? "+" : ""}
                       {formatAmount(sum.mid_small_5d)}
                     </span>
                   </div>

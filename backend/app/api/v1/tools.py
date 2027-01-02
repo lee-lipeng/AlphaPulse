@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from app.container import get_container
 from app.core.net_guard import check_external_api_key
 from app.schemas import tools as responses
+from app.tools.base import ToolDefinition
 
 router = APIRouter(prefix="/extensions", tags=["统一数据工具开放网关"])
 
@@ -26,6 +27,14 @@ def verify_external_api_key(
             status_code=401,
             detail="未授权访问：请通过 Authorization: Bearer <key> 或 X-API-Key 提供有效密钥",
         )
+
+
+def _require_gateway_tool(registry, name: str) -> ToolDefinition:
+    """单项与批量调用均仅允许读取当前已发布的工具，不披露本地目录。"""
+    definition = registry.get_definition(name)
+    if not definition or not definition.gateway_readable:
+        raise HTTPException(403, "未知或未授权的开放数据工具")
+    return definition
 
 
 class ToolInvokeRequest(BaseModel):
@@ -58,16 +67,11 @@ async def invoke_tools_batch(
     """单次 HTTP 请求并发执行多个 AlphaPulse 数据工具（适用于外部系统聚合拉数与多维分析）。"""
     verify_external_api_key(authorization, x_api_key)
     c = get_container()
-    for item in req.calls:
-        defn = c.tool_registry.get_definition(item.tool)
-        if not defn or not defn.gateway_readable:
-            raise HTTPException(
-                status_code=403,
-                detail=f"开放 REST 网关未授权读取该工具 [{item.tool}]，请在本地终端操作",
-            )
+    authorized = {item.tool: _require_gateway_tool(c.tool_registry, item.tool) for item in req.calls}
     results = await c.tool_registry.execute_batch(
         [item.model_dump() for item in req.calls],
         max_concurrency=req.max_concurrency,
+        authorized=authorized,
     )
     ok_count = sum(1 for r in results if r.ok)
     return {
@@ -85,20 +89,11 @@ async def invoke_single_tool(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ) -> dict[str, Any]:
-    """通过开放 REST 接口直接调用任意单个 AlphaPulse 数据工具。"""
+    """调用已获授权的单项只读数据工具。"""
     verify_external_api_key(authorization, x_api_key)
     c = get_container()
-    defn = c.tool_registry.get_definition(tool_name)
-    if defn is None:
-        raise HTTPException(status_code=404, detail=f"未找到数据工具: {tool_name}")
-    if not defn or not defn.gateway_readable:
-        raise HTTPException(
-            status_code=403,
-            detail=f"开放 REST 网关未授权读取该工具 [{tool_name}]，请在本地终端操作",
-        )
-    res = await c.tool_registry.execute(
-        tool_name,
-        req.arguments,
-        timeout_override=req.timeout_sec,
+    definition = _require_gateway_tool(c.tool_registry, tool_name)
+    res = await c.tool_registry.execute_public(
+        definition, req.arguments, timeout_override=req.timeout_sec,
     )
     return res.to_public_dict()

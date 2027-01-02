@@ -18,6 +18,7 @@ class GetMcpStatusResponse(ResponsePayload):
     tools: list[dict[str, Any]] | None = None
     extension_tools: list[dict[str, Any]]
     extension_access: bool
+    local_tools: list[dict[str, Any]] | None = None
     resources: None | list[dict[str, Any]] = None
     resource_templates: None | list[dict[str, Any]] = None
     prompts: None | list[dict[str, Any]] = None

@@ -589,7 +589,7 @@ class NationalEtfEngine(
             "data_status": "live" if any(r["shares_yi"] > 0 for r in etf_rows) else "partial",
             "holdings_status": holdings_status,
             "as_of": eff_td_iso,
-            "shares_as_of": latest_shares_as_of or trading_calendar.latest_completed_trading_day().isoformat(),
+            "shares_as_of": latest_shares_as_of,
             "source": source,
             "focus_symbol": focus_symbol,
             "focus_index_name": focus_meta["index_name"],

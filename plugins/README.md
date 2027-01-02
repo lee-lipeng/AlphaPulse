@@ -10,7 +10,7 @@
 
 | 子目录 | 用途 | 参考实现 |
 | --- | --- | --- |
-| `providers/` | 行情、日线、公告等数据源 | [BaseDataProvider](../backend/app/providers/base.py) · [口径核验](../docs/market-data.md) |
+| `providers/` | 行情、日线、公告等数据源 | [BaseDataProvider](../backend/app/providers/base.py) |
 | `indicators/` | K 线主图叠加或副图指标 | [动量指标示例](indicators/_example_indicator.py) |
 | `strategies/` | 选股与回测策略 | [策略示例](strategies/_example_strategy.py) |
 | `notifiers/` | 自定义推送渠道 | [BaseNotifier](../backend/app/notifiers/base.py) · [Telegram](notifiers/telegram_notifier.py) |
@@ -32,5 +32,6 @@
 ## 权限和边界
 
 - 一般业务查询、写入和作业优先使用[领域操作](../docs/AI_OPERATIONS.md#新业务接入)。扩展工具通过 [BaseDataTool](../backend/app/tools/base.py) 声明输入模型、输出模型、能力范围和访问级别。
-- 加载成功只表示插件已注册。助手、REST 只读扩展、MCP 各自检查权限。可通过 `GET /api/v1/mcp/status` 分别查看 `extension_tools` 和 `tools`。
+- 数据工具默认 `publication = "local"`。第三方只读工具声明输入与结果模型且无需受限能力时，可显式设置 `publication = "rest"` 供 REST 调用。已使用旧版 REST 的自定义插件也要显式声明。
+- `publication = "shared"` 仅适用于校验通过的随包公开行情工具，供 REST 和 MCP 共用。个人记忆和交易记录始终仅限终端。通过 `GET /api/v1/mcp/status` 查看 `tools` 和 `extension_tools`，详见[外部行情查询](../docs/AI_OPERATIONS.md#外部行情查询)。
 - 盘中策略由[策略模块](../backend/app/strategies/)的注册表调度。新增独立编号时还需配置闸门、元信息和展示，单独放入 `strategies/` 不会自动加入盘中调度。

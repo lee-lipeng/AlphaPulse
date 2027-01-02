@@ -6,10 +6,10 @@ import json
 import secrets
 import time
 from contextvars import ContextVar
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
-from sqlalchemy import select, update
+from fastapi import APIRouter, HTTPException, Query, Request
+from sqlalchemy import func, select, update
 
 from app.core.config import get_settings
 from app.core.net_guard import check_ui_key
@@ -233,35 +233,52 @@ def db():
 
 
 @router.get("")
-async def recent(request: Request):
+async def recent(
+    request: Request,
+    approval_page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
+    approval_size: Annotated[int, Query(ge=1, le=50)] = 50,
+    event_page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
+    event_size: Annotated[int, Query(ge=1, le=100)] = 100,
+):
+    """待审批与操作记录独立翻页，计数和数据使用相同的会话及有效期条件。"""
     owner = interactive_owner(request)
+    pending = (
+        ActionDraft.owner == owner,
+        ActionDraft.status == "pending",
+        ActionDraft.expires > time.time(),
+    )
+    own_events = OperationEvent.owner == owner
     async with db().read_session() as session:
+        approval_total = await session.scalar(select(func.count(ActionDraft.id)).where(*pending))
+        event_total = await session.scalar(select(func.count(OperationEvent.id)).where(own_events))
         rows = (
             await session.scalars(
                 select(ActionDraft)
-                .where(
-                    ActionDraft.owner == owner,
-                    ActionDraft.status == "pending",
-                    ActionDraft.expires > time.time(),
-                )
-                .order_by(ActionDraft.updated_at.desc())
-                .limit(50)
+                .where(*pending)
+                .order_by(ActionDraft.updated_at.desc(), ActionDraft.id.desc())
+                .offset((approval_page - 1) * approval_size)
+                .limit(approval_size)
             )
         ).all()
         events = (
             await session.scalars(
                 select(OperationEvent)
-                .where(OperationEvent.owner == owner)
+                .where(own_events)
                 .order_by(OperationEvent.id.desc())
-                .limit(100)
+                .offset((event_page - 1) * event_size)
+                .limit(event_size)
             )
         ).all()
+        specs = discover() if events else {}
         return {
+            "approval_total": approval_total,
+            "event_total": event_total,
             "items": [card(row) for row in rows],
             "events": [
                 {
                     "id": e.id,
                     "operation": e.operation,
+                    "title": specs[e.operation].title if e.operation in specs else None,
                     "ref": e.ref,
                     "status": e.transition,
                     "created": e.created,

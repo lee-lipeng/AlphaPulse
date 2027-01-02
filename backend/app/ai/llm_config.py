@@ -20,6 +20,8 @@ from watchfiles import awatch
 
 from app.core.crypto import SecretCipher
 
+ModelTier = Literal["default", "fast"]
+
 
 class DirectProviderCredential(BaseModel):
     """LiteLLM 直连模式下的单供应商凭据配置。"""
@@ -40,7 +42,6 @@ class LLMConfig(BaseModel):
     # 分级模型路由（支持 LiteLLM 全量模型格式，如 openai/deepseek-chat、anthropic/claude-3-7-sonnet、ollama/qwen2.5）
     default_model: str = "deepseek/deepseek-chat"
     fast_model: str = ""
-    reasoning_model: str = ""
 
     # 直连模式下的多供应商凭据映射（api_key 字段在落盘时自动 AES-256-GCM 加密）
     direct_providers: dict[str, DirectProviderCredential] = Field(default_factory=dict)
@@ -66,13 +67,11 @@ class LLMConfigManager:
     def current(self) -> LLMConfig:
         return self._config
 
-    def resolve_model(self, tier: Literal["default", "fast", "reasoning"] = "default") -> str:
+    def resolve_model(self, tier: ModelTier = "default") -> str:
         """按任务分级返回实际将调用的模型名称。"""
         cfg = self._config
         if tier == "fast" and cfg.fast_model:
             return cfg.fast_model
-        if tier == "reasoning" and cfg.reasoning_model:
-            return cfg.reasoning_model
         return cfg.default_model
 
     def load(self) -> LLMConfig:
@@ -137,7 +136,6 @@ class LLMConfigManager:
             "magpie_gateway_url": cfg.magpie_gateway_url,
             "default_model": cfg.default_model,
             "fast_model": cfg.fast_model,
-            "reasoning_model": cfg.reasoning_model,
             "direct_providers": masked_providers,
             "available_models_snapshot": cfg.available_models_snapshot,
             "daily_token_budget": cfg.daily_token_budget,

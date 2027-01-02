@@ -25,7 +25,7 @@ def _run_mcp_stdio_cli(argv: list[str]) -> None:
     default_url = settings.mcp_rpc_url
     parser = argparse.ArgumentParser(
         prog="alphapulse mcp-stdio",
-        description="以标准 MCP stdio 协议对外暴露 AlphaPulse 全量投研数据工具",
+        description="通过标准 MCP stdio 协议调用已开放的只读投研工具",
     )
     parser.add_argument(
         "--url",

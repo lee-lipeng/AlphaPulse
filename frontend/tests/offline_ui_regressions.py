@@ -121,13 +121,16 @@ class QA:
                     "gateway_mode": "litellm_direct",
                     "default_model": "deepseek/deepseek-chat",
                     "fast_model": "",
-                    "reasoning_model": "",
                     "direct_providers": {},
                     "config_path": "QA",
                     "daily_token_budget": 100,
                 },
                 "presets": [
-                    {"id": "qwen", "name": "Qwen", "example_models": ["qwen/qwen-plus"]}
+                    {"id": "magpie", "name": "Magpie 快捷项", "example_models": ["openai/deepseek-chat"]},
+                    {"id": "qwen", "name": "Qwen", "example_models": ["qwen/qwen-plus"]},
+                    *[{"id": f"direct{i}", "name": f"直连{i}", "example_models": [f"direct{i}/demo"]}
+                      for i in range(6)],
+                    {"id": "ollama", "name": "本地 Ollama", "example_models": ["ollama/sample"]},
                 ],
             }
         elif path.endswith("/market/equity-turnovers"):
@@ -408,6 +411,8 @@ async def socket(b):
 async def extension_catalog(b):
     """只有 REST 可用的扩展可用默认参数运行，切换到 MCP 后不应再显示该扩展。"""
     class CatalogQA(QA):
+        enabled = True
+
         def __init__(self):
             super().__init__()
             self.calls = []
@@ -423,7 +428,9 @@ async def extension_catalog(b):
                 return await r.fulfill(json={
                     "tools": [{**tool, "name": "macro_catalog", "label": "指标目录", "category": "macro",
                                "builtin": True, "mcp_exposed": True}],
-                    "extension_tools": [tool], "extension_access": True, "auth_required": False,
+                    "extension_tools": [tool] if self.enabled else [],
+                    "extension_access": True, "auth_required": False,
+                    "local_tools": [{**tool, "name": "local_sample", "label": "终端样本", "rest_exposed": False}],
                     "rpc_endpoint": BASE + "/api/v1/mcp/rpc", "resources": [], "prompts": [],
                 })
             if path.endswith("/extensions/typed_example/read"):
@@ -448,6 +455,22 @@ async def extension_catalog(b):
     await search.fill("macro_catalog")
     await p.get_by_role("button", name="调参", exact=True).click()
     await expect(p.get_by_role("button", name="执行 MCP RPC", exact=True)).to_be_visible()
+    await p.keyboard.press("Escape")
+    await p.get_by_text("仅限终端", exact=True).first.click()
+    await search.fill("终端样本")
+    await expect(p.get_by_text("终端样本", exact=True)).to_be_visible()
+    await expect(p.get_by_role("button", name="调参", exact=True)).to_have_count(0)
+    await p.get_by_text("全部工具", exact=True).click()
+    await search.fill("typed_example")
+    await expect(p.get_by_text("回放样本查询", exact=True)).to_be_visible()
+    for enabled in (False, True):
+        mock.enabled = enabled
+        await p.get_by_role("button", name="刷新状态").click()
+        await expect(p.get_by_text("回放样本查询", exact=True)).to_have_count(int(enabled))
+    await p.set_viewport_size({"width": 390, "height": 844})
+    meta = p.locator(".open-api-center .panel-head .panel-meta")
+    await expect(meta).to_contain_text("1 项仅限终端")
+    assert await meta.evaluate("e => e.scrollWidth <= e.clientWidth + 1 && e.scrollHeight <= e.clientHeight + 1")
     assert mock.calls == [{"arguments": {}}], mock.calls
     assert not mock.errors, mock.errors
     await p.close()
@@ -458,13 +481,20 @@ async def settings(b):
     p = await m.setup(b, "/settings")
     await expect(p.get_by_text("桌面端程序自动更新", exact=True)).to_have_count(0)
     await p.get_by_text("AI 模型设置", exact=True).click()
+    await expect(p.get_by_text(re.compile("^主力模型"))).to_be_visible()
+    await expect(p.get_by_text("快速模型（可选）", exact=True)).to_be_visible()
+    await expect(p.get_by_text(re.compile("推理模型"))).to_have_count(0)
     key = p.get_by_placeholder("Ollama 本地模型可留空")
+    await expect(p.get_by_role("button", name="Magpie 快捷项")).to_have_count(0)
+    await p.get_by_role("button", name="本地 Ollama", exact=True).click()
+    await expect(p.locator('input[value="ollama/sample"]')).to_be_visible()
     await key.fill("FIXTURE_ONLY")
     await p.get_by_text("Qwen", exact=True).click()
     await expect(key).to_have_value("")
     async with p.expect_response(lambda r: r.url.endswith("/ai/config") and r.request.method == "PUT"):
         await p.get_by_role("button", name=re.compile("^保存配置")).click()
     body, = m.payloads("/ai/config")
+    assert "reasoning_model" not in body
     assert body["default_model"] == "qwen/qwen-plus" and "api_key" not in body["direct_providers"]["qwen"], body
     assert not m.errors, m.errors
     await p.close()
@@ -898,8 +928,41 @@ async def legacy_routes(b):
         await p.close()
 
 
+WORKSPACES = ("", "battle", "short-term", "stock", "markets", "macro", "screener", "review", "research-ai", "settings")
+
+
+async def workspace_tabs(b):
+    """遍历每个工作台的真实页签，检查任务抽屉打开前后的内容可见性与外层滚动。"""
+    for path in WORKSPACES:
+        m = QA()
+        p = await m.setup(b, "/" + path, width=1440)
+        main = p.locator("main").first
+        await main.wait_for()
+        tabs = p.get_by_role("tablist", name="工作台视图切换").get_by_role("tab")
+        if path in {"battle", "short-term", "markets", "macro", "review", "settings"}:
+            await tabs.first.wait_for()
+        count = await tabs.count()
+        trigger = p.get_by_role("button", name="任务与审批中心")
+        dialog = p.get_by_role("dialog", name="任务与审批中心")
+        for index in range(count or 1):
+            if count:
+                tab = tabs.nth(index)
+                await tab.click()
+                await expect(tab).to_have_attribute("aria-selected", "true")
+            for opened in (False, True):
+                if opened:
+                    await trigger.click()
+                await expect(dialog).to_be_visible(visible=opened)
+                await p.wait_for_timeout(350)
+                overflow = await main.evaluate("e => [e, document.documentElement].map(x => x.scrollWidth - x.clientWidth)")
+                assert max(overflow) <= 1 and not m.errors, (p.url, opened, overflow, m.errors)
+                if opened:
+                    await dialog.get_by_role("button", name="关闭任务中心").click()
+        await p.close()
+
+
 async def workspaces(b):
-    for path in ("", "battle", "short-term", "stock", "markets", "macro", "screener", "review", "research-ai", "settings"):
+    for path in WORKSPACES:
         m = QA()
         p = await m.setup(b, "/" + path, width=1280)
         rail = p.get_by_role("complementary", name="自选与持仓盯盘窄边栏")
@@ -1736,7 +1799,9 @@ async def operation_center(b):
                 self.first["status"] = "cancelled"
                 return await r.fulfill(json=self.first)
             if path.endswith("/jobs/ticket2"):
-                return await r.fulfill(json={**self.second,"result":{"样本数": 628}})
+                return await r.fulfill(json={
+                    **self.second, "result": {"样本数": 628, "updated": 99, "result": {"updated": 6}},
+                })
             return await super().req(r)
 
     mock = JobQA()
@@ -1747,6 +1812,9 @@ async def operation_center(b):
     await expect(dialog.get_by_text("已取消",exact=True)).to_be_visible()
     await dialog.get_by_role("button",name="查看结果").click()
     await expect(dialog.get_by_text("样本数",exact=False)).to_be_visible()
+    await expect(dialog.get_by_text("更新数量", exact=True)).to_have_count(1)
+    await expect(dialog.get_by_text("更新数量", exact=True).locator("..")).to_contain_text("6")
+    await expect(dialog.get_by_text("99", exact=True)).to_have_count(0)
     await p.keyboard.press("Escape")
     await expect(dialog).to_be_hidden()
     assert not mock.errors, mock.errors
@@ -1796,7 +1864,273 @@ async def operation_resume(b):
     await p.close()
 
 
-TESTS = (dynamic_submission, extension_catalog, operation_center, operation_resume, assistant_operations, assistant_reference_refresh, workspaces, factor_picker, plugin_rescan, virtual_screener, job_retry_identity, overview_budget, desktop_deferred_home, review, missing_review, switch, sizer, socket, intraday_ticks, settings, eod_receipt, desktop_updater, mobile, watchlist_first_write, watchlist_search, legacy_routes, live_alerts_detail)
+async def operation_pagination(b):
+    """三块列表各自翻页，刷新总数后自动归位。切换停靠栏时不丢失调宽设置。"""
+    class HistoryQA(QA):
+        job_total = 8
+        expires = datetime.now(UTC).timestamp() + 900
+
+        def card(self, i):
+            return {
+                "card_id": f"draft{i}", "revision": 1, "title": f"修改自选 {i}",
+                "operation": "watchlist_change", "status": "pending", "expires": self.expires,
+                "changes": {"target": "自选分组", "fields": {"name": {
+                    "label": f"分组名称{i}", "before": "旧分组", "after": "新分组",
+                    "kind": "text", "editable": True, "changed": True,
+                }}}, "invalidates": ["watchlist"],
+            }
+
+        async def req(self, r):
+            url = urlparse(r.request.url)
+            qs = parse_qs(url.query)
+
+            def section(total, prefix=""):
+                size = int(qs.get(prefix + "size" if prefix else "page_size", ["20"])[0])
+                start = (int(qs.get(prefix + "page", ["1"])[0]) - 1) * size
+                return range(start + 1, min(start + size, total) + 1)
+
+            row = {"operation": "internal_update", "created": 1800000000, "invalidates": ["watchlist"]}
+            if url.path.endswith("/actions"):
+                return await r.fulfill(json={
+                    "items": [self.card(i) for i in section(5, "approval_")], "approval_total": 5,
+                    "events": [{**row, "id": i, "title": "internal_update" if i == 2 else f"更新记录 {i}",
+                                "status": "committed"} for i in section(15, "event_")], "event_total": 15,
+                })
+            if "/actions/draft" in url.path:
+                return await r.fulfill(json=self.card(int(url.path.split("draft")[-1])))
+            if url.path.endswith("/jobs"):
+                return await r.fulfill(json={
+                    "items": [{**row, "job_id": f"job{i}", "title": f"任务示例 {i}", "status": "succeeded"}
+                              for i in section(self.job_total)], "total": self.job_total, "tracking": [],
+                })
+            return await super().req(r)
+
+    m = HistoryQA()
+    p = await m.setup(b, "/settings")
+    trigger = p.get_by_role("button", name="任务与审批中心")
+    await trigger.click()
+    dialog = p.get_by_role("dialog", name="任务与审批中心")
+    handle = p.get_by_role("separator", name="拖拽调节任务与审批中心宽度")
+    before = await handle.bounding_box()
+    x, y = before["x"] + before["width"] / 2, before["y"] + 100
+    await p.mouse.move(x, y)
+    await p.mouse.down()
+    await p.mouse.move(x - 55, y, steps=6)
+    await p.mouse.up()
+    after = await handle.bounding_box()
+    assert after["x"] < before["x"] - 40, (before, after)
+
+    draft = dialog.get_by_label("分组名称1")
+    await draft.fill("未提交的修改")
+    await expect(dialog.get_by_text("更新记录 1", exact=True)).to_be_visible()
+    await expect(dialog).not_to_contain_text("internal_update")
+    await dialog.get_by_role("button", name="操作记录下一页").click()
+    await expect(dialog.get_by_text("更新记录 6", exact=True)).to_be_visible()
+    await expect(draft).to_have_value("未提交的修改")
+    await dialog.get_by_role("button", name="后台任务下一页").click()
+    await expect(dialog.get_by_text("任务示例 4", exact=True)).to_be_visible()
+    await dialog.get_by_role("button", name="待审批下一页").click()
+    await expect(dialog.get_by_label("分组名称3")).to_be_visible()
+    await expect(dialog.get_by_text("更新记录 6", exact=True)).to_be_visible()
+    m.job_total = 2
+    await dialog.get_by_role("button", name="刷新任务").click()
+    await expect(dialog.get_by_text("任务示例 1", exact=True)).to_be_visible()
+    await expect(dialog.get_by_role("navigation", name="后台任务分页")).to_have_count(0)
+    for tab, target in (("待审批", "修改自选 5"), ("操作记录", "更新记录 13")):
+        await dialog.get_by_role("tab", name=re.compile("^" + tab)).click()
+        await dialog.get_by_role("button", name=tab + "下一页").click()
+        await expect(dialog.get_by_text(target, exact=True)).to_be_visible()
+
+    watch = p.get_by_role("separator", name="拖拽调节自选个股栏宽度")
+    await p.get_by_role("button", name="展开/收起自选与持仓").click()
+    await expect(watch).to_be_visible()
+    await expect(dialog).to_be_hidden()
+    await trigger.click()
+    await expect(watch).to_be_hidden()
+    await expect(handle).to_be_visible()
+    assert abs((await handle.bounding_box())["x"] - after["x"]) < 2
+    await handle.press("ArrowRight")
+    assert (await handle.bounding_box())["x"] > after["x"]
+    await handle.dblclick()
+    assert abs((await handle.bounding_box())["x"] - before["x"]) < 2
+    await p.set_viewport_size({"width": 390, "height": 844})
+    await expect(handle).to_be_hidden()
+    assert (await dialog.bounding_box())["width"] >= 388
+    await p.keyboard.press("Escape")
+    await expect(dialog).to_be_hidden()
+    await expect(watch).to_be_hidden()
+    assert not m.errors, m.errors
+    await p.close()
+
+
+async def sector_timeline(b):
+    """首次分钟源空响应、手动补取、两个分时页签和跨日失效。"""
+    class TimelineQA(QA):
+        day = DT1
+        calls = 0
+
+        async def req(self, r):
+            path = urlparse(r.request.url).path
+            if path.endswith("/intraday/sector-radar"):
+                return await r.fulfill(json={
+                    "trade_date": self.day, "session": "closed", "flow_source": "sina_industry",
+                    "timeline_points_count": 1, "attack_sectors": [], "retreat_sectors": [],
+                    "hot_rank_top": [], "hot_rank_surges": [], "auction_sector_matrix": [], "seesaw_pairs": [],
+                    "sector_race_series": [{
+                        "theme": theme, "side": "attack" if i < 5 else "retreat",
+                        "latest_pct": 1.5, "latest_net_yi": 2.4,
+                        "points": [{"tick_time": "15:00", "avg_pct": 1.5, "main_net_yi": 2.4, "limit_up_count": 0}],
+                    } for i, theme in enumerate(
+                        ["电子信息", "国防军工", "军工航天", "新能源装备", "计算机", "通信", "金融行业", "农林牧渔"]
+                    )],
+                    "sentiment_intraday_curve": [{
+                        "trade_date": self.day, "tick_time": "15:00", "stage": "震荡", "score": 46,
+                        "limit_up_count": 5, "limit_down_count": 2, "broken_rate": 12, "up_ratio": 50,
+                    }],
+                })
+            if path.endswith("/intraday/sector-minute-samples"):
+                self.calls += 1
+                if self.calls == 1:
+                    return await r.fulfill(json={"trade_date": DT1, "sectors": [], "breadth": []})
+                # 换日后有意返回旧日样本，防止界面把昨天的数据接到今日实采上。
+                times = ["11:30", "13:00", "13:01"]
+                return await r.fulfill(json={
+                    "trade_date": DT1,
+                    "sectors": [{"theme": "电子信息", "source": "members", "symbols": [A, B],
+                                 "points": [{"tick_time": t, "avg_pct": i} for i, t in enumerate(times)]}],
+                    "breadth": [{"tick_time": t, "up_ratio": 50, "median_pct": i, "count": 2}
+                                for i, t in enumerate(times)],
+                })
+            if path.endswith("/intraday/batch-1m"):
+                return await r.fulfill(json={"series": {}, "index_curve": []})
+            if path.endswith("/intraday/compare-groups"):
+                return await r.fulfill(json={"groups": []})
+            return await super().req(r)
+
+    m = TimelineQA()
+    p = await m.setup(b, "/short-term?tab=linkage", width=1920)
+    await expect(p.get_by_text("当前只有板块快照", exact=False)).to_be_visible()
+    refresh = p.get_by_role("button", name="刷新", exact=True)
+    await refresh.click()
+    await expect(p.get_by_text("等权涨跌幅", exact=False)).to_be_visible()
+    await expect(p.get_by_role("img", name="板块分时涨跌幅").locator("canvas").first).to_be_visible()
+    legend = p.get_by_role("group", name="板块分时图例")
+    await expect(legend.get_by_role("button")).to_have_count(8)
+    for width in (1920, 390):
+        await p.set_viewport_size({"width": width, "height": 900})
+        assert await legend.evaluate("""e => Array.from(e.children).every(b =>
+            b.scrollWidth <= b.clientWidth + 1 && b.scrollHeight <= b.clientHeight + 1 &&
+            b.getBoundingClientRect().right <= e.getBoundingClientRect().right + 1)""")
+    toggle = legend.get_by_role("button", name=re.compile("国防军工"))
+    await toggle.click()
+    await expect(toggle).to_have_attribute("aria-pressed", "false")
+    await toggle.click()
+    await expect(toggle).to_have_attribute("aria-pressed", "true")
+    await p.set_viewport_size({"width": 1920, "height": 930})
+    await p.get_by_text("盘中情绪微观轨", exact=True).click()
+    await expect(p.get_by_role("img", name="盘中情绪分时走势").locator("canvas").first).to_be_visible()
+    await expect(p.get_by_text("去重后的 2 只成分股样本", exact=False)).to_be_visible()
+    await expect(p.get_by_text("全市场实采 15:00", exact=True)).to_be_visible()
+    m.day = DT2
+    await refresh.click()
+    await expect(p.get_by_text("当前只有一次情绪实采", exact=False)).to_be_visible()
+    await expect(p.get_by_text("去重后的 2 只成分股样本", exact=False)).to_have_count(0)
+    await p.get_by_text("板块分时赛跑", exact=True).click()
+    await expect(p.get_by_text("当前只有板块快照", exact=False)).to_be_visible()
+    assert m.calls >= 3 and not m.errors, (m.calls, m.errors)
+    await p.close()
+
+
+async def provider_layout(b):
+    """密钥输入区在宽屏集中排列、窄屏保持可见，任务内容及周期使用中文。"""
+    class ConfigQA(QA):
+        provider = {
+            "provider_id": "sample", "name": "示例数据源", "priority": 10, "enabled": True,
+            "requires_api_key": True, "available": False, "has_api_key": False,
+            "capabilities": ["intraday_ticks", "historical_minutes", "close_disclosure"],
+            "health": {"state": "closed", "total_calls": 0, "success_rate": 100, "avg_latency_ms": 10},
+        }
+
+        async def req(self, r):
+            path = urlparse(r.request.url).path
+            if path.endswith("/system/providers"):
+                return await r.fulfill(json={"items": [self.provider]})
+            if path.endswith("/system/providers/sample") and r.request.method == "PUT":
+                self.writes.append((path, r.request.post_data_json))
+                self.provider = {**self.provider, "has_api_key": True, "api_key_masked": "示例****"}
+                return await r.fulfill(json={"saved": True, "providers": [self.provider]})
+            if path.endswith("/system/diagnostics"):
+                return await r.fulfill(json={
+                    "cache": {"hit_rate_pct": 0}, "websocket_hub": {}, "version": "1.0.0",
+                    "llm_usage": {"tokens_used": 0, "utilization_pct": 0}, "today_cn": DT1,
+                    "lake_stats": {"covered_symbols": 0, "daily_bar_rows": 0}, "scheduler_running": True,
+                    "scheduler_jobs": [
+                        {"id": "hidden_poll", "description": "检查自选价格", "interval_seconds": 15,
+                         "next_run_time": "2026-12-14T10:30:15.126+08:00"},
+                        {"id": "hidden_cron", "description": "盘后归档", "cron_expr": "15:08"},
+                    ],
+                })
+            return await super().req(r)
+
+    m = ConfigQA()
+    p = await m.setup(b, "/settings", width=2560)
+    await p.get_by_text("数据源与本地数据", exact=True).click()
+    await p.get_by_role("button", name="配置 示例数据源 API Key").click()
+    form = p.locator("form").filter(has_text="保存 Key")
+    key = form.locator("input")
+    await key.fill("  FIXTURE_ONLY  ")
+    await expect(key).to_have_attribute("type", "password")
+    await expect(p.locator("main")).not_to_contain_text(re.compile("intraday_ticks|historical_minutes|close_disclosure"))
+    for width in (2560, 390, 1280):
+        await p.set_viewport_size({"width": width, "height": 844})
+        rect = await form.locator("..").bounding_box()
+        assert 0 <= rect["x"] and rect["x"] + rect["width"] <= width, (width, rect)
+        assert rect["width"] <= 1250, rect
+    await form.get_by_role("button", name="保存 Key").click()
+    await expect(form).to_be_hidden()
+    assert m.payloads("/system/providers/sample") == [{"enabled": True, "priority": 10, "api_key": "FIXTURE_ONLY"}]
+    await p.get_by_role("button", name="修改 示例数据源 API Key").click()
+    await expect(key).to_have_value("")
+    await p.get_by_text("插件与运行状态", exact=True).click()
+    jobs = p.locator("table").filter(has_text="任务内容")
+    for label in ("检查自选价格", "每 15 秒", "12-14 10:30:15", "盘后归档", "每天 15:08"):
+        await expect(jobs).to_contain_text(label)
+    await expect(jobs).not_to_contain_text(re.compile("hidden_|T10:30"))
+    assert not m.errors, m.errors
+    await p.close()
+
+
+async def delayed_panels(b):
+    """真实请求仍未返回时，两个工作台也要有可见的加载反馈。"""
+    class DelayedQA(QA):
+        def __init__(self):
+            super().__init__()
+            self.waiting = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def req(self, r):
+            if urlparse(r.request.url).path.endswith(("/system/runtime-config", "/evolution/overview")):
+                self.waiting.set()
+                await self.release.wait()
+            return await super().req(r)
+
+    for path, message in (
+        ("/settings?tab=runtime", "正在读取配置…"),
+        ("/review?tab=evolution", "正在读取进化数据…"),
+    ):
+        m = DelayedQA()
+        p = await m.setup(b, path)
+        try:
+            await asyncio.wait_for(m.waiting.wait(), timeout=8)
+            await expect(p.get_by_text(message, exact=True)).to_be_visible()
+            await expect(p.locator('main [aria-busy="true"] .skeleton-block').first).to_be_visible()
+        finally:
+            m.release.set()
+            await p.close()
+        assert not m.errors, m.errors
+
+
+TESTS = (dynamic_submission, delayed_panels, provider_layout, sector_timeline, operation_pagination, extension_catalog, operation_center, operation_resume, assistant_operations, assistant_reference_refresh, workspaces, workspace_tabs, factor_picker, plugin_rescan, virtual_screener, job_retry_identity, overview_budget, desktop_deferred_home, review, missing_review, switch, sizer, socket, intraday_ticks, settings, eod_receipt, desktop_updater, mobile, watchlist_first_write, watchlist_search, legacy_routes, live_alerts_detail)
 
 
 async def run():

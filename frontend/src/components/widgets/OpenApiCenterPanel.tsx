@@ -18,7 +18,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { Button, Input, Panel, Segmented } from "../ui/primitives";
-import { TOOL_CATEGORY_LABELS, useOpenApiCenterPanelState } from "./OpenApiCenterPanel.state";
+import { type CatalogMode, extractSchemaFields, TOOL_CATEGORY_LABELS, useOpenApiCenterPanelState } from "./OpenApiCenterPanel.state";
 import { OpenApiToolDebugModal } from "./OpenApiCenterPanel.ToolDebugModal";
 import { renderToolDebugger } from "./OpenApiCenterPanel.ToolDebugger";
 
@@ -26,10 +26,15 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
   const state = useOpenApiCenterPanelState(props);
   const {
     mcpStatus, loading, onRefresh, toolCatFilter, setToolCatFilter, toolKeyword,
-    setToolKeyword, protocolMode, setProtocolMode, editingTool, busyKey,
+    setToolKeyword, protocolMode, catalogMode, setCatalogMode, categories, batchCalls, editingTool, busyKey,
     debugOutput, debugOutputJson, setDebugOutput, tools, dsSummary, runtime, filteredTools,
     handleCopy, openToolEditor, runTool, runBatchRegression, handleProbeFuyao,
   } = state;
+
+  const listRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    listRef.current?.scrollTo({ top: 0 });
+  }, [catalogMode, toolCatFilter, toolKeyword]);
 
   const debugOutputRef = useRef<HTMLDivElement | null>(null);
   const prevDebugOutputRef = useRef(debugOutput);
@@ -43,17 +48,22 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
   }, [debugOutput, editingTool]);
 
   const debugOutputTool = debugOutput?.toolName
-    ? tools.find((t) => t.name === debugOutput.toolName) ?? null
+    ? tools.find((t) => t.name === debugOutput.toolName && t.rest_exposed !== false) ?? null
     : null;
 
   return (
     <Panel
+      fill
       collapsible
+      className="open-api-center"
+      bodyClassName="flex flex-col"
       panelId="mcp-ecosystem"
-      title="统一数据工具 · 双向 MCP 协议与开放接口中心"
-      meta={`${mcpStatus?.tools?.length ?? 0} 项 MCP 工具 · ${mcpStatus?.extension_tools?.length ?? 0} 项 REST 扩展 · MCP ${mcpStatus?.protocol_version || "2024-11-05"} (HTTP/Stdio) + Open REST Gateway${
-        dsSummary ? ` · ${dsSummary.healthy_count}/${dsSummary.total_count} 数据源就绪` : ""
-      }`}
+      title="开放 API 与双向 MCP"
+      meta={[
+        `${mcpStatus?.tools.length ?? 0} 项 MCP 与 REST 共用`,
+        mcpStatus?.extension_tools.length ? `${mcpStatus.extension_tools.length} 项 REST 扩展` : "",
+        mcpStatus?.local_tools?.length ? `${mcpStatus.local_tools.length} 项仅限终端` : "",
+      ].filter(Boolean).join(" · ")}
       actions={
         <div className="flex flex-wrap items-center gap-1.5">
           <Button
@@ -68,9 +78,9 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
           <Button
             size="sm"
             loading={busyKey === "batch"}
-            disabled={Boolean(busyKey && busyKey !== "batch")}
+            disabled={!batchCalls.length || Boolean(busyKey && busyKey !== "batch")}
             onClick={() => void runBatchRegression()}
-            title="通过 POST /api/v1/extensions/batch 并发验证 3 项核心工具"
+            title={batchCalls.length ? `试调 ${batchCalls.map((c) => c.tool).join("、")}` : "暂无可自动填参的开放工具"}
           >
             {busyKey !== "batch" && <Layers className="h-3 w-3" />}
             批量并发试调
@@ -97,43 +107,12 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
                   dsSummary.healthy_count === dsSummary.total_count ? "text-ok" : "text-warn"
                 }`}
               />
-              底层路由{" "}
+              数据源就绪{" "}
               <span className="num">
                 {dsSummary.healthy_count}/{dsSummary.total_count}
               </span>
             </span>
-            {dsSummary.providers.map((p) => {
-              const healthy = p.enabled && p.available && p.circuit_state === "closed";
-              const shortName = p.short_name || p.name || p.provider_id;
-              return (
-                <span
-                  key={p.provider_id}
-                  title={[
-                    p.name, p.description,
-                    "整板扫描：" + (p.scan_markets?.join(" / ") || "不支持"),
-                    "熔断状态：" + p.circuit_state + " · 调用 " + p.total_calls + " 次 · 失败 " + p.total_failures + " 次",
-                    p.total_calls ? "平均耗时 " + p.avg_latency_ms + "ms" : "尚无调用样本",
-                    "能力：" + p.capabilities.join(", "), p.last_error,
-                  ].filter(Boolean).join("\n")}
-                  className={`inline-flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-2xs ${
-                    healthy
-                      ? "border-line bg-panel text-fg"
-                      : "border-[var(--color-warn)] bg-panel text-warn"
-                  }`}
-                >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      healthy ? "bg-[var(--color-ok)]" : "bg-[var(--color-warn)]"
-                    }`}
-                  />
-                  <span className="num text-faint">P{p.priority}</span>
-                  <span>{shortName}</span>
-                  {p.total_calls > 0 && (
-                    <span className="num text-faint">{Math.round(p.avg_latency_ms)}ms</span>
-                  )}
-                </span>
-              );
-            })}
+            <span className="text-muted">MCP {mcpStatus?.protocol_version} · HTTP / Stdio</span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 text-2xs">
@@ -166,7 +145,7 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
 
             {runtime && (
               <span className="num rounded-xs border border-line bg-panel px-1.5 py-0.5 text-muted">
-                工具调用 {runtime.total_calls} · 单飞合并 {runtime.coalesced_calls}
+                工具调用 {runtime.total_calls} · 合并重复请求 {runtime.coalesced_calls}
                 {runtime.total_calls > 0 ? ` · 均耗 ${runtime.avg_duration_ms}ms` : ""}
               </span>
             )}
@@ -174,48 +153,51 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-4 p-4 xl:grid-cols-12">
+      <div className="grid min-w-0 grid-cols-1 gap-4 p-3 @min-[60rem]/main:min-h-0 @min-[60rem]/main:flex-1 @min-[60rem]/main:grid-cols-12 @min-[60rem]/main:grid-rows-[minmax(0,1fr)]">
         {/* 左侧 7 列：统一数据工具目录 + 双协议交互调试台 */}
-        <div className="space-y-2.5 xl:col-span-7">
+        <div className="flex min-h-0 min-w-0 flex-col gap-2.5 @min-[60rem]/main:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="text-sm font-medium text-fg-strong">
                 统一数据工具目录{" "}
                 <span className="num text-xs font-normal text-faint">
-                  ({filteredTools.length}/{tools.length} · 支持 plugins/tools 热扩展)
+                  ({filteredTools.length}/{tools.length})
                 </span>
               </span>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Segmented<"rest" | "mcp">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+              <Segmented<CatalogMode>
+                wrap
+                ariaLabel="筛选调用通道"
                 size="sm"
-                value={protocolMode}
-                onChange={(mode) => { setProtocolMode(mode); setToolCatFilter("ALL"); }}
+                value={catalogMode}
+                onChange={(mode) => { setCatalogMode(mode); setToolCatFilter("ALL"); }}
                 options={[
+                  { value: "all", label: "全部工具" },
                   { value: "rest", label: "Open REST 试调" },
                   { value: "mcp", label: "MCP RPC 试调" },
+                  ...(mcpStatus?.local_tools?.length ? [{ value: "local" as const, label: "仅限终端" }] : []),
                 ]}
               />
               <Input
                 value={toolKeyword}
                 onChange={(e) => setToolKeyword(e.target.value)}
                 placeholder="筛选工具名或关键词…"
-                className="h-7 w-44 text-xs"
+                className="h-7 min-w-36 flex-1 text-xs sm:w-44 sm:flex-none"
               />
             </div>
           </div>
 
-          {protocolMode === "rest" && mcpStatus?.extension_access === false && (
-            <p className="text-xs text-muted">设置有效的接入密钥后可查看 REST 扩展。</p>
-          )}
+          <p className="text-xs text-muted">
+            {catalogMode === "local"
+              ? "仅供本机使用，外部客户端无法查看或调用这些工具。"
+              : "对外仅开放只读行情与研究数据。自选、持仓、个人记录和系统操作仅限本机。"}
+            {catalogMode !== "mcp" && catalogMode !== "local" && mcpStatus?.extension_access === false &&
+              " 设置接入密钥后可查看 REST 扩展。"}
+          </p>
           <div className="flex flex-wrap gap-1">
-            {Array.from(new Set(["ALL", ...tools.map(t => t.category || "market")])).map((catKey) => {
+            {Array.from(categories, ([catKey, count]) => {
               const catLabel = TOOL_CATEGORY_LABELS[catKey] || catKey;
-              const count =
-                catKey === "ALL"
-                  ? tools.length
-                  : tools.filter((t) => (t.category || "market") === catKey).length;
-              if (catKey !== "ALL" && count === 0) return null;
               const active = toolCatFilter === catKey;
               return (
                 <button
@@ -234,11 +216,19 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
             })}
           </div>
 
-          <div className="max-h-[360px] divide-y divide-line overflow-y-auto rounded-sm border border-line bg-canvas">
+          <div
+            ref={listRef}
+            role="region"
+            aria-label="数据工具列表"
+            className="open-api-tools max-h-[65dvh] min-h-32 divide-y divide-line overflow-y-auto rounded-sm border border-line bg-canvas @min-[60rem]/main:flex-1"
+          >
             {filteredTools.map((t) => {
               const isTesting = busyKey === `tool:${t.name}`;
               const isEditing = editingTool?.name === t.name;
               const rt = t.runtime;
+              const local = t.rest_exposed === false;
+              const description = t.label && t.description.startsWith(`${t.label}。`)
+                ? t.description.slice(t.label.length + 1) : t.description;
               return (
                 <div
                   key={t.name}
@@ -251,13 +241,12 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
                       <span className="text-sm font-medium text-fg-strong">
                         {t.label || t.name}
                       </span>
-                      <span className="num text-xs text-accent">{t.name}</span>
                       <span className="tag text-2xs text-muted">
                         {TOOL_CATEGORY_LABELS[t.category || "market"] || t.category}
                       </span>
-                      {t.builtin === false && (
-                        <span className="tag border-accent/50 text-2xs text-accent">只读扩展 · REST</span>
-                      )}
+                      <span className={`tag text-2xs ${local ? "text-faint" : "border-accent/50 text-accent"}`}>
+                        {local ? "仅限终端" : t.mcp_exposed ? "MCP · REST" : "只读扩展 · REST"}
+                      </span>
                       {rt && rt.calls > 0 && (
                         <span
                           className={`tag num text-2xs ${
@@ -265,15 +254,28 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
                               ? "border-[var(--color-ok)]/40 text-ok"
                               : "border-[var(--color-warn)] text-warn"
                           }`}
-                          title={`累计 ${rt.calls} 次 · 单飞合并 ${rt.coalesced_count} 次 · 均耗 ${rt.avg_duration_ms}ms · 最近 ${rt.last_called_at}`}
+                          title={`累计 ${rt.calls} 次 · 合并重复请求 ${rt.coalesced_count} 次 · 均耗 ${rt.avg_duration_ms}ms · 最近 ${rt.last_called_at}`}
                         >
                           {rt.last_duration_ms}ms · {rt.calls}次
                         </span>
                       )}
                     </div>
-                    <div className="mt-0.5 text-xs text-muted">{t.description}</div>
+                    {!local && <div className="num mt-0.5 break-all text-2xs text-muted">{t.name}</div>}
+                    {description && <div className="mt-0.5 text-xs text-muted">{description}</div>}
+                    {local && (
+                      <details className="mt-1 text-xs text-muted">
+                        <summary className="cursor-pointer text-accent">查看终端参数</summary>
+                        <p className="my-1">仅供终端和本机 AI 助手使用，外部接口不可调用。</p>
+                        {extractSchemaFields(t.inputSchema).map((f) => (
+                          <div key={f.name} className="break-words py-0.5">
+                            <span className="num text-fg">{f.name}</span> · {f.required ? "必填" : "选填"} · {f.description || f.type}
+                          </div>
+                        ))}
+                        {!Object.keys(t.inputSchema.properties ?? {}).length && "无需参数"}
+                      </details>
+                    )}
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
+                  {!local && <div className="flex shrink-0 items-center gap-1">
                     <Button
                       size="sm"
                       variant={isEditing ? "primary" : "default"}
@@ -293,20 +295,20 @@ export function OpenApiCenterPanel(props: Parameters<typeof useOpenApiCenterPane
                       {!isTesting && <Play className="h-3 w-3" />}
                       试调
                     </Button>
-                  </div>
+                  </div>}
                 </div>
               );
             })}
             {filteredTools.length === 0 && (
               <div className="px-4 py-8 text-center text-xs text-faint">
-                未匹配到符合条件的数据工具
+                {loading ? "正在读取数据工具目录…" : "未匹配到符合条件的数据工具"}
               </div>
             )}
           </div>
 
           {/* 试调 / MCP 资源 / 批量回归结果输出框 */}
           {debugOutput && (
-            <div ref={debugOutputRef} className="rounded-sm border border-line bg-canvas p-3 text-xs">
+            <div ref={debugOutputRef} className="max-h-[40dvh] shrink-0 overflow-y-auto rounded-sm @min-[60rem]/main:max-h-[42%] border border-line bg-canvas p-3 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <span className="tag border-accent/50 text-2xs text-accent">

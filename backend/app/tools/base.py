@@ -42,20 +42,30 @@ class ToolDefinition:
     summarizer: ToolSummarizer | None = None
     eligible: bool = True
     external: bool = False
+    rest_only: bool = False
     private_context: bool = False
     builtin: bool = True
     version: str = "1.0.0"
 
     @property
+    def data_readable(self) -> bool:
+        """只读数据和无副作用的本机测算进入目录，审批与写操作单独管理。"""
+        return self.eligible and self.read_only and self.access_level in {"read_only", "sandbox_simulate"}
+
+    @property
     def gateway_readable(self) -> bool:
         """开放查询网关不接收私有上下文或变更操作。"""
         return (
-            self.read_only
-            and self.eligible
+            self.data_readable
             and self.access_level == "read_only"
             and not self.private_context
-            and (not self.builtin or self.external)
+            and (self.external or (not self.builtin and self.rest_only))
         )
+
+    @property
+    def mcp_readable(self) -> bool:
+        """MCP 与公开助手仅发布显式授权的开放查询。"""
+        return self.external and self.gateway_readable
 
     def to_openai_tool(self) -> dict[str, Any]:
         """导出为标准 OpenAI / LiteLLM Function Calling 工具定义。"""
@@ -94,6 +104,8 @@ class ToolDefinition:
             "tags": list(self.tags),
             "read_only": self.read_only,
             "access_level": self.access_level,
+            "mcp_exposed": self.mcp_readable,
+            "rest_exposed": self.gateway_readable,
             "timeout_sec": self.timeout_sec,
             "builtin": self.builtin,
             "version": self.version,
@@ -141,6 +153,8 @@ class BaseDataTool(ABC):
     input_model: ClassVar[type | None] = None
     result_model: ClassVar[type | None] = None
     grants: tuple[str, ...] = ()
+    # 文件信任只允许加载。对外共享还须明确用途，MCP 仅接纳通过随包指纹审核的工具。
+    publication: ClassVar[Literal["local", "rest", "shared"]] = "local"
     tool_name: str = ""
     label: str = ""
     category: str = "external"
@@ -173,7 +187,7 @@ class BaseDataTool(ABC):
         grants = frozenset(self.grants)
         private_context = bool(grants - {"bars", "quotes"})
 
-        from app.operations import project, searchable_fields
+        from app.operations import parse_input, project, searchable_fields
         from app.operations.scope import observing
 
         signature = self.input_model.model_json_schema() if self.input_model else self.input_schema
@@ -189,7 +203,7 @@ class BaseDataTool(ABC):
             try:
                 if self.input_model:
                     # execute 接收字典，必须与输入模型实例一样能访问声明的默认值。
-                    args = self.input_model.model_validate(args, extra="forbid").model_dump()
+                    args = parse_input(self.input_model, args).model_dump()
                 result = await self.execute(PluginContext.build(app, grants), args)
                 if self.result_model:
                     output = self.result_model.model_validate(result).model_dump(mode="json", exclude_unset=True)
@@ -213,6 +227,8 @@ class BaseDataTool(ABC):
                 and (not grants or bundled)
             ),
             private_context=private_context,
+            external=bundled and self.publication == "shared" and not private_context,
+            rest_only=self.publication == "rest",
             handler=invoke,
             pages=tuple(self.pages),
             tags=tuple(sorted(tags)),

@@ -107,7 +107,7 @@ export function OpenApiToolDebugModal({ state }: OpenApiToolDebugModalProps) {
         role="dialog"
         aria-modal="true"
         aria-label={`参数调试 · ${editingTool.label || editingTool.name}`}
-        className="overlay-surface animate-overlay-in flex max-h-[86vh] w-full max-w-4xl flex-col overflow-hidden"
+        className="overlay-surface animate-overlay-in flex max-h-[86dvh] w-full max-w-4xl flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏：工具标题、标识符、分类、运行态遥测与关闭按钮 */}
@@ -118,7 +118,7 @@ export function OpenApiToolDebugModal({ state }: OpenApiToolDebugModalProps) {
               <h3 className="text-sm font-semibold text-fg-strong">
                 参数调试 · {editingTool.label || editingTool.name}
               </h3>
-              <span className="num text-xs text-accent">{editingTool.name}</span>
+              <span className="num min-w-0 break-all text-xs text-accent">{editingTool.name}</span>
               <span className="tag text-2xs text-muted">
                 {TOOL_CATEGORY_LABELS[editingTool.category || "market"] || editingTool.category}
               </span>

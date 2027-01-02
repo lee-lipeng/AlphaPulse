@@ -11,10 +11,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.ai.copilot import CopilotRunConflict
+from app.ai.llm_config import ModelTier
 from app.api.sse_utils import safe_json_dumps, sse_stream_with_heartbeat
 from app.container import get_container
 from app.domains.fields import QUOTE_COLUMNS, READ_COLUMNS, REPORT_METRICS
-from app.operations import QueryRouter
+from app.operations import Input, QueryRouter
 from app.schemas import agents as responses
 
 router = QueryRouter(prefix="/agents", tags=["Phase4 多智能体投研与 Copilot"])
@@ -24,11 +25,11 @@ class DebateStreamRequest(BaseModel):
     """多智能体多空辩论流式请求。"""
 
     symbol: str = Field(..., min_length=4, max_length=16, description="目标证券代码")
-    tier: Literal["default", "fast", "reasoning"] = Field(default="default")
+    tier: ModelTier = Field(default="default")
     use_llm: bool = Field(default=True, description="是否启用大模型推理（失败或关闭时自动使用量化专家引擎）")
 
 
-class NaturalLanguageScreenRequest(BaseModel):
+class NaturalLanguageScreenRequest(Input):
     """AI 自然语言转透明 JSON DSL 选股请求。"""
 
     prompt: str = Field(..., min_length=2, max_length=500, description="中文自然语言选股描述")
@@ -52,7 +53,7 @@ class CopilotChatRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=2000)
     page_context: str = Field(default="市场全景", max_length=64)
     focus_symbol: str = Field(default="", max_length=32)
-    tier: Literal["default", "fast", "reasoning"] = Field(default="default")
+    tier: ModelTier = Field(default="default")
     history: list[CopilotHistoryItem] = Field(default_factory=list, max_length=24)
     page_state: dict[str, Any] = Field(default_factory=dict, description="当前页面实时路由/筛选条件/视图状态")
     enable_tools: bool = Field(default=True, description="是否启用全量真实数据 Function Calling 工具集")
@@ -124,7 +125,7 @@ async def list_archived_reports(
 async def trigger_reports_backfill(
     force: bool = Query(default=True, description="是否按统一复权口径重算校验全部历史归档研报"),
 ) -> dict[str, Any]:
-    """手动触发历史 AI 辩论研报 T+3/T+5/T+10 真实收益回填与复权口径校准重算，返回最新统计。"""
+    """回填历史 AI 研报收益并校准复权口径。重算 T+3、T+5、T+10 真实收益并返回最新统计。"""
     svc = get_container().agent_service
     res = await svc.backfill_research_report_returns(limit=300, force_recalculate=force)
     calibration = await svc.get_research_calibration_stats(limit=200)

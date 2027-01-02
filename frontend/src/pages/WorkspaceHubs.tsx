@@ -155,7 +155,8 @@ function OpenApiSettingsTab() {
   const mcpQuery = useQuery({
     queryKey: queryKeys.mcpStatus(),
     queryFn: ({ signal }) => api.getMcpStatus({ signal }),
-    staleTime: 60_000,
+    refetchOnMount: "always",
+    refetchInterval: 30_000,
   });
   return (
     <OpenApiCenterPanel

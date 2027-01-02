@@ -19,10 +19,18 @@ import { formatSessionLabel } from "../lib/format";
 import { renderSectorAnalysis } from "./SectorLinkagePage.SectorAnalysis";
 import { useSectorLinkagePageState } from "./SectorLinkagePage.state";
 
+function flowSourceLabel(source: string) {
+  if (source === "historical_archive") return "历史归档";
+  const labels = [];
+  if (source.includes("eastmoney")) labels.push("东方财富");
+  if (source.includes("sina")) labels.push("新浪财经");
+  return labels.join("、") || "暂无资金数据";
+}
+
 export function SectorLinkagePage() {
   const state = useSectorLinkagePageState();
   const { setSelectedConcept, setFocusSymbol, quickQuery, setQuickQuery, setQuickRes, capturing,
-    radarQuery, lastValidRadarRef, radarDegraded, radar, cockpitQuery, handleQuickLookup,
+    radarQuery, needMinutes, minuteQuery, lastValidRadarRef, radarDegraded, radar, cockpitQuery, handleQuickLookup,
     handleCaptureFrame, playbook, fan, stanceColorVar,
   } = state;
 
@@ -32,7 +40,7 @@ export function SectorLinkagePage() {
         title="盘中联动雷达 · 进攻退潮与防诱多作战台"
         meta={
           radar
-            ? `交易日：${radar.trade_date} · 时段：${formatSessionLabel(radar.session)} · 已采 ${radar.timeline_points_count} 帧 · 资金源：${radar.flow_source}`
+            ? `交易日：${radar.trade_date} · 时段：${formatSessionLabel(radar.session)} · 实采情绪 ${radar.timeline_points_count} 次 · 资金来源 ${flowSourceLabel(radar.flow_source)}`
             : "板块资金进攻/退潮方向 · 前排/中军/20cm/低位补涨同屏分时对比 · 实时决策指引"
         }
       >
@@ -70,10 +78,11 @@ export function SectorLinkagePage() {
           page="anomaly"
           session={radar?.session}
           updatedAt={radarQuery.dataUpdatedAt}
-          isFetching={radarQuery.isFetching}
+          isFetching={radarQuery.isFetching || minuteQuery.isFetching}
           onRefresh={() => {
             void radarQuery.refetch();
-            void cockpitQuery.refetch();
+            if (needMinutes) void minuteQuery.refetch();
+            if (cockpitQuery.isEnabled) void cockpitQuery.refetch();
           }}
         />
       </PageHeader>

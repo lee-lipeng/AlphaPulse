@@ -2,8 +2,9 @@ import { Fragment } from "react";
 import { Activity, AlertTriangle, CheckCircle2, KeyRound, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import { Button, ConfirmPopover, Panel, SecretInput, Switch } from "../components/ui/primitives";
 import { api } from "../lib/api";
+import { formatSchedule } from "../lib/format";
 import { toast } from "../stores/toast";
-import { CAPABILITY_LABELS } from "./SettingsPage.state";
+import { CAPABILITY_LABELS } from "../lib/dataCatalog";
 import type { useSettingsPageState } from "./SettingsPage.state";
 import { renderDataLake } from "./SettingsPage.DataLake";
 
@@ -61,7 +62,7 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="@container/providers overflow-x-auto">
           <table className="dt">
             <thead>
               <tr>
@@ -243,7 +244,7 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
                       <td>
                         <div className="flex max-w-[260px] flex-wrap gap-1">
                           {p.capabilities.map((cap) => (
-                            <span key={cap} className="tag text-2xs" title={cap}>
+                            <span key={cap} className="tag text-2xs" title={CAPABILITY_LABELS[cap] || cap}>
                               {CAPABILITY_LABELS[cap] || cap}
                             </span>
                           ))}
@@ -254,12 +255,12 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
                     {p.requires_api_key && isEditingKey && (
                       <tr className="bg-canvas/45 hover:!bg-canvas/45">
                         <td colSpan={7} className="!h-auto !px-3.5 !py-2.5">
-                          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-md)] border border-accent/30 border-l-2 border-l-accent bg-panel/90 px-3.5 py-2.5 shadow-sm">
-                            <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="sticky left-3.5 flex w-[min(76rem,calc(100cqw-1.75rem))] flex-wrap items-center whitespace-normal @min-[56rem]/providers:mx-auto gap-x-5 gap-y-2.5 rounded-[var(--radius-md)] border border-accent/30 bg-panel px-4 py-3">
+                            <div className="min-w-0 flex-[1_1_24rem] space-y-1">
                               <div className="flex flex-wrap items-center gap-2">
                                 <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-fg-strong">
                                   <KeyRound className="h-3.5 w-3.5 text-accent" aria-hidden="true" />
-                                  <span>{p.name} · API Key 凭据配置</span>
+                                  <span>{p.name} · API Key</span>
                                 </span>
                                 {hasKey && p.api_key_masked && (
                                   <span className="num rounded-full border border-ok/30 bg-ok/10 px-2 py-px text-2xs text-ok">
@@ -275,7 +276,7 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
 
                             <form
                               onSubmit={(e) => void handleSaveProviderKey(p, e)}
-                              className="flex flex-wrap items-center gap-2"
+                              className="flex min-w-0 flex-[1.25_1_31rem] flex-wrap items-center gap-2 [&>div:first-child]:min-w-0 [&>div:first-child]:flex-[1_1_16rem]"
                             >
                               <SecretInput
                                 controlSize="sm"
@@ -290,7 +291,7 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
                                     ? "输入新 Key 覆盖当前配置"
                                     : p.api_key_placeholder || `输入 ${p.name} API Key`
                                 }
-                                className="w-72 max-w-full"
+                                className="w-full min-w-0"
                               />
                               <Button
                                 type="submit"
@@ -502,25 +503,25 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
             {diagnostics.scheduler_jobs.length > 0 && (
               <div>
                 <div className="mb-1.5 text-2xs font-medium text-muted">
-                  后台定时调度器 ({diagnostics.scheduler_running ? "运行中" : "未启动"} ·{" "}
-                  {diagnostics.scheduler_jobs.length} 项作业)
+                  后台定时任务 ({diagnostics.scheduler_running ? "运行中" : "未启动"} ·{" "}
+                  {diagnostics.scheduler_jobs.length} 项任务)
                 </div>
                 <div className="overflow-x-auto">
                   <table className="dt w-full text-2xs">
                     <thead>
                       <tr>
-                        <th>作业 ID</th>
-                        <th>触发器</th>
+                        <th>任务内容</th>
+                        <th>执行频率</th>
                         <th>上次状态</th>
                         <th className="text-right">上次执行 / 耗时</th>
-                        <th className="text-right">下次触发时间</th>
+                        <th className="text-right">下次执行时间</th>
                       </tr>
                     </thead>
                     <tbody>
                       {diagnostics.scheduler_jobs.map((job) => (
                         <tr key={job.id}>
-                          <td className="num font-medium text-fg-strong">{job.id}</td>
-                          <td className="num text-muted">{job.trigger}</td>
+                          <td className="font-medium text-fg-strong">{job.description || "后台定时任务"}</td>
+                          <td className="whitespace-nowrap text-muted">{formatSchedule(job)}</td>
                           <td className="whitespace-nowrap">
                             {job.last_status === "ok" ? (
                               <span className="rounded-xs border border-ok/40 bg-ok/10 px-1.5 py-0.2 text-2xs text-ok">
@@ -534,13 +535,13 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
                                 异常（悬停详情）
                               </span>
                             ) : (
-                              <span className="text-faint">待首次触发</span>
+                              <span className="text-faint">等待首次执行</span>
                             )}
                           </td>
                           <td className="num whitespace-nowrap text-right text-muted">
                             {job.last_run_at ? (
                               <>
-                                <span>{job.last_run_at.slice(5)}</span>
+                                <span>{job.last_run_at.slice(5, 19).replace("T", " ")}</span>
                                 {job.last_duration_ms != null && (
                                   <span className="ml-1 text-faint">
                                     ({job.last_duration_ms >= 1000
@@ -554,7 +555,7 @@ export function renderProviders(state: NonNullable<ReturnType<typeof useSettings
                             )}
                           </td>
                           <td className="num text-right text-faint">
-                            {job.next_run_time || "—"}
+                            {job.next_run_time?.slice(5, 19).replace("T", " ") || "—"}
                           </td>
                         </tr>
                       ))}

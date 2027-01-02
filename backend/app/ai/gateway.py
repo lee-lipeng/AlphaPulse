@@ -13,7 +13,7 @@ import json
 import os
 import time
 from collections.abc import AsyncIterator
-from typing import Any, Literal
+from typing import Any
 
 # 强制 LiteLLM 使用内置本地模型价格表，避免离线或弱网环境下导入时请求 GitHub 导致启动阻塞
 os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
@@ -22,7 +22,7 @@ import httpx
 from loguru import logger
 
 from app import __version__
-from app.ai.llm_config import LLMConfigManager
+from app.ai.llm_config import LLMConfigManager, ModelTier
 
 
 def _extract_reasoning_delta(delta: Any) -> str:
@@ -89,7 +89,7 @@ SUPPORTED_PROVIDER_PRESETS: list[dict[str, Any]] = [
     {"id": "anthropic", "name": "Anthropic Claude", "example_models": ["anthropic/claude-3-7-sonnet-latest", "anthropic/claude-3-5-haiku-latest"]},
     {"id": "gemini", "name": "Google Gemini", "example_models": ["gemini/gemini-2.5-pro", "gemini/gemini-2.5-flash"]},
     {"id": "dashscope", "name": "阿里通义千问 (DashScope)", "example_models": ["dashscope/qwen-max", "dashscope/qwen-plus", "dashscope/qwen-turbo"]},
-    {"id": "zai", "name": "智谱 GLM", "example_models": ["openai/glm-4-plus", "openai/glm-4-flash"]},
+    {"id": "zai", "name": "智谱 GLM", "example_models": ["zai/glm-4.7", "zai/glm-4.7-flash"]},
     {"id": "moonshot", "name": "月之暗面 Kimi", "example_models": ["moonshot/moonshot-v1-8k", "moonshot/kimi-k2-0711-preview"]},
     {"id": "ollama", "name": "本地 Ollama (零成本)", "example_models": ["ollama/qwen2.5:14b", "ollama/deepseek-r1:14b"]},
     {"id": "openrouter", "name": "OpenRouter 聚合", "example_models": ["openrouter/deepseek/deepseek-r1", "openrouter/anthropic/claude-3.7-sonnet"]},
@@ -226,24 +226,17 @@ class LLMGatewayService:
 
     def _resolve_call_kwargs(
         self,
-        tier: Literal["default", "fast", "reasoning"] = "default",
+        tier: ModelTier = "default",
         model_override: str | None = None,
     ) -> dict[str, Any]:
         """按网关模式（Magpie / LiteLLM 直连）与任务分级解析 LiteLLM 调用参数。"""
         cfg = self._cfg_mgr.current
-        if model_override:
-            model = model_override
-        elif tier == "fast" and cfg.fast_model:
-            model = cfg.fast_model
-        elif tier == "reasoning" and cfg.reasoning_model:
-            model = cfg.reasoning_model
-        else:
-            model = cfg.default_model
+        model = model_override or self._cfg_mgr.resolve_model(tier)
 
         kwargs: dict[str, Any] = {
             "model": model,
             "extra_headers": {"User-Agent": self._ua},
-            "timeout": 120 if tier == "reasoning" else 90,
+            "timeout": 90,
         }
 
         if cfg.gateway_mode == "magpie":
@@ -271,7 +264,7 @@ class LLMGatewayService:
     async def complete_text(
         self,
         messages: list[dict[str, str]],
-        tier: Literal["default", "fast", "reasoning"] = "default",
+        tier: ModelTier = "default",
         model_override: str | None = None,
         temperature: float = 0.3,
         max_tokens: int | None = None,
@@ -328,7 +321,7 @@ class LLMGatewayService:
         self,
         grounded_context: dict[str, Any],
         user_question: str | None = None,
-        tier: Literal["default", "fast", "reasoning"] = "default",
+        tier: ModelTier = "default",
     ) -> AsyncIterator[str]:
         """流式生成基于确定性数据的个股技术面与交易视角速评（严格防幻觉）。"""
         system_prompt = (
@@ -382,7 +375,7 @@ class LLMGatewayService:
         messages: list[dict[str, Any]],
         *,
         tools: list[dict[str, Any]] | None = None,
-        tier: Literal["default", "fast", "reasoning"] = "default",
+        tier: ModelTier = "default",
         model_override: str | None = None,
         temperature: float = 0.25,
     ) -> AsyncIterator[dict[str, Any]]:

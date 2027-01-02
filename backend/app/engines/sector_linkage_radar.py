@@ -16,12 +16,13 @@ from app.engines.universe import (
     StockMicroMetrics,
     is_noise_concept,
 )
+from app.operations.scope import public_only
 from app.providers.base import QuoteSnapshot
 
 from .sector_linkage_common import (
-    _SINA_INDUSTRY_ALIAS_MAP,
     _circ_mv_yi,
     _pearson,
+    is_current_quote_day,
 )
 
 
@@ -30,6 +31,8 @@ class SectorLinkageEngineRadarMixin:
         self, *, dt_now: datetime, target_td: str, is_live: bool
     ) -> dict[str, Any]:
         _, concept_syms, name_map, ind_map = await self._load_concept_members_and_map()
+
+        current_day = is_current_quote_day(target_td, dt_now)
 
         async def _safe_gate() -> dict[str, Any] | None:
             if self._intraday is None:
@@ -48,15 +51,16 @@ class SectorLinkageEngineRadarMixin:
             auction_sector_matrix,
             gate_info,
         ) = await asyncio.gather(
-            self._fetch_dual_sector_flows(ind_map),
-            self._ensure_quote_map(),
+            self._fetch_dual_sector_flows(ind_map, now=dt_now)
+            if current_day else asyncio.sleep(0, result=([], {}, "historical_archive")),
+            self._ensure_quote_map() if current_day else asyncio.sleep(0, result={}),
             self._lake.run_async(self._lake.get_intraday_sector_timeline, target_td, None),
             self._lake.run_async(self._lake.get_intraday_sentiment_timeline, target_td),
-            self.sync_hot_rank(now=dt_now, force=False),
+            self.sync_hot_rank(now=dt_now, force=False) if current_day else asyncio.sleep(0, result=[]),
             self._build_auction_sector_matrix(target_td, concept_syms, name_map),
-            _safe_gate(),
+            _safe_gate() if current_day and not public_only.get() else asyncio.sleep(0),
         )
-        micro_map = self._universe.get_microstructure_map()
+        micro_map = self._universe.get_microstructure_map() if current_day else {}
 
         tl_by_sector: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for row in sec_timeline_raw:
@@ -112,18 +116,24 @@ class SectorLinkageEngineRadarMixin:
                 if len(hist) >= 2
                 else 0.0
             )
+            if sf.get("avg_pct_chg") is None and not mems:
+                # 没有板块报价或可计算的成分股，不用虚构的平盘报价参与排行。
+                continue
             pct_now = (
                 float(sf["avg_pct_chg"])
                 if sf.get("avg_pct_chg") is not None
-                else (round(sum(q.pct_chg for q in mems) / len(mems), 2) if mems else 0.0)
+                else round(sum(q.pct_chg for q in mems) / len(mems), 2)
             )
             pct_delta_15m = (
                 round(pct_now - float(hist[max(0, len(hist) - 10)]["avg_pct"]), 2)
                 if len(hist) >= 2
                 else 0.0
             )
-            up_ratio = round(up_cnt / len(mems) * 100.0, 1) if mems else (
-                65.0 if pct_now > 0.5 else (35.0 if pct_now < -0.5 else 50.0)
+            up_ratio = round(up_cnt / len(mems) * 100.0, 1) if mems else None
+            # 保持原有评分权重。无成分报价时的强势加分只参与排序，绝不冒充实测红盘率。
+            breadth_strength = (
+                max(0.0, up_ratio - 50.0) if up_ratio is not None
+                else (15.0 if pct_now > 0.5 else 0.0)
             )
             avg_ret3 = round(sum(ret3_vals) / len(ret3_vals), 2) if ret3_vals else 0.0
             # 当板块未匹配成分股微结构或均值为 0 且分时序列已采样多帧时，按近 2~5 分钟板块自身涨幅差兜底 3m 涨速
@@ -154,7 +164,7 @@ class SectorLinkageEngineRadarMixin:
                 + lu_cnt * 4.2
                 + max(0.0, pct_now) * 4.5
                 + max(0.0, avg_ret3) * 6.0
-                + max(0.0, up_ratio - 50.0) * 0.25
+                + breadth_strength * 0.25
                 - zb_cnt * 2.5
                 - dt_cnt * 6.0,
                 1,
@@ -218,10 +228,13 @@ class SectorLinkageEngineRadarMixin:
                 for c in sector_cards
                 if c["phase_tag"] not in ("退潮失血", "弱势承压")
                 and c["attack_score"] > c["retreat_score"]
-                and (c["up_ratio_pct"] >= 35.0 or c["limit_up_count"] >= 2)
+                and (c["up_ratio_pct"] is None or c["up_ratio_pct"] >= 35.0 or c["limit_up_count"] >= 2)
                 and (c["main_net_inflow"] > 0 or c["avg_pct_chg"] > 0.3 or c["limit_up_count"] >= 2)
             ],
-            key=lambda c: (1 if c["up_ratio_pct"] > 0 and c["leader_symbol"] else 0, c["attack_score"]),
+            key=lambda c: (
+                bool(c["leader_symbol"]) and (c["up_ratio_pct"] is None or c["up_ratio_pct"] > 0),
+                c["attack_score"],
+            ),
             reverse=True,
         )[:12]
         attack_themes_set = {c["theme"] for c in attack_sectors}
@@ -247,14 +260,19 @@ class SectorLinkageEngineRadarMixin:
                 [c["theme"] for c in attack_sectors[:5]] + [c["theme"] for c in retreat_sectors[:3]]
             )
         )
-        race_series: list[dict[str, Any]] = []
-        _build_sector_races(
-            attack_sectors, dt_now, is_live, race_names, race_series, sector_cards, tl_by_sector
+        race_series = _build_sector_races(
+            tl_by_sector, race_names, attack_themes_set, sector_cards, dt_now, target_td
         )
 
+        # 保留本帧对应的源代码，后续读取分时时不再重新拉榜，防止跨数据源串板块。
+        nodes = {s["theme"]: s.get("sina_node") or s.get("concept_code") for s in dual_sectors}
+        for series in race_series:
+            if nodes.get(series["theme"]):
+                series["board_code"] = nodes[series["theme"]]
+
         seesaw_pairs = self._detect_seesaw_pairs(tl_by_sector, attack_sectors[:8], retreat_sectors[:8])
-        fan_rotation = self._compute_fan_rotation(sec_timeline_raw, attack_sectors)
-        negative_wall = await self._build_negative_feedback_wall(quote_map, micro_map, ind_map)
+        fan_rotation = self._compute_fan_rotation(sec_timeline_raw, attack_sectors) if current_day else None
+        negative_wall = await self._build_negative_feedback_wall(quote_map, micro_map, ind_map) if current_day else None
 
         hot_top = hot_rows[:25]
         hot_surges = sorted(
@@ -273,7 +291,7 @@ class SectorLinkageEngineRadarMixin:
             seesaw_pairs=seesaw_pairs,
             fan_rotation=fan_rotation,
             negative_wall=negative_wall,
-        )
+        ) if current_day and not public_only.get() else None
 
         return {
             "as_of": dt_now.isoformat(timespec="seconds"),
@@ -580,47 +598,55 @@ class SectorLinkageEngineRadarMixin:
 
 
 def _build_sector_races(
-    attack_sectors,
-    dt_now: datetime,
-    is_live: bool,
-    race_names,
-    race_series: list[dict[str, Any]],
-    sector_cards: list[dict[str, Any]],
-    tl_by_sector: dict[str, list[dict[str, Any]]],
-) -> None:
-    for rname in race_names:
-        hist = tl_by_sector.get(rname) or []
-        if len(hist) < 3:
-            for al in _SINA_INDUSTRY_ALIAS_MAP.get(rname) or ():
-                al_hist = tl_by_sector.get(al) or []
-                if len(al_hist) > len(hist):
-                    hist = al_hist
-        card = next((c for c in sector_cards if c["theme"] == rname), None)
-        side = "attack" if any(c["theme"] == rname for c in attack_sectors[:5]) else "retreat"
-        pts = [
+    timeline: dict[str, list[dict[str, Any]]],
+    race_names: list[str],
+    attacks: set[str],
+    cards: list[dict[str, Any]],
+    now: datetime,
+    trade_date: str,
+) -> list[dict[str, Any]]:
+    """只用同名、同日数据。行业别名可用于查成分股，不能替换另一板块的分时。"""
+    moment = trading_calendar.effective_quote_datetime(now)
+    by_name = {c["theme"]: c for c in cards}
+    if not race_names or moment.date().isoformat() != trade_date:
+        # 历史日或资金源暂不可用时，按归档末帧资金方向回放，不借用今天的排行榜。
+        by_name = {}
+        last_tick = max((rows[-1]["tick_time"] for rows in timeline.values() if rows), default=None)
+        ranked = sorted(
+            (name for name, rows in timeline.items() if rows and rows[-1]["tick_time"] == last_tick),
+            key=lambda name: timeline[name][-1]["main_net_inflow"],
+            reverse=True,
+        )
+        inflow = [name for name in ranked if timeline[name][-1]["main_net_inflow"] >= 0][:5]
+        outflow = [name for name in reversed(ranked) if timeline[name][-1]["main_net_inflow"] < 0][:3]
+        race_names = inflow + outflow
+        attacks = set(inflow)
+
+    series = []
+    for name in race_names:
+        card = by_name.get(name)
+        points = [
             {
                 "tick_time": h["tick_time"],
                 "avg_pct": h["avg_pct"],
                 "main_net_yi": round(h["main_net_inflow"] / 1e8, 2),
                 "limit_up_count": h["limit_up_count"],
             }
-            for h in hist
+            for h in timeline.get(name, [])
         ]
-        if not pts and card is not None and (is_live or abs(card["avg_pct_chg"]) > 0.01):
-            pts = [
-                {
-                    "tick_time": trading_calendar.effective_quote_datetime(dt_now).strftime("%H:%M"),
-                    "avg_pct": card["avg_pct_chg"],
-                    "main_net_yi": round(card["main_net_inflow"] / 1e8, 2),
-                    "limit_up_count": card["limit_up_count"],
-                }
-            ]
-        race_series.append(
-            {
-                "theme": rname,
-                "side": side,
-                "latest_pct": card["avg_pct_chg"] if card else (pts[-1]["avg_pct"] if pts else 0.0),
-                "latest_net_yi": round((card["main_net_inflow"] if card else 0.0) / 1e8, 2),
-                "points": pts,
-            }
-        )
+        if not points and card:
+            points = [{
+                "tick_time": moment.strftime("%H:%M"),
+                "avg_pct": card["avg_pct_chg"],
+                "main_net_yi": round(card["main_net_inflow"] / 1e8, 2),
+                "limit_up_count": card["limit_up_count"],
+            }]
+        if points:
+            series.append({
+                "theme": name,
+                "side": "attack" if name in attacks else "retreat",
+                "latest_pct": card["avg_pct_chg"] if card else points[-1]["avg_pct"],
+                "latest_net_yi": round(card["main_net_inflow"] / 1e8, 2) if card else points[-1]["main_net_yi"],
+                "points": points,
+            })
+    return series

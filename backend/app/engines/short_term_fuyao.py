@@ -24,7 +24,9 @@ class ShortTermEngineFuyaoMixin:
         if self._fuyao_mcp is None or not self._fuyao_mcp.is_configured or not symbols:
             return {}
         eff_stage = "live" if stage == "live" else "final"
-        cache_key = f"short_term:fuyao_auction_map:{eff_stage}"
+        # 终端和公开雷达的候选集合可能不同，按实际提交的证券集合复用响应。
+        requested = symbols[:100]
+        cache_key = f"short_term:fuyao_auction_map:{eff_stage}:{','.join(sorted(requested))}"
         cached = await self._cache.get(cache_key)
         if cached is not None:
             return cached
@@ -32,12 +34,12 @@ class ShortTermEngineFuyaoMixin:
         try:
             rest = self._get_fuyao_rest()
             if rest is not None and hasattr(rest, "fetch_auction_snapshot"):
-                out = await rest.fetch_auction_snapshot(symbols[:100], stage=eff_stage)
+                out = await rest.fetch_auction_snapshot(requested, stage=eff_stage)
             else:
                 res = await self._fuyao_mcp.call_tool(
                     "a-share",
                     "get_a_share_auction_snapshot",
-                    {"thscodes": ",".join(symbols[:100]), "stage": eff_stage},
+                    {"thscodes": ",".join(requested), "stage": eff_stage},
                     timeout=6.0,
                 )
                 items = ((res.get("data") or {}).get("item")) or []

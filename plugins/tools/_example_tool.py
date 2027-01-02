@@ -21,7 +21,7 @@ class Result(BaseModel):
 
 
 class SecurityLookup(BaseDataTool):
-    """示例：快速汇总用户自选股中涨幅居前的标的。"""
+    """示例：按证券代码查询公开名称。审核后可显式设置 publication = "rest"。"""
 
     input_model = Request
     result_model = Result

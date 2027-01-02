@@ -15,7 +15,7 @@ import { useSettingsPageState } from "./SettingsPage.state";
 export function SettingsPage() {
   const state = useSettingsPageState();
   const { gatewayMode, setGatewayMode, magpieUrl, setMagpieUrl, defaultModel, setDefaultModel, fastModel,
-    setFastModel, reasoningModel, setReasoningModel, setKeyDraft, setBaseDraft, magpieModels,
+    setFastModel, setKeyDraft, setBaseDraft, magpieModels,
     manualModelInput, setManualModelInput, hydratedLlm, busyAction, settingsTab, llmQuery,
     diagnostics, toMagpieModelValue, providerPrefix, directKey, directBase, saveLLMConfig,
     handleProbeMagpie, handleTestLLM, llmCfg, presets,
@@ -173,8 +173,6 @@ export function SettingsPage() {
               const hasDefaultInOptions = optionItems.some((o) => o.value === defaultModel);
               const hasFastInOptions =
                 !fastModel || optionItems.some((o) => o.value === fastModel);
-              const hasReasoningInOptions =
-                !reasoningModel || optionItems.some((o) => o.value === reasoningModel);
 
               return (
                 <>
@@ -220,60 +218,32 @@ export function SettingsPage() {
                     )}
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3">
-                    <Field label="快速模型（可选）">
-                      {useMagpieSelect ? (
-                        <Select
-                          value={fastModel}
-                          onChange={(e) => setFastModel(e.target.value)}
-                          className="num"
-                        >
-                          <option value="">（留空沿用主力模型）</option>
-                          {!hasFastInOptions && fastModel && (
-                            <option value={fastModel}>{fastModel}</option>
-                          )}
-                          {optionItems.map((opt) => (
-                            <option key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </Select>
-                      ) : (
-                        <Input
-                          mono
-                          value={fastModel}
-                          onChange={(e) => setFastModel(e.target.value)}
-                          placeholder="留空沿用主力"
-                        />
-                      )}
-                    </Field>
-                    <Field label="推理模型（可选）">
-                      {useMagpieSelect ? (
-                        <Select
-                          value={reasoningModel}
-                          onChange={(e) => setReasoningModel(e.target.value)}
-                          className="num"
-                        >
-                          <option value="">（留空沿用主力模型）</option>
-                          {!hasReasoningInOptions && reasoningModel && (
-                            <option value={reasoningModel}>{reasoningModel}</option>
-                          )}
-                          {optionItems.map((opt) => (
-                            <option key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </Select>
-                      ) : (
-                        <Input
-                          mono
-                          value={reasoningModel}
-                          onChange={(e) => setReasoningModel(e.target.value)}
-                          placeholder="deepseek/deepseek-reasoner"
-                        />
-                      )}
-                    </Field>
-                  </div>
+                  <Field label="快速模型（可选）">
+                    {useMagpieSelect ? (
+                      <Select
+                        value={fastModel}
+                        onChange={(e) => setFastModel(e.target.value)}
+                        className="num"
+                      >
+                        <option value="">（留空沿用主力模型）</option>
+                        {!hasFastInOptions && fastModel && (
+                          <option value={fastModel}>{fastModel}</option>
+                        )}
+                        {optionItems.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </Select>
+                    ) : (
+                      <Input
+                        mono
+                        value={fastModel}
+                        onChange={(e) => setFastModel(e.target.value)}
+                        placeholder="留空沿用主力"
+                      />
+                    )}
+                  </Field>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                     {gatewayMode === "magpie" ? (
@@ -286,10 +256,11 @@ export function SettingsPage() {
                       </div>
                     ) : (
                       <div className="flex flex-wrap gap-1.5">
-                        {presets.slice(0, 6).map((p) => (
+                        {presets.map((p) => (
                           <button
                             key={p.id}
                             type="button"
+                            title={p.example_models[0]}
                             onClick={() => setDefaultModel(p.example_models[0])}
                             className="tag transition-colors hover:border-line-hover hover:text-fg-strong"
                           >

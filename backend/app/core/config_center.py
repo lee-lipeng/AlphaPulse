@@ -105,7 +105,6 @@ class RuntimeProfilesConfig(BaseModel):
     ws_max_union_symbols: int = Field(default=400, ge=50, le=2000)
     sse_heartbeat_seconds: float = Field(default=15.0, ge=5.0, le=60.0)
     alert_quote_max_age_seconds: int = Field(default=45, ge=10, le=300)
-    llm_reasoning_timeout_seconds: float = Field(default=75.0, ge=15.0, le=180.0)
     llm_standard_timeout_seconds: float = Field(default=35.0, ge=10.0, le=120.0)
     max_concurrent_network_io: int = Field(default=12, ge=2, le=48)
 
@@ -137,33 +136,33 @@ def _default_broad_etf_catalog() -> list[EtfCatalogItem]:
 def default_scheduler_jobs() -> dict[str, SchedulerJobConfig]:
     """后台定时任务的声明式默认配置（支持线上启停与改频次）。"""
     return {
-        "daily_security_directory_sync": SchedulerJobConfig(trigger="cron", cron_expr="08:35", description="沪深北交易所在市证券目录刷新"),
-        "auction_capture_0919_trial": SchedulerJobConfig(trigger="cron", cron_expr="09:19:50", description="集合竞价 09:19 试盘切片定格"),
-        "auction_capture_0920_locked": SchedulerJobConfig(trigger="cron", cron_expr="09:20:08", description="集合竞价 09:20 不可撤单定格"),
-        "auction_capture_0925_final": SchedulerJobConfig(trigger="cron", cron_expr="09:25:05", description="集合竞价 09:25 最终开盘定格"),
+        "daily_security_directory_sync": SchedulerJobConfig(trigger="cron", cron_expr="08:35", description="刷新沪深北在市证券目录"),
+        "auction_capture_0919_trial": SchedulerJobConfig(trigger="cron", cron_expr="09:19:50", description="记录集合竞价试盘行情"),
+        "auction_capture_0920_locked": SchedulerJobConfig(trigger="cron", cron_expr="09:20:08", description="记录集合竞价不可撤单阶段行情"),
+        "auction_capture_0925_final": SchedulerJobConfig(trigger="cron", cron_expr="09:25:05", description="记录集合竞价最终开盘行情"),
         "auto_personal_tactical_brief_push": SchedulerJobConfig(trigger="cron", cron_expr="08:45", description="盘前个人战术简报推送"),
         "auto_auction_brief_push": SchedulerJobConfig(trigger="cron", cron_expr="09:26", description="集合竞价雷达简报推送"),
         "auto_intraday_alerts_poll": SchedulerJobConfig(trigger="interval", interval_seconds=60, description="盘中综合结构风控巡检"),
         "dynamic_watchlist_refresh": SchedulerJobConfig(trigger="interval", interval_seconds=15, description="交易时段按订阅间隔重算动态自选分组"),
         "auto_watchlist_price_alerts_poll": SchedulerJobConfig(trigger="interval", interval_seconds=15, description="自选股目标价格触达检测"),
-        "auto_fast_micro_alerts_poll": SchedulerJobConfig(trigger="interval", interval_seconds=10, description="盘中高频微观防炸/止损预警"),
-        "auto_auction_curve_capture": SchedulerJobConfig(trigger="cron", cron_expr="09:15-09:25/10s", description="竞价微结构 10s 曲线采集"),
-        "auto_intraday_news_sync_poll": SchedulerJobConfig(trigger="interval", interval_seconds=30, description="四源电报与 S 级催化同步推送"),
+        "auto_fast_micro_alerts_poll": SchedulerJobConfig(trigger="interval", interval_seconds=10, description="检查盘中炸板和止损风险"),
+        "auto_auction_curve_capture": SchedulerJobConfig(trigger="cron", cron_expr="09:15-09:25/10s", description="采集集合竞价分时曲线"),
+        "auto_intraday_news_sync_poll": SchedulerJobConfig(trigger="interval", interval_seconds=30, description="同步盘中快讯并推送重要事件"),
         "intraday_sector_sentiment_timeline_poll": SchedulerJobConfig(trigger="interval", interval_seconds=60, description="盘中板块强度与情绪微观采样"),
         "intraday_tail_t1_signal_archive": SchedulerJobConfig(trigger="cron", cron_expr="14:45", description="尾盘 T+1 信号归档"),
-        "daily_eod_focus_replay_archive": SchedulerJobConfig(trigger="cron", cron_expr="15:08", description="核心梯队 1m 分时与股性基因落湖"),
+        "daily_eod_focus_replay_archive": SchedulerJobConfig(trigger="cron", cron_expr="15:08", description="归档核心个股分钟行情和交易特征"),
         "daily_ai_report_tn_backfill": SchedulerJobConfig(trigger="cron", cron_expr="15:40", description="AI 研报 T+3/5/10 胜率回填"),
         "daily_security_concepts_sync": SchedulerJobConfig(trigger="cron", cron_expr="15:25", description="细分题材概念映射同步"),
-        "daily_eod_full_market_lake_sync": SchedulerJobConfig(trigger="cron", cron_expr="15:35", description="全市场数据湖收盘追赶落湖"),
+        "daily_eod_full_market_lake_sync": SchedulerJobConfig(trigger="cron", cron_expr="15:35", description="补齐全市场收盘行情"),
         "auto_daily_review_push": SchedulerJobConfig(trigger="cron", cron_expr="15:35", description="每日收盘复盘简报推送"),
-        "daily_evolution_fast_adaptation": SchedulerJobConfig(trigger="cron", cron_expr="15:42", description="快环在线自进化与 Watchdog 巡检"),
-        "daily_options_derivatives_sync": SchedulerJobConfig(trigger="cron", cron_expr="16:05", description="期权与中金所机构持仓落湖"),
-        "daily_review_post_lhb_sync": SchedulerJobConfig(trigger="cron", cron_expr="18:30", description="龙虎榜全量落湖与五态动力学重算"),
-        "daily_evolution_slow_cycle": SchedulerJobConfig(trigger="cron", cron_expr="19:00", description="慢环深度进化与反思演化"),
-        "periodic_market_auto_sync_guard": SchedulerJobConfig(trigger="interval", interval_seconds=1800, description="每 30 分钟数据湖追赶巡检"),
-        "background_lake_history_hydrator": SchedulerJobConfig(trigger="interval", interval_seconds=120, batch_size=60, description="历史日线静默水合"),
-        "background_lhb_history_hydrator": SchedulerJobConfig(trigger="interval", interval_seconds=1200, batch_size=2, description="近 90 日龙虎榜断点水合"),
-        "global_macro_daily_sync": SchedulerJobConfig(trigger="cron", cron_expr="07:20,16:20", description="全球宏观双时点增量同步"),
+        "daily_evolution_fast_adaptation": SchedulerJobConfig(trigger="cron", cron_expr="15:42", description="更新短期策略并检查运行状态"),
+        "daily_options_derivatives_sync": SchedulerJobConfig(trigger="cron", cron_expr="16:05", description="同步期权和中金所机构持仓"),
+        "daily_review_post_lhb_sync": SchedulerJobConfig(trigger="cron", cron_expr="18:30", description="同步龙虎榜并重算席位状态"),
+        "daily_evolution_slow_cycle": SchedulerJobConfig(trigger="cron", cron_expr="19:00", description="复盘并评估长期策略调整"),
+        "periodic_market_auto_sync_guard": SchedulerJobConfig(trigger="interval", interval_seconds=1800, description="检查并补齐本地行情数据"),
+        "background_lake_history_hydrator": SchedulerJobConfig(trigger="interval", interval_seconds=120, batch_size=60, description="后台补齐历史日线"),
+        "background_lhb_history_hydrator": SchedulerJobConfig(trigger="interval", interval_seconds=1200, batch_size=2, description="续传近 90 日缺失的龙虎榜数据"),
+        "global_macro_daily_sync": SchedulerJobConfig(trigger="cron", cron_expr="07:20,16:20", description="增量同步全球宏观数据"),
         "global_macro_black_swan_guard": SchedulerJobConfig(trigger="interval", interval_seconds=7200, description="全球宏观黑天鹅预警巡检"),
     }
 

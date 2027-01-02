@@ -53,7 +53,7 @@ def ticket(row, specs, *, details=False):
     data = Ticket(
         job_id=row.id,
         operation=row.operation,
-        title=row.title,
+        title=spec.title if spec else row.title,
         status=row.status,
         created=row.created,
         started=row.started,
@@ -245,25 +245,37 @@ class Worker:
 async def list_jobs(
     request: Request,
     tracked: Annotated[list[JobId] | None, Query(max_length=64)] = None,
+    page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
+    page_size: Annotated[int | None, Query(ge=1, le=50)] = None,
 ):
     owner = interactive_owner(request)
     newest = (OperationJob.submitted_ns.desc(), OperationJob.id.desc())
-    recent = select(OperationJob.id).where(OperationJob.owner == owner).order_by(*newest).limit(50)
-    # 长任务可能被较新的提交或取消记录挤出首页。追踪只补回本会话的回执，不读取任务正文。
-    include = [OperationJob.id.in_(recent), OperationJob.status.in_(("queued", "running"))]
+    size = page_size or 50
+    owned = OperationJob.owner == owner
+    page_ids = select(OperationJob.id).where(owned).order_by(*newest).offset((page - 1) * size).limit(size)
+    on_page = OperationJob.id.in_(page_ids)
+    # 翻页不应中断长任务或重载前回执的核对。列表仅取摘要，不读取参数和大结果。
+    include = [on_page, OperationJob.status.in_(("queued", "running"))]
     if tracked:
         include.append(OperationJob.id.in_(tracked))
     async with db().read_session() as session:
         rows = (
-            await session.scalars(
-                select(OperationJob)
+            await session.execute(
+                select(OperationJob, on_page)
                 .options(defer(OperationJob.result), defer(OperationJob.arguments))
-                .where(OperationJob.owner == owner, or_(*include))
+                .where(owned, or_(*include))
                 .order_by(*newest)
             )
         ).all()
-        specs = discover()
-        return {"items": [ticket(row, specs) for row in rows]}
+        specs = discover() if rows else {}
+        if page_size is None:
+            # 保留未指定分页的旧客户端合并回执行为。
+            return {"items": [ticket(row, specs) for row, _ in rows]}
+        return {
+            "total": await session.scalar(select(func.count(OperationJob.id)).where(owned)),
+            "items": [ticket(row, specs) for row, visible in rows if visible],
+            "tracking": [ticket(row, specs) for row, visible in rows if not visible],
+        }
 
 
 @router.get("/{ident}")

@@ -209,7 +209,7 @@ class EastmoneyDirectProviderPoolsMixin:
 
     async def fetch_concept_capital_flows_fast(self, limit: int = 80) -> list[dict[str, Any]]:
         """单页高速拉取东方财富细分概念板块实时主力资金流与领涨信息（剔除噪音标签）。"""
-        from app.engines.universe import is_noise_concept
+        from app.engines.universe_common import is_noise_concept, select_sector_flow_extremes
 
         params = {
             "pn": "1",
@@ -250,6 +250,7 @@ class EastmoneyDirectProviderPoolsMixin:
                 raw_f204 = str(r.get("f204") or "").strip()
                 raw_f128 = str(r.get("f128") or "").strip()
                 leader_name = raw_f204 or raw_f128 or "—"
+                avg_pct = _em_opt(r.get("f3"))
                 raw_leader_pct = _em_opt(r.get("f136"))
                 if raw_f204 and raw_f128 and raw_f204 != raw_f128:
                     raw_leader_pct = None
@@ -257,7 +258,7 @@ class EastmoneyDirectProviderPoolsMixin:
                     "concept_code": str(r.get("f12") or "").strip(),
                     "theme": th_clean,
                     "sector_type": "concept",
-                    "avg_pct_chg": round(_em_num(r.get("f3")), 2),
+                    "avg_pct_chg": round(avg_pct, 2) if avg_pct is not None else None,
                     "main_net_inflow": round(net_v, 2),
                     "main_net_ratio": round(ratio_v, 2),
                     "super_large_net": round(_em_num(r.get("f66")), 2),
@@ -268,8 +269,7 @@ class EastmoneyDirectProviderPoolsMixin:
                 prev = by_theme.get(th_clean)
                 if prev is None or abs(net_v) > abs(prev["main_net_inflow"]):
                     by_theme[th_clean] = row_cf
-        rows = sorted(by_theme.values(), key=lambda x: x["main_net_inflow"], reverse=True)
-        return rows[: max(limit, 80)]
+        return select_sector_flow_extremes(list(by_theme.values()), max(limit, 80))
 
     async def fetch_hot_rank_fast(self, limit: int = 100) -> list[dict[str, Any]]:
         """免密直连东方财富个股人气榜（含排名跃升），失败时降级 AKShare；绝不伪造。"""

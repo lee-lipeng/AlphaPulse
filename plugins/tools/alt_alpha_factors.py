@@ -1,9 +1,7 @@
 """官方数据工具插件：A 股另类预期差因子雷达（股东户数筹码沉淀 / 机构调研频次 / PEAD 业绩预告超预期）。
 
-通过 `PluginCategory.TOOL` 注册后，自动同步暴露给：
-1. AlphaPulse AI 副驾驶 Function Calling（回答个股筹码沉淀、机构调研与业绩预期差问题）；
-2. 外部 MCP Server（Claude Desktop / Cursor 等直接调用 `get_alt_alpha_factors`）；
-3. Open REST Tool Gateway（`POST /api/v1/tools/get_alt_alpha_factors/invoke`）。
+按只读扩展注册，供终端助手和 REST 网关按权限调用。
+读取入口为 POST /api/v1/extensions/get_alt_alpha_factors/read。
 """
 
 from __future__ import annotations
@@ -219,7 +217,7 @@ def compute_alt_alpha_score(
 
 
 class Request(Input):
-    symbol: str = Field(min_length=1, max_length=32, description="A 股证券代码或中文简称")
+    symbol: str = Field(min_length=1, max_length=32, examples=["600519.SH"], description="A 股证券代码或中文简称")
 
 
 class HolderPeriod(BaseModel):
@@ -278,6 +276,7 @@ class AltAlphaFactorsTool(BaseDataTool):
         "免密获取个股近 6 期股东户数变化（识别主力筹码沉淀）、近 30/90 日机构调研频次与"
         "最新业绩预告 PEAD 预期差信号，并输出 0~100 另类预期差综合分。"
     )
+    publication = "shared"
     input_model = Request
     result_model = Result
     pages = ("technical", "agents", "screener")

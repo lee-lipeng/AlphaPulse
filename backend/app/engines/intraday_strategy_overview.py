@@ -12,6 +12,7 @@ from app.core.calendar import CN_TZ, trading_calendar
 from app.core.policy_bindings import typed_policy
 from app.core.policy_models import IntradayStrategyMatrixPolicy
 from app.core.symbol import MarketBoard, normalize_symbol, normalize_theme_name
+from app.engines.sector_linkage_common import sector_flow_cache_key
 from app.operations.scope import observing
 from app.providers.base import QuoteSnapshot
 from app.storage.models import (
@@ -259,10 +260,8 @@ class IntradayStrategyEngineOverviewMixin:
         # 融合「短线板块双口径概念+行业资金流缓存」与「盘中异动资金流」，避免细分概念题材主力净流落空
         sector_flow_map: dict[str, float] = {}
         stock_flow_map: dict[str, float] = {}
-        dual_cached = (
-            await self._cache.get("linkage:dual_sector_flows")
-            or await self._cache.get("linkage:dual_sector_flows:em_sticky")
-        )
+        flow_key = sector_flow_cache_key(dt)
+        dual_cached = await self._cache.get(flow_key) or await self._cache.get(f"{flow_key}:em_sticky")
         if isinstance(dual_cached, tuple) and len(dual_cached) >= 2:
             for ds in (dual_cached[0] or []):
                 k = normalize_theme_name(str(ds.get("theme") or ""))

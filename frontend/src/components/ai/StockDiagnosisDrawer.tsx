@@ -2,6 +2,7 @@
  * 个股 AI 研判侧边面板（支持 LiteLLM 与 Magpie 本地网关，采用统一设计令牌与复制操作）。
  */
 
+import type { ModelTier } from "../../types/market";
 import { useEffect, useRef, useState } from "react";
 import { Copy, Play, Square } from "lucide-react";
 import { streamStockDiagnosis } from "../../lib/api";
@@ -16,7 +17,7 @@ interface Props {
 
 export function StockDiagnosisDrawer({ symbol, name }: Props) {
   const [question, setQuestion] = useState("");
-  const [tier, setTier] = useState<"default" | "fast" | "reasoning">("default");
+  const [tier, setTier] = useState<ModelTier>("default");
   const [streaming, setStreaming] = useState(false);
   const [output, setOutput] = useState("");
   const [error, setError] = useState("");
@@ -113,12 +114,11 @@ export function StockDiagnosisDrawer({ symbol, name }: Props) {
             aria-label="诊断模型档位"
             controlSize="sm"
             value={tier}
-            onChange={(e) => setTier(e.target.value as "default" | "fast" | "reasoning")}
+            onChange={(e) => setTier(e.target.value === "fast" ? "fast" : "default")}
             className="w-auto"
           >
             <option value="default">主力模型</option>
             <option value="fast">快速模型</option>
-            <option value="reasoning">推理模型</option>
           </Select>
         </div>
       </div>

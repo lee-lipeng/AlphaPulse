@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, Query, Response
@@ -11,61 +13,40 @@ from app.container import get_container
 from app.core.http import push2_cooldown_guard
 from app.core.net_guard import check_external_api_key
 from app.mcp.server import MCP_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS
+from app.operations.actions import current_owner
+from app.operations.scope import public_only
 from app.schemas import mcp as responses
 
 router = APIRouter(prefix="/mcp", tags=["Phase4 双向 MCP 生态"])
 
 
-@router.get("/status", openapi_extra={"x-external": True}, response_model=responses.GetMcpStatusResponse, response_model_exclude_unset=True)
-async def get_mcp_status(
-    authorization: Annotated[str | None, Header()] = None,
-    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
-) -> dict[str, Any]:
-    """返回 AlphaPulse 本地 MCP Server 端点信息、全量工具/资源/提示词清单及多形态客户端接入配置。"""
-    c = get_container()
-    base_url = c.settings.local_api_url
-    rpc_url = c.settings.mcp_rpc_url
-    tools_rest_url = f"{base_url}/api/v1/extensions"
-    auth_required = bool((c.settings.external_api_key or "").strip())
-
-    # 非交互调用方也须先通过外部鉴权，扩展参数沿用 REST 网关的发布条件。
-    extension_access = check_external_api_key(c.settings.external_api_key, authorization, x_api_key)
-    definitions = c.tool_registry.list_definitions()
-    catalog_by_name = {tool.name: tool.to_catalog_dict() for tool in definitions if tool.external}
-    runtime_stats = (
-        c.tool_registry.get_runtime_stats()
-        if hasattr(c.tool_registry, "get_runtime_stats")
-        else {"total_calls": 0, "ok_calls": 0, "error_calls": 0, "coalesced_calls": 0, "avg_duration_ms": 0.0, "by_tool": {}}
-    )
-    by_tool_stats = runtime_stats.get("by_tool") or {}
-    enriched_tools: list[dict[str, Any]] = []
-    for t in c.mcp_server.list_tools():
-        meta = catalog_by_name.get(t["name"], {})
-        enriched_tools.append(
-            {
-                **t,
-                "label": meta.get("label", t["name"]),
-                "category": meta.get("category", "market"),
-                "pages": meta.get("pages", []),
-                "tags": meta.get("tags", []),
-                "read_only": meta.get("read_only", True),
-                "access_level": meta.get("access_level", "read_only"),
-                "builtin": meta.get("builtin", True),
-                "runtime": by_tool_stats.get(t["name"]),
-                "mcp_exposed": True,
-            }
-        )
-
-    extension_tools = [
-        {
-            **tool.to_catalog_dict(),
-            "mcp_exposed": False,
-            "runtime": by_tool_stats.get(tool.name),
+def _rest_examples(base_url: str, tools: list[dict[str, Any]]) -> dict[str, Any]:
+    """从本次发布的参数契约挑选示例，缺少必填示例的工具留给用户手动调参。"""
+    gateway = f"{base_url}/api/v1/extensions"
+    result: dict[str, Any] = {
+        "directory": {"method": "GET", "url": f"{base_url}/api/v1/mcp/status", "fields": ["tools", "extension_tools"]}
+    }
+    calls = []
+    for row in tools:
+        schema = row["inputSchema"]
+        required = schema.get("required", [])
+        props = schema.get("properties", {})
+        if all(props.get(k, {}).get("examples") for k in required):
+            calls.append({"tool": row["name"], "arguments": {k: props[k]["examples"][0] for k in required}})
+    if calls:
+        # 目录扩充后，示例优先选取轻量查询，避免默认试调触发多个深度数据源请求。
+        preferred = {"market_batch_quotes": 0, "market_search_securities": 1, "macro_catalog": 2}
+        calls.sort(key=lambda call: preferred.get(call["tool"], len(preferred)))
+        first = calls[0]
+        result["read"] = {
+            "method": "POST", "url": f"{gateway}/{first['tool']}/read", "body": {"arguments": first["arguments"]},
         }
-        for tool in definitions
-        if extension_access and tool.gateway_readable and not tool.external
-    ]
+        result["batch"] = {"method": "POST", "url": f"{gateway}/batch", "body": {"calls": calls[:3]}}
+    return result
 
+
+def _local_diagnostics(c, runtime_stats: dict[str, Any]) -> dict[str, Any]:
+    """外部工具目录不附带本机源状态、调用统计和远程连接信息。"""
     # 汇总已注册数据源实时健康状态与东财 push2 限流保护守卫
     raw_providers = (
         c.data_router.get_health_snapshot()
@@ -111,20 +92,7 @@ async def get_mcp_status(
         else {"configured": bool(c.fuyao_mcp.is_configured)}
     )
 
-    http_entry: dict[str, Any] = {
-        "type": "streamable-http",
-        "url": rpc_url,
-    }
-    if auth_required:
-        http_entry["headers"] = {"Authorization": "Bearer <YOUR_ALPHAPULSE_API_KEY>"}
-
     return {
-        "server_name": "alphapulse-mcp",
-        "protocol_version": MCP_PROTOCOL_VERSION,
-        "supported_protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
-        "rpc_endpoint": rpc_url,
-        "tools_rest_endpoint": tools_rest_url,
-        "auth_required": auth_required,
         "data_sources_summary": data_sources_summary,
         "tool_runtime": {
             "total_calls": runtime_stats.get("total_calls", 0),
@@ -134,10 +102,68 @@ async def get_mcp_status(
             "avg_duration_ms": runtime_stats.get("avg_duration_ms", 0.0),
         },
         "fuyao_mcp": fuyao_local,
+    }
+
+
+@router.get("/status", openapi_extra={"x-external": True}, response_model=responses.GetMcpStatusResponse, response_model_exclude_unset=True)
+async def get_mcp_status(
+    authorization: Annotated[str | None, Header()] = None,
+    x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
+) -> dict[str, Any]:
+    """返回 AlphaPulse 本地 MCP Server 端点信息、全量工具/资源/提示词清单及多形态客户端接入配置。"""
+    c = get_container()
+    base_url = c.settings.local_api_url
+    rpc_url = c.settings.mcp_rpc_url
+    tools_rest_url = f"{base_url}/api/v1/extensions"
+    auth_required = bool((c.settings.external_api_key or "").strip())
+
+    # 非交互调用方也须先通过外部鉴权，扩展参数沿用 REST 网关的发布条件。
+    extension_access = check_external_api_key(c.settings.external_api_key, authorization, x_api_key)
+    interactive = bool(current_owner.get()) and not public_only.get()
+    definitions = c.tool_registry.data_catalog(interactive=interactive, extension_access=extension_access)
+    runtime_stats = (
+        c.tool_registry.get_runtime_stats()
+        if interactive and hasattr(c.tool_registry, "get_runtime_stats")
+        else {}
+    )
+    by_tool_stats = runtime_stats.get("by_tool") or {}
+    enriched_tools: list[dict[str, Any]] = []
+    extension_tools: list[dict[str, Any]] = []
+    local_tools: list[dict[str, Any]] = []
+    for tool in definitions:
+        row = tool.to_catalog_dict()
+        if interactive:
+            row["runtime"] = by_tool_stats.get(tool.name)
+        if tool.mcp_readable:
+            enriched_tools.append({**row, **tool.to_mcp_tool()})
+        elif tool.gateway_readable:
+            extension_tools.append(row)
+        else:
+            local_tools.append(row)
+
+    http_entry: dict[str, Any] = {
+        "type": "streamable-http",
+        "url": rpc_url,
+    }
+    if auth_required:
+        http_entry["headers"] = {"Authorization": "Bearer <YOUR_ALPHAPULSE_API_KEY>"}
+
+    # 桌面版无需另装命令行工具。仅向交互终端提供已就绪的内置运行时路径。
+    embedded = interactive and Path(sys.executable).with_name(".ready").is_file()
+    stdio_args = ["-I", "-B", "-X", "utf8", "-m", "app.cli"] if embedded else []
+    return {
+        "server_name": "alphapulse-mcp",
+        "protocol_version": MCP_PROTOCOL_VERSION,
+        "supported_protocol_versions": list(SUPPORTED_PROTOCOL_VERSIONS),
+        "rpc_endpoint": rpc_url,
+        "tools_rest_endpoint": tools_rest_url,
+        "auth_required": auth_required,
+        **(_local_diagnostics(c, runtime_stats) if interactive else {}),
         "tools": enriched_tools,
         "extension_access": extension_access,
         "extension_tools": extension_tools,
-        "resources": c.mcp_server.list_resources(),
+        **({"local_tools": local_tools} if interactive else {}),
+        "resources": c.mcp_server.list_resources(enriched_tools),
         "resource_templates": c.mcp_server.list_resource_templates(),
         "prompts": c.mcp_server.list_prompts(),
         "pages": [],
@@ -149,22 +175,13 @@ async def get_mcp_status(
         "stdio_snippet": {
             "mcpServers": {
                 "alphapulse": {
-                    "command": "alphapulse",
-                    "args": ["mcp-stdio", "--url", rpc_url],
+                    "command": sys.executable if embedded else "alphapulse",
+                    "args": [*stdio_args, "mcp-stdio", "--url", rpc_url],
+                    **({"env": {"ALPHAPULSE_EXTERNAL_API_KEY": "<YOUR_ALPHAPULSE_API_KEY>"}} if auth_required else {}),
                 }
             }
         },
-        "rest_examples": {
-            "directory": {"method": "GET", "url": f"{base_url}/api/v1/mcp/status", "fields": ["tools", "extension_tools"]},
-            "read": {
-                "method": "POST", "url": f"{tools_rest_url}/market_batch_quotes/read",
-                "body": {"arguments": {"symbols": "600519.SH"}},
-            },
-            "batch": {
-                "method": "POST", "url": f"{tools_rest_url}/batch",
-                "body": {"calls": [{"tool": "macro_catalog", "arguments": {}}]},
-            },
-        },
+        "rest_examples": _rest_examples(base_url, enriched_tools),
     }
 
 

@@ -80,7 +80,7 @@ const recentGetCache = new Map<string, { expiresAt: number; data: unknown }>();
 const RECENT_GET_TTL_MS = 1_500;
 
 function isDeduplicatableGet(method: string, path: string): boolean {
-  if (method !== "GET" || /^\/api\/v1\/(jobs|actions)([/?]|$)/.test(path)) return false;
+  if (method !== "GET" || /^\/api\/v1\/(jobs|actions|mcp\/status|intraday\/sector-(?:radar|minute-samples))([/?]|$)/.test(path)) return false;
   return !/[?&](?:force_refresh|refresh)=true(?:&|$)/i.test(path);
 }
 
@@ -256,7 +256,23 @@ export function announceJob(job: JobTicket, silent = false) {
   window.dispatchEvent(new CustomEvent("alphapulse-job", { detail: { ...job, silent } }));
 }
 
+export function announceApprovalChange() {
+  window.dispatchEvent(new Event("alphapulse-approval"));
+}
+
+const foregroundJobs = new Set<string>();
+export const isAwaitingJob = (id: string) => foregroundJobs.has(id);
+
 async function waitForJob<T>(job: JobTicket, signal?: AbortSignal | null): Promise<T> {
+  foregroundJobs.add(job.job_id);
+  try {
+    return await pollJob<T>(job, signal);
+  } finally {
+    foregroundJobs.delete(job.job_id);
+  }
+}
+
+async function pollJob<T>(job: JobTicket, signal?: AbortSignal | null): Promise<T> {
   announceJob(job);
   const deadline = Date.now() + 15 * 60_000;
   let latest = job;

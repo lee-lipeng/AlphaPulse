@@ -335,6 +335,7 @@ async def test_typed_plugin_defaults_projection_readonly_and_rest_catalog(monkey
 
     class Example(BaseDataTool):
         tool_name = "typed_example"
+        publication = "rest"
         input_model = Request
         result_model = Result
         tags = ("演示",)
@@ -345,6 +346,18 @@ async def test_typed_plugin_defaults_projection_readonly_and_rest_catalog(monkey
                 write()
             return {"total": arguments["limit"], "api_key": "hidden"}
 
+    class LocalTool(Example):
+        publication = BaseDataTool.publication
+
+    class UnverifiedShared(Example):
+        publication = "shared"
+
+    class PersonalTool(Example):
+        grants = ("reflection",)
+
+    assert not LocalTool().to_definition().gateway_readable
+    assert not UnverifiedShared().to_definition().gateway_readable
+    assert not PersonalTool().to_definition(bundled=True).gateway_readable
     plugin = Example()
     app = SimpleNamespace(
         plugin_manager=PluginManager(), data_router=SimpleNamespace(),
@@ -366,7 +379,12 @@ async def test_typed_plugin_defaults_projection_readonly_and_rest_catalog(monkey
     with pytest.raises(RuntimeError, match="查询不能写入数据湖"):
         await definition.handler(app, {"limit": -1})
     assert not observing.get() and "api_key" not in definition.tags and "演示" in definition.tags
-    assert RunTools(reg, "回放样本量", "").rank("回放样本量")[0].name == plugin.tool_name
+    run = RunTools(reg, "回放样本量", "")
+    assert run.rank("回放样本量")[0].name == plugin.tool_name
+    assert plugin.tool_name in run.granted
+    with pytest.raises(HTTPException) as exc:
+        await definition.handler(app, {"unexpected": True})
+    assert exc.value.status_code == 422
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test") as client:
         path = "/api/v1/mcp/status"
         assert (await client.get(path)).json()["extension_tools"] == []
@@ -380,7 +398,13 @@ async def test_typed_plugin_defaults_projection_readonly_and_rest_catalog(monkey
         assert out.status_code == 200 and out.json()["data"] == {"total": 20}
         app.plugin_manager.set_enabled(PluginCategory.TOOL, plugin.tool_name, False)
         assert (await client.get(path)).json()["extension_tools"] == []
-        assert (await client.post(read, json={"arguments": {}})).status_code == 404
+        assert (await client.post(read, json={"arguments": {}})).status_code == 403
+        assert plugin.tool_name not in {t.name for t in run.rank("回放样本量")}
+        assert plugin.tool_name not in run.granted
+        app.plugin_manager.set_enabled(PluginCategory.TOOL, plugin.tool_name, True)
+        assert run.rank("回放样本量")[0].name == plugin.tool_name
+        assert run.options[plugin.tool_name] is not definition
+        assert plugin.tool_name not in run.granted
 
 
 @pytest.mark.asyncio
@@ -413,15 +437,16 @@ async def test_bundled_tools_restrict_private_context_and_publish_only_typed_res
     app.mcp_server = AlphaPulseMcpServer(app, registry=reg)
     monkeypatch.setattr(mcp, "get_container", lambda: app)
     catalog = await mcp.get_mcp_status()
-    assert {t["name"] for t in catalog["extension_tools"]} == {
-        d.name for d in reg.list_definitions() if not d.builtin and d.gateway_readable
-    }
-    assert len(catalog["extension_tools"]) == 4 and "recall_trading_lessons" not in str(catalog)
+    shared = {"get_alt_alpha_factors", "get_convertible_bond_radar", "get_etf_momentum_rotation"}
+    assert {t["name"] for t in catalog["tools"] if not t["builtin"]} == shared
+    assert not catalog["extension_tools"]
+    assert "recall_trading_lessons" not in str(catalog) and "evaluate_factor_ic" not in str(catalog)
     name = "recall_trading_lessons"
     for descriptor in installed:
         definition = reg.get_definition(descriptor.plugin_id)
         assert definition.eligible
-        assert definition.gateway_readable == (definition.name != name)
+        assert definition.gateway_readable == definition.mcp_readable == (definition.name in shared)
+        assert not descriptor.instance.to_definition().gateway_readable
         if descriptor.instance.grants:
             # 用户单独信任的文件不能继承随包插件的额外授权。
             custom = descriptor.instance.to_definition()
@@ -431,6 +456,18 @@ async def test_bundled_tools_restrict_private_context_and_publish_only_typed_res
     try:
         run = RunTools(reg, name, "review")
         assert name in run.options
+        terminal = await mcp.get_mcp_status()
+        local = {row["name"] for row in terminal["local_tools"]}
+        remote = {row["name"] for row in terminal["tools"]}
+        rest = {row["name"] for row in terminal["extension_tools"]}
+        assert local.isdisjoint(remote | rest) and remote.isdisjoint(rest) and name in local
+        assert "evaluate_factor_ic" in local
+        assert remote == {row["name"] for row in app.mcp_server.list_tools()}
+        assert remote | rest == {d.name for d in reg.list_definitions() if d.gateway_readable}
+        assert local | remote | rest == {d.name for d in run.options.values() if d.read_only}
+        assert all(not row["rest_exposed"] and not row["mcp_exposed"] for row in terminal["local_tools"])
+        assert not recall.await_count
+        assert {d.name for d in reg.list_definitions() if d.access_level == "sandbox_simulate"} <= local
         result = await run.execute(name, {})
         assert result.ok
         assert result.data == {
@@ -441,6 +478,7 @@ async def test_bundled_tools_restrict_private_context_and_publish_only_typed_res
         limited = public_only.set(True)
         try:
             assert name not in RunTools(reg, name, "review").options
+            assert "local_tools" not in await mcp.get_mcp_status()
         finally:
             public_only.reset(limited)
     finally:
@@ -660,3 +698,82 @@ async def test_read_matrix_rejects_unsafe_routes_and_invalid_responses():
         for expected in ("missing_reference", "ValidationError", "http"):
             result = await matrix.check(client, read, query)
             assert result[name]["error"] == expected and "hidden" not in str(result)
+
+@pytest.mark.asyncio
+async def test_catalog_rebuilds_examples_resources_and_permissions_after_change(monkeypatch):
+    """运行时卸载、撤销授权后，示例与各发布入口按同一份目录变化。"""
+    from dataclasses import replace
+
+    from app.api.v1 import mcp
+
+    app = SimpleNamespace(
+        data_router=SimpleNamespace(), fuyao_mcp=SimpleNamespace(is_configured=False),
+        settings=SimpleNamespace(local_api_url="http://test", mcp_rpc_url="http://test/rpc", external_api_key=""),
+    )
+    app.tool_registry = reg = registry(app)
+    app.mcp_server = AlphaPulseMcpServer(app, registry=reg)
+    monkeypatch.setattr(mcp, "get_container", lambda: app)
+    for key in ["market_batch_quotes", "macro_catalog", "market_core_indices"]:
+        assert reg.unregister(key)
+    base = reg.get_definition("global_macro_calendar")
+    for key, attrs in {
+        "denied_tool": {"eligible": False},
+        "private_tool": {"private_context": True},
+        "preview_tool": {"read_only": False},
+        "compute_tool": {"access_level": "sandbox_simulate"},
+    }.items():
+        reg.register(replace(base, name=key, **attrs))
+        with pytest.raises(PermissionError):
+            await app.mcp_server.call_tool(key)
+    directory = await mcp.get_mcp_status()
+    public = {row["name"] for row in directory["tools"]}
+    assert not public.intersection({"denied_tool", "private_tool", "preview_tool", "compute_tool"})
+    assert directory["resources"] == app.mcp_server.list_resources()
+    assert "macro_catalog" not in str(directory["resources"])
+    assert "market_batch_quotes" not in str(directory["rest_examples"])
+    assert all(row["tool"] in public for row in directory["rest_examples"]["batch"]["body"]["calls"])
+    for key in public:
+        reg.unregister(key)
+    directory = await mcp.get_mcp_status()
+    assert not directory["resources"] and not directory["tools"]
+    assert set(directory["rest_examples"]) == {"directory"}
+
+
+@pytest.mark.asyncio
+async def test_queued_tool_cannot_inherit_access_after_hot_replacement(monkeypatch):
+    """排队期间同名工具被替换，旧请求不得调用替换后的实现。"""
+    from app.api.v1 import tools
+    from app.tools.base import ToolDefinition
+
+    app = SimpleNamespace(settings=SimpleNamespace(external_api_key=""))
+    app.tool_registry = reg = AlphaPulseToolRegistry(app)
+    monkeypatch.setattr(tools, "get_container", lambda: app)
+    replacement = AsyncMock(return_value={"private": True})
+
+    def register(name, handler, external=True):
+        reg.register(ToolDefinition(
+            name=name, label="样例", category="sample", description="演示查询",
+            input_schema={}, handler=handler, external=external,
+        ))
+
+    def replace():
+        reg.unregister("target")
+        register("target", replacement, external=False)
+
+    async def change(*_):
+        replace()
+        return {"ok": True}
+
+    register("target", AsyncMock(return_value={}))
+    register("change", change)
+    req = tools.ToolBatchInvokeRequest(calls=[{"tool": "change"}, {"tool": "target"}], max_concurrency=1)
+    out = await tools.invoke_tools_batch(req, authorization=None, x_api_key=None)
+    assert out["ok_count"] == 1 and out["failed_count"] == 1
+    replacement.assert_not_awaited()
+
+    reg.unregister("target")
+    register("target", AsyncMock(return_value={}))
+    run = RunTools(reg, "target", "")
+    asyncio.get_running_loop().call_soon(replace)
+    assert not (await run.execute("target", {})).ok
+    replacement.assert_not_awaited()

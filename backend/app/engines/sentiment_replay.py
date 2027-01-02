@@ -176,8 +176,8 @@ class SentimentReplayEngine(
         await self._cache.invalidate_prefix("replay:post_market:")
         return True
 
-    async def sync_active_branch_stats(self, period: str = "近一月", limit: int = 300) -> dict[str, Any]:
-        """同步东财近一月/近三月活跃营业部真实胜率与上榜统计至 SQLite `lhb_branch_stats`。"""
+    async def _fetch_branch_stats(self, period: str, limit: int) -> list[dict[str, Any]]:
+        """仅读取数据源，不叠加个人标签或写入统计库。"""
         em = self._router.get_provider("eastmoney")
         rows: list[dict[str, Any]] = []
         if em is not None and hasattr(em, "fetch_active_branch_stats_fast"):
@@ -185,7 +185,11 @@ class SentimentReplayEngine(
                 rows = await em.fetch_active_branch_stats_fast(period=period, limit=limit)
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"拉取东财活跃营业部统计失败: {exc}")
+        return rows
 
+    async def sync_active_branch_stats(self, period: str = "近一月", limit: int = 300) -> dict[str, Any]:
+        """同步东财活跃营业部胜率与上榜统计，并关联本机标签。"""
+        rows = await self._fetch_branch_stats(period, limit)
         if not rows:
             return {"synced": 0, "period": period, "source": "unavailable"}
 
@@ -272,8 +276,14 @@ class SentimentReplayEngine(
 
     async def list_branch_stats(self, limit: int = 80) -> list[dict[str, Any]]:
         stat_map = await self._load_branch_stats_map(auto_sync_if_empty=True)
+        values = list(stat_map.values())
+        if not values and observing.get():
+            values = await self._cache.get_or_swr(
+                "replay:branch_stats:read", lambda: self._fetch_branch_stats("近一月", 300),
+                ttl_seconds=600.0, stale_ttl_seconds=3600.0,
+            )
         rows = sorted(
-            stat_map.values(),
+            values,
             key=lambda x: (int(x.get("buy_count") or 0), float(x.get("total_buy_yi") or 0.0)),
             reverse=True,
         )

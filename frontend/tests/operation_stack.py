@@ -41,6 +41,86 @@ async def serve(app):
             await task
 
 
+async def verify_settings(browser, qa, c, root):
+    """由真实注册表和隔离的临时配置验证模型、密钥、调度和工具目录的联动。"""
+    assert c.llm_config_mgr.path.resolve().is_relative_to(root.resolve())
+    page = await qa.setup(browser, "/settings", width=1440)
+    try:
+        await page.get_by_text("AI 模型设置", exact=True).click()
+        await expect(page.get_by_role("button", name="OpenRouter 聚合")).to_be_visible()
+        await expect(page.get_by_role("button", name="Magpie 本地统一网关")).to_have_count(0)
+        await page.get_by_role("button", name="OpenAI", exact=True).click()
+        provider_key = page.get_by_placeholder("Ollama 本地模型可留空")
+        await provider_key.fill("TEST_ONLY_OPENAI")
+        await page.get_by_role("button", name="智谱 GLM").click()
+        await expect(provider_key).to_have_value("")
+        await page.get_by_placeholder("留空沿用主力").fill("zai/glm-4.7-flash")
+        async with page.expect_response(lambda r: r.url.endswith("/ai/config") and r.request.method == "PUT") as saved:
+            await page.get_by_role("button", name="保存配置 Ctrl+S", exact=True).click()
+        response = await saved.value
+        assert response.ok and "reasoning_model" not in (await response.json())["config"]
+        assert "TEST_ONLY_OPENAI" not in response.request.post_data
+        assert c.llm_config_mgr.resolve_model().startswith("zai/")
+        assert c.llm_config_mgr.resolve_model("fast") == "zai/glm-4.7-flash"
+
+        await page.get_by_text("数据源与本地数据", exact=True).click()
+        await page.get_by_role("button", name="配置 同花顺").first.click()
+        form = page.locator("form").filter(has_text="保存 Key")
+        await form.locator("input").fill("TEST_ONLY_FUYAO_KEY")
+        async with page.expect_response(lambda r: r.url.endswith("/system/providers/fuyao")) as key:
+            await form.get_by_role("button", name="保存 Key").click()
+        result = await key.value
+        assert result.ok and "TEST_ONLY_FUYAO_KEY" not in await result.text()
+        await expect(form).to_be_hidden()
+
+        await page.get_by_text("插件与运行状态", exact=True).click()
+        jobs = page.locator("table").filter(has_text="任务内容")
+        await expect(jobs).to_be_visible()
+        assert await jobs.locator("tbody tr").count() == len(c.scheduler.get_jobs()) > 0
+        text = await jobs.inner_text()
+        assert all(job.id not in text for job in c.scheduler.get_jobs())
+        async with page.expect_response(lambda r: r.url.endswith("/mcp/status")) as directory:
+            await page.get_by_role("tab", name="开放 API 与双向 MCP").click()
+        status = await (await directory.value).json()
+        groups = [status[k] for k in ("tools", "extension_tools", "local_tools")]
+        assert status["fuyao_mcp"]["configured"] and "TEST_ONLY_FUYAO_KEY" not in json.dumps(status)
+        names = [tool["name"] for group in groups for tool in group]
+        assert len(set(names)) == len(names) == len(c.tool_registry.data_catalog(interactive=True, extension_access=True))
+        shared = {item["name"] for item in status["tools"]}
+        assert {"market_kline_with_indicators", "analysis_news", "get_convertible_bond_radar"} <= shared
+        assert {"evaluate_factor_ic", "recall_trading_lessons"} <= {item["name"] for item in status["local_tools"]}
+        await expect(page.get_by_text(f"({len(names)}/{len(names)})", exact=False).first).to_be_visible()
+        selector = page.get_by_role("radiogroup", name="筛选调用通道")
+        listing = page.get_by_role("region", name="数据工具列表")
+        resources = page.get_by_role("region", name="MCP 只读资源列表")
+        await expect(resources.get_by_role("button", name="读取", exact=True)).to_have_count(len(status["resources"]))
+        search = page.get_by_placeholder("筛选工具名或关键词…")
+        await search.fill("market_equity_directory")
+        for channel in ("Open REST 试调", "MCP RPC 试调"):
+            await selector.get_by_role("radio", name=channel).click()
+            await expect(listing.get_by_text("market_equity_directory", exact=True)).to_be_visible()
+            await expect(listing.get_by_role("button", name="调参")).to_have_count(1)
+        await search.fill("evaluate_factor_ic")
+        await expect(listing.get_by_role("button", name="调参")).to_have_count(0)
+        await selector.get_by_role("radio", name="仅限终端").click()
+        await expect(listing.get_by_text("查看终端参数")).to_be_visible()
+        await expect(listing.get_by_role("button", name="试调")).to_have_count(0)
+        await selector.get_by_role("radio", name="Open REST 试调").click()
+        await search.fill("macro_catalog")
+        await page.get_by_role("button", name="调参", exact=True).click()
+        async with page.expect_response(lambda r: r.url.endswith("/extensions/macro_catalog/read")) as rest:
+            await page.get_by_role("button", name="执行 Open REST").click()
+        assert (await (await rest.value).json())["ok"]
+        async with page.expect_response(lambda r: r.url.endswith("/mcp/rpc")) as mcp:
+            await page.get_by_role("button", name="执行 MCP RPC").click()
+        rpc = await (await mcp.value).json()
+        assert "result" in rpc and not rpc["result"].get("isError")
+        assert not qa.errors, qa.errors
+        print("PASS 临时配置双模型、凭据隔离、调度与双通道实调", [len(group) for group in groups])
+    finally:
+        await page.close()
+
+
 async def run(root):
     backend = Path(__file__).resolve().parents[2] / "backend"
     sys.path.insert(0, str(backend))
@@ -109,7 +189,9 @@ async def run(root):
                 req = route.request
                 path = urlparse(req.url).path
                 if not path.startswith(
-                    ("/api/v1/agents/copilot/", "/api/v1/actions", "/api/v1/jobs")
+                    ("/api/v1/agents/copilot/", "/api/v1/actions", "/api/v1/jobs", "/api/v1/ai/config",
+                     "/api/v1/system/providers", "/api/v1/system/diagnostics", "/api/v1/mcp/status",
+                     "/api/v1/extensions/macro_catalog/read", "/api/v1/mcp/rpc")
                 ):
                     return await super().req(route)
                 self.session = req.headers["x-ap-session"]
@@ -131,6 +213,8 @@ async def run(root):
             await page.get_by_role("button", name="更新预览", exact=True).first.click()
             buttons = page.get_by_role("button", name="确认提交", exact=True)
             await expect(buttons).to_have_count(2, timeout=15000)
+            center = page.get_by_role("button", name="任务与审批中心")
+            await expect(center).to_have_text("2")
             assert not c.market_sync.hydrate_lake_batch.await_count
             headers = {"x-ap-session": fake.session, "Origin": origin}
             assert (await api.get("/api/v1/watchlist/groups")).status_code == 403
@@ -138,6 +222,7 @@ async def run(root):
             assert "确认组" not in groups and "新组" not in groups
             await buttons.first.click()
             await expect(buttons).to_have_count(1)
+            await expect(center).to_have_text("1")
             await buttons.first.click()
             await expect(buttons).to_have_count(0)
             history = (await api.get("/api/v1/actions", headers=headers)).raise_for_status().json()
@@ -159,10 +244,16 @@ async def run(root):
             await page.keyboard.press("Escape")
             await page.get_by_role("button", name="任务与审批中心").click()
             await page.get_by_role("button", name="查看结果").click()
+            await expect(page.get_by_text("已补齐数量", exact=True)).to_be_visible()
+            await expect(page.get_by_text("hydrated_count", exact=False)).to_have_count(0)
+            await expect(center).to_have_text("")
+            await page.get_by_role("button", name="JSON", exact=True).click()
             await expect(page.get_by_text("hydrated_count", exact=False)).to_be_visible()
             assert not leaked_preview
             assert not fake.errors, fake.errors
             print("PASS browser → Copilot → draft → revise → approve → SQLite / worker → result")
+            await page.close()
+            await verify_settings(browser, Browser(), c, root)
         finally:
             await browser.close()
 

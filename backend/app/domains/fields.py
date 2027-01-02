@@ -3,7 +3,7 @@
 # 仅限存量开放字典中已审核的公开行情列。新业务以强类型子模型声明。
 QUOTE_COLUMNS = frozenset(
     """
-    roe gross_margin net_margin eps pb_mrq debt_to_asset operating_cf_per_share
+    roe gross_margin net_margin eps pe_mrq pb_mrq ps_ttm pcf_ttm debt_to_asset operating_cf_per_share
     deduct_net_profit_yoy revenue_yoy net_profit_yoy total_mv_yi circ_mv_yi amount_yi
     total_amount ret_3m vol_burst_3m direction pinyin_abbr is_index is_after_hours is_large
     is_super_large is_big buy_amount sell_amount net_amount cum_net_wan side seat_tag
@@ -13,6 +13,7 @@ QUOTE_COLUMNS = frozenset(
     surge_level volume_price_signal amount_ratio_actual_20d amount_surge_ratio_20d
     vol_multiple_20d tail_surge_multiple hidden_noise all_dedup_total is_noise matched
     name symbol code exchange industry board listing_status period date time trade_date datetime timestamp
+    is_focus is_limit_up gap_to_leader_pct role tone signal dimension label detail status
     bids asks volume_lots has_orderbook outer_vol inner_vol committee_ratio circ_mv total_mv sparkline
     exchange_timestamp updated_at bid1_price ask1_price up_limit down_limit pe_ttm pb
     close high low open volume amount price last last_price prev_close pct_change change_pct
@@ -55,6 +56,21 @@ PLANS = frozenset(
 )
 REPORTS = frozenset(
     "id as_of created_at confidence risk_temperature quadrant_label stance data_mode".split()
+)
+
+# 部分页面复用宽表列集合。外部查询即使读到同一份缓存，也不能选出个人、账户和运维列。
+LOCAL_ONLY_COLUMNS = (WATCHLIST | EXECUTIONS | PLANS | REPORTS) - QUOTE_COLUMNS | frozenset(
+    """
+    account positions holdings portfolio_impact portfolio_feedback holding_risk_announcements
+    avg_cost cost_price cash capital total_capital position_count position_value position_weight_pct
+    position_ratio_pct total_unrealized_pnl total_unrealized_pnl_pct total_realized_pnl_yuan
+    already_held existing_position_count available_shares frozen_shares unrealized_pnl unrealized_pnl_pct
+    stop_loss_price stop_mode stop_mode_label suggested_stop_loss total_pnl trade_count execution_count
+    signals signal_id strategy_id strategy_name allowed_strategies lock_reason blocked_candidate_count
+    rule_type action_type channel_type group_id proposal_id version_id entry_id mistake_tag
+    style_inferred seat_label seat_category seat_tag classify_source latest_macro_ic
+    backfill_in_progress hydrated_count sync_etf_count last_sync_at last_refreshed_at
+    """.split()
 )
 
 
@@ -172,6 +188,7 @@ SESSION_COLUMNS = READ_COLUMNS | frozenset(
     """
     active amount_share_pct attack_score retreat_score avg_buy_wan avg_current_pct avg_high_pct
     avg_open_pct avg_pnl_pct avg_ret_3m benchmark big_drawdown_count board_hits board_level boards
+    up_ratio_pct board_code is_attack win_rate_1d avg_ret_3d seat_period is_3day_list reason
     burst_count buy_count sell_count challenger_boards challenger_name challenger_seal_time
     challenger_symbol cycle_tag dev_30d_pct dev_3d_pct end_pct flow_source followers_20m_count
     gap_to_severe_pct gt3_ratio_pct hhmm high_open_ratio hot_money_net_yi hot_rank_change

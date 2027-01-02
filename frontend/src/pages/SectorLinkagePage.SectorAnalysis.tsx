@@ -5,7 +5,7 @@ import { IntradaySparkline } from "../components/charts/IntradaySparkline";
 import { MultiStockIntradayCompare } from "../components/widgets/MultiStockIntradayCompare";
 import { SectorLinkageCockpit } from "../components/widgets/SectorLinkageCockpit";
 import { formatAmount, formatPct, trendClass } from "../lib/format";
-import { SectorRaceChart, IntradaySentimentMicroChart } from "./SectorLinkagePage.state";
+import { SectorRaceChart, IntradaySentimentMicroChart } from "./SectorLinkagePage.Charts";
 import type { useSectorLinkagePageState } from "./SectorLinkagePage.state";
 import { renderSectorWatch } from "./SectorLinkagePage.SectorWatch";
 
@@ -17,19 +17,21 @@ export function renderSectorAnalysis(state: NonNullable<ReturnType<typeof useSec
     activeCompareSymbols, customIndexCurve, customCompareLoading, customCompareItems,
     handleAddSymbolToGroup, handleRemoveSymbolFromGroup, handleCreateGroup,
     handleDeleteActiveGroup, radar, cockpitQuery, activeWingRows, radarCurves,
-    radarCurvesLoading,
+    radarCurvesLoading, minuteSamples, minuteQuery,
   } = state;
+  const useBreadth = (radar?.sentiment_intraday_curve?.length ?? 0) < 2 && (minuteSamples?.breadth.length ?? 0) >= 2;
+  const pendingMinutes = minuteQuery.isFetching && !minuteSamples;
   return (<>
 
         {/* 中段上：左 7 列全天板块强度分时赛跑 / 盘中情绪轨，右 5 列资金进攻 vs 退潮双翼榜 */}
         <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
           <div className="xl:col-span-7">
             <Panel
-              title={chartTab === "race" ? "全天板块强弱分时赛跑图" : "盘中情绪温度与炸板率微观分时"}
+              title={chartTab === "race" ? "板块强弱分时" : useBreadth ? "成分股涨跌分时" : "盘中情绪分时"}
               meta={
                 chartTab === "race"
-                  ? "实线 = 资金进攻 Top5 · 虚线 = 资金退潮 Top3 · 看早盘主攻与午后切换"
-                  : "交易时段每分钟实采 · 第一时间捕捉情绪拐点与炸板扩散"
+                  ? "实线为进攻方向 · 虚线为退潮方向"
+                  : useBreadth ? "全市场实采不足 · 以下为板块样本" : "情绪分、炸板率与红盘比"
               }
               actions={
                 <Segmented<"race" | "sentiment">
@@ -49,13 +51,19 @@ export function renderSectorAnalysis(state: NonNullable<ReturnType<typeof useSec
                   {chartTab === "race" ? (
                     <SectorRaceChart
                       series={radar?.sector_race_series || []}
+                      supplemental={minuteSamples?.sectors}
+                      loading={pendingMinutes}
                       onPickSector={(th) => {
                         setSelectedConcept(th);
                         setFocusSymbol("");
                       }}
                     />
                   ) : (
-                    <IntradaySentimentMicroChart points={radar?.sentiment_intraday_curve || []} />
+                    <IntradaySentimentMicroChart
+                      points={radar?.sentiment_intraday_curve || []}
+                      breadth={useBreadth ? minuteSamples?.breadth : undefined}
+                      loading={pendingMinutes}
+                    />
                   )}
                 </ErrorBoundary>
               </div>
@@ -119,7 +127,7 @@ export function renderSectorAnalysis(state: NonNullable<ReturnType<typeof useSec
                                 <span className="truncate font-medium text-fg-strong">{row.theme}</span>
                               </div>
                               <div className="truncate text-2xs text-faint">
-                                {row.phase_tag}·红{row.up_ratio_pct.toFixed(0)}%
+                                {row.phase_tag}{row.up_ratio_pct != null && ` · 红盘 ${row.up_ratio_pct.toFixed(0)}%`}
                               </div>
                             </td>
                             <td className="num whitespace-nowrap text-right">

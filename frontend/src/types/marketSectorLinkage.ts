@@ -175,7 +175,7 @@ export interface SectorRadarCard {
   limit_up_count: number;
   broken_count: number;
   limit_down_count: number;
-  up_ratio_pct: number;
+  up_ratio_pct: number | null;
   leader_symbol: string;
   leader_name: string;
   leader_pct: number;
@@ -186,6 +186,7 @@ export interface SectorRadarCard {
 
 export interface SectorRaceSeries {
   theme: string;
+  board_code?: string;
   side: "attack" | "retreat";
   latest_pct: number;
   latest_net_yi: number;
@@ -265,7 +266,7 @@ export interface IntradaySectorRadarResponse {
     stance_level: "ok" | "warn" | "danger";
     position_cap_pct: number;
     actions: Array<{ tag: string; level: string; text: string }>;
-  };
+  } | null;
   fan_rotation: {
     regime: string;
     level: "ok" | "warn" | "danger";
@@ -275,7 +276,7 @@ export interface IntradaySectorRadarResponse {
     sampled_ticks: number;
     top3_amount_share_pct: number;
     advice: string;
-  };
+  } | null;
   seesaw_pairs: SeesawPair[];
   sector_race_series: SectorRaceSeries[];
   attack_sectors: SectorRadarCard[];
@@ -301,7 +302,7 @@ export interface IntradaySectorRadarResponse {
       tag: string;
       severity: number;
     }>;
-  };
+  } | null;
   hot_rank_top: HotRankItem[];
   hot_rank_surges: HotRankItem[];
   auction_sector_matrix: AuctionSectorMatrixItem[];

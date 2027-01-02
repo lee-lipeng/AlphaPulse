@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
-from fastapi import HTTPException, Query, Request
+from fastapi import HTTPException, Path, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.ai.llm_config import ModelTier
 from app.api.sse_utils import safe_json_dumps, sse_stream_with_heartbeat
 from app.container import get_container
 from app.domains.fields import GLOBAL_MACRO_COLUMNS, QUOTE_COLUMNS, READ_COLUMNS, REPORTS
@@ -51,7 +52,7 @@ class MacroICDebateRequest(BaseModel):
         max_length=500,
         description="可选焦点议题（如：美联储降息推迟对纳指与恒生科技的影响）",
     )
-    tier: Literal["default", "fast", "reasoning"] = Field(default="default")
+    tier: ModelTier = Field(default="default")
     use_llm: bool = Field(
         default=True,
         description="是否调用大模型推理（关闭或无 Key 时自动无缝使用确定性量化策略合成）",
@@ -67,6 +68,7 @@ class MacroBlackSwanCheckRequest(BaseModel):
 
 @router.query(
     "/overview",
+    publish_tool=True,
     columns=GLOBAL_MACRO_COLUMNS,
     response_model=responses.GetGlobalMacroOverviewResponse,
     response_model_exclude_unset=True,
@@ -101,6 +103,7 @@ async def get_global_macro_calendar(
 
 @router.query(
     "/cot",
+    publish_tool=True,
     columns=GLOBAL_MACRO_COLUMNS,
     response_model=responses.GetGlobalMacroCotResponse,
     response_model_exclude_unset=True,
@@ -128,7 +131,7 @@ async def get_global_macro_cot() -> dict[str, Any]:
     response_model_exclude_unset=True,
 )
 async def get_global_macro_cot_history(
-    market_code: str,
+    market_code: str = Path(examples=["13874A"]),
     limit: int = Query(default=156, ge=10, le=520),
 ) -> dict[str, Any]:
     """钻取单个 CFTC 期货合约近 3 年周度机构持仓与 52W/156W 分位序列。"""
@@ -137,6 +140,7 @@ async def get_global_macro_cot_history(
 
 @router.query(
     "/fedwatch",
+    publish_tool=True,
     columns=QUOTE_COLUMNS,
     response_model=responses.GetGlobalMacroFedwatchResponse,
     response_model_exclude_unset=True,

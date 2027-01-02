@@ -4,6 +4,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
+uv run --python 3.12 "$REPO_ROOT/scripts/sync-version.py"
 echo "[AlphaPulse] 同步后端 Python 3.12 依赖 (uv)..."
 (cd "$REPO_ROOT/backend" && uv sync)
 

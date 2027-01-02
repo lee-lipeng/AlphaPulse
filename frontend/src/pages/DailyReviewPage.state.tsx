@@ -3,7 +3,7 @@ import { useBlocker, useNavigate } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useBatchIntradayCurves } from "../hooks/useBatchIntradayCurves";
 import { api, streamDailyReviewAI } from "../lib/api";
-import type { DailyReviewResponse } from "../types/market";
+import type { DailyReviewResponse, ModelTier } from "../types/market";
 import { validateSymbolCode } from "../lib/validation";
 import { toast } from "../stores/toast";
 
@@ -50,7 +50,7 @@ export function useDailyReviewPageState() {
 
   const [aiText, setAiText] = useState("");
   const [streaming, setStreaming] = useState(false);
-  const [tier, setTier] = useState<"default" | "fast" | "reasoning">("default");
+  const [tier, setTier] = useState<ModelTier>("default");
 
   // 交易日志/错题本表单与行内编辑（v5.0）
   const [jSymbol, setJSymbol] = useState("");

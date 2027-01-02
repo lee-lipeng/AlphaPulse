@@ -300,7 +300,9 @@ export interface McpToolCatalogItem {
   read_only?: boolean;
   access_level?: string;
   builtin?: boolean;
+  version?: string;
   mcp_exposed: boolean;
+  rest_exposed?: boolean;
   runtime?: McpToolRuntimeMetric | null;
   inputSchema: Record<string, unknown>;
 }
@@ -385,6 +387,7 @@ export interface McpStatusResponse {
   tools: McpToolCatalogItem[];
   extension_access: boolean;
   extension_tools: McpToolCatalogItem[];
+  local_tools?: McpToolCatalogItem[];
   resources?: McpResourceItem[];
   resource_templates?: McpResourceTemplateItem[];
   prompts?: McpPromptItem[];
@@ -397,7 +400,11 @@ export interface McpStatusResponse {
   }>;
   client_snippet: Record<string, unknown>;
   stdio_snippet?: Record<string, unknown>;
-  rest_examples?: Record<string, unknown>;
+  rest_examples?: {
+    directory?: { method: string; url: string; fields: string[] };
+    read?: { method: string; url: string; body: { arguments: Record<string, unknown> } };
+    batch?: { method: string; url: string; body: { calls: Array<{ tool: string; arguments: Record<string, unknown> }> } };
+  };
 }
 
 export interface DataToolInvokeResponse {

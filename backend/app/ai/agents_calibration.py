@@ -4,11 +4,12 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, date, datetime
-from typing import Any, Literal
+from typing import Any
 
 from loguru import logger
 from sqlalchemy import desc, select
 
+from app.ai.llm_config import ModelTier
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.symbol import normalize_symbol
 from app.engines.screener import DSL_FIELD_CATALOG
@@ -352,7 +353,7 @@ class MultiAgentResearchServiceCalibrationMixin:
         question: str,
         page_context: str = "市场全景",
         focus_symbol: str = "",
-        tier: Literal["default", "fast", "reasoning"] = "default",
+        tier: ModelTier = "default",
     ) -> AsyncIterator[str]:
         """自动注入当前页面上下文、大盘情绪与焦点标的数据进行流式投研问答。"""
         sent_data = await self._short_term.get_sentiment_and_ladder()

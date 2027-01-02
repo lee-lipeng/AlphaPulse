@@ -12,8 +12,9 @@ for cmd in uv npm cargo; do
   fi
 done
 
+uv run --python 3.12 "$REPO_ROOT/scripts/sync-version.py"
 echo "[AlphaPulse Desktop] 1/4 检查并同步后端运行环境..."
-(cd "$REPO_ROOT/backend" && uv sync)
+(cd "$REPO_ROOT/backend" && uv sync --locked)
 
 echo "[AlphaPulse Desktop] 2/4 组装全量独立后端运行时（内嵌 CPython 3.12 + 生产依赖 + 官方插件）..."
 uv run --project "$REPO_ROOT/backend" python "$REPO_ROOT/scripts/bundle-backend.py" "$@"

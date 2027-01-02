@@ -33,7 +33,12 @@ from app.schemas.options import GetCffexInstitutionsResponse
 from app.storage.cache import MemoryTTLCache
 from app.storage.db import DatabaseManager
 from app.storage.lake import MarketDataLake
-from app.tools.base import ChronologicalSeries, ToolExecutionResult, serialize_tool_payload_for_llm
+from app.tools.base import (
+    ChronologicalSeries,
+    ToolDefinition,
+    ToolExecutionResult,
+    serialize_tool_payload_for_llm,
+)
 
 
 class Observation(BaseModel):
@@ -234,20 +239,14 @@ def test_only_typed_keys_and_fields_reach_assistant():
 async def test_batch_and_invoke_account_for_actual_operations():
     a, b = "market_one", "market_two"
     defs = {
-        key: SimpleNamespace(
-            name=key,
-            description=key,
-            tags=(),
-            category="market",
-            read_only=True,
-            access_level="read_only",
-            eligible=True,
-            external=False,
+        key: ToolDefinition(
+            name=key, label=key, description=key, category="market", input_schema={}, handler=AsyncMock(),
         )
         for key in (a, b)
     }
 
-    async def execute(key, args):
+    async def execute(key, args, *, expected):
+        assert expected is defs[key]
         return ToolExecutionResult(
             key, key, key == a, 12, data={"value": 42}, error="不可用" if key == b else None
         )
@@ -711,3 +710,52 @@ def test_replay_snapshot_includes_strategy_values_and_filters_undeclared_fields(
     assert project(data.model_dump(exclude_unset=True), data.model_json_schema()) == {
         "replay_timeline": [signal]
     }
+
+
+@pytest.mark.asyncio
+async def test_shared_news_fallback_keeps_the_engine_cache_pristine(monkeypatch):
+    from app.tools import research_queries as queries
+
+    code = "600519.SH"
+    monkeypatch.setattr(queries, "resolve_symbol_or_name", AsyncMock(return_value=(code, "贵州茅台")))
+    cached = {"items": [{"symbols": [code]}]}
+    fetch = AsyncMock(side_effect=[{"items": []}, cached, {"items": []}])
+    quotes = {code: SimpleNamespace(name="贵州茅台", price=100.0, pct_chg=1.2)}
+    c = SimpleNamespace(
+        news_engine=SimpleNamespace(get_news_feed=fetch),
+        universe_engine=SimpleNamespace(
+            get_latest_quotes_map=lambda: quotes,
+            get_microstructure_map=lambda: {},
+            get_name_and_industry_maps=AsyncMock(return_value=({}, {})),
+        ),
+    )
+    args = dict(importance="", sentiment="", source="", category="", hide_noise=True, symbol=code, limit=8)
+    news = await queries.query_news_feed(c, **args, keyword="", force_refresh=True)
+    first, fallback = fetch.await_args_list
+    assert first.kwargs["symbol"] == code and first.kwargs["force_refresh"]
+    assert fallback.kwargs["keyword"] == "贵州茅台" and not fallback.kwargs["force_refresh"]
+    assert news["matched_by"] == "keyword:贵州茅台"
+    assert news["items"][0]["live_symbols"][0]["pct_chg"] == 1.2
+    assert cached == {"items": [{"symbols": [code]}]}
+    assert await queries.query_news_feed(c, **args, keyword="指定查询") == {"items": []}
+    assert fetch.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_shared_etf_distinguishes_missing_shares_from_observed_zero(monkeypatch):
+    from app.tools import research_queries as queries
+
+    monkeypatch.setattr(queries, "resolve_symbol_or_name", AsyncMock(return_value=("510300.SH", "")))
+    cached = {"summary": {"total_net_flow_5d": 0}}
+    fetch = AsyncMock(side_effect=[
+        cached, {**cached, "shares_as_of": "2026-12-31"},
+        {"summary": {"total_net_flow_5d": -125_000_000}},
+    ])
+    c = SimpleNamespace(national_etf_engine=SimpleNamespace(get_overview=fetch))
+    args = dict(focus_symbol="510300", holder_category="", window_days=20, report_period="")
+    missing, observed, actual = [await queries.query_national_etf(c, **args) for _ in range(3)]
+    assert missing["summary"]["total_net_flow_5d"] is None
+    assert missing["summary"]["total_net_flow_5d_yi"] is None
+    assert observed["summary"]["total_net_flow_5d_yi"] == 0
+    assert actual["summary"]["total_net_flow_5d_yi"] == -1.25
+    assert cached == {"summary": {"total_net_flow_5d": 0}}

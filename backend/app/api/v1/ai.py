@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.ai.gateway import SUPPORTED_PROVIDER_PRESETS
-from app.ai.llm_config import DirectProviderCredential, LLMConfig
+from app.ai.llm_config import DirectProviderCredential, LLMConfig, ModelTier
 from app.api.sse_utils import sse_stream_with_heartbeat
 from app.bff.diagnosis import build_stock_diagnosis_context, generate_diagnosis_sse
 from app.container import get_container
@@ -35,7 +35,6 @@ class LLMConfigUpdateRequest(BaseModel):
     magpie_gateway_url: str = "http://127.0.0.1:3425"
     default_model: str = "deepseek/deepseek-chat"
     fast_model: str = ""
-    reasoning_model: str = ""
     direct_providers: dict[str, DirectProviderUpdate] = Field(default_factory=dict)
     daily_token_budget: int | None = Field(default=None, ge=10_000)
 
@@ -52,7 +51,7 @@ class StockDiagnosisRequest(BaseModel):
 
     symbol: str
     question: str = ""
-    tier: Literal["default", "fast", "reasoning"] = "default"
+    tier: ModelTier = "default"
 
 
 @router.get("/config", response_model=responses.GetLlmConfigResponse, response_model_exclude_unset=True)
@@ -129,7 +128,6 @@ async def update_llm_config(req: LLMConfigUpdateRequest) -> dict[str, Any]:
         magpie_gateway_url=clean_magpie_url,
         default_model=req.default_model.strip(),
         fast_model=req.fast_model.strip(),
-        reasoning_model=req.reasoning_model.strip(),
         direct_providers=merged_providers,
         available_models_snapshot=old.available_models_snapshot,
         daily_token_budget=req.daily_token_budget if req.daily_token_budget is not None else old.daily_token_budget,

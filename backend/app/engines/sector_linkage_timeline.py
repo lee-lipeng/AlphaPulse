@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import statistics
 from collections import defaultdict
 from datetime import datetime
 from typing import Any
+
+from loguru import logger
 
 from app.core.calendar import CN_TZ, trading_calendar
 from app.core.symbol import (
@@ -14,10 +18,12 @@ from app.core.symbol import (
 from app.engines.universe import (
     compute_adaptive_vwap,
 )
+from app.operations.scope import public_only
 
 from .sector_linkage_common import (
     _bar_field,
     _extract_hhmm,
+    is_current_quote_day,
     minute_reference_price,
 )
 
@@ -100,8 +106,6 @@ class SectorLinkageEngineTimelineMixin:
             hhmm = _extract_hhmm(str(_bar_field(b, "time", "")))
             if not hhmm or hhmm < "09:30" or hhmm > "15:00" or ("11:30" < hhmm < "13:00"):
                 continue
-            if hhmm == "13:00":
-                hhmm = "13:01"
             c_px = float(_bar_field(b, "close", 0.0) or 0.0)
             vol = max(0.0, float(_bar_field(b, "volume", 0.0) or 0.0))
             raw_amt = _bar_field(b, "amount")
@@ -182,7 +186,7 @@ class SectorLinkageEngineTimelineMixin:
         dt_now = now.astimezone(CN_TZ) if now else datetime.now(CN_TZ)
         effective_td = trading_calendar.effective_data_trading_day(dt_now).isoformat()
         target_td = (trade_date or effective_td).strip()[:10]
-        is_historical = target_td != effective_td
+        is_historical = not is_current_quote_day(target_td, dt_now)
 
         norm_syms: list[str] = []
         seen: set[str] = set()
@@ -364,6 +368,85 @@ class SectorLinkageEngineTimelineMixin:
     # =========================================================================
     # 3. 盘中资金进攻 vs 退潮双翼雷达 & 盘中决策指引（带 6s 缓存防高频重复遍历）
     # =========================================================================
+    async def get_sector_minute_samples(self, trade_date: str) -> dict[str, Any]:
+        """实采稀疏时按需查询同日板块指数和成分样本。独立缓存，绝不写回实采表或参与雷达评分。"""
+        now = datetime.now(CN_TZ)
+        moment = trading_calendar.effective_quote_datetime(now)
+        empty = {"trade_date": trade_date, "sectors": [], "breadth": []}
+        if not is_current_quote_day(trade_date, now) or moment.strftime("%H:%M") < "09:31":
+            return empty
+        radar = await self.get_intraday_radar(trade_date)
+        nodes = {entry["theme"]: entry.get("board_code") or "" for entry in radar["sector_race_series"][:8]}
+        if not nodes or radar["trade_date"] != trade_date:
+            return empty
+        cutoff = moment.strftime("%H:%M")
+        need_breadth = len(radar["sentiment_intraday_curve"]) < 2
+        missing = {r["theme"] for r in radar["sector_race_series"][:8] if len(r["points"]) < 2}
+        if not missing and not need_breadth:
+            return empty
+
+        async def load():
+            _, concept_syms, _, _ = await self._load_concept_members_and_map()
+            quotes = self._universe.get_latest_quotes_map()
+            sem = asyncio.Semaphore(4)
+            indices: dict[str, list[dict[str, Any]]] = {}
+
+            async def members(name: str, code: str) -> list[str]:
+                # 同一板块有指数分时就直接用指数，样本只用于补充对照，不能和实采点拼接。
+                source = self._router.get_provider("eastmoney" if code.startswith("BK") else "sina") if code else None
+                if source and name in missing and hasattr(source, "fetch_sector_minutes"):
+                    try:
+                        async with sem:
+                            rows = await source.fetch_sector_minutes(code, trade_date)
+                        points = [row for row in rows if row["tick_time"] <= cutoff]
+                        if len(points) >= 2:
+                            indices[name] = points
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(f"{name} 板块分时暂不可用: {exc}")
+                if not need_breadth and (name not in missing or name in indices):
+                    return []
+                if source and hasattr(source, "fetch_sector_members"):
+                    try:
+                        async with sem:
+                            symbols = await source.fetch_sector_members(code)
+                        if len(symbols) >= 2:
+                            return symbols[:4]
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(f"{name} 成分查询暂不可用: {exc}")
+                # 本地只取精确同名的成分，不按相似简称猜测映射。
+                peers = (sym for sym in concept_syms.get(name, []) if sym in quotes and quotes[sym].amount > 0)
+                return sorted(peers, key=lambda sym: quotes[sym].amount, reverse=True)[:4]
+
+            groups = dict(zip(nodes, await asyncio.gather(*(members(k, v) for k, v in nodes.items())), strict=True))
+            # 最多 8 个板块，每个 4 只，跨板块去重后共用已有 32 只批量分时接口。
+            symbols = list(dict.fromkeys(sym for group in groups.values() if len(group) >= 2 for sym in group))
+            result = empty
+            if symbols:
+                curves = await self.get_batch_intraday_1m(symbols, trade_date=trade_date, now=now)
+                if curves["trade_date"] == trade_date:
+                    result = _aggregate_minute_samples(groups, curves, cutoff)
+            samples = {row["theme"]: row for row in result["sectors"]}
+            for name, points in indices.items():
+                samples[name] = {"theme": name, "source": "index", "symbols": [], "points": points}
+            return {**result, "sectors": [samples[name] for name in nodes if name in samples]}
+
+        # 同组板块仅名次变化可复用。同日实采的缺口变化、时段切换则重新核对。
+        key = (
+            f"linkage:samples:{trade_date}:{trading_calendar.get_session(now).value}:"
+            f"{need_breadth}:{sorted(missing)}:{sorted(nodes.items())}"
+        )
+
+        def complete(result):
+            # 暂缺成分或某条指数时可以展示已返回部分，不能把缺测锁进休市长缓存。
+            return (not need_breadth or len(result["breadth"]) >= 2) and missing.issubset(
+                row["theme"] for row in result["sectors"] if len(row["points"]) >= 2
+            )
+
+        return await self._cache.get_or_swr(
+            key, load, ttl_seconds=60 if trading_calendar.is_market_live(now) else 1800,
+            validator=complete,
+        )
+
     async def get_intraday_radar(
         self, trade_date: str | None = None, now: datetime | None = None
     ) -> dict[str, Any]:
@@ -373,7 +456,10 @@ class SectorLinkageEngineTimelineMixin:
         target_td = (trade_date or effective_td).strip()[:10]
         is_live = trading_calendar.is_market_live(dt_now) and target_td == effective_td
 
-        radar_cache_key = f"linkage:radar:{target_td}"
+        radar_cache_key = f"linkage:radar:{target_td}:{effective_td}:{trading_calendar.get_session(dt_now).value}"
+        if public_only.get():
+            # 公共快照不计算本机风控和决策建议，不能覆盖终端使用的缓存。
+            radar_cache_key += ":public"
         if now is None:
             return await self._cache.get_or_swr(
                 radar_cache_key,
@@ -386,3 +472,54 @@ class SectorLinkageEngineTimelineMixin:
         return await self._compute_intraday_radar_core(
             dt_now=dt_now, target_td=target_td, is_live=is_live
         )
+
+def _aggregate_minute_samples(
+    groups: dict[str, list[str]], curves: dict[str, Any], cutoff: str
+) -> dict[str, Any]:
+    """板块内固定样本等权，跨板块去重。某分钟未成交或缺测时不前填、不外推。"""
+    values: dict[str, dict[str, float]] = {}
+    for symbol, item in curves["series"].items():
+        if not item.get("prev_close") or item["prev_close"] <= 0:
+            continue
+        minutes = {
+            p["hhmm"]: p["pct"] for p in item["points"]
+            if "09:30" <= p["hhmm"] <= min("15:00", cutoff)
+            and not "11:30" < p["hhmm"] < "13:00"
+            and p.get("pct") is not None and math.isfinite(p["pct"])
+        }
+        if len(minutes) > 1:
+            values[symbol] = minutes
+    sectors = []
+    used: set[str] = set()
+    for name, members in groups.items():
+        symbols = list(dict.fromkeys(sym for sym in members if sym in values))
+        if len(symbols) < 2:
+            continue
+        common = set.intersection(*(set(values[sym]) for sym in symbols))
+        if len(common) < 2:
+            continue
+        sectors.append({
+            "theme": name,
+            "source": "members",
+            "symbols": symbols,
+            "points": [
+                {"tick_time": tick, "avg_pct": round(statistics.fmean(values[s][tick] for s in symbols), 2)}
+                for tick in sorted(common)
+            ],
+        })
+        used.update(symbols)
+
+    by_minute: dict[str, list[float]] = defaultdict(list)
+    for symbol in used:
+        for tick, pct in values[symbol].items():
+            by_minute[tick].append(pct)
+    breadth = [
+        {
+            "tick_time": tick,
+            "up_ratio": round(sum(v > 0 for v in vals) / len(vals) * 100, 1),
+            "median_pct": round(statistics.median(vals), 2),
+            "count": len(vals),
+        }
+        for tick, vals in sorted(by_minute.items()) if len(vals) == len(used)
+    ]
+    return {"trade_date": curves["trade_date"], "sectors": sectors, "breadth": breadth}

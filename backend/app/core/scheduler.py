@@ -152,6 +152,7 @@ class SchedulerRegistry:
         self.scheduler.add_job(
             func,
             id=job_id,
+            name=job.description.strip() or self._defaults[job_id].description,
             replace_existing=True,
             **self._trigger_options(job_id, job, override),
             **job_kwargs,

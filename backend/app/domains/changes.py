@@ -393,6 +393,7 @@ async def strategy_job(session, args):
         before={"definition": row.dsl_json if row else None},
         values=args.model_dump(mode="json"),
         frozen=("strategy_id",),
+        labels=LABELS,
     )
 
 
@@ -415,6 +416,7 @@ async def policy_job(session, args):
         before={"versions": versions},
         values=args.model_dump(mode="json"),
         frozen=("domain", "regime", "allow_large_step"),
+        labels=LABELS,
     )
 
 

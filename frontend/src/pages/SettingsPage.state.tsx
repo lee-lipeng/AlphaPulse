@@ -1,32 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryKeys } from "../lib/queryKeys";
 import { api } from "../lib/api";
 import { THEME_CATALOG, useSettings } from "../stores/settings";
 import { toast } from "../stores/toast";
 import type { ProviderHealthItem } from "../types/market";
 
-const CAPABILITY_LABELS: Record<string, string> = {
-  spot_quote: "实时快照",
-  daily_bar: "日K",
-  index_daily_bar: "指数日K",
-  period_bar: "周期K",
-  security_list: "证券目录",
-  auction: "竞价",
-  anomaly: "异动",
-  limit_up_pool: "涨跌停池",
-  capital_flow: "主力资金",
-  dragon_tiger: "龙虎榜",
-  etf_share: "ETF份额",
-  top10_holders: "持仓股东",
-  news: "快讯公告",
-};
-
 function getProviderPrefix(model: string): string {
   return model.includes("/") ? model.split("/")[0].trim() || "openai" : "openai";
 }
 
-export { CAPABILITY_LABELS, getProviderPrefix };
+export { getProviderPrefix };
 
 export function useSettingsPageState() {
   const queryClient = useQueryClient();
@@ -61,7 +46,6 @@ export function useSettingsPageState() {
   const [magpieUrl, setMagpieUrl] = useState("http://127.0.0.1:3425");
   const [defaultModel, setDefaultModel] = useState("deepseek/deepseek-chat");
   const [fastModel, setFastModel] = useState("");
-  const [reasoningModel, setReasoningModel] = useState("");
   // 草稿按提供商分别存储，不能随主力模型切换误写到其它供应商。
   const [keyDraft, setKeyDraft] = useState<{ provider: string; value: string } | null>(null);
   const [baseDraft, setBaseDraft] = useState<{ provider: string; value: string } | null>(null);
@@ -191,7 +175,6 @@ export function useSettingsPageState() {
     setMagpieUrl(cfg.magpie_gateway_url || "http://127.0.0.1:3425");
     setDefaultModel(cfg.default_model);
     setFastModel(cfg.fast_model);
-    setReasoningModel(cfg.reasoning_model);
     setMagpieModels(cfg.available_models_snapshot || []);
 
     if (
@@ -234,7 +217,6 @@ export function useSettingsPageState() {
         api_base: `${magpieUrl.trim().replace(/\/+$/, "")}/v1`,
         default_model: defaultModel.trim(),
         fast_model: fastModel.trim(),
-        reasoning_model: reasoningModel.trim(),
         direct_providers: directProviders,
         ...(existingBudget ? { daily_token_budget: existingBudget } : {}),
       });
@@ -251,7 +233,7 @@ export function useSettingsPageState() {
     }
   }, [
     hydratedLlm, busyAction, defaultModel, providerPrefix, gatewayMode, directKey, directBase,
-    keyDraft, magpieUrl, fastModel, reasoningModel, llmQuery.data?.config.daily_token_budget, queryClient,
+    keyDraft, magpieUrl, fastModel, llmQuery.data?.config.daily_token_budget, queryClient,
   ]);
 
   // 仅在模型网关页签已水合完成时支持 Ctrl+S 保存模型配置
@@ -304,7 +286,7 @@ export function useSettingsPageState() {
       setEditingKeyProviderId(null);
       await Promise.all([
         healthQuery.refetch(),
-        queryClient.invalidateQueries({ queryKey: ["mcp-status"] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.mcpStatus() }),
       ]);
       toast.ok(`${provider.name} API Key 已加密保存并热生效`);
     } catch (err) {
@@ -333,7 +315,7 @@ export function useSettingsPageState() {
       setEditingKeyProviderId(null);
       await Promise.all([
         healthQuery.refetch(),
-        queryClient.invalidateQueries({ queryKey: ["mcp-status"] }),
+        queryClient.invalidateQueries({ queryKey: queryKeys.mcpStatus() }),
       ]);
       toast.ok(`已清除 ${provider.name} API Key`);
     } catch (err) {
@@ -358,7 +340,6 @@ export function useSettingsPageState() {
         setGatewayMode("magpie");
         setDefaultModel(res.config.default_model);
         setFastModel(res.config.fast_model);
-        setReasoningModel(res.config.reasoning_model);
         await Promise.all([
           queryClient.invalidateQueries({ queryKey: ["llm-config"] }),
           queryClient.invalidateQueries({ queryKey: ["system-health"] }),
@@ -399,7 +380,9 @@ export function useSettingsPageState() {
 
   const providers = providersQuery.data?.items || healthQuery.data?.providers || [];
   const llmCfg = llmQuery.data?.config ?? null;
-  const presets = llmQuery.data?.presets || [];
+  const presets = (llmQuery.data?.presets ?? []).filter(
+    (preset) => preset.id !== "magpie" && preset.example_models[0]?.trim()
+  );
   const [reloadingPlugins, setReloadingPlugins] = useState(false);
   const plugins = pluginsQuery.data?.items || [];
   const pluginLoadErrors = pluginsQuery.data?.load_errors || diagnostics?.plugin_load_errors || [];
@@ -408,6 +391,8 @@ export function useSettingsPageState() {
   const invalidateAfterPluginChange = async () => {
     await Promise.all([
       pluginsQuery.refetch(),
+      queryClient.resetQueries({ queryKey: queryKeys.dataTool() }),
+      queryClient.invalidateQueries({ queryKey: queryKeys.mcpStatus() }),
       queryClient.invalidateQueries({ queryKey: ["notify-types"] }),
       queryClient.invalidateQueries({ queryKey: ["system-health"] }),
       queryClient.invalidateQueries({ queryKey: ["screener-strategies"] }),
@@ -438,8 +423,8 @@ export function useSettingsPageState() {
     showBottomTape, setShowBottomTape, autoRefresh, setAutoRefresh, tickFlash, setTickFlash, refreshOverrides, setRefreshOverride,
     providerKeyDrafts, setProviderKeyDraft, editingKeyProviderId, toggleProviderKeyEditor, closeProviderKeyEditor,
     providersQuery, gatewayMode, setGatewayMode,
-    magpieUrl, setMagpieUrl, defaultModel, setDefaultModel, fastModel, setFastModel, reasoningModel,
-    setReasoningModel, setKeyDraft, setBaseDraft, magpieModels, manualModelInput, setManualModelInput,
+    magpieUrl, setMagpieUrl, defaultModel, setDefaultModel, fastModel, setFastModel,
+    setKeyDraft, setBaseDraft, magpieModels, manualModelInput, setManualModelInput,
     hydratedLlm, busyAction, setBusyAction, settingsTab, setSettingsTab, backupPass, setBackupPass,
     restorePass, setRestorePass, restoreMode, setRestoreMode, backupFileRef, healthQuery,
     llmQuery, diagnosticsQuery, lakeHealth, diagnostics, handleLakeAction, toMagpieModelValue,

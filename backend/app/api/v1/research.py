@@ -9,14 +9,14 @@ from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from app.container import get_container
-from app.core.symbol import CHINEXT_PREFIX, STAR_PREFIXES
 from app.domains import changes
 from app.domains.fields import EXECUTIONS, QUOTE_COLUMNS, READ_COLUMNS, RESEARCH_COLUMNS, STRATEGIES
 from app.engines.workbench_hub import adopt_trade_plan, get_review_calendar
-from app.operations import QueryRouter
+from app.operations import Input, QueryRouter
 from app.operations.scope import observing
 from app.schemas import research as responses
 from app.tools.facade import enrich_portfolio_payload, query_enriched_portfolio
+from app.tools.research_queries import query_national_etf, query_news_feed
 
 router = QueryRouter(prefix="/research", tags=["Phase3 深度投研与选股"])
 
@@ -26,6 +26,7 @@ router = QueryRouter(prefix="/research", tags=["Phase3 深度投研与选股"])
 # =========================================================================
 @router.query(
     "/trend",
+    publish_tool=True,
     columns=RESEARCH_COLUMNS,
     response_model=responses.GetTrendOverviewResponse,
     response_model_exclude_unset=True,
@@ -37,6 +38,7 @@ async def get_trend_overview() -> dict[str, Any]:
 
 @router.query(
     "/macro",
+    publish_tool=True,
     columns=RESEARCH_COLUMNS,
     response_model=responses.GetMacroTimingOverviewResponse,
     response_model_exclude_unset=True,
@@ -49,6 +51,7 @@ async def get_macro_timing_overview() -> dict[str, Any]:
 
 @router.query(
     "/cycle-resonance",
+    publish_tool=True,
     columns=QUOTE_COLUMNS,
     response_model=responses.GetMarketCycleResonanceResponse,
     response_model_exclude_unset=True,
@@ -61,6 +64,7 @@ async def get_market_cycle_resonance() -> dict[str, Any]:
 
 @router.query(
     "/left-right/{symbol}",
+    publish_tool=True,
     columns=RESEARCH_COLUMNS,
     response_model=responses.GetLeftRightAnalysisResponse,
     response_model_exclude_unset=True,
@@ -78,6 +82,7 @@ async def get_left_right_analysis(symbol: str) -> dict[str, Any]:
 # =========================================================================
 @router.refreshable(
     "/national-etf",
+    publish_tool=True,
     invalidates=["national-etf"],
     columns=RESEARCH_COLUMNS,
     response_model=responses.GetNationalEtfOverviewResponse,
@@ -89,8 +94,9 @@ async def get_national_etf_overview(
     window_days: int = Query(250, ge=20, le=600, description="历史份额时间线回溯交易日窗口（如 60/120/250/500）"),
     report_period: str = Query("LATEST", description="国家队持仓报告期筛选（LATEST/ALL 或具体报告期）"),
 ) -> dict[str, Any]:
-    """获取 18 大宽基 ETF 严格份额资金流矩阵、长周期历史曲线、三因子疑似护盘模型与多季度国家队持仓穿透。"""
-    return await get_container().national_etf_engine.get_overview(
+    """获取宽基 ETF 资金流与机构持仓。按份额计算资金流，提供历史曲线、疑似护盘监测和多季度持仓。"""
+    return await query_national_etf(
+        get_container(),
         focus_symbol=focus_symbol,
         holder_category=holder_category,
         window_days=window_days,
@@ -104,6 +110,7 @@ async def get_national_etf_overview(
 # =========================================================================
 @router.refreshable(
     "/news",
+    publish_tool=True,
     invalidates=["news-feed"],
     columns=READ_COLUMNS,
     response_model=responses.GetNewsFeedResponse,
@@ -119,78 +126,12 @@ async def get_news_feed(
     symbol: str = Query("", description="关联个股代码过滤"),
     limit: int = Query(50, ge=5, le=120),
 ) -> dict[str, Any]:
-    """获取财联社 + 金十数据 + 上市公司正式公告 + 扶摇热度四源去重消息面流（实时挂载关联股涨跌幅与热点题材异动前排映射）。"""
-    c = get_container()
-    feed = await c.news_engine.get_news_feed(
-        importance=importance,
-        sentiment=sentiment,
-        source_filter=source,
-        category=category,
-        hide_noise=hide_noise,
-        keyword=keyword,
-        symbol=symbol,
-        limit=limit,
-        force_refresh=not observing.get(),
+    """获取市场快讯与公告。汇总财联社、金十、上市公司公告和扶摇热度，去重并关联个股涨跌幅与热点题材。"""
+    return await query_news_feed(
+        get_container(), importance=importance, sentiment=sentiment, source=source,
+        category=category, hide_noise=hide_noise, keyword=keyword, symbol=symbol,
+        limit=limit, force_refresh=not observing.get(),
     )
-    # 零额外外网请求：直接利用 MarketUniverseEngine 实时截面为每条资讯的关联股与题材挂载最新涨跌幅和异动前排股
-    try:
-        q_map = c.universe_engine.get_latest_quotes_map()
-        micro_map = c.universe_engine.get_microstructure_map()
-        _, ind_map = await c.universe_engine.get_name_and_industry_maps()
-        if q_map:
-            theme_hot_cache: dict[str, list[dict[str, Any]]] = {}
-            for it in feed.get("items") or []:
-                live_syms: list[dict[str, Any]] = []
-                for sym_s in (it.get("symbols") or [])[:6]:
-                    q = q_map.get(sym_s)
-                    if q and q.price > 0:
-                        m = micro_map.get(sym_s)
-                        live_syms.append(
-                            {
-                                "symbol": sym_s,
-                                "name": q.name,
-                                "price": round(float(q.price), 2),
-                                "pct_chg": round(float(q.pct_chg), 2),
-                                "ret_3m": round(float(m.ret_3m), 2) if m else 0.0,
-                                "is_limit_up": bool(m.is_at_limit_up) if m else False,
-                            }
-                        )
-                it["live_symbols"] = live_syms
-                # 针对 S/A 级催化，自动交叉映射该题材当前 3m 涨速最快/已涨停的 3 只前排股 + 1 只 20cm 弹性股
-                hot_mapped: list[dict[str, Any]] = []
-                if str(it.get("importance") or "") in ("S", "A"):
-                    for th in (it.get("themes") or [])[:2]:
-                        if th not in theme_hot_cache:
-                            cands = []
-                            for s_k, q_k in q_map.items():
-                                if q_k.price <= 0 or "ST" in q_k.name.upper():
-                                    continue
-                                ind_k = ind_map.get(s_k, "")
-                                if th in ind_k or (len(th) >= 2 and ind_k and ind_k in th):
-                                    m_k = micro_map.get(s_k)
-                                    cands.append(
-                                        {
-                                            "symbol": s_k,
-                                            "name": q_k.name,
-                                            "theme": th,
-                                            "price": round(float(q_k.price), 2),
-                                            "pct_chg": round(float(q_k.pct_chg), 2),
-                                            "ret_3m": round(float(m_k.ret_3m), 2) if m_k else 0.0,
-                                            "is_limit_up": bool(m_k.is_at_limit_up) if m_k else False,
-                                            "is_20cm": s_k.startswith((CHINEXT_PREFIX, *STAR_PREFIXES)),
-                                        }
-                                    )
-                            cands.sort(key=lambda x: (x["is_limit_up"], x["ret_3m"], x["pct_chg"]), reverse=True)
-                            top3 = cands[:3]
-                            p20 = next((x for x in cands if x["is_20cm"] and x not in top3), None)
-                            theme_hot_cache[th] = [*top3, *([p20] if p20 else [])]
-                        for hm in theme_hot_cache.get(th, []):
-                            if all(x["symbol"] != hm["symbol"] for x in hot_mapped):
-                                hot_mapped.append(hm)
-                it["hot_mapped_stocks"] = hot_mapped[:4]
-    except Exception:  # noqa: BLE001
-        pass
-    return feed
 
 
 # =========================================================================
@@ -252,7 +193,7 @@ class MultiFactorScoreRequest(BaseModel):
     macro_tailwind_boost: bool = Field(default=False, description="叠加当前全球宏观顺逆风风格评分校准")
 
 
-class PositionSizerRequest(BaseModel):
+class PositionSizerRequest(Input):
     """「以损定仓」动态头寸测算请求体（OPT-19）。"""
 
     capital: float = Field(default=500_000.0, gt=0, description="账户总资金（元）")
@@ -330,7 +271,7 @@ async def list_screener_strategies() -> dict[str, Any]:
     response_model_exclude_unset=True,
 )
 async def run_screener(req: ScreenRunRequest) -> dict[str, Any]:
-    """执行选股后台作业，按内置或自定义策略在股票池扫描选股，支持 A 股 T+1 次日开盘历史胜率验证（OPT-16 & OPT-17）。"""
+    """按策略扫描股票池。支持内置或自定义策略及次日开盘历史胜率验证。"""
     try:
         return await get_container().screener_engine.run_screen(
             strategy_id=req.strategy_id,
@@ -363,7 +304,7 @@ async def get_macro_adaptive_screener_profile() -> dict[str, Any]:
     response_model_exclude_unset=True,
 )
 async def run_multifactor_screener(req: MultiFactorScoreRequest) -> dict[str, Any]:
-    """执行横截面多因子复合打分选股（支持 Rank/Z-Score、行业中性化与 P3 排雷/RRG/宏观顺风跨模块过滤）。"""
+    """执行多因子综合评分选股。支持排名、标准分、行业中性化及跨模块过滤。"""
     try:
         return await get_container().screener_engine.run_multifactor_score(
             factors=[f.model_dump() for f in req.factors],
@@ -795,7 +736,7 @@ async def get_portfolio_performance_analytics(
     response_model_exclude_unset=True,
 )
 async def run_strategy_portfolio_backtest(req: StrategyBacktestRequest) -> dict[str, Any]:
-    """运行组合级事件驱动 A 股历史回测（严格 T+1、一字涨跌停过滤、硬止损、移动止盈、指标离场与大盘 MA20 闸门）。"""
+    """运行 A 股组合策略历史回测。按 T+1 交易规则过滤一字涨跌停，支持硬止损、移动止盈、指标离场与大盘均线过滤。"""
     try:
         return await get_container().backtest_engine.run_backtest(**req.model_dump())
     except ValueError as exc:
@@ -829,7 +770,7 @@ async def run_strategy_parameter_heatmap(req: BacktestHeatmapRequest) -> dict[st
     response_model_exclude_unset=True,
 )
 async def run_strategy_walk_forward(req: BacktestWalkForwardRequest) -> dict[str, Any]:
-    """运行多折滚动 Walk-Forward 样本内寻优与样本外盲测，量化评估策略过拟合衰减。"""
+    """滚动检验策略样本外表现。分多折进行样本内寻优和样本外盲测，评估过拟合衰减。"""
     try:
         return await get_container().backtest_engine.run_walk_forward_validation(**req.model_dump())
     except ValueError as exc:

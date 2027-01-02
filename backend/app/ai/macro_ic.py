@@ -22,13 +22,14 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Any
 
 from loguru import logger
 from sqlalchemy import desc, select
 
 from app.ai.agents import DISCLAIMER, extract_structured_verdict
 from app.ai.gateway import LLMGatewayService
+from app.ai.llm_config import ModelTier
 from app.core.calendar import CN_TZ
 from app.engines.global_macro import GlobalMacroEngine
 from app.storage.db import DatabaseManager
@@ -59,7 +60,7 @@ class GlobalMacroICService:
         self,
         *,
         focus_question: str = "",
-        tier: Literal["default", "fast", "reasoning"] = "default",
+        tier: ModelTier = "default",
         use_llm: bool = True,
     ) -> AsyncIterator[dict[str, Any]]:
         """以 SSE 事件流依次输出全球宏观四维专家报告、多空交锋与 CIO 终审配置策略书。"""
@@ -133,7 +134,7 @@ class GlobalMacroICService:
                 ),
                 user_content=json.dumps(sliced, ensure_ascii=False),
                 fallback=fallback,
-                tier="fast" if tier == "default" else tier,
+                tier="fast",
             )
             return role_id, role_name, text, mode
 
@@ -277,7 +278,7 @@ class GlobalMacroICService:
                 ),
                 user_content=json.dumps(cio_ctx, ensure_ascii=False),
                 fallback=cio_fb,
-                tier="reasoning" if tier == "reasoning" else "default",
+                tier=tier,
             )
 
         clean_md, structured = extract_structured_verdict(cio_raw, fb_verdict)
@@ -458,7 +459,7 @@ class GlobalMacroICService:
         user_content: str,
         fallback: str,
         node_id: str = "macro.cio",
-        tier: Literal["default", "fast", "reasoning"] = "default",
+        tier: ModelTier = "default",
     ) -> tuple[str, str]:
         from app.ai.runtime import run_analyst
 

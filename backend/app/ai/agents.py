@@ -16,13 +16,14 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 from sqlalchemy import case, desc, or_, select
 
 from app.ai.base_agent import BaseAnalystAgent
 from app.ai.gateway import LLMGatewayService
+from app.ai.llm_config import ModelTier
 from app.core.calendar import trading_calendar
 from app.core.config_center import RuntimeConfigCenter, runtime_config_center
 from app.core.plugin_manager import PluginCategory, PluginManager
@@ -105,7 +106,7 @@ class MultiAgentResearchService(
     async def stream_multi_agent_debate(
         self,
         raw_symbol: str,
-        tier: Literal["default", "fast", "reasoning"] = "default",
+        tier: ModelTier = "default",
         use_llm: bool = True,
     ) -> AsyncIterator[dict[str, Any]]:
         """按 DAG 顺序流式输出四维专家报告、多空辩论与首席策略官终审结论。"""
@@ -173,7 +174,7 @@ class MultiAgentResearchService(
                 ),
                 user_content=json.dumps(self._slice_dossier_for_role(role_id, dossier), ensure_ascii=False),
                 fallback=fallback_text,
-                tier="fast" if tier == "default" else tier,
+                tier="fast",
             )
             return role_id, role_name, text, used_mode, False
 
@@ -198,7 +199,7 @@ class MultiAgentResearchService(
                 system_prompt=sys_p,
                 user_content=json.dumps(sliced, ensure_ascii=False),
                 fallback=fallback_text,
-                tier="fast" if tier == "default" else tier,
+                tier="fast",
             )
             return agent.agent_id, agent.name, text, used_mode, True
 
@@ -343,7 +344,7 @@ class MultiAgentResearchService(
                     ),
                     user_content=json.dumps(rebuttal_ctx, ensure_ascii=False),
                     fallback="",
-                    tier="fast" if tier == "default" else tier,
+                    tier="fast",
                 ),
                 self._call_llm_with_fallback(
                     node_id="stock.bear.rebuttal",
@@ -354,7 +355,7 @@ class MultiAgentResearchService(
                     ),
                     user_content=json.dumps(rebuttal_ctx, ensure_ascii=False),
                     fallback="",
-                    tier="fast" if tier == "default" else tier,
+                    tier="fast",
                 ),
             )
             if bull_reb[0]:
@@ -402,7 +403,7 @@ class MultiAgentResearchService(
                     ensure_ascii=False,
                 ),
                 fallback=chief_fallback,
-                tier="reasoning" if tier == "reasoning" else tier,
+                tier=tier,
             )
         else:
             chief_text_raw, chief_mode = chief_fallback, "quant_fallback" if use_llm else "quant"

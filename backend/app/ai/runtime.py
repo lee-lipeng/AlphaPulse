@@ -179,7 +179,7 @@ class AgentRuntime:
 
     def timeout(self, tier: str) -> float:
         profiles = self.config.current.runtime_profiles
-        return profiles.llm_reasoning_timeout_seconds if tier == "reasoning" else profiles.llm_standard_timeout_seconds
+        return profiles.llm_standard_timeout_seconds
 
     @property
     def daily_tokens_used(self) -> int:

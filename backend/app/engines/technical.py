@@ -15,6 +15,7 @@ from loguru import logger
 from app.core.lazy_import import lazy_module
 from app.core.plugin_manager import PluginCategory, PluginManager
 from app.core.symbol import CORE_INDICES, calc_limit_prices, is_index_symbol
+from app.operations.scope import public_only
 
 if TYPE_CHECKING:
     import numpy as np
@@ -204,7 +205,7 @@ class TechnicalEngine(
 
         # 动态挂载外部注册的技术指标插件，并输出前端渲染所需元信息（主图叠加/副图序列）
         plugin_indicators: list[dict[str, Any]] = []
-        if self._plugin_mgr is not None:
+        if self._plugin_mgr is not None and not public_only.get():
             for desc in self._plugin_mgr.list_by_category(
                 PluginCategory.INDICATOR, enabled_only=True
             ):

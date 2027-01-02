@@ -5,6 +5,7 @@ import re
 from typing import Any, Literal
 
 from .agents_common import DISCLAIMER
+from .llm_config import ModelTier
 
 
 class MultiAgentResearchServiceLlmMixin:
@@ -14,10 +15,10 @@ class MultiAgentResearchServiceLlmMixin:
         user_content: str,
         fallback: str,
         node_id: str = "stock",
-        tier: Literal["default", "fast", "reasoning"] = "default",
+        tier: ModelTier = "default",
     ) -> tuple[str, str]:
         rp = self._runtime_config.current.runtime_profiles
-        node_timeout = rp.llm_reasoning_timeout_seconds if tier == "reasoning" else rp.llm_standard_timeout_seconds
+        node_timeout = rp.llm_standard_timeout_seconds
         from app.ai.runtime import run_analyst
 
         return await run_analyst(

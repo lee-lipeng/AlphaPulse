@@ -13,6 +13,7 @@ from loguru import logger
 
 from app.core.calendar import CN_TZ
 from app.core.plugin_manager import PluginCategory
+from app.operations.scope import public_only
 from app.tools.base import BaseDataTool, ToolDefinition, ToolExecutionResult
 
 if TYPE_CHECKING:
@@ -27,6 +28,7 @@ class AlphaPulseToolRegistry:
         self._builtin_tools: dict[str, ToolDefinition] = {}
         self._inflight: dict[str, asyncio.Task[ToolExecutionResult]] = {}
         self._plugins: dict[str, tuple[BaseDataTool, ToolDefinition]] = {}
+        self._conflicts: set[tuple[str, str]] = set()
         self._metrics: dict[str, dict[str, Any]] = {}
 
     def register(self, definition: ToolDefinition) -> None:
@@ -42,18 +44,31 @@ class AlphaPulseToolRegistry:
     def _collect_all_definitions(self) -> dict[str, ToolDefinition]:
         """合并内置工具与 PluginManager 中处于启用状态的 `PluginCategory.TOOL` 外部插件工具。"""
         merged: dict[str, ToolDefinition] = dict(self._builtin_tools)
+        active: dict[str, tuple[BaseDataTool, ToolDefinition]] = {}
+        conflicts: set[tuple[str, str]] = set()
         pm = getattr(self._c, "plugin_manager", None)
         if pm is not None:
             for desc in pm.list_by_category(PluginCategory.TOOL, enabled_only=True):
                 inst = desc.instance
                 try:
-                    if isinstance(inst, BaseDataTool) and inst.tool_name not in merged and inst.read_only:
-                        key = inst.tool_name
-                        if key not in self._plugins or self._plugins[key][0] is not inst:
-                            self._plugins[key] = inst, inst.to_definition(bundled=desc.bundled)
-                        merged[key] = self._plugins[key][1]
+                    if not isinstance(inst, BaseDataTool) or not inst.read_only:
+                        continue
+                    key = inst.tool_name
+                    if key in merged:
+                        conflict = (desc.plugin_id, key)
+                        if conflict not in self._conflicts:
+                            logger.warning(f"跳过同名数据工具 [{desc.plugin_id}]: {key}")
+                        conflicts.add(conflict)
+                        continue
+                    cached = self._plugins.get(key)
+                    if cached is None or cached[0] is not inst:
+                        cached = inst, inst.to_definition(bundled=desc.bundled)
+                    active[key] = cached
+                    merged[key] = cached[1]
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"跳过无效外部工具插件 [{desc.plugin_id}]: {exc}")
+        self._plugins = active
+        self._conflicts = conflicts
         return merged
 
     def list_definitions(
@@ -79,19 +94,30 @@ class AlphaPulseToolRegistry:
         """按名称获取已注册的可用工具定义。"""
         return self._collect_all_definitions().get(name)
 
+    def data_catalog(
+        self, *, interactive: bool = False, extension_access: bool = False,
+        category: str | None = None, page: str | None = None, tag: str | None = None,
+    ) -> list[ToolDefinition]:
+        """从同一批启用的定义生成各通道的可见目录，不跨请求缓存授权结果。"""
+        return [
+            t for t in self.list_definitions(category=category, page=page, tag=tag)
+            if t.data_readable and (
+                t.mcp_readable or (extension_access if t.gateway_readable else interactive)
+            )
+        ]
+
     def to_mcp_tools(self, *, include_mutations: bool = False) -> list[dict[str, Any]]:
         """导出供 MCP `tools/list` 使用的工具列表（默认隔离策略变更提案工具以保护外部边界）。"""
         return [
             t.to_mcp_tool()
-            for t in self.list_definitions()
-            if t.external and t.read_only
+            for t in self.data_catalog(interactive=False, extension_access=False)
         ]
 
     def to_openai_tools(
         self, *, category: str | None = None, page: str | None = None
     ) -> list[dict[str, Any]]:
         """导出供 OpenAI / LiteLLM Function Calling 使用的标准 `tools` 数组。"""
-        return [t.to_openai_tool() for t in self.list_definitions(category=category, page=page)]
+        return [t.to_openai_tool() for t in self.data_catalog(category=category, page=page)]
 
     def to_catalog_items(
         self,
@@ -100,10 +126,10 @@ class AlphaPulseToolRegistry:
         page: str | None = None,
         tag: str | None = None,
     ) -> list[dict[str, Any]]:
-        """导出完整工具目录（含分类、适用页面与标签）。"""
+        """导出公开只读工具目录（含分类、适用页面与标签）。"""
         return [
             t.to_catalog_dict()
-            for t in self.list_definitions(category=category, page=page, tag=tag)
+            for t in self.data_catalog(category=category, page=page, tag=tag)
         ]
 
     def _record_metric(
@@ -212,14 +238,36 @@ class AlphaPulseToolRegistry:
         except Exception as exc:  # noqa: BLE001
             duration_ms = int((time.perf_counter() - t0) * 1000)
             logger.warning(f"数据工具执行异常 [{defn.name}]: {exc}")
+            error = "数据暂不可用，请检查参数或数据状态"
+            if isinstance(exc, HTTPException) and exc.status_code < 500:
+                # 业务层可能把上游异常包装成 4xx，原始消息只留在终端。
+                error = "请检查查询参数或数据范围" if public_only.get() else exc.detail
             return ToolExecutionResult(
                 tool=defn.name,
                 label=defn.label,
                 ok=False,
                 duration_ms=duration_ms,
-                error=exc.detail if isinstance(exc, HTTPException) and exc.status_code < 500 else "数据暂不可用，请检查参数或数据状态",
+                error=error,
                 arguments=args,
             )
+
+    async def execute_public(
+        self,
+        definition: ToolDefinition,
+        arguments: dict[str, Any],
+        *,
+        timeout_override: float | None = None,
+    ) -> ToolExecutionResult:
+        """桌面试调也按外部身份执行，不能复用同一会话内助手的私有结果。"""
+        if not definition.gateway_readable:
+            raise HTTPException(403, "未知或未授权的开放数据工具")
+        token = public_only.set(True)
+        try:
+            return await self.execute(
+                definition.name, arguments, timeout_override=timeout_override, expected=definition
+            )
+        finally:
+            public_only.reset(token)
 
     async def execute(
         self,
@@ -227,10 +275,17 @@ class AlphaPulseToolRegistry:
         arguments: dict[str, Any] | None = None,
         *,
         timeout_override: float | None = None,
+        expected: ToolDefinition | None = None,
     ) -> ToolExecutionResult:
         """安全执行指定工具，对只读工具自动启用并发单飞合并（Singleflight）并记录运行遥测。"""
         args = arguments if isinstance(arguments, dict) else {}
         defn = self.get_definition(name)
+        # 授权与实际执行之间可能隔着助手并发调度或批量限流，不能把原授权移交同名新插件。
+        if expected is not None and defn is not expected:
+            return ToolExecutionResult(
+                tool=name, label=expected.label, ok=False, duration_ms=0,
+                error="工具已变更，请刷新目录后重试", arguments=args,
+            )
         if defn is None:
             return ToolExecutionResult(
                 tool=name,
@@ -250,7 +305,7 @@ class AlphaPulseToolRegistry:
             except Exception:  # noqa: BLE001
                 canon_args = str(args)
             from app.operations.actions import current_owner
-            sf_key = f"{current_owner.get()}:{id(defn)}:{defn.name}:{canon_args}"
+            sf_key = f"{public_only.get()}:{current_owner.get()}:{id(defn)}:{defn.name}:{canon_args}"
             existing = self._inflight.get(sf_key)
             if existing is not None and not existing.done():
                 t_wait = time.perf_counter()
@@ -309,6 +364,7 @@ class AlphaPulseToolRegistry:
         calls: list[dict[str, Any]],
         *,
         max_concurrency: int = 6,
+        authorized: dict[str, ToolDefinition] | None = None,
     ) -> list[ToolExecutionResult]:
         """并发批量执行多个工具调用（带并发上限保护）。"""
         if not calls:
@@ -319,9 +375,9 @@ class AlphaPulseToolRegistry:
             tool_name = str(item.get("tool") or item.get("name") or "").strip()
             tool_args = item.get("arguments")
             async with sem:
-                return await self.execute(
-                    tool_name,
-                    tool_args if isinstance(tool_args, dict) else {},
-                )
+                args = tool_args if isinstance(tool_args, dict) else {}
+                if authorized is not None:
+                    return await self.execute_public(authorized[tool_name], args)
+                return await self.execute(tool_name, args)
 
         return list(await asyncio.gather(*[_run_one(c) for c in calls]))

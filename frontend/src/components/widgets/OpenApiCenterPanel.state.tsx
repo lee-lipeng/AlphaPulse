@@ -1,6 +1,6 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../../lib/api";
-import { buildApiUrl } from "../../lib/env";
+import { TOOL_CATEGORY_LABELS } from "../../lib/dataCatalog";
 import { toast } from "../../stores/toast";
 import type {
   DataToolBatchInvokeResponse,
@@ -15,25 +15,7 @@ function exampleSymbol(value: string): string {
   return value.trim() || EXAMPLE_SYMBOL;
 }
 
-function apiEndpoint(path: string): string {
-  return new URL(buildApiUrl(path), window.location.origin).href;
-}
-
-const TOOL_CATEGORY_LABELS: Record<string, string> = {
-  ALL: "全部",
-  market: "市场全景",
-  stock: "个股深度",
-  short_term: "连板短线",
-  intraday: "盘中策略",
-  macro: "全球宏观与融合",
-  research: "国内宽基与期权",
-  news: "消息催化",
-  screener: "策略选股",
-  portfolio: "自选持仓",
-  review: "复盘研报",
-  system: "系统治理",
-  external: "外部扩展",
-};
+export type CatalogMode = "all" | "rest" | "mcp" | "local";
 
 interface DebugOutput {
   channel: "REST" | "MCP_TOOL" | "MCP_RESOURCE" | "REST_BATCH";
@@ -64,25 +46,46 @@ interface OpenApiCenterPanelProps {
   onRefresh: () => void;
 }
 
+/** Pydantic 可空字段把类型、枚举与约束放在非 null 分支，说明和默认值留在外层。 */
+function fieldSchema(raw: Record<string, unknown> = {}): Record<string, unknown> {
+  const choices = raw.anyOf ?? raw.oneOf;
+  if (!Array.isArray(choices)) return raw;
+  const options = choices.filter((item) => item && typeof item === "object" && item.type !== "null");
+  return options.length === 1 ? { ...raw, ...options[0] } : raw;
+}
+
 function buildFieldExampleValue(
   field: string,
-  propSchema: Record<string, unknown> | undefined,
+  raw: Record<string, unknown> | undefined,
   activeSymbol: string
 ): unknown {
+  const schema = fieldSchema(raw);
+  if (Array.isArray(schema.examples) && schema.examples.length) return schema.examples[0];
+  if (schema.default !== undefined) return schema.default;
+  if (schema.const !== undefined) return schema.const;
+  if (Array.isArray(schema.enum) && schema.enum.length) return schema.enum[0];
+  if (schema.type === "integer" || schema.type === "number") {
+    const integer = schema.type === "integer";
+    const lower = typeof schema.exclusiveMinimum === "number" ? schema.exclusiveMinimum : -Infinity;
+    const upper = typeof schema.exclusiveMaximum === "number" ? schema.exclusiveMaximum : Infinity;
+    let min = typeof schema.minimum === "number" ? schema.minimum : -Infinity;
+    let max = typeof schema.maximum === "number" ? schema.maximum : Infinity;
+    if (integer) {
+      min = Math.max(Math.ceil(min), Math.floor(lower) + 1);
+      max = Math.min(Math.floor(max), Math.ceil(upper) - 1);
+    }
+    const value = Math.min(max, Math.max(min, 10));
+    if (value <= lower) return lower + Math.min(1, (Math.min(upper, max) - lower) / 2);
+    if (value >= upper) return upper - Math.min(1, (upper - Math.max(lower, min)) / 2);
+    return value;
+  }
   const sym = exampleSymbol(activeSymbol);
-  if (field === "symbols") return sym;
+  if (field === "symbols") return schema.type === "array" ? [sym] : sym;
   if (field === "symbol") return sym;
-  if (propSchema?.default !== undefined) return propSchema.default;
-  if (Array.isArray(propSchema?.enum) && propSchema.enum.length > 0) return propSchema.enum[0];
   if (field === "query" || field === "keyword") return sym.split(".")[0];
-  if (field === "page") return "sentiment";
-  if (field === "entry_price") return 100;
-  if (field === "stop_loss_price" || field === "stop_loss") return 93;
-  if (field === "strategy_id") return "trend_momentum";
-  if (propSchema?.type === "integer" || propSchema?.type === "number") return 10;
-  if (propSchema?.type === "boolean") return true;
-  if (propSchema?.type === "array") return [];
-  if (propSchema?.type === "object") return {};
+  if (schema.type === "boolean") return true;
+  if (schema.type === "array") return [];
+  if (schema.type === "object") return {};
   return "";
 }
 
@@ -110,15 +113,18 @@ function extractSchemaFields(
     inputSchema && typeof inputSchema.properties === "object" && inputSchema.properties !== null
       ? (inputSchema.properties as Record<string, Record<string, unknown>>)
       : {};
-  const fields: SchemaFieldMeta[] = Object.entries(props).map(([name, raw]) => ({
-    name,
-    type: formatSchemaType(raw || {}),
-    required: reqSet.has(name),
-    description: typeof raw?.description === "string" ? raw.description : "",
-    defaultValue: raw?.default,
-    enumValues: Array.isArray(raw?.enum) ? raw.enum : undefined,
-    raw: raw || {},
-  }));
+  const fields: SchemaFieldMeta[] = Object.entries(props).map(([name, schema]) => {
+    const raw = fieldSchema(schema);
+    return {
+      name,
+      type: formatSchemaType(raw),
+      required: reqSet.has(name),
+      description: typeof raw.description === "string" ? raw.description : "",
+      defaultValue: raw.default,
+      enumValues: Array.isArray(raw.enum) ? raw.enum : undefined,
+      raw,
+    };
+  });
   // 必填字段置顶展示，其余保持 Schema 原始顺序
   return fields.sort((a, b) => Number(b.required) - Number(a.required));
 }
@@ -158,9 +164,11 @@ export function useOpenApiCenterPanelState({
   onRefresh,
 }: OpenApiCenterPanelProps) {
   const activeSymbol = exampleSymbol(selectedSymbol);
-  const [toolCatFilter, setToolCatFilter] = useState("ALL");
+  const [chosenCategory, setToolCatFilter] = useState("ALL");
   const [toolKeyword, setToolKeyword] = useState("");
-  const [protocolMode, setProtocolMode] = useState<"rest" | "mcp">("rest");
+  const [chosenMode, setCatalogMode] = useState<CatalogMode>("all");
+  const catalogMode = chosenMode === "local" && !mcpStatus?.local_tools?.length ? "all" : chosenMode;
+  const protocolMode = catalogMode === "mcp" ? "mcp" : "rest";
   const [integrationTab, setIntegrationTab] = useState<"http" | "stdio" | "rest" | "curl">("http");
 
   const [editingToolRaw, setEditingTool] = useState<McpToolCatalogItem | null>(null);
@@ -172,11 +180,24 @@ export function useOpenApiCenterPanelState({
   const [debugOutput, setDebugOutput] = useState<DebugOutput | null>(null);
   const [fuyaoProbe, setFuyaoProbe] = useState<FuyaoMcpProbeResponse | null>(null);
 
-  // MCP 只显示服务端已发布的工具。REST 另外列出当前密钥获准访问的只读扩展。
+  // 三个分组由后端按同一次注册表快照互斥划分，本机数据不能进入外部试调。
   const tools = useMemo(() => {
     const shared = mcpStatus?.tools ?? [];
-    return protocolMode === "rest" ? [...(mcpStatus?.extension_tools ?? []), ...shared] : shared;
-  }, [mcpStatus, protocolMode]);
+    const local = mcpStatus?.local_tools ?? [];
+    if (catalogMode === "mcp") return shared;
+    if (catalogMode === "local") return local;
+    const rest = [...(mcpStatus?.extension_tools ?? []), ...shared];
+    return catalogMode === "rest" ? rest : [...rest, ...local];
+  }, [mcpStatus, catalogMode]);
+  const categories = useMemo(() => {
+    const counts = new Map([["ALL", tools.length]]);
+    for (const t of tools) {
+      const key = t.category || "market";
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }, [tools]);
+  const toolCatFilter = categories.has(chosenCategory) ? chosenCategory : "ALL";
   const dsSummary = mcpStatus?.data_sources_summary;
   const runtime = mcpStatus?.tool_runtime;
   const fuyaoLocal = mcpStatus?.fuyao_mcp;
@@ -185,10 +206,32 @@ export function useOpenApiCenterPanelState({
   const editingTool = useMemo(
     () =>
       editingToolRaw
-        ? tools.find((t) => t.name === editingToolRaw.name) ?? null
+        ? tools.find((t) => t.name === editingToolRaw.name && t.rest_exposed !== false) ?? null
         : null,
     [editingToolRaw, tools]
   );
+
+  useEffect(() => {
+    if (chosenMode !== catalogMode) setCatalogMode(catalogMode);
+    if (chosenCategory !== toolCatFilter) setToolCatFilter(toolCatFilter);
+    if (editingToolRaw && (!editingTool || editingTool.version !== editingToolRaw.version ||
+      JSON.stringify(editingTool.inputSchema) !== JSON.stringify(editingToolRaw.inputSchema))) {
+      setEditingTool(null);
+      setArgsDraft("{}");
+      setArgsError("");
+      setDebugOutput(null);
+    }
+  }, [chosenMode, catalogMode, chosenCategory, toolCatFilter, editingToolRaw, editingTool]);
+
+  useEffect(() => {
+    if (!mcpStatus || !debugOutput) return;
+    const available = [...mcpStatus.tools, ...mcpStatus.extension_tools];
+    const names = debugOutput.toolName ? [debugOutput.toolName] : debugOutput.batch?.results.map((item) => item.tool) ?? [];
+    if (names.some((name) => !available.some((tool) => tool.name === name && tool.rest_exposed !== false &&
+      (debugOutput.channel !== "MCP_TOOL" || tool.mcp_exposed)))) {
+      setDebugOutput(null);
+    }
+  }, [debugOutput, mcpStatus]);
 
   const debugOutputJson = useMemo(
     () => (debugOutput ? JSON.stringify(debugOutput.payload, null, 2) : ""),
@@ -202,32 +245,34 @@ export function useOpenApiCenterPanelState({
         return false;
       }
       if (!kw) return true;
-      return `${t.name} ${t.label || ""} ${t.description} ${(t.tags || []).join(" ")}`
+      return `${t.name} ${t.label || ""} ${t.description} ${TOOL_CATEGORY_LABELS[t.category || "market"] || t.category} ${(t.tags || []).join(" ")}`
         .toLowerCase()
         .includes(kw);
     });
   }, [tools, toolCatFilter, toolKeyword]);
 
+  const batchCalls = mcpStatus?.rest_examples?.batch?.body.calls ?? [];
   const curlSnippet = useMemo(() => {
-    const restBase = mcpStatus?.tools_rest_endpoint || apiEndpoint("/api/v1/extensions");
-    const rpcUrl = mcpStatus?.rpc_endpoint || apiEndpoint("/api/v1/mcp/rpc");
-    const authLine = mcpStatus?.auth_required
-      ? `  -H "Authorization: Bearer <YOUR_ALPHAPULSE_API_KEY>" \\\n`
-      : "";
+    const read = mcpStatus?.rest_examples?.read;
+    const call = mcpStatus?.rest_examples?.batch?.body.calls[0];
+    if (!read || !call) return "当前没有可自动填参的开放查询。";
+    const headers = [
+      `  -H "Content-Type: application/json" \\`,
+      ...(mcpStatus.auth_required ? [`  -H "Authorization: Bearer <YOUR_ALPHAPULSE_API_KEY>" \\`] : []),
+    ];
+    const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: call.tool, arguments: call.arguments } };
     return [
-      `# 1) Open REST 单工具调用`,
-      `curl -X POST "${restBase}/market_batch_quotes/read" \\`,
-      `  -H "Content-Type: application/json" \\`,
-      ...(authLine ? [authLine.trimEnd()] : []),
-      `  -d '{"arguments":{"symbols":"${activeSymbol}"}}'`,
-      ``,
-      `# 2) 标准 MCP JSON-RPC 2.0 (tools/call)`,
-      `curl -X POST "${rpcUrl}" \\`,
-      `  -H "Content-Type: application/json" \\`,
-      ...(authLine ? [authLine.trimEnd()] : []),
-      `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"macro_catalog","arguments":{}}}'`,
+      "# Open REST",
+      `curl -X POST "${read.url}" \\`,
+      ...headers,
+      `  -d '${JSON.stringify(read.body)}'`,
+      "",
+      "# MCP JSON-RPC",
+      `curl -X POST "${mcpStatus.rpc_endpoint}" \\`,
+      ...headers,
+      `  -d '${JSON.stringify(body)}'`,
     ].join("\n");
-  }, [activeSymbol, mcpStatus]);
+  }, [mcpStatus]);
 
   const snippetText = useMemo(() => {
     if (!mcpStatus) return "加载中…";
@@ -327,6 +372,7 @@ export function useOpenApiCenterPanelState({
     explicitProtocol?: "rest" | "mcp"
   ) => {
     const channel = explicitProtocol || protocolMode;
+    if (tool.rest_exposed === false) return;
     if (channel === "mcp" && !tool.mcp_exposed) {
       toast.warn("此扩展仅支持 REST 调用");
       return;
@@ -489,23 +535,16 @@ export function useOpenApiCenterPanelState({
   };
 
   const runBatchRegression = async () => {
-    const sym = activeSymbol;
+    if (!batchCalls.length) return;
     setBusyKey("batch");
     const t0 = performance.now();
     try {
-      const res = await api.invokeDataToolsBatch(
-        [
-          { tool: "macro_catalog", arguments: {} },
-          { tool: "market_batch_quotes", arguments: { symbols: sym } },
-          { tool: "market_core_indices", arguments: {} },
-        ],
-        6
-      );
+      const res = await api.invokeDataToolsBatch(batchCalls);
       const elapsed = Math.round(performance.now() - t0);
       setDebugOutput({
         channel: "REST_BATCH",
-        endpoint: "POST /api/v1/extensions/batch (3 路并发)",
-        title: `Open REST 批量并发回归 (${sym})`,
+        endpoint: `POST /api/v1/extensions/batch (${batchCalls.length} 项)`,
+        title: "Open REST 批量试调",
         ok: res.failed_count === 0,
         durationMs: elapsed,
         summary: `成功 ${res.ok_count}/${res.total} 项 · 并发总耗时 ${elapsed}ms`,
@@ -540,7 +579,7 @@ export function useOpenApiCenterPanelState({
     }
   };
   return { activeSymbol, mcpStatus, loading, onRefresh, toolCatFilter, setToolCatFilter, toolKeyword,
-    setToolKeyword, protocolMode, setProtocolMode, integrationTab, setIntegrationTab, editingTool,
+    setToolKeyword, protocolMode, catalogMode, setCatalogMode, categories, batchCalls, integrationTab, setIntegrationTab, editingTool,
     setEditingTool, argsDraft, setArgsDraft, argsError, setArgsError, busyKey, busyChannel,
     debugOutput, debugOutputJson, setDebugOutput, fuyaoProbe, tools, dsSummary, runtime, fuyaoLocal,
     filteredTools, snippetText, handleCopy, openToolEditor, closeToolEditor, resetArgsDraft,

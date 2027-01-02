@@ -93,6 +93,7 @@ def test_llm_config_encryption_and_magpie_override(tmp_path: Path) -> None:
         default_model="deepseek/deepseek-chat",
     )
     mgr.save(saved)
+    assert mgr.resolve_model("fast") == saved.default_model
 
     # 磁盘文件内必须是密文
     raw_disk = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -104,6 +105,8 @@ def test_llm_config_encryption_and_magpie_override(tmp_path: Path) -> None:
         "api_base": "http://127.0.0.1:3425/v1",
         "api_key": "magpie-local-key",
         "default_model": "openai/claude-sonnet-4",
+        "fast_model": "openai/fast",
+        "reasoning_model": "legacy/unused",
     }
     cfg_path.write_text(json.dumps(magpie_written), encoding="utf-8")
     reloaded = mgr.load()
@@ -111,6 +114,11 @@ def test_llm_config_encryption_and_magpie_override(tmp_path: Path) -> None:
     assert reloaded.api_base == "http://127.0.0.1:3425/v1"
     assert reloaded.api_key == "magpie-local-key"
     assert reloaded.default_model == "openai/claude-sonnet-4"
+    assert mgr.resolve_model() == reloaded.default_model
+    assert mgr.resolve_model("fast") == "openai/fast"
+    assert "reasoning_model" not in mgr.to_public_dict()
+    mgr.save(reloaded)
+    assert "reasoning_model" not in json.loads(cfg_path.read_text(encoding="utf-8"))
 
 
 def test_feishu_card_v2_and_signature() -> None:

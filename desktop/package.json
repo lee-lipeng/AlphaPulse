@@ -1,11 +1,14 @@
 {
   "name": "alphapulse-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "AlphaPulse A 股智能投研与交易决策工作台原生桌面端（当前正式支持 Windows x64）",
   "scripts": {
     "tauri": "tauri",
+    "sync-version": "uv run --python 3.12 ../scripts/sync-version.py",
+    "predev": "npm run sync-version",
     "dev": "tauri dev",
+    "prebundle:backend": "npm run sync-version",
     "bundle:backend": "uv run --project ../backend python ../scripts/bundle-backend.py",
     "build": "npm run bundle:backend && tauri build",
     "check": "cargo check --manifest-path src-tauri/Cargo.toml"

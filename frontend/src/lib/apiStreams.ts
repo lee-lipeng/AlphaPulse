@@ -3,6 +3,7 @@ import type {
   AgentReportEvent,
   CopilotActionRef,
   DebateDossierMeta,
+  ModelTier,
 } from "../types/market";
 import type { MacroICAgentReport } from "../types/globalMacro";
 
@@ -12,7 +13,7 @@ import type { MacroICAgentReport } from "../types/globalMacro";
  * 消费 SSE 流式 AI 个股诊股事件（统一健壮 consumeSSEStream）。
  */
 export async function streamStockDiagnosis(
-  params: { symbol: string; question?: string; tier?: "default" | "fast" | "reasoning" },
+  params: { symbol: string; question?: string; tier?: ModelTier },
   handlers: {
     onMeta?: (meta: { model: string; gateway_mode: string; provenance: Record<string, string> }) => void;
     onDelta: (chunk: string) => void;
@@ -50,7 +51,7 @@ export async function streamStockDiagnosis(
  * 消费 SSE 流式每日 AI 复盘生成事件。
  */
 export async function streamDailyReviewAI(
-  params: { trade_date?: string; tier?: "default" | "fast" | "reasoning" },
+  params: { trade_date?: string; tier?: ModelTier },
   handlers: {
     onMeta?: (meta: { model: string; gateway_mode: string; trade_date: string }) => void;
     onDelta: (chunk: string) => void;
@@ -88,7 +89,7 @@ export async function streamDailyReviewAI(
  * 消费 Phase 4 多智能体 7 节点多空辩论 SSE 流。
  */
 export async function streamMultiAgentDebate(
-  params: { symbol: string; tier?: "default" | "fast" | "reasoning"; use_llm?: boolean },
+  params: { symbol: string; tier?: ModelTier; use_llm?: boolean },
   handlers: {
     onStage?: (stage: string, message: string) => void;
     onDossier?: (meta: DebateDossierMeta) => void;
@@ -129,7 +130,7 @@ export async function streamCopilotChat(
     question: string;
     page_context: string;
     focus_symbol?: string;
-    tier?: "default" | "fast" | "reasoning";
+    tier?: ModelTier;
     history?: Array<{ role: "user" | "assistant"; content: string }>;
     page_state?: Record<string, unknown>;
     enable_tools?: boolean;
@@ -255,7 +256,7 @@ export async function streamCopilotChat(
 export async function streamGlobalMacroICDebate(
   params: {
     focus_question?: string;
-    tier?: "default" | "fast" | "reasoning";
+    tier?: ModelTier;
     use_llm?: boolean;
   },
   handlers: {

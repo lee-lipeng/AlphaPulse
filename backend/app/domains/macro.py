@@ -41,7 +41,7 @@ async def catalog(ctx, args: Filter) -> Catalog:
 
 
 class Window(Input):
-    series_id: str = Field(min_length=1, max_length=100, description="使用宏观目录返回的指标 ID")
+    series_id: str = Field(min_length=1, max_length=100, examples=["US_10Y"], description="使用宏观目录返回的指标 ID")
     limit: int = Field(500, ge=10, le=5000)
 
 

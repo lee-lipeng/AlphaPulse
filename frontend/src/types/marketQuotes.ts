@@ -343,6 +343,8 @@ export interface SystemHealth {
   providers: ProviderHealthItem[];
 }
 
+export type ModelTier = "default" | "fast";
+
 export interface LLMConfigPublic {
   config_path: string;
   gateway_mode: "magpie" | "litellm_direct";
@@ -352,7 +354,6 @@ export interface LLMConfigPublic {
   magpie_gateway_url: string;
   default_model: string;
   fast_model: string;
-  reasoning_model: string;
   direct_providers: Record<
     string,
     {

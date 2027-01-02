@@ -18,6 +18,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.ai.gateway import stream_error_message
+from app.ai.llm_config import ModelTier
 from app.api.sse_utils import safe_json_dumps, sse_stream_with_heartbeat
 from app.container import get_container
 from app.domains import changes
@@ -48,7 +49,7 @@ class ReviewAIStreamRequest(BaseModel):
     """基于当日复盘结构化数据流式生成 AI 复盘报告请求体。"""
 
     trade_date: str | None = None
-    tier: Literal["default", "fast", "reasoning"] = "default"
+    tier: ModelTier = "default"
 
 
 class JournalCreateRequest(BaseModel):
@@ -137,6 +138,7 @@ class LhbBranchLabelUpsertRequest(BaseModel):
 
 @router.query(
     "/auction",
+    publish_tool=True,
     columns=SESSION_COLUMNS,
     response_model=responses.GetAuctionRadarResponse,
     response_model_exclude_unset=True,
@@ -152,6 +154,7 @@ async def get_auction_radar() -> dict[str, Any]:
 
 @router.query(
     "/anomaly-capital",
+    publish_tool=True,
     columns=SESSION_COLUMNS,
     response_model=responses.GetAnomalyAndCapitalResponse,
     response_model_exclude_unset=True,
@@ -167,6 +170,7 @@ async def get_anomaly_and_capital() -> dict[str, Any]:
 
 @router.refreshable(
     "/sentiment-ladder",
+    publish_tool=True,
     invalidates=["sentiment-ladder"],
     columns=SESSION_COLUMNS,
     response_model=responses.GetSentimentAndLadderResponse,
@@ -175,7 +179,7 @@ async def get_anomaly_and_capital() -> dict[str, Any]:
 async def get_sentiment_and_ladder(
     exclude_st: bool = Query(True, description="是否默认剔除 ST/*ST 股不进入主板连板天梯"),
 ) -> dict[str, Any]:
-    """获取涨跌停四池、连板天梯图、分层晋级率、0-100 情绪周期状态机与龙虎榜焦点。"""
+    """获取涨跌停、连板天梯与市场情绪。包括涨跌停四池、晋级率、情绪周期和龙虎榜焦点。"""
     c = get_container()
     try:
         from app.operations.scope import observing
@@ -213,7 +217,7 @@ async def get_daily_review(
     response_model_exclude_unset=True,
 )
 async def capture_daily_review_snapshot() -> dict[str, Any]:
-    """手动立即生成当日临时复盘快照（在 15:08 定时归档前提前抓取核心观察股分时、基因与复盘面板）。"""
+    """生成当日临时复盘快照。在定时归档前采集核心观察股分时、基因与复盘面板。"""
     c = get_container()
     archived_bars = 0
     replay_eng = getattr(c, "sentiment_replay_engine", None)
@@ -514,6 +518,7 @@ async def get_abnormal_redline_sandbox(
 
 @router.query(
     "/auction-curve/{symbol}",
+    publish_tool=True,
     columns=SESSION_COLUMNS,
     response_model=responses.GetStockAuctionCurveResponse,
     response_model_exclude_unset=True,
@@ -522,7 +527,7 @@ async def get_stock_auction_curve(
     symbol: str,
     trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD"),
 ) -> dict[str, Any]:
-    """获取单只标的 09:15–09:25 竞价微结构分秒曲线、9:20 鬼门关撤单率与最后 30 秒抢筹/砸盘差。"""
+    """查询单只证券 09:15–09:25 集合竞价时间切片及有数据支持的撤单率。"""
     try:
         return await get_container().short_term_engine.get_auction_curve(symbol, trade_date_str=trade_date)
     except ValueError as exc:
@@ -573,6 +578,7 @@ async def trigger_eod_focus_1m_archive(
 
 @router.query(
     "/hot-rank",
+    publish_tool=True,
     columns=SESSION_COLUMNS,
     response_model=responses.GetHotRankSnapshotResponse,
     response_model_exclude_unset=True,
@@ -581,9 +587,12 @@ async def get_hot_rank_snapshot(
     trade_date: str | None = Query(None, description="可选交易日 YYYY-MM-DD"),
     limit: int = Query(50, ge=10, le=100, description="返回人气榜数量"),
 ) -> dict[str, Any]:
-    """获取东方财富全网个股人气榜与排名飙升快照。"""
+    """读取人气榜及排名上升快照，指定交易日时只返回当天存档。"""
     c = get_container()
-    rows = await c.lake.run_async(c.lake.get_hot_rank_daily, trade_date, limit)
+    if trade_date:
+        rows = await c.lake.run_async(c.lake.get_hot_rank_daily, trade_date, limit)
+    else:
+        rows = (await c.sector_linkage_engine.sync_hot_rank())[:limit]
     surges = sorted(
         [r for r in rows if int(r.get("rank_change") or 0) > 0],
         key=lambda r: (int(r.get("rank_change") or 0), -int(r.get("rank") or 999)),
@@ -619,6 +628,7 @@ async def get_lhb_seat_profiles(
 
 @router.query(
     "/lhb-branches/stats",
+    publish_tool=True,
     columns=SESSION_COLUMNS,
     response_model=responses.GetLhbBranchStatsResponse,
     response_model_exclude_unset=True,
@@ -626,7 +636,7 @@ async def get_lhb_seat_profiles(
 async def get_lhb_branch_stats(
     limit: int = Query(80, ge=10, le=300, description="返回活跃营业部数量"),
 ) -> dict[str, Any]:
-    """查询本地已同步的活跃营业部近一月真实上榜次数、买入体量与买后 1/3 日胜率库。"""
+    """查询活跃营业部统计周期、上榜次数、买入金额与买后 1 日、3 日胜率。"""
     c = get_container()
     items = await c.sentiment_replay_engine.list_branch_stats(limit=limit)
     return {"count": len(items), "items": items}

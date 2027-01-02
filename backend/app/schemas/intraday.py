@@ -1,6 +1,6 @@
 """intraday 业务域响应契约。"""
 
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
@@ -256,8 +256,8 @@ class GetSectorIntradayRadarResponse(ResponsePayload):
     session: str | None = None
     flow_source: str | None = None
     timeline_points_count: int | float | None = None
-    gate: IntradayGate | None = None
-    decision_playbook: dict[str, Any] | None = None
+    gate: IntradayGate | None = Field(None, json_schema_extra={"local_only": True})
+    decision_playbook: dict[str, Any] | None = Field(None, json_schema_extra={"local_only": True})
     fan_rotation: dict[str, Any] | None = None
     seesaw_pairs: list[SectorRotationPair] | None = None
     sector_race_series: list[dict[str, Any]] | None = None
@@ -268,6 +268,31 @@ class GetSectorIntradayRadarResponse(ResponsePayload):
     hot_rank_top: list[dict[str, Any]] | None = None
     hot_rank_surges: list[dict[str, Any]] | None = None
     auction_sector_matrix: list[dict[str, Any]] | None = None
+
+
+class SectorSampleMinute(ResponsePayload):
+    tick_time: str
+    avg_pct: float
+
+
+class SectorSampleCurve(ResponsePayload):
+    theme: str
+    source: Literal["index", "members"]
+    symbols: list[str]
+    points: list[SectorSampleMinute] = Field(json_schema_extra={"chronological": True})
+
+
+class SampleBreadthMinute(ResponsePayload):
+    tick_time: str
+    up_ratio: float
+    median_pct: float
+    count: int
+
+
+class SectorMinuteSamples(ResponsePayload):
+    trade_date: str
+    sectors: list[SectorSampleCurve]
+    breadth: list[SampleBreadthMinute] = Field(json_schema_extra={"chronological": True})
 
 
 class TriggerIntradayTimelineCaptureResponse(ResponsePayload):

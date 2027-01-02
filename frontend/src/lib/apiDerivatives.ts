@@ -118,6 +118,9 @@ export const derivativesApi = {
   getIntradaySectorRadar: (tradeDate?: string, opts?: RequestOptions) =>
     operations.intraday_sector_intraday_radar<IntradaySectorRadarResponse>({ trade_date: tradeDate || undefined }, { timeoutMs: 25_000, ...opts }),
 
+  getSectorMinuteSamples: (tradeDate: string, opts?: RequestOptions) =>
+    operations.intraday_sector_minute_samples({ trade_date: tradeDate }, { timeoutMs: 30_000, ...opts }),
+
   triggerIntradayFrameCapture: () =>
     operations.intraday_trigger_intraday_timeline_capture<{ captured: boolean; trade_date?: string; tick_time?: string; sectors_written?: number }>({}),
 

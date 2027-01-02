@@ -506,13 +506,13 @@ export interface NationalEtfOverviewResponse {
   formula_note: string;
   summary: {
     total_aum_yi?: number;
-    total_net_flow_1d: number;
-    total_net_flow_5d: number;
-    total_net_flow_20d?: number;
-    total_net_flow_60d?: number;
-    large_cap_5d: number;
-    mid_small_5d: number;
-    growth_5d: number;
+    total_net_flow_1d: number | null;
+    total_net_flow_5d: number | null;
+    total_net_flow_20d?: number | null;
+    total_net_flow_60d?: number | null;
+    large_cap_5d: number | null;
+    mid_small_5d: number | null;
+    growth_5d: number | null;
   };
   volume_analysis?: BroadEtfVolumeAnalysis;
   index_aggregates?: EtfIndexAggregateItem[];

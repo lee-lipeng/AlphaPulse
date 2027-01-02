@@ -36,7 +36,6 @@ import { ConfirmPopover } from "../ui/ConfirmPopover";
 import { Kbd } from "../ui/Tooltip";
 import type { NavGroup } from "./navConfig";
 import { ThemePopover } from "./ThemePopover";
-import { ActivityCenter } from "./ActivityCenter";
 import { LiveAlertsBell } from "./TopBar.LiveAlertsBell";
 import { WindowControls } from "./WindowControls";
 
@@ -140,6 +139,7 @@ interface Props {
   backendPhase?: string;
   backendMessage?: string;
   navGroups: NavGroup[];
+  activityTriggerRef: (node: HTMLDivElement | null) => void;
   copilotOpen: boolean;
   miniRailOpen?: boolean;
   chordArmed: boolean;
@@ -155,6 +155,7 @@ export function TopBar({
   backendPhase,
   backendMessage,
   navGroups,
+  activityTriggerRef,
   copilotOpen,
   miniRailOpen = false,
   chordArmed,
@@ -431,7 +432,7 @@ export function TopBar({
             </button>
           )}
 
-          <ActivityCenter />
+          <div ref={activityTriggerRef} className="contents" />
           <LiveAlertsBell />
 
           <ThemePopover />

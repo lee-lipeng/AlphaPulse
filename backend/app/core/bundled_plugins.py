@@ -10,9 +10,9 @@ BUNDLED = {
     "notifiers/discord_notifier.py": "bd490b3d3f196b98325d6674f48cc4c99c53d79769dfaea6751f6ffa54908b18",
     "notifiers/telegram_notifier.py": "27ad252c13756f8f5bcc51dc071a507255ecb27e34c38130989bd16c3a79cff7",
     "strategies/shrink_pullback_low_risk.py": "c7b97730fdf260f35eada00c274ef6dfb14a7b01ec279ec730117a516566abff",
-    "tools/alt_alpha_factors.py": "ebeef8e018107702b28217a6f74afbfa3e90f1fb80f4f3ef27c8d715ffb56ecc",
-    "tools/convertible_bond_radar.py": "a4f39a2d2fccebf6058bab4ddd140ef21e5a1dcd2acf387462561e650d9b690e",
-    "tools/etf_rotation_plugin.py": "c2e1c2114c3c46c2966badbe0e6058e7c03b09ae925109026f3624c4d73c2f3a",
+    "tools/alt_alpha_factors.py": "a3c7751a297d48faaffaecd76c8242efdb78cfeef78c68aebaf9dceaf338973f",
+    "tools/convertible_bond_radar.py": "d20b2eea31e556095c953d9c079a1eeabfb20defe165dffd81cdcbbce2484f1d",
+    "tools/etf_rotation_plugin.py": "08ffa9b52cba25f3bb2fdd7f7aa62542a4901a81ac9606b84f4676083ed595cd",
     "tools/factor_ic_lab.py": "c2046d0c694e63acb6bae6cb9a765f8842c87613acc83ae6a9aa347385749ab9",
     "tools/reflective_memory_tool.py": "37072c8017c0acd0abf059ac5000e7a48df1208cb793ba41ba0d802bedcc66ae"
 }
